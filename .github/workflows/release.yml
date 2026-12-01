@@ -39,6 +39,13 @@ jobs:
         env:
           IMBO_DEVELOPER_ID_KEY: ${{ secrets.IMBO_DEVELOPER_ID_KEY }}
         run: scripts/sign-macos.sh target/${{ matrix.target }}/release/imbo
+      - name: notarize
+        if: runner.os == 'macOS'
+        env:
+          IMBO_NOTARY_KEY: ${{ secrets.IMBO_NOTARY_KEY }}
+          IMBO_NOTARY_KEY_ID: ${{ secrets.IMBO_NOTARY_KEY_ID }}
+          IMBO_NOTARY_ISSUER_ID: ${{ secrets.IMBO_NOTARY_ISSUER_ID }}
+        run: scripts/notarize-macos.sh target/${{ matrix.target }}/release/imbo
       - name: package
         run: |
           mkdir -p out stage

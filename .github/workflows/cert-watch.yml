@@ -1,0 +1,13 @@
+name: cert-watch
+# Asks Apple once a day whether the certificate that signs the macOS releases is still good. A run fails, and
+# GitHub emails whoever last edited the cron schedule, when it isn't: macOS kills what a revoked certificate signed.
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/cert-status.sh

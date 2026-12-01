@@ -12,6 +12,9 @@ TEAM=4LFCZ9DT3W
 # macOS ties the permissions to this name and the team; a release signed under another name is asked again.
 IDENTIFIER=dev.imbo.cli
 
+# macOS kills what a revoked certificate signed, so a revoked one signs nothing.
+"$ROOT/scripts/cert-status.sh" "$CERTS" > /dev/null
+
 umask 077
 work=$(mktemp -d)
 keychain="$work/sign.keychain-db"
