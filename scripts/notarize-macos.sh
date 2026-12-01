@@ -22,8 +22,9 @@ for bin in "$@"; do
   rm -f "$work/imbo.zip"
   zip -qj "$work/imbo.zip" "$bin"
   notary submit "$work/imbo.zip" --wait --timeout 60m --output-format json > "$work/answer.json" || true
-  id=$(plutil -extract id raw -o - "$work/answer.json" 2> /dev/null || true)
-  status=$(plutil -extract status raw -o - "$work/answer.json" 2> /dev/null || true)
+  # plutil prints its own errors on stdout, so a failed read must not count as an answer.
+  id=$(plutil -extract id raw -o - "$work/answer.json" 2> /dev/null) || id=""
+  status=$(plutil -extract status raw -o - "$work/answer.json" 2> /dev/null) || status=""
   if [ "$status" = Accepted ]; then
     echo "notarized $bin"
     continue
