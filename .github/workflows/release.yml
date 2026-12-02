@@ -5,6 +5,10 @@ on:
 permissions:
   contents: write
   packages: write
+env:
+  # "true" signs the macOS binaries and has Apple notarize them; a signed binary only goes out notarized. It stays
+  # "false" until Apple's notary service accepts this team's submissions, and the macOS binaries go out unsigned.
+  SIGN_MACOS: "false"
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -35,12 +39,12 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked -p imbo --target ${{ matrix.target }}
       - name: sign
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           IMBO_DEVELOPER_ID_KEY: ${{ secrets.IMBO_DEVELOPER_ID_KEY }}
         run: scripts/sign-macos.sh target/${{ matrix.target }}/release/imbo
       - name: notarize
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           IMBO_NOTARY_KEY: ${{ secrets.IMBO_NOTARY_KEY }}
           IMBO_NOTARY_KEY_ID: ${{ secrets.IMBO_NOTARY_KEY_ID }}
