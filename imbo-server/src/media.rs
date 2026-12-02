@@ -158,7 +158,9 @@ fn orientation(tiff: &[u8]) -> Option<u16> {
     let dir = tiff.get(usize::try_from(long(tiff.get(4..8)?)).ok()?..)?;
     // Each entry: tag, type, count, value.
     dir.get(2..)?
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .take(usize::from(short(dir.get(..2)?)))
         .find(|e| short(&e[..2]) == 0x0112)
         .filter(|e| short(&e[2..4]) == 3 && long(&e[4..8]) == 1)
