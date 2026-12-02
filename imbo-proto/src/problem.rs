@@ -59,10 +59,11 @@ pub enum ErrorCode {
     OtherAccount,
     AppStoreRenewing,
     ReplyNotFound,
+    FileAlreadySent,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 55] = [
+    pub const ALL: [ErrorCode; 56] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -118,6 +119,7 @@ impl ErrorCode {
         Self::OtherAccount,
         Self::AppStoreRenewing,
         Self::ReplyNotFound,
+        Self::FileAlreadySent,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -177,6 +179,7 @@ impl ErrorCode {
             Self::OtherAccount => "other-account",
             Self::AppStoreRenewing => "app-store-renewing",
             Self::ReplyNotFound => "reply-not-found",
+            Self::FileAlreadySent => "file-already-sent",
         }
     }
 
@@ -222,7 +225,8 @@ impl ErrorCode {
             | Self::AlreadyReported
             | Self::ReportClosed
             | Self::OtherAccount
-            | Self::AppStoreRenewing => 409,
+            | Self::AppStoreRenewing
+            | Self::FileAlreadySent => 409,
             Self::CodeExpired | Self::FileExpired => 410,
             Self::FileTooLarge => 413,
             Self::ClientOutdated => 426,
@@ -299,6 +303,7 @@ impl ErrorCode {
             Self::OtherAccount => "Subscription belongs to another account",
             Self::AppStoreRenewing => "App Store subscription still renews",
             Self::ReplyNotFound => "Can't find the message to reply to",
+            Self::FileAlreadySent => "File already sent",
         }
     }
 }

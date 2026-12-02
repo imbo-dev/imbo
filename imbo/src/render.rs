@@ -437,6 +437,9 @@ mod tests {
             size,
             sha256: String::new(),
             expires_at: chrono::Utc::now(),
+            width: None,
+            height: None,
+            cover: None,
         };
         m.files = vec![file("report.pdf", 1_258_291), file("shot.png", 2048)];
         let got = vec![

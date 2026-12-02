@@ -114,8 +114,8 @@ async fn requeue(st: &St) -> Result<(), sqlx::Error> {
 }
 
 /// `file.cleanup`: content of files not sent within the hour, and of sent
-/// files past their 7 days, is deleted; rows stay so the day's upload total
-/// stays right (ENT-File).
+/// files past their 7 days, is deleted with their covers; rows stay so the
+/// day's upload total stays right (ENT-File, INV-013).
 pub async fn file_cleanup(st: &St) -> Result<(), sqlx::Error> {
     let gone: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE files SET state = CASE state WHEN 'ready' THEN 'discarded' ELSE 'expired' END
@@ -135,6 +135,7 @@ pub async fn file_cleanup(st: &St) -> Result<(), sqlx::Error> {
     let dir = st.files_dir();
     for id in &gone {
         let _ = tokio::fs::remove_file(dir.join(id.to_string())).await;
+        let _ = tokio::fs::remove_file(dir.join(format!("{id}.cover"))).await;
     }
     for id in &stale {
         let _ = tokio::fs::remove_file(dir.join(format!("{id}.part"))).await;

@@ -12,6 +12,7 @@ mod events;
 mod hub;
 mod limits;
 mod mail;
+mod media;
 mod notify;
 mod pay;
 mod push;

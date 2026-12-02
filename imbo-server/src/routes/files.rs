@@ -1,6 +1,8 @@
-//! API-026 upload, API-027 download (ENT-File, ADR-011). Content lives in
-//! `AppState::files_dir`; `file.cleanup` in `delivery` removes it.
+//! API-026 upload, API-027 download, API-094 and API-095 a video's cover
+//! (ENT-File, ADR-011, ADR-077). Content lives in `AppState::files_dir`;
+//! `file.cleanup` in `delivery` removes it.
 
+use std::io::Cursor;
 use std::path::Path as FsPath;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::StreamExt;
-use imbo_proto::api::{FileView, Quota, UploadResponse};
+use imbo_proto::api::{Cover, FileView, Quota, UploadResponse};
 use imbo_proto::text::{clean_file_name, percent_decode};
 use imbo_proto::{
     DAILY_UPLOAD_BYTES, ErrorCode, HEADER_FILE_NAME, HEADER_FILE_SHA256, MAX_MESSAGE_FILE_BYTES,
@@ -25,12 +27,15 @@ use uuid::Uuid;
 use super::health::disk_free_bytes;
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult, err};
+use crate::media;
 use crate::state::St;
 
 /// A transfer with no bytes for this long is dropped (DESIGN §8 传文件).
 const STALL: Duration = Duration::from_secs(30);
 /// Uploads are refused below this much free space on the data disk.
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// A video's cover can be this large (DESIGN §15).
+const MAX_COVER_BYTES: usize = 512 * 1024;
 
 /// Start of the current upload day and of the next one: midnight, Beijing time.
 pub fn upload_day(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
@@ -178,11 +183,15 @@ pub async fn upload(
             .await?;
         return Err(e);
     }
+    let picture = picture_size(&done).await;
     let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "UPDATE files SET state = 'ready', expires_at = now() + interval '7 days'
+        "UPDATE files SET state = 'ready', expires_at = now() + interval '7 days',
+                          width = $2, height = $3
          WHERE id = $1 AND state = 'uploading' RETURNING expires_at",
     )
     .bind(id)
+    .bind(picture.map(|(w, _)| w as i32))
+    .bind(picture.map(|(_, h)| h as i32))
     .fetch_optional(&st.db)
     .await?;
     let Some(expires_at) = expires_at else {
@@ -202,6 +211,9 @@ pub async fn upload(
                 size,
                 sha256: hex::encode(sha),
                 expires_at,
+                width: picture.map(|(w, _)| w),
+                height: picture.map(|(_, h)| h),
+                cover: None,
             },
             quota: Quota {
                 used: used + size,
@@ -267,16 +279,42 @@ async fn receive(body: RawBody, part: &FsPath, size: u64, sha: &[u8; 32]) -> Api
     Ok(())
 }
 
-pub async fn download(
-    State(st): State<St>,
-    Extension(c): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let not_found = || err(ErrorCode::NotFound, "No such file.");
-    let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    // The uploader, or anyone who can see the message (same rule as API-024).
-    let row: Option<(String, i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT f.name, f.size, f.sha256, f.state FROM files f
+/// Width and height of the picture at `path`, where its header gives them
+/// (ADR-077).
+async fn picture_size(path: &FsPath) -> Option<(u32, u32)> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || media::dimensions(&mut std::fs::File::open(path).ok()?))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn no_such_file() -> ApiError {
+    err(ErrorCode::NotFound, "No such file.")
+}
+
+fn expired() -> ApiError {
+    err(
+        ErrorCode::FileExpired,
+        "This file has expired and is no longer on the server.",
+    )
+}
+
+/// A file the caller may fetch, its content still on the server.
+struct Readable {
+    id: Uuid,
+    name: String,
+    size: i64,
+    sha256: Vec<u8>,
+    has_cover: bool,
+}
+
+/// The file `raw` names, for its uploader or anyone who can see the message
+/// (same rule as API-024); its cover goes to the same people (INV-011).
+async fn readable(st: &St, raw: &str, account: i32) -> ApiResult<Readable> {
+    let id = Uuid::parse_str(raw).map_err(|_| no_such_file())?;
+    let row: Option<(String, i64, Vec<u8>, String, bool)> = sqlx::query_as(
+        "SELECT f.name, f.size, f.sha256, f.state, f.cover_width IS NOT NULL FROM files f
          WHERE f.id = $1 AND (f.account_id = $2 OR EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
            WHERE m.id = f.message_id AND (
@@ -285,27 +323,42 @@ pub async fn download(
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2))))",
     )
     .bind(id)
-    .bind(c.account_id)
+    .bind(account)
     .fetch_optional(&st.db)
     .await?;
-    let Some((name, size, sha, state)) = row else {
-        return Err(not_found());
+    let Some((name, size, sha256, state, has_cover)) = row else {
+        return Err(no_such_file());
     };
     match state.as_str() {
-        "ready" | "sent" => {}
-        "discarded" | "expired" => {
-            return Err(err(
-                ErrorCode::FileExpired,
-                "This file has expired and is no longer on the server.",
-            ));
-        }
-        _ => return Err(not_found()),
+        "ready" | "sent" => Ok(Readable {
+            id,
+            name,
+            size,
+            sha256,
+            has_cover,
+        }),
+        "discarded" | "expired" => Err(expired()),
+        _ => Err(no_such_file()),
     }
+}
+
+pub async fn download(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let Readable {
+        id,
+        name,
+        size,
+        sha256: sha,
+        ..
+    } = readable(&st, &id, c.account_id).await?;
     let file = match tokio::fs::File::open(st.files_dir().join(id.to_string())).await {
         Ok(f) => f,
         Err(e) => {
             warn!(file = %id, error = %e, "file content missing");
-            return Err(not_found());
+            return Err(no_such_file());
         }
     };
     let stream = futures::stream::unfold(Some(file), |f| async move {
@@ -333,6 +386,106 @@ pub async fn download(
     if let Ok(v) = HeaderValue::from_str(&attachment(&name)) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
+    Ok(res)
+}
+
+/// API-094: the uploader gives a file not sent yet its cover, a JPEG the web
+/// app or the App took from the video; a later one replaces it. Sign-ins on
+/// a computer are turned away before here (DESIGN §10).
+pub async fn set_cover(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: RawBody,
+) -> ApiResult<Json<Cover>> {
+    let id = Uuid::parse_str(&id).map_err(|_| no_such_file())?;
+    let too_large = || {
+        err(
+            ErrorCode::FileTooLarge,
+            "A cover can be at most 512 KB (524288 bytes).",
+        )
+    };
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_COVER_BYTES as u64) {
+        return Err(refuse(body, declared, too_large()).await);
+    }
+    let jpeg = axum::body::to_bytes(body, MAX_COVER_BYTES)
+        .await
+        .map_err(|_| too_large())?;
+    let (width, height) = Some(&jpeg[..])
+        .filter(|b| b.starts_with(&[0xFF, 0xD8, 0xFF]))
+        .and_then(|b| media::dimensions(&mut Cursor::new(b)))
+        .ok_or_else(|| err(ErrorCode::ImageInvalid, "A cover must be a JPEG picture."))?;
+
+    let mut tx = st.db.begin().await?;
+    // The row stays locked until the cover is in place: sending the file and
+    // `file.cleanup` wait for it, so neither leaves the cover behind.
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM files WHERE id = $1 AND account_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(c.account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match state.as_deref() {
+        Some("ready") => {}
+        Some("sent") => {
+            return Err(err(
+                ErrorCode::FileAlreadySent,
+                "This file already went out with a message; its cover can't change now.",
+            ));
+        }
+        Some("discarded" | "expired") => return Err(expired()),
+        _ => return Err(no_such_file()),
+    }
+    let dir = st.files_dir();
+    let part = dir.join(format!("{id}.cover.part"));
+    let placed = match tokio::fs::write(&part, &jpeg).await {
+        Ok(()) => tokio::fs::rename(&part, dir.join(format!("{id}.cover"))).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = placed {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(anyhow::Error::from(e).into());
+    }
+    sqlx::query("UPDATE files SET cover_width = $2, cover_height = $3 WHERE id = $1")
+        .bind(id)
+        .bind(width as i32)
+        .bind(height as i32)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    info!(account_id = c.account_id, size = jpeg.len(), file = %id, "file_cover_uploaded");
+    Ok(Json(Cover { width, height }))
+}
+
+/// API-095: a video's cover, for whoever may download the video.
+pub async fn cover(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let f = readable(&st, &id, c.account_id).await?;
+    let no_cover = || err(ErrorCode::NotFound, "This file has no cover.");
+    if !f.has_cover {
+        return Err(no_cover());
+    }
+    let jpeg = tokio::fs::read(st.files_dir().join(format!("{}.cover", f.id)))
+        .await
+        .map_err(|e| {
+            warn!(file = %f.id, error = %e, "file cover missing");
+            no_cover()
+        })?;
+    let mut res = jpeg.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     Ok(res)
 }
 
@@ -366,6 +519,24 @@ mod tests {
         // One minute later it's the 26th in Beijing.
         let (start, _) = upload_day(t + TimeDelta::minutes(1));
         assert_eq!(start.to_rfc3339(), "2026-10-25T16:00:00+00:00");
+    }
+
+    #[test]
+    fn file_view_leaves_out_what_a_file_lacks() {
+        // What builds from before ADR-077 send, and what they must be able to read.
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000000","name":"a.mp4","size":1,
+                      "sha256":"","expires_at":"2026-12-02T00:00:00Z"}"#;
+        let mut f: FileView = serde_json::from_str(old).unwrap();
+        assert_eq!((f.width, f.height, f.cover), (None, None, None));
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v, serde_json::from_str::<serde_json::Value>(old).unwrap());
+        f.cover = Some(Cover {
+            width: 720,
+            height: 405,
+        });
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["cover"], serde_json::json!({"width": 720, "height": 405}));
+        assert!(v.get("width").is_none() && v.get("height").is_none());
     }
 
     #[test]

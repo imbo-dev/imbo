@@ -60,7 +60,8 @@ impl AppState {
         }
     }
 
-    /// Attachment content, `<id>` once complete and `<id>.part` while uploading.
+    /// Attachment content, `<id>` once complete and `<id>.part` while uploading;
+    /// `<id>.cover` is a video's cover picture (API-094).
     pub fn files_dir(&self) -> PathBuf {
         self.cfg.data_dir.join("files")
     }

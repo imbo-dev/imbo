@@ -304,6 +304,7 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     for id in &files {
         let _ = tokio::fs::remove_file(dir.join(id.to_string())).await;
         let _ = tokio::fs::remove_file(dir.join(format!("{id}.part"))).await;
+        let _ = tokio::fs::remove_file(dir.join(format!("{id}.cover"))).await;
     }
     info!(
         event = "account_deleted",

@@ -477,6 +477,22 @@ pub struct FileView {
     /// 64 lowercase hex digits.
     pub sha256: String,
     pub expires_at: DateTime<Utc>,
+    /// Pixels of a picture the way it is shown, as the server read them from
+    /// the file's header; both absent when it couldn't (ADR-077).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// On a video its sender uploaded a cover picture for (API-094).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<Cover>,
+}
+
+/// The size in pixels of a video's cover picture; API-094 answers with it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Cover {
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Today's upload use (API-026).

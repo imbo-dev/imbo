@@ -56,6 +56,10 @@ pub fn router(st: St) -> Router {
         .route("/v1/inbox/pull", post(messages::pull))
         .route("/v1/files", post(files::upload))
         .route("/v1/files/{id}", get(files::download))
+        .route(
+            "/v1/files/{id}/cover",
+            put(files::set_cover).get(files::cover),
+        )
         .route("/v1/groups", post(groups::create).get(groups::list))
         .route("/v1/groups/search", get(groups::search))
         .route("/v1/groups/{id}/join-requests", post(groups::apply))

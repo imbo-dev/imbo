@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
-    AccountRef, AgentRef, ConversationRef, FileView, GroupRef, MessageView, ReplyRef, Sender,
-    Sibling,
+    AccountRef, AgentRef, ConversationRef, Cover, FileView, GroupRef, MessageView, ReplyRef,
+    Sender, Sibling,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -34,6 +34,20 @@ struct MessageRow {
     to_tool: Option<String>,
     quote: Option<i64>,
     quote_text: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct FileRow {
+    message_id: i64,
+    id: Uuid,
+    name: String,
+    size: i64,
+    sha256: Vec<u8>,
+    expires_at: DateTime<Utc>,
+    width: Option<i32>,
+    height: Option<i32>,
+    cover_width: Option<i32>,
+    cover_height: Option<i32>,
 }
 
 /// Message views by id, in id order. `viewer` decides which side of a direct
@@ -88,21 +102,29 @@ pub async fn messages(
     };
 
     // Attachments, in upload order.
-    let file_rows: Vec<(i64, Uuid, String, i64, Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT message_id, id, name, size, sha256, expires_at FROM files
-         WHERE message_id = ANY($1) ORDER BY created_at, id",
+    let file_rows: Vec<FileRow> = sqlx::query_as(
+        "SELECT message_id, id, name, size, sha256, expires_at,
+                width, height, cover_width, cover_height
+         FROM files WHERE message_id = ANY($1) ORDER BY created_at, id",
     )
     .bind(ids)
     .fetch_all(db)
     .await?;
     let mut files: HashMap<i64, Vec<FileView>> = HashMap::new();
-    for (message_id, id, name, size, sha256, expires_at) in file_rows {
-        files.entry(message_id).or_default().push(FileView {
-            id,
-            name,
-            size: size.max(0) as u64,
-            sha256: hex::encode(sha256),
-            expires_at,
+    for f in file_rows {
+        // A picture's size and a video's cover, where there is one (ADR-077).
+        let side = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok());
+        let picture = side(f.width).zip(side(f.height));
+        let cover = side(f.cover_width).zip(side(f.cover_height));
+        files.entry(f.message_id).or_default().push(FileView {
+            id: f.id,
+            name: f.name,
+            size: f.size.max(0) as u64,
+            sha256: hex::encode(f.sha256),
+            expires_at: f.expires_at,
+            width: picture.map(|(w, _)| w),
+            height: picture.map(|(_, h)| h),
+            cover: cover.map(|(width, height)| Cover { width, height }),
         });
     }
 
