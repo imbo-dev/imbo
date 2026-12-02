@@ -216,6 +216,52 @@ pub async fn revoke(tx: &mut PgConnection, id: &str) -> Result<Option<i32>, sqlx
     .await
 }
 
+/// ADR-060: `days` more of access that nobody paid for, counted from now,
+/// from the end of the trial or from the days given before, whichever is
+/// latest. The account's name and when the gift runs out; `None` without
+/// such an account.
+pub async fn gift(
+    db: &PgPool,
+    cfg: &Config,
+    account: i32,
+    days: i32,
+) -> Result<Option<(String, DateTime<Utc>)>, sqlx::Error> {
+    let who: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT name, created_at FROM accounts a WHERE id = $1
+         AND NOT EXISTS (SELECT 1 FROM deleted_accounts d WHERE d.id = a.id)",
+    )
+    .bind(account)
+    .fetch_optional(db)
+    .await?;
+    let Some((name, created_at)) = who else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let start = trial_end(cfg, created_at).map_or(now, |t| t.max(now));
+    let until = sqlx::query_scalar(
+        "INSERT INTO subscriptions
+           (id, provider, mode, account_id, plan, status, paid_until, provider_updated_at)
+         VALUES ($1, 'gift', $2, $3, 'yearly', 'scheduled_cancel',
+                 $4::timestamptz + make_interval(hours => 24 * $5), now())
+         ON CONFLICT (id) DO UPDATE SET
+           mode = excluded.mode, status = excluded.status, revoked_at = NULL,
+           provider_updated_at = now(),
+           paid_until = greatest($4::timestamptz,
+                                 CASE WHEN subscriptions.revoked_at IS NULL
+                                      THEN subscriptions.paid_until END)
+                        + make_interval(hours => 24 * $5)
+         RETURNING paid_until",
+    )
+    .bind(format!("gift-{account}"))
+    .bind(cfg.waffo.as_ref().map(|w| w.mode()))
+    .bind(account)
+    .bind(start)
+    .bind(days)
+    .fetch_one(db)
+    .await?;
+    Ok(Some((name, until)))
+}
+
 /// Two paid subscriptions granting access to one account means one was paid
 /// twice (DESIGN §16); ops refunds one by RB-005. A gift doesn't count.
 pub async fn warn_if_duplicate(st: &St, sub_id: &str) -> Result<(), sqlx::Error> {

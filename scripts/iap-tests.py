@@ -5,7 +5,7 @@
 # ///
 """TC-261 to TC-263, TC-265 to TC-269, TC-282, TC-285 to TC-287, TC-291 to
 TC-293, TC-295, TC-296 and TC-298 (docs/TEST.md, 应用内购买), TC-297 (App) and
-TC-481 (付费与网页, gift subscriptions),
+TC-481 (付费与网页, gift subscriptions) and TC-710 (`imbo-server billing gift`),
 against the local server, with real HTTP requests, the fake App Store of
 apple-event.py and real database queries.
 
@@ -1265,6 +1265,68 @@ def tc481():
           brief(r) if r[0] != 200 else {"paid": r[1].get("paid")})
 
 
+# ---------- TC-710 ----------
+
+def tc710():
+    setup("alice:bob", tokens=("alice", "bob"))
+    A, B = ID["alice"], ID["bob"]
+
+    def gift(*args, db=True):
+        env = {"IMBO_MAIL_LOG_ONLY": "1", **({"DATABASE_URL": pgurl()} if db else {})}
+        return run([ENV["S"], "billing", "gift", *map(str, args)], env=env)
+
+    def when(t):
+        return dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+    def until(name):
+        return when(sub_of(name)["paid_until"])
+
+    age(A)
+    _, before = imbo("alice", "send", str(B), "T710-0")
+    code, out = gift(A, 30)
+    b = billing("alice")[1]
+    s = b.get("subscription") or {}
+    line = re.fullmatch(rf"alice \({A}\): 30 more day\(s\) as a gift, through "
+                        r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\.", out.strip())
+    check(710, 1, "Subscription required" in before and code == 0 and line is not None
+          and b["access"]["state"] == "paid" and b["access"]["until"] == s.get("paid_until")
+          and near(s.get("paid_until", "1970-01-01T00:00:00Z"), 30 * DAY)
+          and (s.get("provider"), s.get("plan"), s.get("status")) == ("gift", "yearly", "scheduled_cancel"),
+          "alice's trial is over: 30 days given, access paid until now + 30 d, the subscription is a gift",
+          (before[-80:], code, out, b))
+    first = until("alice")
+    _, sent = imbo("alice", "send", str(B), "T710-2")
+    check(710, 2, "Sent" in sent, "alice sends", sent)
+    code, out = gift(A, 10)
+    rows = sql(f"SELECT id FROM subscriptions WHERE account_id = {A}")
+    check(710, 3, code == 0 and until("alice") - first == 10 * DAY and rows == [(f"gift-{A}",)],
+          "10 more: paid until 10 days after the first gift's end; still one row", (out, until("alice"), first, rows))
+    trial = when(billing("bob")[1]["trial_ends_at"])
+    code, out = gift(B, 7)
+    check(710, 4, code == 0 and until("bob") - trial == 7 * DAY,
+          "bob is in his trial: 7 days counted from the trial's end", (out, until("bob"), trial))
+    sql(f"UPDATE subscriptions SET revoked_at = now() WHERE id = 'gift-{A}' RETURNING id")
+    _, refused = imbo("alice", "send", str(B), "T710-5")
+    code, out = gift(A, 5)
+    left = sql(f"SELECT revoked_at FROM subscriptions WHERE id = 'gift-{A}'")
+    _, sent = imbo("alice", "send", str(B), "T710-5b")
+    check(710, 5, "Subscription required" in refused and code == 0 and near(until("alice"), 5 * DAY)
+          and left == [(None,)] and "Sent" in sent,
+          "a revoked gift given again: 5 days from now, no longer revoked, alice sends",
+          (refused[-80:], out, until("alice"), left, sent))
+    nobody = max(ID.values()) + 1
+    code, out = gift(nobody, 5)
+    rows = sql(f"SELECT id FROM subscriptions WHERE id = 'gift-{nobody}'")
+    check(710, 6, code == 1 and f"Error: no account {nobody}" in out and rows == [],
+          "no such account: exit 1, nothing recorded", (code, out, rows))
+    zero, many = gift(A, 0), gift(A, 3651)
+    check(710, 7, zero[0] == 2 and many[0] == 2 and all("is not in 1..=3650" in o for _, o in (zero, many)),
+          "0 and 3651 days: exit 2, not in 1..=3650", (zero, many))
+    code, out = gift(A, 5, db=False)
+    check(710, 8, code == 1 and "Error: billing commands need DATABASE_URL" in out,
+          "without DATABASE_URL: exit 1", (code, out))
+
+
 def write(run_id, tc, header):
     path = os.path.join(os.environ.get("EVIDENCE_DIR", "docs/test-runs"), f"{run_id.lower()}-tc-{tc}.txt")
     with open(path, "w") as f:
@@ -1280,7 +1342,7 @@ if __name__ == "__main__":
     cases = [("261", tc261), ("262", tc262), ("263", tc263), ("265", tc265), ("266", tc266), ("267", tc267),
              ("268", tc268), ("269", tc269), ("282", tc282), ("285", tc285), ("286", tc286), ("287", tc287),
              ("291", tc291), ("292", tc292), ("293", tc293), ("295", tc295), ("296", tc296), ("297", tc297),
-             ("298", tc298), ("481", tc481)]
+             ("298", tc298), ("481", tc481), ("710", tc710)]
     for n, case in cases:
         if only and n not in only:
             continue

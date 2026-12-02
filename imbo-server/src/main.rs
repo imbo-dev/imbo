@@ -83,6 +83,14 @@ enum BillingCmd {
     /// without a refund (chargebacks, RB-007). Run it again if the
     /// cancellation fails.
     Revoke { order_id: String },
+    /// Give an account days of access without a payment (ADR-060), or more
+    /// of them: counted from now, from the end of its trial or from the days
+    /// it was given before, whichever is latest.
+    Gift {
+        account_id: i32,
+        #[arg(value_parser = clap::value_parser!(i32).range(1..=3650))]
+        days: i32,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -109,6 +117,9 @@ fn main() -> anyhow::Result<()> {
             Cmd::Billing {
                 cmd: BillingCmd::Revoke { order_id },
             } => billing_revoke(&order_id).await,
+            Cmd::Billing {
+                cmd: BillingCmd::Gift { account_id, days },
+            } => billing_gift(account_id, days).await,
             Cmd::Account { cmd } => account_cmd(cmd).await,
         }
     })
@@ -228,6 +239,19 @@ async fn billing_revoke(id: &str) -> anyhow::Result<()> {
     let result = revoke(&cfg, &database.pool, id).await;
     database.close().await;
     result
+}
+
+/// ADR-060: days of access that nobody paid for.
+async fn billing_gift(account_id: i32, days: i32) -> anyhow::Result<()> {
+    let (cfg, database) = billing_setup().await?;
+    let given = billing::gift(&database.pool, &cfg, account_id, days).await;
+    database.close().await;
+    let (name, until) = given?.with_context(|| format!("no account {account_id}"))?;
+    println!(
+        "{name} ({account_id}): {days} more day(s) as a gift, through {} UTC.",
+        until.format("%Y-%m-%d %H:%M:%S")
+    );
+    Ok(())
 }
 
 async fn revoke(cfg: &config::Config, db: &sqlx::PgPool, id: &str) -> anyhow::Result<()> {
