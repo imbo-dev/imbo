@@ -6,9 +6,9 @@ permissions:
   contents: write
   packages: write
 env:
-  # "true" signs the macOS binaries and has Apple notarize them; a signed binary only goes out notarized. It stays
-  # "false" until Apple's notary service accepts this team's submissions, and the macOS binaries go out unsigned.
-  SIGN_MACOS: "false"
+  # "true" signs the macOS binaries and has Apple notarize them; a signed binary only goes out notarized. With
+  # "false" both steps are skipped and the macOS binaries go out unsigned.
+  SIGN_MACOS: "true"
 jobs:
   test:
     runs-on: ubuntu-24.04
