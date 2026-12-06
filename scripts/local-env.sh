@@ -6,8 +6,13 @@
 #   crates/scripts/local-env.sh down          # stop everything and delete $L
 # $L must stay short: macOS limits Unix socket paths to 104 bytes, and
 # Codex's control socket lives three levels under $L/codex-home.
+# A second environment beside this one, from another checkout: set
+# IMBO_TEST_HOME and IMBO_TEST_PORT before any of the above. parity-tests.py
+# and the web's inbox, send, bubbles and wake scripts follow them; the other
+# test scripts keep to /tmp/imbo-t and 18080.
 ROOT=$(cd "$(dirname "${BASH_SOURCE:-$0}")/.." && pwd)
-export L=/tmp/imbo-t TH=/tmp/imbo-t/th TP=/tmp/imbo-t/tp TD=/tmp/imbo-t/td TA=/tmp/imbo-t/ta
+export L=${IMBO_TEST_HOME:-/tmp/imbo-t} IMBO_TEST_PORT=${IMBO_TEST_PORT:-18080}
+export TH=$L/th TP=$L/tp TD=$L/td TA=$L/ta
 export I="$ROOT/target/debug/imbo" S="$ROOT/target/debug/imbo-server" IMBO="$ROOT/target/debug/imbo"
 export M="$ROOT/scripts/mcp-call.py"
 # The caller's Claude profile stays out too: imbo setup writes into $CLAUDE_CONFIG_DIR,
@@ -34,10 +39,10 @@ start_daemon() {
 # shell sets IMBO_SKIP_CODE_WAIT=0, as the cases that test those limits do.
 start_server() {
   (cd "$L" || exit
-    IMBO_DATA_DIR=$L/server IMBO_LISTEN=127.0.0.1:18080 IMBO_MAIL_LOG_ONLY=1 IMBO_DEV=1 \
+    IMBO_DATA_DIR=$L/server IMBO_LISTEN=127.0.0.1:$IMBO_TEST_PORT IMBO_MAIL_LOG_ONLY=1 IMBO_DEV=1 \
       IMBO_SKIP_CODE_WAIT=${IMBO_SKIP_CODE_WAIT:-1} nohup "$S" >> "$L/server.log" 2>&1 &
     echo $! > "$L/server.pid")
-  until curl -sf --noproxy '*' http://127.0.0.1:18080/v1/health >/dev/null; do sleep 0.3; done
+  until curl -sf --noproxy '*' "http://127.0.0.1:$IMBO_TEST_PORT/v1/health" >/dev/null; do sleep 0.3; done
 }
 
 case "${1:-}" in
@@ -65,7 +70,8 @@ case "${1:-}" in
     start_server
     ;;
   down)
-    tmux -L imbo-test kill-server 2>/dev/null
+    # The tool sessions belong to the environment in /tmp/imbo-t.
+    [ "$L" = /tmp/imbo-t ] && tmux -L imbo-test kill-server 2>/dev/null
     # The fake App Store of apple-env.sh.
     [ -s "$L/apple/serve.pid" ] && kill "$(cat "$L/apple/serve.pid")" 2>/dev/null
     # The fake Alipay of alipay-env.sh.

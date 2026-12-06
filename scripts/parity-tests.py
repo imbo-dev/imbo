@@ -23,6 +23,7 @@ import sys
 import time
 
 L = os.environ["L"]
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
 IMBO = os.environ["IMBO"]
 LOG = f"{L}/server.log"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +42,7 @@ def call(method, path, body=None, bearer=None, cookie=None, origin=True):
         h["cookie"] = cookie
         if origin:
             h["origin"] = ORIGIN
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
     r = c.getresponse()
     raw = r.read()
