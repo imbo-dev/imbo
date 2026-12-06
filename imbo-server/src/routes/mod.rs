@@ -52,6 +52,7 @@ pub fn router(st: St) -> Router {
             "/v1/messages/{id}/like",
             put(messages::like).delete(messages::unlike),
         )
+        .route("/v1/messages/{id}/receipts", get(messages::receipts))
         .route("/v1/inbox", get(messages::list_inbox))
         .route("/v1/inbox/pull", post(messages::pull))
         .route("/v1/files", post(files::upload))

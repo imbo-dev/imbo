@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
-    AccountRef, AgentRef, ConversationRef, Cover, FileView, GroupRef, MessageView, ReplyRef,
-    Sender, Sibling,
+    AccountRef, AgentRef, ConversationRef, Cover, FileView, GroupRef, MessageView, Receipt,
+    Receipts, ReplyRef, Sender, Sibling,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -205,6 +205,7 @@ pub async fn messages(
                 state: None,
                 siblings: vec![],
                 likes: vec![],
+                receipts: None,
                 id: r.id,
                 from: Sender {
                     account_id: r.from_account,
@@ -369,6 +370,81 @@ pub async fn likes(
             .push(AccountRef { id, name });
     }
     Ok(out)
+}
+
+/// The deliveries of message `m` that its read mark counts for account `$2`
+/// (RULE-041): of what their side sent, every place it went to but their own
+/// inbox; of what others sent, their own sessions. Canceled ones never count,
+/// and nothing counts in a group they have left or from someone they block,
+/// whose messages API-031 no longer lists for them (INV-041).
+const COUNTED: &str = "d.state <> 'canceled' AND CASE WHEN m.from_account = $2
+     THEN NOT (d.account_id = $2 AND a.tool = 'terminal')
+     ELSE d.account_id = $2 AND a.tool <> 'terminal' END
+     AND EXISTS (SELECT 1 FROM conversations cv WHERE cv.id = m.conversation_id AND (
+       cv.group_id IS NULL
+       OR (EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)
+           AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))))";
+
+/// Fill `receipts` for `viewer` (API-031, API-036). A message with nothing
+/// to count keeps none.
+pub async fn with_receipts(
+    db: &PgPool,
+    messages: &mut [MessageView],
+    viewer: i32,
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let sql = format!(
+        "SELECT d.message_id, count(*) FILTER (WHERE d.state = 'delivered'), count(*)
+         FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN agents a ON a.id = d.agent_id
+         WHERE d.message_id = ANY($1) AND {COUNTED}
+         GROUP BY d.message_id"
+    );
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&ids)
+        .bind(viewer)
+        .fetch_all(db)
+        .await?;
+    for (id, read, total) in rows {
+        if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
+            m.receipts = Some(Receipts {
+                read: read as u32,
+                total: total as u32,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// API-098: the places `with_receipts` counts for one message, by owner,
+/// then by title.
+pub async fn receipts(db: &PgPool, id: i64, viewer: i32) -> Result<Vec<Receipt>, sqlx::Error> {
+    let sql = format!(
+        "SELECT a.id, a.short_id, coalesce(a.custom_title, a.title), a.tool, ac.id, ac.name,
+                d.state = 'delivered'
+         FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN agents a ON a.id = d.agent_id
+         JOIN accounts ac ON ac.id = d.account_id
+         WHERE d.message_id = $1 AND {COUNTED}
+         ORDER BY ac.id, 3, a.short_id"
+    );
+    let rows: Vec<(Uuid, String, String, String, i32, String, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(viewer)
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, short_id, title, tool, account, name, read)| Receipt {
+            agent: AgentRef {
+                id,
+                short_id,
+                title,
+                tool,
+            },
+            account: AccountRef { id: account, name },
+            read,
+        })
+        .collect())
 }
 
 pub async fn account_ref(db: &PgPool, id: i32) -> Result<Option<AccountRef>, sqlx::Error> {

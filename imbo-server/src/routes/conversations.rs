@@ -266,6 +266,7 @@ pub async fn messages(
     let (ids, has_more) = page(&st, Some(id), None, hide, &q).await?;
     let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
     with_waiting(&st.db, &mut messages, c.account_id).await?;
+    views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     let mut likes = views::likes(&st.db, &ids, c.account_id).await?;
     for m in &mut messages {
         m.likes = likes.remove(&m.id).unwrap_or_default();
@@ -500,6 +501,7 @@ pub async fn agent_messages(
     let (ids, has_more) = page(&st, None, Some(agent), None, &q).await?;
     let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
     super::messages::with_states(&st.db, &mut messages, agent).await?;
+    views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     Ok(Json(MessagesPage { messages, has_more }))
 }
 

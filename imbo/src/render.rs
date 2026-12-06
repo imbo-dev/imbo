@@ -319,6 +319,7 @@ mod tests {
             siblings: vec![],
             quote: None,
             likes: vec![],
+            receipts: None,
         }
     }
 

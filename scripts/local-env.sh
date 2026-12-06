@@ -7,9 +7,9 @@
 # $L must stay short: macOS limits Unix socket paths to 104 bytes, and
 # Codex's control socket lives three levels under $L/codex-home.
 # A second environment beside this one, from another checkout: set
-# IMBO_TEST_HOME and IMBO_TEST_PORT before any of the above. parity-tests.py
-# and the web's inbox, send, bubbles and wake scripts follow them; the other
-# test scripts keep to /tmp/imbo-t and 18080.
+# IMBO_TEST_HOME and IMBO_TEST_PORT before any of the above. parity-tests.py,
+# receipt-tests.py and the web's inbox, send, bubbles, wake and receipts
+# scripts follow them; the other test scripts keep to /tmp/imbo-t and 18080.
 ROOT=$(cd "$(dirname "${BASH_SOURCE:-$0}")/.." && pwd)
 export L=${IMBO_TEST_HOME:-/tmp/imbo-t} IMBO_TEST_PORT=${IMBO_TEST_PORT:-18080}
 export TH=$L/th TP=$L/tp TD=$L/td TA=$L/ta

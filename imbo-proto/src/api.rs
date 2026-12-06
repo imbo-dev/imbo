@@ -439,6 +439,33 @@ pub struct MessageView {
     /// (API-031, REQ-128).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub likes: Vec<AccountRef>,
+    /// How many of the places it went to have taken it, of those the reader
+    /// may know about (API-031, RULE-041); absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<Receipts>,
+}
+
+/// A message's read mark: `read` of the `total` places it went to have
+/// taken it (RULE-041).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Receipts {
+    pub read: u32,
+    pub total: u32,
+}
+
+/// API-098: one place a message went to, a session or an inbox (`tool` is
+/// `terminal`), whose it is and whether it has taken the message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Receipt {
+    pub agent: AgentRef,
+    pub account: AccountRef,
+    pub read: bool,
+}
+
+/// API-098 listMessageReceipts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptsResponse {
+    pub receipts: Vec<Receipt>,
 }
 
 /// What a reply shows of the message it answers. Only `id` when the reader

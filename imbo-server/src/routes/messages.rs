@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use imbo_proto::api::{
     AccountRef, AgentRef, ConversationRef, GroupRef, InboxItem, InboxResponse, LikesResponse,
-    MessageResponse, PullResponse, ReadResponse, SendResponse,
+    MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, SendResponse,
 };
 use imbo_proto::text::{Address, parse_address};
 use imbo_proto::{
@@ -1111,6 +1111,7 @@ pub async fn send_to_agent(
     if let Some(to) = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id) {
         with_states(&st.db, &mut messages, to).await?;
     }
+    views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     let message = messages
         .into_iter()
         .next()
@@ -1292,7 +1293,7 @@ pub async fn like(
     Extension(c): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<LikesResponse>> {
-    likeable(&st, &c, id).await?;
+    listed(&st, &c, id).await?;
     sqlx::query(
         "INSERT INTO message_likes (message_id, account_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
@@ -1309,7 +1310,7 @@ pub async fn unlike(
     Extension(c): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<LikesResponse>> {
-    likeable(&st, &c, id).await?;
+    listed(&st, &c, id).await?;
     sqlx::query("DELETE FROM message_likes WHERE message_id = $1 AND account_id = $2")
         .bind(id)
         .bind(c.account_id)
@@ -1320,7 +1321,7 @@ pub async fn unlike(
 
 /// A message API-031 lists for me: in a direct conversation of mine, or in
 /// a group I'm in now and not from someone I block.
-async fn likeable(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
+async fn listed(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     c.require_person()?;
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -1346,6 +1347,18 @@ async fn likes_now(st: &St, c: &Caller, id: i64) -> ApiResult<Json<LikesResponse
         .remove(&id)
         .unwrap_or_default();
     Ok(Json(LikesResponse { likes }))
+}
+
+/// API-098: the places a message went to that its read mark counts for me,
+/// and which of them have taken it (RULE-041, INV-041).
+pub async fn receipts(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<ReceiptsResponse>> {
+    listed(&st, &c, id).await?;
+    let receipts = views::receipts(&st.db, id, c.account_id).await?;
+    Ok(Json(ReceiptsResponse { receipts }))
 }
 
 #[cfg(test)]
