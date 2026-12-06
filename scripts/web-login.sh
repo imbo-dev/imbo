@@ -5,7 +5,7 @@
 # Origin and keeps the imbo_session cookie in the jar. Prints the body, then
 # the HTTP status.
 : "${L:?source crates/scripts/local-env.sh first}"
-U=http://127.0.0.1:18080
+U=http://127.0.0.1:${IMBO_TEST_PORT:-18080}
 before=$(grep -c "mail-log-only code=.* email=$1\$" "$L/server.log")
 curl -s --noproxy '*' -X POST $U/v1/auth/code -H 'content-type: application/json' \
   -d "{\"email\":\"$1\"}" > /dev/null

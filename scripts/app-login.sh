@@ -5,7 +5,7 @@
 # without an Origin. Prints the body (with the App token), then the HTTP
 # status. platform defaults to ios.
 : "${L:?source crates/scripts/local-env.sh first}"
-U=http://127.0.0.1:18080
+U=http://127.0.0.1:${IMBO_TEST_PORT:-18080}
 before=$(grep -c "mail-log-only code=.* email=$1\$" "$L/server.log")
 curl -s --noproxy '*' -X POST $U/v1/auth/code -H 'content-type: application/json' \
   -d "{\"email\":\"$1\"}" > /dev/null
