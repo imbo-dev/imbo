@@ -1,8 +1,10 @@
-//! Codex: sessions loaded in the shared app-server count as online (ADR-005).
-//! Busy sessions get `turn/steer`, idle ones `turn/start`; sessions not on
-//! the shared app-server get `codex queue`.
+//! Codex: sessions loaded in an app-server the daemon watches count as online
+//! (ADR-005). Codex runs one app-server per `CODEX_HOME`; the daemon watches
+//! its own and the ones its tool processes report (ADR-083). Busy sessions get
+//! `turn/steer`, idle ones `turn/start`; sessions on none of them get
+//! `codex queue`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -17,18 +19,24 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
-use super::{Adapter, Connected, Found, Install, Paste, PastedImage, env, on_path, run};
+use super::{
+    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, run,
+};
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session seen only through its own tool calls stays online this long.
 const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
+/// A reported `CODEX_HOME` is watched this long after its last report; tool
+/// processes report every 15 seconds.
+const HOME_TTL: Duration = Duration::from_secs(2 * 60);
 
 pub static CODEX: Codex = Codex {
     state: Mutex::new(State {
         adopted: BTreeMap::new(),
-        loaded: BTreeSet::new(),
+        loaded: BTreeMap::new(),
+        homes: BTreeMap::new(),
     }),
 };
 
@@ -37,10 +45,19 @@ pub struct Codex {
 }
 
 struct State {
-    /// Threads that called the daemon, and when they last did.
-    adopted: BTreeMap<String, Instant>,
-    /// Threads loaded in the shared app-server at the last discovery.
-    loaded: BTreeSet<String>,
+    /// Threads that called the daemon, when they last did, and the
+    /// `CODEX_HOME` they called from when their tool process said.
+    adopted: BTreeMap<String, Adopted>,
+    /// Threads loaded in a watched app-server at the last discovery, and
+    /// the `CODEX_HOME` of that app-server.
+    loaded: BTreeMap<String, PathBuf>,
+    /// `CODEX_HOME`s tool processes reported, and when they last did.
+    homes: BTreeMap<PathBuf, Instant>,
+}
+
+struct Adopted {
+    at: Instant,
+    home: Option<PathBuf>,
 }
 
 impl Adapter for Codex {
@@ -74,10 +91,48 @@ impl Adapter for Codex {
         &["CODEX_THREAD_ID"]
     }
 
-    /// A thread outside the shared app-server, seen through its own calls.
+    /// The tool process's `CODEX_HOME`, with no session: it serves every
+    /// thread of its app-server (API-LOCAL-001).
+    fn announce(&self) -> Option<Registration> {
+        if env("IMBO_HOST").as_deref() != Some(self.id()) {
+            return None;
+        }
+        registration(String::new())
+    }
+
+    fn announce_call(&self, session_id: &str) -> Option<Registration> {
+        registration(session_id.into())
+    }
+
+    /// Remembers the reported `CODEX_HOME`; the thread itself shows up
+    /// through discovery or its call.
+    fn register(&self, r: Registration) -> Option<Found> {
+        let home = real(&PathBuf::from(r.config_dir?));
+        let mut st = self.state.lock().unwrap();
+        st.homes.insert(home.clone(), Instant::now());
+        if !r.session_id.is_empty() {
+            st.adopted
+                .entry(r.session_id)
+                .or_insert(Adopted {
+                    at: Instant::now(),
+                    home: None,
+                })
+                .home = Some(home);
+        }
+        None
+    }
+
+    /// A thread on none of the watched app-servers, seen through its own
+    /// calls.
     fn adopt(&self, session_id: &str) -> Option<Found> {
         let mut st = self.state.lock().unwrap();
-        st.adopted.insert(session_id.into(), Instant::now());
+        st.adopted
+            .entry(session_id.into())
+            .or_insert(Adopted {
+                at: Instant::now(),
+                home: None,
+            })
+            .at = Instant::now();
         Some(Found {
             session_id: session_id.into(),
             title: String::new(),
@@ -89,25 +144,33 @@ impl Adapter for Codex {
         Duration::from_secs(5)
     }
 
-    /// Threads loaded in the shared app-server, plus threads that called
+    /// Threads loaded in the watched app-servers, plus threads that called
     /// within `ADOPTED_TTL`.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
-            let threads = loaded_threads().await?.unwrap_or_default();
+            let mut threads = vec![];
+            for home in self.homes() {
+                for t in loaded_threads(&home).await?.unwrap_or_default() {
+                    threads.push((t, home.clone()));
+                }
+            }
             let mut st = self.state.lock().unwrap();
-            st.adopted.retain(|_, t| t.elapsed() < ADOPTED_TTL);
-            st.loaded = threads.iter().map(|t| t.id.clone()).collect();
+            st.adopted.retain(|_, a| a.at.elapsed() < ADOPTED_TTL);
+            st.loaded = threads
+                .iter()
+                .map(|(t, home)| (t.id.clone(), home.clone()))
+                .collect();
             let mut list: Vec<Found> = st
                 .adopted
                 .keys()
-                .filter(|id| !st.loaded.contains(*id))
+                .filter(|id| !st.loaded.contains_key(*id))
                 .map(|id| Found {
                     session_id: id.clone(),
                     title: String::new(),
                     online: true,
                 })
                 .collect();
-            list.extend(threads.into_iter().map(|t| Found {
+            list.extend(threads.into_iter().map(|(t, _)| Found {
                 session_id: t.id,
                 title: t.title,
                 online: true,
@@ -117,7 +180,7 @@ impl Adapter for Codex {
     }
 
     fn channel(&self, session_id: &str) -> &'static str {
-        if self.state.lock().unwrap().loaded.contains(session_id) {
+        if self.state.lock().unwrap().loaded.contains_key(session_id) {
             "inject"
         } else {
             "queue"
@@ -132,7 +195,7 @@ impl Adapter for Codex {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let text = render::for_codex(m, files);
-            match deliver(session_id, &text).await {
+            match deliver(session_id, &text, self.home_of(session_id)).await {
                 Ok(how) => {
                     info!(msg = m.id, session = %session_id, how, "delivered into Codex session");
                     Ok(())
@@ -146,7 +209,11 @@ impl Adapter for Codex {
     }
 
     fn note<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { deliver(session_id, text).await.map(|_| ()) })
+        Box::pin(async move {
+            deliver(session_id, text, self.home_of(session_id))
+                .await
+                .map(|_| ())
+        })
     }
 
     fn paste(&self) -> Paste {
@@ -186,6 +253,57 @@ impl Adapter for Codex {
             let _ = run(bin, &["mcp", "remove", "imbo"]);
         }
     }
+}
+
+impl Codex {
+    /// The daemon's own `CODEX_HOME` first, then the ones reported within
+    /// `HOME_TTL`, each once by its real path.
+    fn homes(&self) -> Vec<PathBuf> {
+        let mut st = self.state.lock().unwrap();
+        st.homes.retain(|_, at| at.elapsed() < HOME_TTL);
+        let mut out = vec![real(&config_dir())];
+        for home in st.homes.keys() {
+            if !out.contains(home) {
+                out.push(home.clone());
+            }
+        }
+        out
+    }
+
+    /// Where a thread is: the app-server it was loaded in at the last
+    /// discovery, else the `CODEX_HOME` it called from.
+    fn home_of(&self, thread: &str) -> Where {
+        let st = self.state.lock().unwrap();
+        match st.loaded.get(thread) {
+            Some(home) => Where::Loaded(home.clone()),
+            None => Where::Called(st.adopted.get(thread).and_then(|a| a.home.clone())),
+        }
+    }
+}
+
+enum Where {
+    Loaded(PathBuf),
+    /// Not loaded in a watched app-server; the home is unknown when its tool
+    /// process didn't get `CODEX_HOME`.
+    Called(Option<PathBuf>),
+}
+
+/// What a tool process started by Codex reports; `None` when Codex didn't
+/// pass it `CODEX_HOME` (`env_vars` in `[mcp_servers.imbo]`), since the
+/// default home could belong to another daemon.
+fn registration(session_id: String) -> Option<Registration> {
+    Some(Registration {
+        session_id,
+        messaging_socket: None,
+        messaging_token: None,
+        pid: std::process::id(),
+        config_dir: Some(env("CODEX_HOME")?),
+    })
+}
+
+/// The path Codex itself uses: it resolves links in `CODEX_HOME`.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `_meta["x-codex-turn-metadata"]`, an object or a JSON string.
@@ -233,11 +351,13 @@ fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
 }
 
 /// Keys `codex mcp add` has no flags for: uploads can outlast Codex's default
-/// 60 s tool timeout (API-MCP-001), and Imbo's tools run without asking each
-/// time (ADR-013).
-const CODEX_KEYS: [(&str, &str); 2] = [
+/// 60 s tool timeout (API-MCP-001), Imbo's tools run without asking each
+/// time (ADR-013), and the tool process learns which `CODEX_HOME` it serves
+/// (ADR-083).
+const CODEX_KEYS: [(&str, &str); 3] = [
     ("tool_timeout_sec", "600"),
     ("default_tools_approval_mode", "\"approve\""),
+    ("env_vars", "[\"CODEX_HOME\"]"),
 ];
 
 fn keys_text() -> String {
@@ -281,9 +401,9 @@ fn add_keys(config: &str) -> String {
     s
 }
 
-pub fn socket_path() -> PathBuf {
-    config_dir()
-        .join("app-server-control")
+/// The control socket of the app-server Codex runs for `home`.
+pub fn socket_path(home: &Path) -> PathBuf {
+    home.join("app-server-control")
         .join("app-server-control.sock")
 }
 
@@ -293,8 +413,8 @@ pub struct Rpc {
 }
 
 impl Rpc {
-    pub async fn connect() -> Result<Self, String> {
-        let path = socket_path();
+    pub async fn connect(home: &Path) -> Result<Self, String> {
+        let path = socket_path(home);
         let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&path))
             .await
             .map_err(|_| "connect timed out".to_string())?
@@ -387,9 +507,9 @@ struct Thread {
 }
 
 /// Titles Codex writes to `session_index.jsonl` (last entry per thread wins).
-fn index_titles() -> HashMap<String, String> {
+fn index_titles(home: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    if let Ok(s) = std::fs::read_to_string(config_dir().join("session_index.jsonl")) {
+    if let Ok(s) = std::fs::read_to_string(home.join("session_index.jsonl")) {
         for line in s.lines() {
             if let Ok(v) = serde_json::from_str::<Value>(line)
                 && let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str())
@@ -401,18 +521,18 @@ fn index_titles() -> HashMap<String, String> {
     out
 }
 
-/// Top-level threads loaded in the shared app-server, with titles.
-/// `Ok(None)` when the app-server isn't running.
-async fn loaded_threads() -> Result<Option<Vec<Thread>>, String> {
-    if !socket_path().exists() {
+/// Top-level threads loaded in the app-server of `home`, with titles.
+/// `Ok(None)` when that app-server isn't running.
+async fn loaded_threads(home: &Path) -> Result<Option<Vec<Thread>>, String> {
+    if !socket_path(home).exists() {
         return Ok(None);
     }
-    let mut rpc = match Rpc::connect().await {
+    let mut rpc = match Rpc::connect(home).await {
         Ok(r) => r,
         Err(_) => return Ok(None),
     };
     let ids = rpc.loaded_ids().await?;
-    let titles = index_titles();
+    let titles = index_titles(home);
     let mut out = vec![];
     for id in ids {
         let Ok(r) = rpc.call("thread/read", json!({ "threadId": id })).await else {
@@ -441,13 +561,17 @@ async fn loaded_threads() -> Result<Option<Vec<Thread>>, String> {
 }
 
 /// Deliver into one thread. Returns how ("steer", "start" or "queue").
-async fn deliver(thread: &str, text: &str) -> Result<&'static str, String> {
+async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, String> {
     if super::fault(imbo_proto::TOOL_CODEX) {
         return Err("fault injected".into());
     }
     let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
-    if socket_path().exists()
-        && let Ok(mut rpc) = Rpc::connect().await
+    let (home, queue_home) = match at {
+        Where::Loaded(home) => (home.clone(), Some(home)),
+        Where::Called(home) => (home.clone().unwrap_or_else(config_dir), home),
+    };
+    if socket_path(&home).exists()
+        && let Ok(mut rpc) = Rpc::connect(&home).await
     {
         let loaded = rpc.loaded_ids().await.unwrap_or_default();
         if loaded.iter().any(|id| id == thread) {
@@ -492,13 +616,18 @@ async fn deliver(thread: &str, text: &str) -> Result<&'static str, String> {
         }
         rpc.close().await;
     }
-    queue(thread, text).await
+    queue(thread, text, queue_home.as_deref()).await
 }
 
-async fn queue(thread: &str, text: &str) -> Result<&'static str, String> {
+/// `home` is the thread's `CODEX_HOME` when known; otherwise `codex` uses
+/// the daemon's own.
+async fn queue(thread: &str, text: &str, home: Option<&Path>) -> Result<&'static str, String> {
     let mut cmd = tokio::process::Command::new("codex");
     cmd.args(["queue", "--thread", thread, "--message", text])
         .kill_on_drop(true);
+    if let Some(home) = home {
+        cmd.env("CODEX_HOME", home);
+    }
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "codex queue timed out".to_string())?
@@ -525,9 +654,48 @@ mod tests {
         let after = add_keys(before);
         assert_eq!(
             after,
-            "[mcp_servers.other]\ntool_timeout_sec = 30\n\n[mcp_servers.imbo]\ntool_timeout_sec = 600\ndefault_tools_approval_mode = \"approve\"\ncommand = \"/bin/imbo\"\nargs = [\"mcp\"]\n"
+            "[mcp_servers.other]\ntool_timeout_sec = 30\n\n[mcp_servers.imbo]\ntool_timeout_sec = 600\ndefault_tools_approval_mode = \"approve\"\nenv_vars = [\"CODEX_HOME\"]\ncommand = \"/bin/imbo\"\nargs = [\"mcp\"]\n"
         );
         assert_eq!(add_keys(&after), after);
         assert_eq!(add_keys("model = \"x\"\n"), "model = \"x\"\n");
+    }
+
+    fn reg(session_id: &str, home: Option<&Path>) -> Registration {
+        Registration {
+            session_id: session_id.into(),
+            messaging_socket: None,
+            messaging_token: None,
+            pid: 1,
+            config_dir: home.map(|h| h.to_string_lossy().into_owned()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reported_homes_are_watched_once_each() {
+        let dir = std::env::temp_dir().join(format!("imbo-codex-homes-{}", std::process::id()));
+        let home = dir.join("vin");
+        let link = dir.join("vin-link");
+        std::fs::create_dir_all(&home).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let c = Codex {
+            state: Mutex::new(State {
+                adopted: BTreeMap::new(),
+                loaded: BTreeMap::new(),
+                homes: BTreeMap::new(),
+            }),
+        };
+        assert!(c.register(reg("", Some(&home))).is_none());
+        c.register(reg("", Some(&link)));
+        c.register(reg("", None));
+        let homes = c.homes();
+        assert_eq!(homes[0], real(&config_dir()));
+        assert_eq!(homes.iter().filter(|h| **h == real(&home)).count(), 1);
+        assert_eq!(homes.len(), 2);
+        c.register(reg("t1", Some(&link)));
+        assert!(matches!(c.home_of("t1"), Where::Called(Some(h)) if h == real(&home)));
+        assert!(matches!(c.home_of("t2"), Where::Called(None)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
