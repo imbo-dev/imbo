@@ -7,30 +7,30 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use imbo_proto::TOOL_CURSOR;
-use imbo_proto::api::{GroupId, MessageView};
+use imbo_proto::api::MessageView;
 use tracing::info;
 
 use super::D;
 use super::listen;
 use super::sessions::Key;
-use crate::adapters;
+use crate::{adapters, render};
 
 const WAIT: Duration = Duration::from_secs(180);
 
-/// Reminders waiting, by session and group: `true` once the session spoke
-/// there.
-static PENDING: LazyLock<Mutex<HashMap<(Key, GroupId), bool>>> = LazyLock::new(Default::default);
+/// Reminders waiting, by session and conversation: `true` once the session
+/// spoke there.
+static PENDING: LazyLock<Mutex<HashMap<(Key, i64), bool>>> = LazyLock::new(Default::default);
 
-/// A message went into the session. Several in the same group within the
+/// A message went into the session. Several in the same channel within the
 /// 3 minutes get one reminder, timed from the first.
 pub fn delivered(d: &D, key: &Key, m: &MessageView) {
-    let Some(g) = &m.conversation.group else {
+    let Some(place) = render::place(&m.conversation) else {
         return;
     };
     if m.siblings.is_empty() {
         return;
     }
-    let k = (key.clone(), g.id);
+    let k = (key.clone(), m.conversation.id);
     {
         let mut pending = PENDING.lock().unwrap();
         if pending.contains_key(&k) {
@@ -38,19 +38,23 @@ pub fn delivered(d: &D, key: &Key, m: &MessageView) {
         }
         pending.insert(k.clone(), false);
     }
-    let (d, name) = (d.clone(), g.name.clone());
+    let d = d.clone();
     tokio::spawn(async move {
         tokio::time::sleep(WAIT).await;
         if PENDING.lock().unwrap().remove(&k) != Some(false) {
             return;
         }
-        remind(&d, &k.0, &name).await;
+        remind(&d, &k.0, &place).await;
     });
 }
 
-/// The session sent a message to the group.
-pub fn spoke(key: &Key, group: GroupId) {
-    if let Some(s) = PENDING.lock().unwrap().get_mut(&(key.clone(), group)) {
+/// The session sent a message there.
+pub fn spoke(key: &Key, conversation: i64) {
+    if let Some(s) = PENDING
+        .lock()
+        .unwrap()
+        .get_mut(&(key.clone(), conversation))
+    {
         *s = true;
     }
 }

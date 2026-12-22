@@ -1,10 +1,13 @@
 //! Which agent sessions are open on this computer.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use imbo_proto::api::Project;
 use imbo_proto::frames::PresenceItem;
 use imbo_proto::local::LocalSession;
 use imbo_proto::text::{clean_title, short_id};
+use sha2::{Digest, Sha256};
 
 use crate::adapters::{self, Found, Registration};
 
@@ -18,6 +21,9 @@ pub struct Entry {
     pub online: bool,
     /// Pinned by API-LOCAL-007 with no live tool behind it.
     pub fake: bool,
+    /// The folder it was opened in, and what the server is told of it.
+    folder: Option<PathBuf>,
+    project: Option<Project>,
 }
 
 impl Entry {
@@ -35,6 +41,39 @@ impl Entry {
             session_id: self.session_id.clone(),
             title: clean_title(&self.title, &self.session_id),
             online: self.online,
+            project: self.project.clone(),
+        }
+    }
+}
+
+/// The folder's name, and a number that only this computer can work out
+/// from its path; none for the home directory and above it.
+fn project(key: &str, folder: &Path) -> Option<Project> {
+    let folder = adapters::openable(folder)?;
+    let number = Sha256::new()
+        .chain_update(key)
+        .chain_update(folder.as_os_str().as_encoded_bytes())
+        .finalize();
+    Some(Project {
+        key: hex::encode(&number[..16]),
+        name: folder.file_name()?.to_string_lossy().into_owned(),
+    })
+}
+
+/// What the server was last told of a session.
+#[derive(PartialEq)]
+struct Told {
+    title: String,
+    online: bool,
+    project: Option<Project>,
+}
+
+impl From<&PresenceItem> for Told {
+    fn from(p: &PresenceItem) -> Self {
+        Told {
+            title: p.title.clone(),
+            online: p.online,
+            project: p.project.clone(),
         }
     }
 }
@@ -42,17 +81,25 @@ impl Entry {
 #[derive(Default)]
 pub struct Sessions {
     pub map: HashMap<Key, Entry>,
-    /// What the server was last told: title and online flag.
-    reported: HashMap<Key, (String, bool)>,
+    reported: HashMap<Key, Told>,
+    /// [`crate::paths::Home::folders_key`].
+    key: String,
 }
 
 impl Sessions {
+    pub fn new(key: String) -> Self {
+        Sessions {
+            key,
+            ..Default::default()
+        }
+    }
+
     pub fn get(&self, key: &Key) -> Option<&Entry> {
         self.map.get(key)
     }
 
-    /// What an adapter found, kept as a real session; an empty title keeps
-    /// the one already known.
+    /// What an adapter found, kept as a real session; an empty title or no
+    /// folder keeps the one already known.
     fn put(&mut self, tool: &str, f: Found) {
         let key = (tool.to_string(), f.session_id.clone());
         let e = self.map.entry(key).or_insert_with(|| Entry {
@@ -61,11 +108,17 @@ impl Sessions {
             title: String::new(),
             online: f.online,
             fake: false,
+            folder: None,
+            project: None,
         });
         e.fake = false;
         e.online = f.online;
         if !f.title.is_empty() {
             e.title = f.title;
+        }
+        if f.folder.is_some() && f.folder != e.folder {
+            e.project = f.folder.as_deref().and_then(|p| project(&self.key, p));
+            e.folder = f.folder;
         }
     }
 
@@ -96,7 +149,14 @@ impl Sessions {
         online
     }
 
-    pub fn set_fake(&mut self, tool: &str, session_id: &str, title: &str, remove: bool) {
+    pub fn set_fake(
+        &mut self,
+        tool: &str,
+        session_id: &str,
+        title: &str,
+        folder: Option<PathBuf>,
+        remove: bool,
+    ) {
         let key = (tool.to_string(), session_id.to_string());
         if remove {
             if let Some(e) = self.map.get_mut(&key) {
@@ -112,6 +172,8 @@ impl Sessions {
                 title: title.into(),
                 online: true,
                 fake: true,
+                project: folder.as_deref().and_then(|p| project(&self.key, p)),
+                folder,
             },
         );
     }
@@ -138,7 +200,7 @@ impl Sessions {
         for (k, e) in &self.map {
             if e.online && !is_one(hidden, k) {
                 let p = e.presence();
-                self.reported.insert(k.clone(), (p.title.clone(), true));
+                self.reported.insert(k.clone(), Told::from(&p));
                 items.push(p);
             }
         }
@@ -158,22 +220,20 @@ impl Sessions {
             let before = self.reported.get(k);
             let changed = match before {
                 None => e.online,
-                Some((title, online)) => *online != e.online || (e.online && *title != p.title),
+                Some(told) => told.online != e.online || (e.online && *told != Told::from(&p)),
             };
             if changed {
                 items.push(p);
             }
         }
         for p in &items {
-            self.reported.insert(
-                (p.tool.clone(), p.session_id.clone()),
-                (p.title.clone(), p.online),
-            );
+            self.reported
+                .insert((p.tool.clone(), p.session_id.clone()), Told::from(p));
         }
         let stale: Vec<Key> = self
             .map
             .iter()
-            .filter(|(k, e)| !e.online && self.reported.get(*k).is_none_or(|(_, on)| !on))
+            .filter(|(k, e)| !e.online && self.reported.get(*k).is_none_or(|told| !told.online))
             .map(|(k, _)| k.clone())
             .collect();
         for k in stale {
@@ -217,14 +277,44 @@ mod tests {
             session_id: id.into(),
             title: title.into(),
             online: true,
+            folder: None,
         }
+    }
+
+    #[test]
+    fn a_project_is_told_by_name_and_number_not_by_path() {
+        let dir = std::env::temp_dir().join(format!("imbo-project-{}", std::process::id()));
+        let app = dir.join("my-app");
+        std::fs::create_dir_all(&app).unwrap();
+        let here = project("k1", &app).unwrap();
+        assert_eq!(here.name, "my-app");
+        assert_eq!(project("k1", &app), Some(here.clone()));
+        assert_ne!(project("k2", &app).unwrap().key, here.key);
+        assert_eq!(project("k1", &crate::paths::user_home()), None);
+        assert_eq!(project("k1", Path::new("/")), None);
+
+        // Told again once it is known, and kept when a call doesn't say.
+        let mut s = Sessions::new("k1".into());
+        s.apply("codex", vec![found("a", "Alpha")]);
+        assert_eq!(s.changes(&[])[0].project, None);
+        s.apply(
+            "codex",
+            vec![Found {
+                folder: Some(app),
+                ..found("a", "Alpha")
+            }],
+        );
+        assert_eq!(s.changes(&[])[0].project, Some(here));
+        s.apply("codex", vec![found("a", "Alpha")]);
+        assert!(s.changes(&[]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn discovery_closes_missing_sessions_and_leaves_pinned_ones() {
         let key = |id: &str| ("codex".to_string(), id.to_string());
         let mut s = Sessions::default();
-        s.set_fake("codex", "pin", "pinned", false);
+        s.set_fake("codex", "pin", "pinned", None, false);
         s.apply("codex", vec![found("a", "Alpha"), found("b", "Beta")]);
         assert_eq!(s.changes(&[]).len(), 3);
 

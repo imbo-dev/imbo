@@ -47,6 +47,13 @@ impl ApiError {
         self
     }
 
+    /// Something only this error carries.
+    pub fn with(mut self, key: &str, value: impl serde::Serialize) -> Self {
+        let value = serde_json::to_value(value).unwrap_or_default();
+        self.0.extra.insert(key.into(), value);
+        self
+    }
+
     pub fn attempts_left(mut self, n: u32) -> Self {
         self.0.attempts_left = Some(n);
         self

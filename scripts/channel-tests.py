@@ -1,0 +1,852 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["psycopg[binary]>=3.2"]
+# ///
+"""Channels, topics, huddles, group links, session pictures and project
+folders, against the local server: what each does, who may do it, and that
+clients from before see and hear nothing of it.
+
+    . crates/scripts/local-env.sh
+    crates/scripts/channel-tests.py <RUN-ID> [case ...]
+
+One server and seed for all cases, started the way parity-tests.py does;
+every case makes its own groups. Writes its lines to
+docs/test-runs/<run>-channels.txt; exits 1 when any step failed. About a
+minute.
+"""
+
+import concurrent.futures
+import http.client
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+import psycopg
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, f"{name}-tests.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+P, E = load("parity"), load("events")
+L, M = P.L, os.environ["M"]
+SID = "88888888-aaaa-bbbb-cccc-000000"
+A = {}  # account IDs
+APP = {}  # App tokens
+S = {}  # sessions by title: (agent ID, whose, session ID)
+CASE, N = "", 0
+
+
+def ok(what, cond, detail=""):
+    global N
+    N += 1
+    P.check(f"CH-{CASE}", N, what, bool(cond), (detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, default=str))[:700])
+
+
+def ask(method, path, who, body=None, api=2, actor=None):
+    """As `who` in the App, or as one of their sessions with `actor`."""
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    h = {"content-type": "application/json"}
+    if api:
+        h["imbo-api"] = str(api)
+    if actor:
+        h["authorization"] = f"Bearer {P.computer_token(f'{L}/{S[actor][1]}')}"
+        h["imbo-actor-session"] = f"claude-code:{S[actor][2]}"
+    elif who:
+        h["authorization"] = f"Bearer {APP[who]}"
+    c.request(method, path, json.dumps(body) if body is not None else None, h)
+    r = c.getresponse()
+    raw = r.read()
+    return r.status, (json.loads(raw) if raw else None)
+
+
+def code(r):
+    return r[0], (P.typ(r[1]) or "").removeprefix("/errors/")
+
+
+def do(*a, **k):
+    s, b = ask(*a, **k)
+    assert s < 300, (a, s, b)
+    return b
+
+
+def cid():
+    return uuid.uuid4().hex
+
+
+def say(who, to, body, **more):
+    actor, api = more.pop("actor", None), more.pop("api", 2)
+    return ask("POST", "/v1/messages", who, {"to": to if isinstance(to, str) else f"c{to}", "body": body, "client_msg_id": cid(), **more},
+               api=api, actor=actor)
+
+
+def said(*a, **k):
+    s, b = say(*a, **k)
+    assert s == 201, (a, s, b)
+    return b["message_id"]
+
+
+def sql(q, *args):
+    port = open(f"{L}/server/pg/pgdata/postmaster.pid").read().splitlines()[3].strip()
+    with psycopg.connect(f"postgres://postgres@127.0.0.1:{port}/postgres", autocommit=True) as c:
+        cur = c.execute(q, args)
+        return cur.fetchall() if cur.description else None
+
+
+def group(name, *members, admins=()):
+    """A group of alice's with these people in it."""
+    g = do("POST", "/v1/groups", "alice", {"name": name})["group"]
+    for m in members:
+        sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, %s)", g["id"], A[m], "admin" if m in admins else "member")
+    return g["id"], g["main"]
+
+
+def channel(g, name, *listening, who="alice", **more):
+    c = do("POST", f"/v1/groups/{g}/channels", who, {"name": name, **more})["conversation"]["id"]
+    for s in listening:
+        do("PUT", f"/v1/conversations/{c}/sessions/{S[s][0]}", S[s][1])
+    return c
+
+
+def session(who, short, title, *more):
+    P.imbo(who, "dev", "fake-session", SID + short, "--title", title, *more)
+    for _ in range(50):
+        row = sql("SELECT a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.session_id = %s AND a.title = %s AND d.api = 2", SID + short, title)
+        if row:
+            S[title] = (str(row[0][0]), who, SID + short)
+            return S[title][0]
+        time.sleep(0.1)
+    raise SystemExit(f"session {title} didn't arrive")
+
+
+def got(message):
+    """Titles of the sessions, and `inbox:<name>`, a message went to."""
+    return {t if tool != "terminal" else f"inbox:{n}" for t, tool, n in sql(
+        "SELECT a.title, a.tool, ac.name FROM deliveries d JOIN agents a ON a.id = d.agent_id JOIN accounts ac ON ac.id = d.account_id WHERE d.message_id = %s", message)}
+
+
+def chat(who, c):
+    return do("GET", f"/v1/conversations/{c}", who)["conversation"]
+
+
+def page(who, c, q="", **k):
+    return do("GET", f"/v1/conversations/{c}/messages{q}", who, **k)["messages"]
+
+
+def ids(ms):
+    return [m["id"] for m in ms if not m.get("event")]
+
+
+def events(who, c):
+    return [m["event"]["kind"] for m in page(who, c, "?limit=100") if m.get("event")]
+
+
+def topic(who, message, title="T", body="first", **more):
+    actor = more.pop("actor", None)
+    return ask("POST", "/v1/topics", who, {"message": message, "title": title, "body": body, "client_msg_id": cid(), **more}, actor=actor)
+
+
+def temp(who, title="H", body="first", **more):
+    return ask("POST", "/v1/temps", who, {"title": title, "body": body, "client_msg_id": cid(), **more})
+
+
+# ---- cases
+
+def channels():
+    g, main = group("ch", "bob", "carol", admins=("bob",))
+    b = do("GET", f"/v1/groups/{g}/channels", "alice")
+    ok("a new group has its main channel and nothing else", [(c["id"], c["main"], c.get("name")) for c in b["channels"]] == [(main, True, None)]
+       and b["sections"] == [] and b["topics"] == [], b)
+    r = ask("POST", f"/v1/groups/{g}/channels", "alice", {"name": " 设计 ", "about": "画图"})
+    d = r[1]["conversation"]
+    ok("the owner makes one", r[0] == 201 and (d["name"], d["about"], d["notify"], d["kind"], d["to"]) == ("设计", "画图", "mentions", "channel", f"c{d['id']}"), r)
+    x = channel(g, "接口", who="bob")
+    ok("an admin does too, and names may repeat", ask("POST", f"/v1/groups/{g}/channels", "bob", {"name": "接口"})[0] == 201)
+    ok("a member can't", code(ask("POST", f"/v1/groups/{g}/channels", "carol", {"name": "x"})) == (403, "not-owner"), ask("POST", f"/v1/groups/{g}/channels", "carol", {"name": "x"}))
+    ok("nor someone outside", code(ask("POST", f"/v1/groups/{g}/channels", "eve", {"name": "x"})) == (403, "not-member"))
+    ok("nor a session", ask("POST", f"/v1/groups/{g}/channels", None, {"name": "x"}, actor="a1")[0] == 403)
+    bad = [ask("POST", f"/v1/groups/{g}/channels", "alice", b)[0] for b in ({"name": ""}, {"name": "x" * 41}, {"name": "x", "about": "y" * 201}, {"name": "x", "section": 999999})]
+    ok("names of 1 to 40, about up to 200, a section of this group", bad == [400, 400, 400, 404], bad)
+    s1 = do("POST", f"/v1/groups/{g}/sections", "alice", {"name": "上线"})["section"]["id"]
+    s2 = do("POST", f"/v1/groups/{g}/sections", "bob", {"name": "日常事"})["section"]["id"]
+    ok("a member can't add a section", ask("POST", f"/v1/groups/{g}/sections", "carol", {"name": "x"})[0] == 403)
+    ok("nor change one, nor someone outside", [ask("PATCH", f"/v1/sections/{s1}", w, {"name": "y"})[0] for w in ("carol", "eve")] == [403, 404])
+    all_ = [c["id"] for c in do("GET", f"/v1/groups/{g}/channels", "alice")["channels"]]
+    y = all_[-1]
+    order = [{"section": None, "channels": [x, main]}, {"section": s2, "channels": [d["id"], y]}, {"section": s1, "channels": []}]
+    r = ask("PUT", f"/v1/groups/{g}/channels/order", "bob", {"order": order})
+    b = do("GET", f"/v1/groups/{g}/channels", "carol")
+    ok("order and sections in one go, for everyone", r[0] == 204 and [(c["id"], c.get("section")) for c in b["channels"]] == [(x, None), (main, None), (d["id"], s2), (y, s2)]
+       and [s["id"] for s in b["sections"]] == [s2, s1], [b["sections"], [c["id"] for c in b["channels"]]])
+    r = ask("PUT", f"/v1/groups/{g}/channels/order", "alice", {"order": order[:1]})
+    ok("an order that misses channels is refused", code(r) == (409, "channels-changed"), r)
+    ok("a member can't order", ask("PUT", f"/v1/groups/{g}/channels/order", "carol", {"order": order})[0] == 403)
+    r = do("PATCH", f"/v1/channels/{x}", "alice", {"name": "接口 2", "about": "", "section": s1})["conversation"]
+    r2 = do("PATCH", f"/v1/channels/{x}", "alice", {"section": None})["conversation"]
+    ok("rename, move into a section and out", (r["name"], r["section"], r2.get("section"), r2["name"]) == ("接口 2", s1, None, "接口 2"), [r, r2])
+    ok("the main one can be renamed, not archived", do("PATCH", f"/v1/channels/{main}", "alice", {"name": "大厅"})["conversation"]["name"] == "大厅"
+       and code(ask("PATCH", f"/v1/channels/{main}", "alice", {"archived": True})) == (409, "main-channel"))
+    ok("a member can't change one, someone outside doesn't see it", [ask("PATCH", f"/v1/channels/{x}", w, {"name": "y"})[0] for w in ("carol", "eve")] == [403, 404])
+    m = said("carol", x, "before archiving")
+    t = topic("carol", m)[1]["conversation"]["id"]
+    r = do("PATCH", f"/v1/channels/{x}", "alice", {"archived": True})["conversation"]
+    b = do("GET", f"/v1/groups/{g}/channels", "bob")
+    ok("archived: last in the list, its topics gone from it", r["archived"] and b["channels"][-1]["id"] == x and not b["topics"], [c["id"] for c in b["channels"]])
+    ok("readable, not writable, in it and in its topics", ids(page("carol", x)) == [m] and code(say("carol", x, "no")) == (409, "channel-archived")
+       and code(say("carol", t, "no")) == (409, "channel-archived"), [say("carol", x, "no"), say("carol", t, "no")])
+    do("PATCH", f"/v1/channels/{x}", "alice", {"archived": False})
+    ok("opened again", say("carol", x, "yes")[0] == 201 and events("carol", x) == ["created", "archived", "restored"], events("carol", x))
+    ok("a section deleted leaves its channels", ask("DELETE", f"/v1/sections/{s2}", "alice")[0] == 204
+       and [c.get("section") for c in do("GET", f"/v1/groups/{g}/channels", "alice")["channels"]] == [None] * 4)
+
+
+def listening():
+    g, main = group("li", "bob", "carol")
+    c = channel(g, "c", "a1", "b1")
+    b = do("GET", f"/v1/groups/{g}/channels", "carol")
+    ok("who listens shows in the channel and in the group", set(b["channels"][1]["listening"]) == {S["a1"][0], S["b1"][0]} and {s["title"] for s in b["sessions"]} == {"a1", "b1"}
+       and all(s["avatar"].startswith("a") and "account_id" in s for s in b["sessions"]), b["sessions"])
+    ok("nobody sets someone else's session, the group's owner neither", ask("PUT", f"/v1/conversations/{c}/sessions/{S['b2'][0]}", "alice")[0] >= 400
+       and code(ask("DELETE", f"/v1/conversations/{c}/sessions/{S['b1'][0]}", "alice")) == (403, "forbidden"), ask("PUT", f"/v1/conversations/{c}/sessions/{S['b2'][0]}", "alice"))
+    ok("a session can't set itself", ask("PUT", f"/v1/conversations/{c}/sessions/{S['b2'][0]}", None, actor="b2")[0] == 403)
+    ok("someone outside can't listen", ask("PUT", f"/v1/conversations/{c}/sessions/{S['e1'][0]}", "eve")[0] == 404)
+    m = said("carol", c, "to those who listen")
+    ok("only they get it", got(m) == {"a1", "b1"}, sorted(got(m)))
+    m = said("carol", f"#{g}", "to the main channel")
+    ok("the main channel has its own", got(m) == set(), sorted(got(m)))
+    do("PUT", f"/v1/conversations/{main}/sessions/{S['b2'][0]}", "bob")
+    m = said("carol", main, "again")
+    ok("set there, it is what 1.x calls the group's sessions", got(m) == {"b2"} and [x["title"] for x in next(x for x in do("GET", "/v1/groups", "bob", api=None)["groups"] if x["id"] == g)["my_sessions"]] == ["b2"], sorted(got(m)))
+    m = said("bob", c, "a session that doesn't listen may still speak", actor="b2")
+    ok("listening is no permission", got(m) == {"a1", "b1"}, sorted(got(m)))
+    do("DELETE", f"/v1/conversations/{c}/sessions/{S['b1'][0]}", "bob")
+    m = said("carol", c, "after b1 stopped")
+    ok("stopped", got(m) == {"a1"}, sorted(got(m)))
+    s, b = ask("GET", f"/v1/conversations/{c}", None, actor="b2")
+    ok("a session may ask who is there, not what was said", s == 200 and b["conversation"].get("last") is None and [x["title"] for x in b["conversation"]["sessions"]] == ["a1"]
+       and ask("GET", f"/v1/conversations/{c}/messages", None, actor="b2")[0] == 403, b)
+
+
+def unread():
+    g, main = group("un", "bob", "carol")
+    c, d = channel(g, "c", "b1"), channel(g, "d")
+    count = lambda who, x: (lambda v: (v["unread"], v["at"]))(chat(who, x))
+    total = lambda who: next((x["unread"], x["at"]) for x in do("GET", "/v1/groups", who)["groups"] if x["id"] == g)
+    for i in range(3):
+        said("alice", c, f"m{i}")
+    said("alice", c, "@bob look")
+    said("alice", c, "@b1 look")
+    said("alice", d, "in d")
+    said("alice", main, "@bob in main")
+    ok("unread and naming me apart; naming my session isn't me", (count("bob", c), count("bob", d), count("bob", main)) == ((5, 1), (1, 0), (1, 1)), [count("bob", x) for x in (c, d, main)])
+    ok("the group adds them up", total("bob") == (7, 2) and total("alice") == (0, 0), total("bob"))
+    last = page("bob", c)[-1]["id"]
+    do("POST", f"/v1/conversations/{c}/read", "bob", {"up_to": page("bob", c)[1]["id"]})
+    part = count("bob", c)
+    do("POST", f"/v1/conversations/{c}/read", "bob", {"up_to": last})
+    ok("read part of it, then all", part[1] == 1 and 0 < part[0] < 5 and count("bob", c) == (0, 0), [part, count("bob", c)])
+    do("POST", f"/v1/conversations/{main}/read", "bob", {"up_to": page("bob", main)[-1]["id"]})
+    ok("in the main channel too", count("bob", main) == (0, 0) and total("bob") == (1, 0), [count("bob", main), total("bob")])
+    r = [do("POST", f"/v1/conversations/{c}/prefs", "bob", {"notify": n})["notify"] for n in ("all", "none", "mentions")]
+    ok("three levels", r == ["all", "none", "mentions"], r)
+    ok("a level that isn't one", ask("POST", f"/v1/conversations/{c}/prefs", "bob", {"notify": "loud"})[0] == 400)
+    do("POST", f"/v1/conversations/{d}/prefs", "bob", {"notify": "none"})
+    said("alice", d, "x")
+    ok("one that is silent doesn't count in the group", total("bob") == (0, 0) and count("bob", d) == (2, 0), [total("bob"), count("bob", d)])
+    do("POST", f"/v1/conversations/{main}/prefs", "bob", {"notify": "none"}, )
+    old = lambda: next(x for x in do("GET", "/v1/conversations", "bob", api=None)["conversations"] if x["id"] == main).get("muted", False)
+    a = old()
+    do("POST", f"/v1/conversations/{main}/prefs", "bob", {"muted": False}, api=None)
+    ok("1.x sees silent as muted, and its unmuting counts", a and not old() and chat("bob", main)["notify"] == "all", [a, old(), chat("bob", main)["notify"]])
+    n = channel(g, "late")
+    said("alice", n, "one")
+    sql("INSERT INTO group_members (group_id, account_id) VALUES (%s, %s)", g, A["dave"])
+    ok("whoever joins has nothing to catch up on", total("dave") == (0, 0) and count("dave", c) == (0, 0) and len(ids(page("dave", c))) == 5, total("dave"))
+
+
+def rings():
+    g, main = group("ri", "bob")
+    c = channel(g, "c")
+    do("PUT", "/v1/app/push", "bob", {"push_token": "ExponentPushToken[ch-bob]"})
+    field = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S+)')
+
+    def pushed(word):
+        for line in open(P.LOG, errors="replace"):
+            if 'event="push_logged"' in line and f"account_id={A['bob']}" in line and word in line:
+                f = dict(field.findall(line))
+                return json.loads(f["title"]), json.JSONDecoder().raw_decode(line, line.index(" data=") + 6)[0]
+        return None
+
+    want = {}
+
+    def send(word, where, body, rung):
+        want[word] = (said("alice", where, f"{body} {word}"), rung)
+
+    level = lambda x, n: do("POST", f"/v1/conversations/{x}/prefs", "bob", {"notify": n})
+    send("r-main", main, "hi", True)
+    send("r-quiet", c, "hi", False)
+    send("r-named", c, "@bob hi", True)
+    t = topic("alice", said("alice", c, "root"), body="r-notin")[1]["conversation"]["id"]
+    want["r-notin"] = (0, False)
+    do("POST", f"/v1/conversations/{t}/pull", "alice", {"accounts": [A["bob"]]})
+    send("r-topic", t, "hi", True)
+    time.sleep(1.5)  # a push goes by the level at the time it leaves
+    level(c, "all"), level(main, "mentions"), level(t, "none")
+    send("r-all", c, "hi", True)
+    send("r-mainquiet", main, "hi", False)
+    send("r-mainnamed", main, "@bob hi", True)
+    send("r-none", t, "@bob hi", False)
+    time.sleep(1.5)
+    do("PUT", f"/v1/groups/{g}/mute", "bob", {"muted": True})
+    n = channel(g, "new")
+    for word, where in (("r-g1", c), ("r-g2", main), ("r-g3", n)):
+        send(word, where, "@bob hi", False)
+    muted = next(x for x in do("GET", "/v1/groups", "bob")["groups"] if x["id"] == g)
+    time.sleep(1.5)
+    do("PUT", f"/v1/groups/{g}/mute", "bob", {"muted": False})
+    send("r-back", c, "hi", True)
+    send("r-back2", main, "hi", False)
+    time.sleep(2.5)
+    rung = {w: pushed(w) is not None for w in want}
+    wrong = {w: rung[w] for w in want if rung[w] != want[w][1]}
+    ok("what rings: levels, naming, topics, the whole group silenced and back", not wrong, wrong or list(want))
+    ok("silenced as a whole it still counts", muted["muted"] and muted["unread"] >= 3, muted["unread"])
+    title, data = pushed("r-named")
+    ok("the push says which channel and which message", title.startswith("ri · c") or title == "ri · c", title)
+    ok("its data", (data["message_id"], data["conversation_id"], data["kind"], data["to"]) == (want["r-named"][0], c, "channel", f"c{c}"), data)
+    # A phone from before channels.
+    do("PUT", "/v1/app/push", "bob", {"push_token": "ExponentPushToken[ch-bob]"}, api=None)
+    said("alice", c, "@bob r-old1"), said("alice", t, "@bob r-old2"), said("alice", main, "@bob r-old3")
+    time.sleep(2.5)
+    ok("a phone from before rings for the main channel only", [pushed(w) is not None for w in ("r-old1", "r-old2", "r-old3")] == [False, False, True])
+    do("DELETE", "/v1/app/push", "bob")
+
+
+def topics():
+    g, main = group("to", "bob", "carol", "dave", admins=("dave",))
+    c = channel(g, "c", "a1", "b1")
+    m = said("carol", c, "the root")
+    s, r = topic("carol", m, "登录页", "one", sessions=[S["a2"][0], S["c1"][0]], accounts=[A["dave"]])
+    t = r["conversation"]
+    ok("opened from a message", s == 201 and r["created"] and (t["title"], t["root"], t["channel"], t["group"], t["state"], t["joined"], t["messages"]) == ("登录页", m, c, g, "open", True, 1), r)
+    ok("its people come in, in the order given, owners with their sessions after them", [p["name"] for p in t["people"]] == ["carol", "dave", "alice"] and {x["title"] for x in t["sessions"]} == {"a2", "c1"}, t["people"])
+    ok("only sessions brought in are woken", got(r["message_id"]) == {"a2", "c1"}, sorted(got(r["message_id"])))
+    t = t["id"]
+    card = next(x for x in page("bob", c) if x["id"] == m)["topic"]
+    ok("the message shows it, with the first three", (card["id"], card["title"], card["state"], card["messages"], [w.get("name") for w in card["who"]][:3]) == (t, "登录页", "open", 1, [w.get("name") for w in card["who"]]) and len(card["who"]) == 3, card)
+    s, r = topic("bob", m, "another title", "two")
+    ok("a second one from there is said in the first", s == 200 and not r["created"] and r["conversation"]["id"] == t and r["conversation"]["title"] == "登录页", r)
+    ok("speaking joins; others see it uncounted", chat("bob", t)["joined"] and chat("dave", t)["unread"] == 2, [chat("bob", t)["joined"], chat("dave", t)["unread"]])
+    key = {"message": said("alice", c, "root 2"), "title": "T", "body": "b", "client_msg_id": cid()}
+    x, y = (ask("POST", "/v1/topics", "alice", key) for _ in range(2))
+    ok("the same request twice opens one", x[1]["conversation"]["id"] == y[1]["conversation"]["id"] and x[1]["message_id"] == y[1]["message_id"] and (x[0], y[0]) == (201, 200), [x[0], y[0]])
+    lone = x[1]["conversation"]["id"]
+    said("alice", lone, "more")
+    ok("not in it: no unread, still readable", chat("carol", lone)["unread"] == 0 and not chat("carol", lone)["joined"] and len(ids(page("carol", lone))) == 2)
+    said("alice", lone, "@carol come")
+    ok("named: in it, from here on", chat("carol", lone)["joined"] and (chat("carol", lone)["unread"], chat("carol", lone)["at"]) == (1, 1), chat("carol", lone))
+
+    # Only this group's people and their sessions.
+    for what, body in (("an account", {"accounts": [A["eve"]]}), ("a session", {"sessions": [S["e1"][0]]})):
+        r = ask("POST", f"/v1/conversations/{t}/pull", "alice", body)
+        ok(f"a contact outside the group can't be brought in: {what}", r[0] == 409 and code(r)[1] == "not-in-group" and r[1]["accounts"] == [A["eve"]] or (what == "a session" and code(r) == (409, "not-in-group")), r)
+    r = topic("alice", said("alice", c, "root 3"), accounts=[A["eve"]])
+    ok("nor when it is opened, and nothing is left behind", code(r) == (409, "not-in-group") and sql("SELECT count(*) FROM conversations WHERE title = 'T' AND in_group = %s", g)[0][0] == 1, r)
+    ok("eve sees none of it", [ask("GET", f"/v1/conversations/{x}{y}", "eve")[0] for x in (t, c) for y in ("", "/messages")] == [404] * 4
+       and code(say("eve", t, "hi"))[0] == 404 and topic("eve", m)[0] == 404)
+    do("POST", f"/v1/conversations/{t}/pull", "bob", {"sessions": [S["b2"][0]]})
+    ok("brought in later: a line of it, and it gets what comes", events("bob", t)[-1] == "pulled" and got(said("carol", t, "for b2")) == {"a2", "b2", "c1"}, events("bob", t))
+    r = [ask("DELETE", f"/v1/conversations/{t}/sessions/{S['c1'][0]}", w)[0] for w in ("bob", "alice")]
+    ok("who neither owns a session, brought it nor opened the topic can't take it out", r == [403, 403], r)
+    ok("who opened it can", ask("DELETE", f"/v1/conversations/{t}/sessions/{S['b2'][0]}", "carol")[0] == 204 and got(said("bob", t, "no b2")) == {"a2", "c1"})
+
+    # Out of the group, out of everything in it.
+    do("PUT", f"/v1/conversations/{c}/sessions/{S['c1'][0]}", "carol")
+    P.imbo("carol", "dev", "fake-session", S["c1"][2], "--title", "c1", "--remove")
+    time.sleep(0.4)
+    w = [said("alice", c, "waits for c1"), said("alice", t, "waits for c1 too")]
+    waiting = [x for m_ in w for x in sql("SELECT state FROM deliveries WHERE message_id = %s AND agent_id = %s", m_, S["c1"][0])]
+    s, _ = ask("DELETE", f"/v1/groups/{g}/members/{A['carol']}", "alice")
+    after = [x for m_ in w for x in sql("SELECT state FROM deliveries WHERE message_id = %s AND agent_id = %s", m_, S["c1"][0])]
+    b = do("GET", f"/v1/groups/{g}/channels", "alice")
+    ok("removed from the group: her sessions out of its channels and topics", s == 204 and S["c1"][0] not in b["channels"][1]["listening"] and not any(x["account_id"] == A["carol"] for x in b["sessions"])
+       and not any(x["account_id"] == A["carol"] for x in chat("alice", t)["sessions"]), b["sessions"])
+    ok("she herself out of the topic", "carol" not in [p["name"] for p in chat("alice", t)["people"]] and sql("SELECT count(*) FROM channel_people WHERE account_id = %s AND group_id = %s", A["carol"], g)[0][0] == 0)
+    ok("what waited for them is taken back", waiting == [("pending",)] * 2 and after == [("canceled",)] * 2, [waiting, after])
+    ok("she reads, writes and wakes nothing there", [ask("GET", f"/v1/conversations/{x}/messages", "carol")[0] for x in (main, c, t)] == [404] * 3 and say("carol", c, "x")[0] >= 400 and say("carol", t, "x")[0] >= 400
+       and say(None, t, "x", actor="c1")[0] >= 400 and got(said("alice", c, "after")) == {"a1", "b1"} and got(said("alice", t, "after")) == {"a2"}, [say("carol", c, "x"), say("carol", t, "x")])
+    r = do("GET", f"/v1/messages?after={w[1]}", "carol")["messages"]
+    ok("and isn't told of it: nothing new of the group", not [x for x in r if x["conversation"].get("group", {}).get("id") == g], r)
+    ok("written where everyone was", events("alice", main)[-1] == "removed", events("alice", main))
+    P.imbo("carol", "dev", "fake-session", S["c1"][2], "--title", "c1")
+
+    # Closing.
+    ok("someone not in it can't close it, an admin can retitle", code(ask("POST", f"/v1/topics/{lone}/close", "bob", {"body": "x", "client_msg_id": cid()})) == (403, "forbidden")
+       and do("PATCH", f"/v1/topics/{lone}", "dave", {"title": "新标题"})["conversation"]["title"] == "新标题")
+    s, r = ask("POST", f"/v1/topics/{t}/close", "bob", {"body": "结论：按 order_id", "client_msg_id": cid()})
+    z = r["conversation"]
+    ok("closed with what came of it", s == 200 and z["state"] == "closed" and z["closed"]["message_id"] == r["message_id"] and z["closed"]["body"] == "结论：按 order_id" and z["closed"]["by"]["name"] == "bob", r)
+    mm = next(x for x in page("alice", c) if x["id"] == r["message_id"])
+    ok("said in the channel, waking who listens", mm["closes"] == {"id": t, "title": "登录页"} and mm["conversation"]["id"] == c and got(r["message_id"]) == {"a1", "b1"}, mm)
+    ok("nothing more is said in it", code(say("alice", t, "x")) == (409, "topic-closed") and code(topic("alice", m)) == (409, "topic-closed"), say("alice", t, "x"))
+    b = do("GET", f"/v1/groups/{g}/channels", "alice")
+    done = do("GET", f"/v1/groups/{g}/topics?channel={c}&state=closed", "bob")
+    ok("listed with the closed ones", t not in [x["id"] for x in b["topics"]] and [x["id"] for x in done["topics"]] == [t] and not done["more"])
+    r = do("POST", f"/v1/topics/{t}/reopen", "alice", {})["conversation"]
+    ok("opened again", r["state"] == "open" and "closed" not in r and say("alice", t, "go on")[0] == 201 and events("alice", t)[-1] == "reopened", r)
+    ok("left: her own unread stops", ask("DELETE", f"/v1/conversations/{t}/people/me", "dave")[0] == 204 and not chat("dave", t)["joined"] and events("dave", t)[-1] == "left")
+    s, r = topic(None, said("bob", c, "root 4"), "from a session", "hello", actor="b2")
+    ok("a session opens one, for its owner and itself", s == 201 and [p["name"] for p in r["conversation"]["people"]] == ["bob"] and [x["title"] for x in r["conversation"]["sessions"]] == ["b2"], r)
+
+
+def resends():
+    """A request sent again gives what it gave the first time, and only to
+    someone who still reads it; an ID used for something else opens nothing."""
+    g, main = group("rs", "bob", "carol", "dave")
+    c = channel(g, "secret name")
+    root = said("bob", c, "root")
+    t = topic("alice", root, "secret title", "secret words", accounts=[A["bob"]])[1]["conversation"]["id"]
+    h = temp("alice", "secret title", "secret words", accounts=[A["bob"]])[1]["conversation"]["id"]
+    said("alice", str(A["bob"]), "secret words")
+    d = sql("SELECT id FROM conversations WHERE kind = 'direct' AND %s IN (account_lo, account_hi) AND %s IN (account_lo, account_hi)", A["alice"], A["bob"])[0][0]
+    close = lambda who, x, key, body="outcome": ask("POST", f"/v1/topics/{x}/close", who, {"body": body, "client_msg_id": key})
+    clean = lambda r: "secret" not in json.dumps(r)
+
+    # An ID of one's own, with someone else's number in the path.
+    key = cid()
+    said("eve", str(A["alice"]), "mine", client_msg_id=key)
+    r = {x: close("eve", x, key) for x in (t, h, d, c, main)}
+    ok("closing with an ID used before shows an outsider nothing: topic, huddle, direct, channel, main", [code(x) for x in r.values()] == [(404, "not-found")] * 5 and clean(list(r.values())), r)
+    key = cid()
+    said("dave", c, "just a message", client_msg_id=key)
+    r = [close("dave", x, key) for x in (h, d)]
+    ok("nor someone of the group what isn't theirs", [x[0] for x in r] == [404] * 2 and clean(r), r)
+
+    # In the group, with the ID of an ordinary message.
+    said("bob", c, "just a message", client_msg_id=(kb := cid()))
+    r = [close("dave", t, key), close("bob", t, kb)]
+    ok("the ID of another message closes nothing", [code(x) for x in r] == [(400, "invalid-request")] * 2 and chat("alice", t)["state"] == "open" and not [m for m in page("alice", c) if m.get("closes")], r)
+    r = [ask("POST", "/v1/topics", "bob", {"message": said("bob", c, "root 2"), "title": "T", "body": "b", "client_msg_id": kb}),
+         ask("POST", "/v1/temps", "bob", {"title": "T", "body": "b", "accounts": [A["alice"]], "client_msg_id": kb})]
+    ok("nor opens a topic or a huddle", [code(x) for x in r] == [(400, "invalid-request")] * 2 and sql("SELECT count(*) FROM conversations WHERE title = 'T' AND opened_by = %s AND created_at > now() - interval '5 s'", A["bob"])[0][0] == 0, r)
+
+    # As it should be, while still in it.
+    kt, kh, kc = cid(), cid(), cid()
+    opening = {"message": said("carol", c, "root 3"), "title": "hers", "body": "first", "client_msg_id": kt}
+    huddle = {"title": "hers", "body": "first", "accounts": [A["alice"]], "client_msg_id": kh}
+    a, b = (ask("POST", "/v1/topics", "carol", opening) for _ in range(2))
+    x, y = (ask("POST", "/v1/temps", "carol", huddle) for _ in range(2))
+    same = lambda p, q: p[1]["message_id"] == q[1]["message_id"] and p[1]["conversation"]["id"] == q[1]["conversation"]["id"]
+    ok("sent again while in it: the same topic, the same huddle", same(a, b) and same(x, y) and [z[0] for z in (a, b, x, y)] == [201, 200, 201, 200], [a[0], b[0], x[0], y[0]])
+    t2, h2 = a[1]["conversation"]["id"], x[1]["conversation"]["id"]
+    a, b = close("carol", t2, kc), close("carol", t2, kc)
+    ok("the same outcome, said once", a[0] == b[0] == 200 and same(a, b) and b[1]["conversation"]["closed"]["body"] == "outcome" and len([m for m in page("alice", c) if m.get("closes")]) == 1, [a[0], b[0]])
+    said("carol", c, "her own", client_msg_id=(km := cid()))
+    mine = [m for m in page("carol", c) if m["body"] == "her own"][0]["id"]
+    said("carol", t, "in the topic", client_msg_id=(ks := cid()))
+
+    # Out of it since.
+    do("DELETE", f"/v1/conversations/{h2}/people/me", "carol")
+    do("DELETE", f"/v1/groups/{g}/members/{A['carol']}", "alice")
+    topic("alice", mine, "secret title", "secret words")
+    said("alice", h2, "secret words")
+    r = [ask("POST", "/v1/topics", "carol", opening), ask("POST", "/v1/temps", "carol", huddle), close("carol", t2, kc)]
+    ok("sent again once out of it: not found, nothing said since", [code(x) for x in r] == [(404, "not-found")] * 3 and clean(r), r)
+    r = [say("carol", c, "her own", client_msg_id=km), say("carol", t, "in the topic", client_msg_id=ks)]
+    ok("a message sent again: that it went, not what the place is called now", [x[0] for x in r] == [201] * 2 and r[0][1]["message_id"] == mine and clean(r), r)
+    r = ask("POST", f"/v1/agents/{S['c1'][0]}/messages", "carol", {"body": "x", "client_msg_id": km})
+    ok("nor through a session of hers", code(r) == (400, "invalid-request") and clean(r), r)
+    k = cid()
+    a, b = (ask("POST", f"/v1/agents/{S['c1'][0]}/messages", "carol", {"body": "to my session", "client_msg_id": k}) for _ in range(2))
+    ok("to one's own session twice: one message", a[0] == b[0] == 201 and a[1]["message"]["id"] == b[1]["message"]["id"], [a, b])
+
+
+def session_view():
+    """What a session gets back of a conversation: who is there, never what
+    was said there."""
+    g, main = group("sv", "bob")
+    c = channel(g, "c", "b1", "b2")
+    m = said("alice", c, "root")
+    sees = lambda b: [k for k in ("last",) if k in b["conversation"]] + (["outcome"] if "body" in b["conversation"].get("closed", {}) else [])
+    post = lambda path, body, actor="b1": ask("POST", path, None, body, actor=actor)
+    r = {"open": post("/v1/topics", {"message": m, "title": "T", "body": "words", "client_msg_id": cid()})}
+    t = r["open"][1]["conversation"]["id"]
+    r["huddle"] = post("/v1/temps", {"title": "H", "body": "words", "accounts": [A["alice"]], "client_msg_id": cid()})
+    r["pull"] = post(f"/v1/conversations/{t}/pull", {"sessions": [S["b2"][0]]})
+    r["add"] = ask("PUT", f"/v1/conversations/{t}/sessions/{S['b1'][0]}", None, actor="b2")
+    r["close"] = post(f"/v1/topics/{t}/close", {"body": "what came of it", "client_msg_id": (k := cid())})
+    r["close again"] = post(f"/v1/topics/{t}/close", {"body": "what came of it", "client_msg_id": k})
+    r["get"] = ask("GET", f"/v1/conversations/{t}", None, actor="b1")
+    r["get channel"] = ask("GET", f"/v1/conversations/{c}", None, actor="b1")
+    r["reopen"] = post(f"/v1/topics/{t}/reopen", {})
+    ok("every answer to a session leaves out the last message and the outcome", all(x[0] < 300 and not sees(x[1]) for x in r.values()), {k: (x[0], sees(x[1]) if x[0] < 300 else x[1]) for k, x in r.items()})
+    ok("and says who is there", {x["title"] for x in r["pull"][1]["conversation"]["sessions"]} == {"b1", "b2"} and [x["name"] for x in r["huddle"][1]["conversation"]["people"]] == ["bob", "alice"])
+    do("POST", f"/v1/topics/{t}/close", "bob", {"body": "what came of it", "client_msg_id": cid()})
+    ok("its owner gets both", sees({"conversation": chat("bob", t)}) == ["last", "outcome"])
+
+
+def temps():
+    g, main = group("te", "bob")
+    s, r = temp("alice", "发版", "对一下", accounts=[A["eve"]], sessions=[S["b1"][0]])
+    t = r["conversation"]
+    ok("a huddle of contacts and people from my groups", s == 201 and (t["kind"], t["title"], t.get("group")) == ("temp", "发版", None) and {p["name"] for p in t["people"]} == {"alice", "bob", "eve"} and got(r["message_id"]) == {"b1"}, r)
+    ok("folds away a day after the last word", t["quiet_at"][:19] == (__import__("datetime").datetime.fromisoformat(t["last"]["created_at"].replace("Z", "+00:00")) + __import__("datetime").timedelta(days=1)).isoformat()[:19], [t["quiet_at"], t["last"]["created_at"]])
+    h = t["id"]
+    ok("listed for those in it only", all(h in [c["id"] for c in do("GET", "/v1/conversations", w)["conversations"]] for w in ("alice", "bob", "eve")) and h not in [c["id"] for c in do("GET", "/v1/conversations", "carol")["conversations"]])
+    ok("nobody else reads or writes it", [ask("GET", f"/v1/conversations/{h}{x}", "carol")[0] for x in ("", "/messages")] == [404, 404] and say("carol", h, "x")[0] == 404 and ask("GET", f"/v1/messages/{r['message_id']}", "carol")[0] == 404)
+    ok("nor its group, for one only brought into the huddle", ask("GET", f"/v1/groups/{g}/channels", "eve")[0] == 403 and [ask("GET", f"/v1/conversations/{main}{x}", "eve")[0] for x in ("", "/messages")] == [404, 404])
+    r = temp("eve", accounts=[A["carol"]])
+    ok("strangers can't be brought in", code(r) == (403, "not-contact") and r[1]["accounts"] == [A["carol"]], r)
+    ok("it takes at least one", temp("alice")[0] == 400)
+    ok("whoever is in it brings in their own", ask("POST", f"/v1/conversations/{h}/pull", "eve", {"sessions": [S["e1"][0]]})[0] == 200 and got(said("alice", h, "all")) == {"b1", "e1"})
+    ok("unread for the others", chat("eve", h)["unread"] == 2, chat("eve", h)["unread"])
+    r = ask("POST", f"/v1/temps/{h}/channel", "alice", {"group": g, "name": "发版"})
+    ok("no channel while someone isn't in the group", code(r) == (409, "not-in-group") and r[1]["accounts"] == [A["eve"]], r)
+    ok("left: gone from the list, its sessions with them", ask("DELETE", f"/v1/conversations/{h}/people/me", "eve")[0] == 204 and h not in [c["id"] for c in do("GET", "/v1/conversations", "eve")["conversations"]]
+       and ask("GET", f"/v1/conversations/{h}", "eve")[0] == 404 and got(said("alice", h, "less")) == {"b1"})
+    sql("INSERT INTO group_members (group_id, account_id) VALUES (%s, %s)", g, A["carol"])
+    ok("an ordinary member can't make it a channel", ask("POST", f"/v1/temps/{h}/channel", "bob", {"group": g, "name": "x"})[0] == 403)
+    before = ids(page("alice", h))
+    r = do("POST", f"/v1/temps/{h}/channel", "alice", {"group": g, "name": "发版", "about": "a"})["conversation"]
+    ok("a channel under the same number, with all that was said", (r["id"], r["kind"], r["name"], r["group"]) == (h, "channel", "发版", g) and ids(page("carol", h)) == before and events("carol", h)[-1] == "moved", r)
+    ok("its sessions listen on, others have nothing to catch up on", r["listening"] == [S["b1"][0]] and chat("carol", h)["unread"] == 0 and h not in [c["id"] for c in do("GET", "/v1/conversations", "alice")["conversations"]], r["listening"])
+
+
+def mentions():
+    g, main = group("me", "bob", "carol")
+    c = channel(g, "c", "a1", "b1", "b2", "c1")
+    s = lambda t: {"session": S[t][0]}
+    p = lambda w: {"account": A[w]}
+    who = lambda m: [(x.get("name"), "session" in x) for x in next(x for x in page("alice", c, "?limit=100") if x["id"] == m)["mentions"]]
+    m = said("alice", c, "by number", mentions=[s("b1")])
+    ok("a session named: it alone gets it", got(m) == {"b1"} and who(m) == [("b1", True)], [sorted(got(m)), who(m)])
+    m = said("alice", c, "by number", mentions=[p("bob")])
+    ok("a person named: the sessions get it as ever", got(m) == {"a1", "b1", "b2", "c1"} and who(m) == [("bob", False)], [sorted(got(m)), who(m)])
+    m = said("alice", c, "by number", mentions=[p("carol"), s("a1")])
+    ok("both", got(m) == {"a1"} and sorted(who(m)) == [("a1", True), ("carol", False)], [sorted(got(m)), who(m)])
+    m = said("alice", c, "@b1 @bob", mentions=[])
+    ok("an empty list names nobody, whatever the text says", got(m) == {"a1", "b1", "b2", "c1"} and "mentions" not in next(x for x in page("alice", c) if x["id"] == m))
+    m = said("alice", c, "@B2 and @carol")
+    ok("without a list the text counts", got(m) == {"b2"} and sorted(who(m)) == [("b2", True), ("carol", False)], who(m))
+    m = said("bob", c, "@b1 to myself", actor="b1", mentions=[s("b1")])
+    ok("a session naming itself names nobody", got(m) == {"a1", "b2", "c1"}, sorted(got(m)))
+    m = said("alice", c, "me", mentions=[p("alice")])
+    ok("nor a person", chat("alice", c)["at"] == 0 and got(m) == {"a1", "b1", "b2", "c1"}, chat("alice", c)["at"])
+    for what, one in (("a session that doesn't listen", s("a2")), ("a contact outside", p("eve")), ("a number of nobody", {"session": str(uuid.uuid4())})):
+        r = say("alice", c, "x", mentions=[one])
+        ok(f"refused: {what}", code(r) == (422, "mention-not-here") and len(r[1]["mentions"]) == 1, r)
+    ok("one of both", say("alice", c, "x", mentions=[{**s("a1"), **p("bob")}])[0] == 400)
+    ok("encrypted: not yet", say("alice", c, "x", enc=1)[0] == 422 and topic("alice", said("alice", c, "r"), enc=1)[0] == 422, say("alice", c, "x", enc=1))
+    out = P.imbo("alice", "send", f"c{c}", "@b1 from the terminal")[1]
+    m = int(re.search(r"#(\d+)", out).group(1))
+    ok("from the terminal", got(m) == {"b1"} and "me · c" in out, out)
+    r = subprocess.run(["python3", M, f"{L}/alice", "send", json.dumps({"to": f"c{c}", "body": "@bob from a session"}), "--session", f"claude-code:{S['a1'][2]}"], capture_output=True, text=True).stdout
+    ok("from a session, through the tool", f"Sent to channel me · c (c{c})" in r and "naming bob" in r, r)
+
+
+def unseen():
+    g, main = group("us", "bob", "carol")
+    c = channel(g, "c", "b1")
+    t = topic("alice", said("alice", c, "root"), "T", "t0")[1]["conversation"]["id"]
+    for i in range(1, 25):
+        said("alice" if i % 2 else "carol", t, f"t{i}")
+    do("POST", f"/v1/conversations/{t}/pull", "bob", {"sessions": [S["b2"][0]]})
+    r = say(None, t, "too early", actor="b2")
+    b = r[1]
+    ok("brought into a topic, it reads first", code(r) == (409, "unseen") and [m["body"] for m in b["unseen"]] == [f"t{i}" for i in range(5, 25)] and b["more"] == 5
+       and b["unseen"][-1]["reply_to"] == f"c{t}", [len(b.get("unseen", [])), b.get("more")])
+    out = subprocess.run(["python3", M, f"{L}/bob", "send", json.dumps({"to": f"c{t}", "body": "too early"}), "--session", f"claude-code:{S['b2'][2]}"], capture_output=True, text=True).stdout
+    last = b["unseen"][-1]["id"]
+    ok("the tool shows it what to read", "Not sent" in out and f"seen={last}" in out and "5 older" in out and "\nt24" in out, out[:300])
+    ok("read up to there, it speaks, and on from there", say(None, t, "now", actor="b2", seen=last)[0] == 201 and say(None, t, "again", actor="b2")[0] == 201)
+    said("alice", t, "news")
+    time.sleep(1.2)
+    r = say(None, t, "x", actor="b2", seen=last)
+    ok("news in between holds it back, once", code(r) == (409, "unseen") and [m["body"] for m in r[1]["unseen"]] == ["news"] and r[1]["more"] == 0, r)
+    ok("another channel's don't", say(None, c, "x", actor="b2", seen=last)[0] == 201)
+    n = said("alice", c, "for b1")
+    r = say(None, c, "x", actor="b1", seen=n - 1)
+    ok("in a channel what reached it counts", code(r) == (409, "unseen") and say(None, c, "x", actor="b1", seen=n)[0] == 201 and say(None, c, "x", actor="b1")[0] == 201, r)
+    ok("a person is never held back", say("bob", t, "x", seen=1)[0] == 201)
+    do("PUT", f"/v1/conversations/{main}/sessions/{S['b1'][0]}", "bob")
+    n = said("alice", main, "for the old one")
+    r = say(None, f"#{g}", "x", actor="b1", api=None, seen=n - 1)
+    ok("a client from before gets it as text", code(r) == (400, "invalid-request") and f"[Imbo message #{n}]" in r[1]["detail"] and f"seen={n}" in r[1]["detail"], r)
+    ok("and isn't held back without saying what it read", say(None, f"#{g}", "x", actor="b1", api=None)[0] == 201)
+
+
+def links():
+    g, main = group("ln", "bob", admins=("bob",))
+    s, r = ask("POST", f"/v1/groups/{g}/links", "alice", {})
+    k = r["link"]
+    ok("whoever is in the group makes one", s == 201 and re.fullmatch(r"[A-Za-z0-9]{16}", k["code"]) and k["url"] == f"https://imbo.dev/i/{k['code']}" and k["joined"] == 0 and k["expires_at"][:10] > k["created_at"][:10], r)
+    ok("not someone outside", ask("POST", f"/v1/groups/{g}/links", "eve", {})[0] == 403)
+    s, r = ask("GET", f"/v1/links/{k['code']}", None)
+    ok("shows the group without signing in", s == 200 and (r["group"]["name"], r["member_count"], r["by"]["name"]) == ("ln", 2, "alice"), r)
+    r = do("POST", f"/v1/links/{k['code']}/join", "eve", {})
+    ok("lets in someone nobody here knows", r["group"]["id"] == g and "eve" in [m["name"] for m in r["group"]["members"]] and events("eve", main)[-1] == "joined", events("eve", main))
+    ok("again is fine, and counts once", ask("POST", f"/v1/links/{k['code']}/join", "eve", {})[0] == 200 and do("GET", f"/v1/groups/{g}/links", "alice")["links"][0]["joined"] == 1)
+    e = do("POST", f"/v1/groups/{g}/links", "eve", {})["link"]
+    ok("others see their own, admins all", [x["id"] for x in do("GET", f"/v1/groups/{g}/links", "eve")["links"]] == [e["id"]] and [x["id"] for x in do("GET", f"/v1/groups/{g}/links", "bob")["links"]] == [e["id"], k["id"]])
+    ok("nobody revokes another's, but an admin", ask("DELETE", f"/v1/groups/{g}/links/{k['id']}", "eve")[0] == 404 and ask("DELETE", f"/v1/groups/{g}/links/{k['id']}", "bob")[0] == 204)
+    r = [ask("GET", f"/v1/links/{k['code']}", None), ask("POST", f"/v1/links/{k['code']}/join", "carol", {})]
+    ok("revoked: closed for everyone", all(code(x) == (410, "link-closed") and x[1]["reason"] == "revoked" for x in r), r)
+    ok("a code nobody made", ask("POST", "/v1/links/AAAAAAAAAAAAAAAA/join", "carol", {})[0] == 404)
+    ask("DELETE", f"/v1/groups/{g}/members/{A['eve']}", "alice")
+    r = ask("POST", f"/v1/links/{e['code']}/join", "carol", {})
+    ok("whoever made it is out of the group: it closes", code(r) == (410, "link-closed"), r)
+    k = do("POST", f"/v1/groups/{g}/links", "alice", {})["link"]
+    r = ask("POST", f"/v1/links/{k['code']}/join", "eve", {})
+    ok("who was removed can't come back with one", r[0] == 403 and code(r)[1] == "removed-from-group", r)
+    sql("UPDATE group_links SET expires_at = now() - interval '1 second' WHERE id = %s", k["id"])
+    r = ask("POST", f"/v1/links/{k['code']}/join", "carol", {})
+    ok("after seven days it closes", code(r) == (410, "link-closed") and r[1]["reason"] == "expired" and do("GET", f"/v1/groups/{g}/links", "alice")["links"] == [], r)
+    n = [ask("GET", f"/v1/links/{k['code']}", None)[0] for _ in range(32)]
+    ok("30 looks a minute from one place", n[-1] == 429 and 429 not in n[:20], n[-8:])
+
+
+def pictures():
+    mine = {a["title"]: a for a in do("GET", "/v1/agents", "bob")["agents"]}
+    ok("every session has one of the 160, an account's apart", all(re.fullmatch(r"a\d{3}", a["avatar"]) and 1 <= int(a["avatar"][1:]) <= 160 for a in mine.values()) and len({a["avatar"] for a in mine.values()}) == len(mine), [a["avatar"] for a in mine.values()])
+    r = ask("PUT", f"/v1/agents/{S['b1'][0]}/avatar", "bob", {"avatar": "a017"})
+    ok("its owner picks", r[0] == 200 and next(a for a in do("GET", "/v1/agents", "bob")["agents"] if a["title"] == "b1")["avatar"] == "a017", r)
+    bad = [ask("PUT", f"/v1/agents/{S['b1'][0]}/avatar", "alice", {"avatar": "a018"})[0], *(ask("PUT", f"/v1/agents/{S['b1'][0]}/avatar", "bob", {"avatar": x})[0] for x in ("a000", "a161", "17", ""))]
+    ok("nobody else, and nothing else", bad == [404, 400, 400, 400, 400], bad)
+    P.imbo("bob", "dev", "fake-session", S["b1"][2], "--title", "b1", "--remove")
+    session("bob", "00b001", "b1")
+    ok("kept when it closes and opens", next(a for a in do("GET", "/v1/agents", "bob")["agents"] if a["title"] == "b1")["avatar"] == "a017")
+
+
+def projects():
+    here = [f"{L}/work/shop", f"{L}/work/other/shop"]
+    for d in here:
+        os.makedirs(d, exist_ok=True)
+    session("dave", "00d101", "d1", "--folder", here[0])
+    session("dave", "00d102", "d2", "--folder", here[1])
+    session("dave", "00d103", "d3")
+    mine = {a["title"]: a for a in do("GET", "/v1/agents", "dave")["agents"]}
+    p1, p2 = mine["d1"]["project"], mine["d2"]["project"]
+    ok("the folder's name and a number, not its path", p1["name"] == p2["name"] == "shop" and p1["key"] != p2["key"] and "project" not in mine["d3"] and L not in json.dumps(mine) and "work" not in json.dumps(mine), [p1, p2])
+    device = mine["d1"]["device_id"]
+    sees = lambda: {s["title"]: s for c in do("GET", "/v1/contacts", "alice")["contacts"] if c["name"] == "dave" for s in c["sessions"]}
+    do("PUT", f"/v1/contacts/{A['alice']}/share", "dave", {"share": "chosen", "devices": [], "sessions": [], "projects": [{"device": device, "key": p1["key"]}]})
+    a = sees()
+    session("dave", "00d104", "d4", "--folder", here[0])
+    b = sees()
+    ok("shared by folder: what is in it, and what opens there later", list(a) == ["d1"] and sorted(b) == ["d1", "d4"] and b["d1"]["project"] == p1 and b["d1"]["id"] == S["d1"][0] and "avatar" in b["d1"], sorted(b))
+    ok("the others can't be written to", say("alice", f"{A['dave']}/00d102", "x")[0] == 404 and say("alice", f"{A['dave']}/00d104", "x")[0] == 201)
+    v = do("GET", f"/v1/contacts/{A['alice']}/share", "dave")
+    ok("shown back", [(x["key"], x["name"]) for x in v["projects"]] == [(p1["key"], "shop")] and v["share"] == "chosen", v)
+    do("PUT", f"/v1/contacts/{A['alice']}/share", "dave", {"share": "chosen", "devices": [], "sessions": [S["d3"][0]]}, api=None)
+    ok("saved by a client that doesn't show folders, only what it shows stays", list(sees()) == ["d3"], list(sees()))
+    do("PUT", f"/v1/contacts/{A['alice']}/share", "dave", {"share": "all"})
+
+
+def news():
+    g, main = group("ne", "bob", "dave")
+    c = channel(g, "c")
+    start = do("GET", "/v1/messages", "bob")
+    time.sleep(0.1)
+    first = said("alice", c, "one")
+    # 450 more within a second, as a few busy channels would.
+    sql("""INSERT INTO messages (conversation_id, from_account, body, client_msg_id, from_via)
+           SELECT %s, %s, 'busy ' || n, 'busy-' || n, 'app' FROM generate_series(1, 450) n""", c, A["dave"])
+    after, pages, seen = first - 1, [], []
+    while len(pages) < 10:
+        b = do("GET", f"/v1/messages?after={after}&limit=200", "bob")
+        pages.append((len(b["messages"]), b["more"], b["next"], b["messages"][-1]["id"] if b["messages"] else None))
+        seen += [m["id"] for m in b["messages"]]
+        after = b["next"]
+        if not b["more"]:
+            break
+    ok("451 messages within 10 seconds come page after page, none twice, none missing", [p[:2] for p in pages] == [(200, True), (200, True), (51, False)] and len(set(seen)) == len(seen) == 451, pages)
+    ok("`next` of a page with more is its last message", all(p[2] == p[3] for p in pages if p[1]), pages)
+    ok("the last page's goes back 10 seconds", pages[-1][2] < first and start["messages"] == [] and start["next"] <= pages[-1][2], [start["next"], pages[-1]])
+    t = topic("alice", first, "T", "in a topic")[1]
+    h = temp("alice", "H", "in a huddle", accounts=[A["bob"]])[1]
+    d = said("alice", str(A["bob"]), "direct")
+    b = do("GET", f"/v1/messages?after={seen[-1]}", "bob")["messages"]
+    ok("from every kind of conversation, whole", {t["message_id"], h["message_id"], d} <= {m["id"] for m in b} and {m["conversation"]["kind"] for m in b} == {"topic", "temp", "direct"}, [m["conversation"] for m in b])
+    ok("not for someone who isn't in them", not do("GET", f"/v1/messages?after={first - 1}", "carol")["messages"])
+    old = do("GET", f"/v1/messages?after={first - 1}", "bob", api=None)
+    ok("a client from before gets what it knows", {m["conversation"]["kind"] for m in old["messages"]} == {"direct"}, old["messages"][:2])
+
+
+def reading():
+    g, main = group("re", "bob")
+    c = channel(g, "c", "b1")
+    m = said("alice", c, "find the needle")
+    t = topic("alice", m, "T", "needle in a topic", accounts=[A["bob"]], sessions=[S["b2"][0]])[1]
+    h = temp("alice", "H", "needle in a huddle", accounts=[A["bob"]], sessions=[S["b2"][0]])[1]
+    for what, conv, id in (("channel", c, m), ("topic", t["conversation"]["id"], t["message_id"]), ("huddle", h["conversation"]["id"], h["message_id"])):
+        time.sleep(0.3)
+        r = [ask("GET", f"/v1/messages/{id}", "bob"), ask("GET", f"/v1/messages/{id}/receipts", "alice"), ask("PUT", f"/v1/messages/{id}/like", "bob"), ask("GET", f"/v1/conversations/{conv}/search?q=needle", "bob"),
+             ask("GET", f"/v1/conversations/{conv}/likes", "alice")]
+        ok(f"{what}: one message, who read it, 👍, search", [x[0] for x in r] == [200, 200, 200, 200, 200] and r[0][1]["message"]["conversation"]["id"] == conv and len(r[1][1]["receipts"]) == 1
+           and [x["id"] for x in r[3][1]["messages"]] == [id] and page("alice", conv, "?limit=100")[-1 if what != "channel" else 1]["likes"][0]["name"] == "bob", r)
+        r = [ask(x, f"/v1/{y}", "carol")[0] for x, y in (("GET", f"messages/{id}"), ("GET", f"messages/{id}/receipts"), ("PUT", f"messages/{id}/like"), ("GET", f"conversations/{conv}/search?q=needle"))]
+        ok(f"{what}: none of it for someone outside", r == [404] * 4, r)
+        q = say("bob", conv, "a reply", quote=id)
+        ok(f"{what}: replied to", q[0] == 201 and page("bob", conv)[-1]["quote"]["id"] == id, q)
+    e = next(x["id"] for x in page("bob", c) if x.get("event"))
+    r = [ask("GET", f"/v1/messages/{e}", "bob")[0], ask("PUT", f"/v1/messages/{e}/like", "bob")[0], say("bob", c, "x", quote=e)[0]]
+    ok("a line of what happened is no message", all(x in (404, 422, 400) for x in r) and not [x for x in do("GET", f"/v1/conversations/{c}/search?q=e", "bob")["messages"] if x.get("event")], r)
+    r = ask("GET", f"/v1/messages/{m}", None, actor="b1")
+    ok("a session reads what it was sent", r[0] == 200 and r[1]["message"]["reply_to"] == f"c{c}", r)
+    x = said("alice", c, "block test")
+    do("POST", "/v1/blocks", "bob", {"account_id": A["alice"]})
+    v = chat("bob", c)
+    ok("blocked: not shown, not counted, not the last", x not in ids(page("bob", c)) and v["unread"] == 0 and v["last"]["from"]["account_id"] == A["bob"], v)
+    do("DELETE", f"/v1/blocks/{A['alice']}", "bob")
+
+
+def old_clients():
+    """Everything above, as a client from before."""
+    g, main = group("ol", "bob", "carol")
+    c = channel(g, "c", "b1")
+    m = said("alice", c, "@bob hidden")
+    t = topic("alice", m, "T", "hidden", accounts=[A["bob"]], sessions=[S["b1"][0]])[1]
+    h = temp("alice", "H", "hidden", accounts=[A["bob"]], sessions=[S["b1"][0]])[1]
+    kinds = set()
+    for w in ("alice", "bob", "carol"):
+        b = do("GET", "/v1/conversations", w, api=None)["conversations"]
+        kinds |= {x["kind"] for x in b}
+    ok("only direct and group conversations", kinds == {"direct", "group"} and "hidden" not in json.dumps(b), sorted(kinds))
+    fresh = next(x for x in do("GET", "/v1/groups", "bob", api=None)["groups"] if x["id"] == g)
+    ok("a group without the new fields", not {"main", "unread", "at", "muted"} & set(fresh), sorted(fresh))
+    r = [ask("GET", f"/v1/conversations/{x}/messages", "bob", api=None)[0] for x in (c, t["conversation"]["id"], h["conversation"]["id"])]
+    ok("none of the new ones opens", r == [404] * 3 and [ask("GET", f"/v1/messages/{x}", "bob", api=None)[0] for x in (m, t["message_id"], h["message_id"])] == [404] * 3, r)
+    p = page("bob", main, "?limit=100", api=None)
+    ok("no lines of what happened", not [x for x in p if x.get("event") or not x["body"]] and events("bob", main) == [], p[:1])
+    b = do("GET", f"/v1/agents/{S['b1'][0]}/messages", "bob", api=None)
+    b2 = do("GET", f"/v1/agents/{S['b1'][0]}/messages", "bob")
+    ok("a session's messages without those from channels", {x["conversation"]["kind"] for x in b["messages"]} <= {"direct", "group"} and m in ids(b2["messages"]), sorted({x["conversation"]["kind"] for x in b["messages"]}))
+    b = do("GET", "/v1/inbox?all=true", None, api=None, actor="b1")
+    ok("nor in the inbox", {x["message"]["conversation"]["kind"] for x in b["items"]} <= {"direct", "group"} and "hidden" not in json.dumps(b))
+    r = [ask("POST", "/v1/reports", "bob", {"account_id": A["alice"], "reason": "spam"}, api=None)[0]]
+    ok("reporting still works", r[0] in (200, 201), r)
+
+    old, new = E.Conn(Authorization=f"Bearer {APP['bob']}"), Conn2(APP["bob"])
+    old.drain(), new.frames(0.5)
+    said("alice", c, "x"), said("alice", t["conversation"]["id"], "y"), said("alice", h["conversation"]["id"], "z")
+    do("PATCH", f"/v1/channels/{c}", "alice", {"about": "changed"})
+    a, b = old.areas(), new.frames(0.5)
+    ok("its live connection hears nothing of them", not set(a) - {"agents", "contacts"}, a)
+    ok("the new one hears which", {x.get("conversation") for x in b if x["area"] == "messages"} == {c, t["conversation"]["id"], h["conversation"]["id"]} and {x.get("group") for x in b if x["area"] == "channels"} == {g}, b)
+    said("alice", main, "main")
+    a, b = old.areas(), new.frames(0.5)
+    ok("both hear of the main channel", "conversations" in a and any(x["area"] == "messages" and x["conversation"] == main for x in b), [a, b])
+
+
+class Conn2(E.Conn):
+    """The live connection of a client that knows channels."""
+
+    def __init__(self, token):
+        import base64
+        import socket
+        self.sock = socket.create_connection(("127.0.0.1", P.PORT), timeout=5)
+        self.sock.sendall((f"GET /v1/events?api=2 HTTP/1.1\r\nHost: 127.0.0.1:{P.PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {token}\r\n\r\n").encode())
+        self.buf, self.eof, self.close_code = b"", False, None
+        while b"\r\n\r\n" not in self.buf and self._fill(time.time() + 5):
+            pass
+        self.buf = self.buf.partition(b"\r\n\r\n")[2]
+
+    def frames(self, wait):
+        out, end = [], time.time() + wait
+        while True:
+            f = self._frame()
+            if f is None:
+                if not self._fill(end):
+                    return out
+                continue
+            if f[0] == 1:
+                out.append(json.loads(f[1]))
+
+
+def endings():
+    """Someone gone with everything they opened, and a group dissolved."""
+    sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all') ON CONFLICT DO NOTHING", A["fay"], A["bob"], A["bob"], A["fay"])
+    g, main = group("en", "bob", "fay", "gus", admins=("fay",))
+    c = channel(g, "of fay's", who="fay")
+    m = said("bob", c, "root")
+    t = topic("fay", m, "fay's words", "hello", accounts=[A["bob"]])[1]["conversation"]["id"]
+    t2 = topic("bob", said("fay", c, "root of fay's"), "T2", "x", accounts=[A["fay"]])[1]["conversation"]["id"]
+    ask("POST", f"/v1/topics/{t2}/close", "fay", {"body": "fay's outcome", "client_msg_id": cid()})
+    h = temp("fay", "fay's huddle", "hi", accounts=[A["bob"]])[1]["conversation"]["id"]
+    k = do("POST", f"/v1/groups/{g}/links", "fay", {})["link"]
+    said("bob", c, "@fay bye")
+    r = ask("DELETE", "/v1/account", "fay", {"confirm": "DELETE"})
+    ok("an account goes, with all it said", r[0] in (200, 204), r)
+    b = do("GET", f"/v1/groups/{g}/channels", "bob")
+    v = [chat("bob", x) for x in (c, t, t2, h)]
+    ok("what others said and the channel stay", ids(page("bob", c)) and c in [x["id"] for x in b["channels"]] and v[1]["title"] == "" and v[3]["title"] == "" and v[2]["state"] == "closed" and not {"fay's words", "fay's huddle", "fay's outcome"} & set(re.findall(r'"(?:title|body)": "([^"]*)"', json.dumps([b, v]))), v)
+    ok("its links closed", code(ask("GET", f"/v1/links/{k['code']}", None))[0] in (404, 410, 429))
+    r = ask("DELETE", f"/v1/groups/{g}/members/me", "gus")
+    ok("someone leaves", r[0] == 204 and events("bob", main)[-1] == "left", events("bob", main))
+    s = [ask("DELETE", f"/v1/groups/{g}", w)[0] for w in ("bob", "alice")]
+    r = [ask("GET", f"/v1/conversations/{x}", "bob")[0] for x in (main, c, t)] + [say("bob", c, "x")[0]]
+    left = [x["conversation"] for x in do("GET", f"/v1/messages?after={m}", "alice")["messages"]]
+    ok("dissolved by its owner: closed to everyone", s == [403, 204] and r == [404] * 4 and not [x for x in left if x.get("group", {}).get("id") == g], [s, r, left])
+    ok("a huddle needs no group", chat("bob", h)["id"] == h and say("bob", h, "alone")[0] == 201)
+
+
+CASES = [channels, listening, unread, rings, topics, resends, session_view, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings]
+
+
+def main():
+    global CASE, N
+    run = sys.argv[1] if len(sys.argv) > 1 else "local"
+    want = sys.argv[2:]
+    P.up("alice:bob,alice:carol,bob:carol", IMBO_PUSH_LOG_ONLY="1")
+    P.extra("dave,eve,fay,gus")
+    for line in open(f"{L}/ids.tsv"):
+        if "\t" in line:
+            A[line.split("\t")[0]] = int(line.split("\t")[1])
+    for n, i in sql("SELECT name, id FROM accounts"):
+        A[n] = i
+    for w in ("eve", "dave"):
+        sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["alice"], A[w], A[w], A["alice"])
+        subprocess.run(["mv", f"{L}/extra/{w}", f"{L}/{w}"], check=True)
+        subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "daemon", w], check=True)
+    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus"]
+    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+        APP.update(zip(people, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), people)))
+    for w in ("alice", "bob", "carol", "eve"):
+        for i in (1, 2):
+            session(w, f"00{w[0]}00{i}", f"{w[0]}{i}")
+    for case in CASES:
+        if want and case.__name__ not in want:
+            continue
+        CASE, N = case.__name__, 0
+        # Nobody has just sent 120 in a minute: each case is on its own.
+        sql("UPDATE messages SET created_at = created_at - interval '2 minutes'")
+        try:
+            case()
+        except Exception as e:  # the next case has its own groups
+            import traceback
+            ok("cut short", False, f"{type(e).__name__}: {e} at line {traceback.extract_tb(e.__traceback__)[1].lineno}")
+    root = os.path.dirname(HERE)
+    out = next((d for d in (f"{root}/docs/test-runs", f"{root}/../docs/test-runs") if os.path.isdir(d)), None)
+    if out:
+        open(f"{out}/{run.lower()}-channels.txt", "w").write("\n".join(P.OUT) + "\n")
+    print(f"failed steps: {P.FAILS}")
+    if not os.environ.get("KEEP"):
+        subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "down"], capture_output=True)
+    sys.exit(1 if P.FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

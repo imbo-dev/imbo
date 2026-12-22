@@ -101,6 +101,7 @@ impl Adapter for Hermes {
             session_id: session_id.into(),
             title: title(session_id).unwrap_or_default(),
             online,
+            folder: None,
         })
     }
 
@@ -131,6 +132,7 @@ impl Adapter for Hermes {
                     session_id: id.clone(),
                     title: title(id).unwrap_or_default(),
                     online: true,
+                    folder: None,
                 })
                 .collect();
             *self.sessions.lock().unwrap() = open;

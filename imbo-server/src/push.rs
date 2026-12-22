@@ -33,6 +33,10 @@ struct Recipient {
     from_avatar: Option<Uuid>,
     body: String,
     conversation_id: i64,
+    message_id: i64,
+    kind: String,
+    /// What the channel, topic or huddle is called.
+    room: Option<String>,
     session: Option<Uuid>,
     session_short: Option<String>,
     session_title: Option<String>,
@@ -52,49 +56,45 @@ struct Note {
 }
 
 async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
-    // What lands in a terminal inbox, and a group's messages for each
-    // member (ADR-046), minus what the person sent themselves from a
-    // terminal, the web or the App and what someone they block sent. A
-    // group message lands in an inbox when its `@` named that member, who
-    // gets that one notification instead of the group's (ADR-057). Nothing
-    // for a conversation the person muted, but for that `@` (API-085).
+    // What lands in a terminal inbox, and what is said in a channel, a topic
+    // or a huddle for everyone in it (ADR-046), minus what the person sent
+    // themselves from a terminal, the web or the App and what someone they
+    // block sent. How much of it rings is up to the person: for each
+    // conversation, and for a whole group over that (ADR-057, API-085).
     let recipients: Vec<Recipient> = sqlx::query_as(
-        "SELECT d.account_id, m.from_account, fa.name AS from_name,
-                fa.avatar_id AS from_avatar, m.body, m.conversation_id,
+        "SELECT r.account_id, m.from_account, fa.name AS from_name,
+                fa.avatar_id AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
+                nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
-                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, g.id IS NOT NULL AS mention
-         FROM deliveries d
-         JOIN agents t ON t.id = d.agent_id AND t.tool = 'terminal'
-         JOIN messages m ON m.id = d.message_id
-         JOIN conversations cv ON cv.id = m.conversation_id
-         LEFT JOIN chat_groups g ON g.id = cv.group_id
-         JOIN accounts fa ON fa.id = m.from_account
-         LEFT JOIN agents ag ON ag.id = m.from_agent_id
-         LEFT JOIN devices dv ON dv.id = ag.device_id
-         WHERE d.message_id = $1
-           AND NOT (m.from_account = d.account_id AND m.from_agent_id IS NULL)
-           AND (g.id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM conversation_prefs cp
-                WHERE cp.account_id = d.account_id AND cp.conversation_id = m.conversation_id AND cp.muted))
-         UNION ALL
-         SELECT gm.account_id, m.from_account, fa.name,
-                fa.avatar_id, m.body, m.conversation_id,
-                m.from_agent_id, ag.short_id, coalesce(ag.custom_title, ag.title), dv.name,
-                g.id, g.name, g.avatar_id, false
+                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention
          FROM messages m
          JOIN conversations cv ON cv.id = m.conversation_id
-         JOIN chat_groups g ON g.id = cv.group_id
-         JOIN group_members gm ON gm.group_id = g.id
+         CROSS JOIN LATERAL (
+           SELECT d.account_id FROM deliveries d JOIN agents t ON t.id = d.agent_id AND t.tool = 'terminal'
+           WHERE cv.kind = 'direct' AND d.message_id = m.id
+           UNION ALL
+           SELECT gm.account_id FROM group_members gm
+           WHERE cv.kind IN ('group', 'channel') AND gm.group_id = cv.in_group
+           UNION ALL
+           SELECT p.account_id FROM channel_people p
+           WHERE cv.kind IN ('topic', 'temp') AND p.conversation_id = cv.id) r
          JOIN accounts fa ON fa.id = m.from_account
+         LEFT JOIN chat_groups g ON g.id = cv.in_group
          LEFT JOIN agents ag ON ag.id = m.from_agent_id
          LEFT JOIN devices dv ON dv.id = ag.device_id
+         LEFT JOIN conversation_prefs cp ON cp.account_id = r.account_id AND cp.conversation_id = cv.id
+         LEFT JOIN group_prefs gp ON gp.account_id = r.account_id AND gp.group_id = cv.in_group
+         CROSS JOIN LATERAL (
+           SELECT imbo_notify_level(cv.kind, cp.notify, coalesce(cp.muted, false)) AS level,
+                  EXISTS (SELECT 1 FROM message_mentions mm
+                          WHERE mm.message_id = m.id AND mm.account_id = r.account_id AND mm.agent_id IS NULL) AS mention) n
          WHERE m.id = $1
-           AND NOT (m.from_account = gm.account_id AND m.from_agent_id IS NULL)
-           AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account_id = gm.account_id AND b.blocked_id = m.from_account)
-           AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id AND t.tool = 'terminal'
-                           WHERE d.message_id = m.id AND d.account_id = gm.account_id)
-           AND NOT EXISTS (SELECT 1 FROM conversation_prefs cp
-                           WHERE cp.account_id = gm.account_id AND cp.conversation_id = m.conversation_id AND cp.muted)",
+           AND NOT (m.from_account = r.account_id AND m.from_agent_id IS NULL)
+           AND (cv.kind = 'direct' OR NOT EXISTS (
+                SELECT 1 FROM blocks b WHERE b.account_id = r.account_id AND b.blocked_id = m.from_account))
+           AND NOT coalesce(gp.muted, false)
+           AND (n.level = 'all' OR (n.level = 'mentions' AND n.mention))",
     )
     .bind(id)
     .fetch_all(&st.db)
@@ -108,7 +108,9 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
             .fetch_all(&st.db)
             .await?;
     for r in recipients {
-        let phones = phones(st, r.account_id).await?;
+        // An App from before channels knows only these two.
+        let channels = !matches!(r.kind.as_str(), "direct" | "group");
+        let phones = phones(st, r.account_id, channels).await?;
         // Only a mention adds words of our own, in each App's language.
         let mut by_locale: Vec<(Option<String>, Vec<(Uuid, String)>)> = vec![];
         for (app, token, locale) in phones {
@@ -133,12 +135,20 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
 }
 
 /// The phones an account is signed in on, each with its App's language.
-async fn phones(st: &St, account: i32) -> Result<Vec<(Uuid, String, Option<String>)>, sqlx::Error> {
+/// `channels`: only the ones whose App knows channels.
+async fn phones(
+    st: &St,
+    account: i32,
+    channels: bool,
+) -> Result<Vec<(Uuid, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, push_token, locale FROM app_sessions
-         WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()",
+         WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()
+           AND (NOT $2 OR api >= $3)",
     )
     .bind(account)
+    .bind(channels)
+    .bind(imbo_proto::API_CHANNELS)
     .fetch_all(&st.db)
     .await
 }
@@ -174,7 +184,7 @@ fn about_program(st: &St, sql: &'static str, id: Uuid) {
             let Some(news) = news else {
                 return Ok(());
             };
-            for (app, token, locale) in phones(&st, news.0).await? {
+            for (app, token, locale) in phones(&st, news.0, false).await? {
                 let n = program_note(&st.cfg, &news, locale.as_deref());
                 send(&st, None, news.0, &[(app, token)], &n).await?;
             }
@@ -248,10 +258,12 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
     };
     let mut data = json!({
         "conversation_id": r.conversation_id,
+        "message_id": r.message_id,
+        "kind": crate::views::kind_for(&r.kind, true),
         "sender": who(cfg, r.from_account.into(), &r.from_name, r.from_avatar),
     });
-    // A group's message is titled by the group, the sender up front.
-    if let Some(group) = &r.group_name {
+    // What is said among several is titled by where, the sender up front.
+    if r.kind != "direct" {
         let from = match &r.session_title {
             Some(t) => format!("{} · {t}", r.from_name),
             None => r.from_name.clone(),
@@ -261,15 +273,20 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
             (true, Some("zh-Hans")) => format!("{from} @了你：{body}"),
             (true, _) => format!("{from} mentioned you: {body}"),
         };
-        if let Some(id) = r.group_id {
-            data["to"] = json!(format!("#{id}"));
-            data["group"] = who(cfg, id.into(), group, r.group_avatar);
+        data["to"] = json!(match r.group_id {
+            Some(id) if r.kind == "group" => format!("#{id}"),
+            _ => format!("c{}", r.conversation_id),
+        });
+        if let (Some(id), Some(name)) = (r.group_id, &r.group_name) {
+            data["group"] = who(cfg, id.into(), name, r.group_avatar);
         }
-        return Note {
-            title: group.clone(),
-            body,
-            data,
+        let room = r.room.as_ref().filter(|_| r.kind != "group");
+        let title = match (&r.group_name, room) {
+            (Some(group), Some(room)) => format!("{group} · {room}"),
+            (Some(name), None) | (None, Some(name)) => name.clone(),
+            (None, None) => r.from_name.clone(),
         };
+        return Note { title, body, data };
     }
     // A reply from one of the person's own sessions is titled by the session.
     let own_session = r.from_account == r.account_id;
@@ -397,6 +414,9 @@ mod tests {
             from_avatar: None,
             body: body.into(),
             conversation_id: 7,
+            message_id: 70,
+            kind: "direct".into(),
+            room: None,
             session: Some(Uuid::nil()),
             session_short: Some("0a1b2c".into()),
             session_title: Some("checkout".into()),
@@ -416,6 +436,7 @@ mod tests {
     }
 
     fn group(mut r: Recipient) -> Recipient {
+        r.kind = "group".into();
         r.group_id = Some(1234567);
         r.group_name = Some("release".into());
         r
@@ -428,7 +449,8 @@ mod tests {
         assert_eq!(n.body, "lunch?");
         assert_eq!(
             n.data,
-            json!({ "conversation_id": 7, "sender": { "id": 2, "name": "bob" }, "to": "2/0a1b2c" })
+            json!({ "conversation_id": 7, "message_id": 70, "kind": "direct",
+                    "sender": { "id": 2, "name": "bob" }, "to": "2/0a1b2c" })
         );
         // The contact themselves, from the web, the App or a terminal: their inbox.
         let mut r = recipient(2, "lunch?");

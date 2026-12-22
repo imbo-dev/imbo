@@ -168,11 +168,11 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             if r.ok && !sent.is_empty() {
                 super::files::forget(d, &sent);
             }
-            let group = r.body["conversation"]["group"]["id"].as_i64();
-            if let (true, true, Some(a), Some(g)) = (send, r.ok, &actor, group)
+            let conversation = r.body["conversation"]["id"].as_i64();
+            if let (true, true, Some(a), Some(c)) = (send, r.ok, &actor, conversation)
                 && let Some((tool, sid)) = a.split_once(':')
             {
-                super::consult::spoke(&(tool.into(), sid.into()), g as i32);
+                super::consult::spoke(&(tool.into(), sid.into()), c);
             }
             r
         }
@@ -207,12 +207,13 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             tool,
             session_id,
             title,
+            folder,
             remove,
         } => {
             d.sessions
                 .lock()
                 .unwrap()
-                .set_fake(&tool, &session_id, &title, remove);
+                .set_fake(&tool, &session_id, &title, folder, remove);
             d.flush_presence();
             LocalResponse::ok(200, Value::Null, None)
         }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, JobContent, MessageId, MessageView, QuestionContent, RequestId, SpawnTool,
+    Account, JobContent, MessageId, MessageView, Project, QuestionContent, RequestId, SpawnTool,
 };
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
@@ -24,6 +24,9 @@ pub struct PresenceItem {
     pub session_id: String,
     pub title: String,
     pub online: bool,
+    /// The project folder it was opened in, when its computer knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +34,9 @@ pub struct PresenceItem {
 pub enum ClientFrame {
     Hello {
         client_version: String,
+        /// [`crate::API_CHANNELS`]: its sessions can get channels' messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<i16>,
         sessions: Vec<PresenceItem>,
         /// What this computer lets its owner open from the App or the web;
         /// empty while that is off (FLOW-SPAWN).

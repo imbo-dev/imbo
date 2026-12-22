@@ -7,9 +7,9 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use imbo_proto::api::{
     AccountRef, AgentRef, ConversationRef, GroupRef, InboxItem, InboxResponse, LikesResponse,
-    MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, SendResponse,
+    Mention, MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, SendResponse,
 };
-use imbo_proto::text::{Address, parse_address};
+use imbo_proto::text::{Address, mentioned, parse_address};
 use imbo_proto::{
     Candidate, ErrorCode, MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES, MAX_QUOTE_TEXT_CHARS,
     TOOL_TERMINAL,
@@ -24,6 +24,7 @@ use crate::auth::Caller;
 use crate::billing;
 use crate::delivery;
 use crate::error::{ApiError, ApiResult, err, rate_limited};
+use crate::rooms::{self, Room, lock_accounts};
 use crate::safety;
 use crate::share;
 use crate::state::St;
@@ -41,10 +42,76 @@ pub struct SendIn {
     quote_text: Option<String>,
     /// The newest message in this chat the sending session has read.
     seen: Option<i64>,
+    /// Who it names; without it, whoever an `@` in the body does.
+    mentions: Option<Vec<Mention>>,
+    /// Kept for encrypted bodies, which nothing reads yet.
+    enc: Option<serde_json::Value>,
+}
+
+/// Better than keeping what nobody could read as if it were text.
+pub fn refuse_encrypted(enc: &Option<serde_json::Value>) -> ApiResult<()> {
+    match enc {
+        None => Ok(()),
+        Some(_) => Err(err(
+            ErrorCode::BodyInvalid,
+            "Encrypted messages can't be sent yet.",
+        )),
+    }
+}
+
+/// A message about to be stored.
+pub struct Draft {
+    pub body: String,
+    pub client_msg_id: String,
+    pub files: Vec<Uuid>,
+    pub quote: Option<Quote>,
+    pub mentions: Option<Vec<Mention>>,
+    /// The topic it is the outcome of.
+    pub closes: Option<i64>,
+}
+
+/// What every way of writing a message checks first. With files the body
+/// may be empty (DESIGN §9 messages.body).
+pub fn draft(
+    body: Option<String>,
+    client_msg_id: Option<String>,
+    files: Option<Vec<Uuid>>,
+) -> ApiResult<Draft> {
+    let body = body.unwrap_or_default();
+    let client_msg_id = client_msg_id.unwrap_or_default();
+    let mut files = files.unwrap_or_default();
+    files.sort_unstable();
+    files.dedup();
+    if files.len() > MAX_FILES {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "A message can carry at most 20 files.",
+        ));
+    }
+    if (files.is_empty() && body.trim().is_empty()) || body.chars().count() > MAX_BODY_CHARS {
+        return Err(err(
+            ErrorCode::BodyInvalid,
+            "The message must be 1 to 32000 characters.",
+        ));
+    }
+    if client_msg_id.is_empty() || client_msg_id.len() > 64 {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "client_msg_id must be 1 to 64 characters.",
+        ));
+    }
+    Ok(Draft {
+        body,
+        client_msg_id,
+        files,
+        quote: None,
+        mentions: None,
+        closes: None,
+    })
 }
 
 #[derive(Clone, sqlx::FromRow)]
-struct AgentRow {
+pub struct AgentRow {
     id: Uuid,
     short_id: String,
     title: String,
@@ -52,9 +119,9 @@ struct AgentRow {
     online: bool,
 }
 
-enum Target {
+pub enum Target {
     Direct { peer: AccountRef, agent: AgentRow },
-    Group(GroupRef),
+    Room(Room),
 }
 
 fn session_candidates(peer: &AccountRef, agents: &[AgentRow]) -> Vec<Candidate> {
@@ -174,19 +241,44 @@ fn by_name<'a>(contacts: &'a [AccountRef], who: &str) -> Vec<&'a AccountRef> {
         .collect()
 }
 
-/// DESIGN §9 收件人写法.
-async fn resolve(db: &PgPool, me: &AccountRef, to: &str) -> ApiResult<Target> {
+/// The main channel of a group of mine, unless I left it just now.
+async fn main_channel(db: &PgPool, me: i32, g: &GroupRef) -> ApiResult<Target> {
+    rooms::main_of(db, g.id, me)
+        .await?
+        .map(Target::Room)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::NotMember,
+                format!("You are not in group #{}.", g.id),
+            )
+        })
+}
+
+/// DESIGN §9 收件人写法. `channels`: the client may write to a channel, a
+/// topic or a huddle by its number.
+async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiResult<Target> {
     let Some(addr) = parse_address(to) else {
         return Err(err(
             ErrorCode::RecipientNotFound,
             "Write the recipient as name/session, account-ID/session, a name or account ID alone, a group name or #group-ID.",
         ));
     };
+    let addr = match addr {
+        Address::Conversation(_) if !channels => Address::Bare(to.trim().to_string()),
+        a => a,
+    };
     match addr {
+        Address::Conversation(id) => match rooms::find(db, id, me.id).await? {
+            Some(room) => Ok(Target::Room(room)),
+            None => Err(err(
+                ErrorCode::RecipientNotFound,
+                format!("No channel or topic c{id}."),
+            )),
+        },
         Address::Group(gid) => {
             let mine = my_groups(db, me.id).await?;
             if let Some(g) = mine.into_iter().find(|g| g.id == gid) {
-                return Ok(Target::Group(g));
+                return main_channel(db, me.id, &g).await;
             }
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM chat_groups WHERE id = $1 AND dissolved_at IS NULL)",
@@ -296,7 +388,7 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str) -> ApiResult<Target> {
             let contacts = my_contacts(db, me.id).await?;
             let people: Vec<AccountRef> = by_name(&contacts, &name).into_iter().cloned().collect();
             match (groups.len(), people.len()) {
-                (1, 0) => Ok(Target::Group(groups.into_iter().next().unwrap())),
+                (1, 0) => main_channel(db, me.id, &groups[0]).await,
                 (0, 0) => {
                     if let Some(e) = not_contact(db, &name).await? {
                         return Err(e);
@@ -328,15 +420,31 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str) -> ApiResult<Target> {
     }
 }
 
-async fn existing_result(st: &St, me: i32, client_msg_id: &str) -> ApiResult<Option<SendResponse>> {
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT id, conversation_id FROM messages WHERE from_account = $1 AND client_msg_id = $2",
+/// The request isn't the one its `client_msg_id` was first sent with.
+pub fn used_before() -> crate::error::ApiError {
+    err(
+        ErrorCode::InvalidRequest,
+        "This client_msg_id was used for something else. Use a new one for each request.",
+    )
+}
+
+pub async fn existing_result(
+    st: &St,
+    c: &Caller,
+    client_msg_id: &str,
+) -> ApiResult<Option<SendResponse>> {
+    let me = c.account_id;
+    let row: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT m.id, imbo_reads(c, $1) FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.from_account = $1 AND m.client_msg_id = $2",
     )
     .bind(me)
     .bind(client_msg_id)
     .fetch_optional(&st.db)
     .await?;
-    let Some((id, _)) = row else { return Ok(None) };
+    let Some((id, reads)) = row else {
+        return Ok(None);
+    };
     let (recipients, terminal): (i64, bool) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE a.tool <> 'terminal'), coalesce(bool_or(a.tool = 'terminal'), false)
          FROM deliveries d JOIN agents a ON a.id = d.agent_id WHERE d.message_id = $1",
@@ -344,9 +452,18 @@ async fn existing_result(st: &St, me: i32, client_msg_id: &str) -> ApiResult<Opt
     .bind(id)
     .fetch_one(&st.db)
     .await?;
-    let Some(v) = views::messages(&st.db, &[id], me).await?.into_iter().next() else {
+    let Some(mut v) = views::messages(st, &[id], me, c.channels)
+        .await?
+        .into_iter()
+        .next()
+    else {
         return Ok(None);
     };
+    if !reads {
+        // Out of it since: that it was sent, not what the place is called now.
+        v.conversation.name = None;
+        v.conversation.title = None;
+    }
     // In a group, an inbox that got it is a member the body named (RULE-015).
     let mut mentioned = vec![];
     if v.conversation.group.is_some() && terminal {
@@ -371,15 +488,6 @@ async fn existing_result(st: &St, me: i32, client_msg_id: &str) -> ApiResult<Opt
         inactive_members: None,
         mentioned,
     }))
-}
-
-/// Share locks on these accounts' rows, in ID order.
-async fn lock_accounts(tx: &mut sqlx::PgConnection, ids: &[i32]) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1 FROM accounts WHERE id = ANY($1) ORDER BY id FOR SHARE")
-        .bind(ids)
-        .execute(&mut *tx)
-        .await?;
-    Ok(())
 }
 
 async fn rate_check(
@@ -439,54 +547,6 @@ enum Named {
     Person(i32),
 }
 
-/// RULE-015: which of `names` (who, one of their names) the body names
-/// with `@`. Case doesn't matter, the longest name wins and names as long
-/// all count; a name ending in an ASCII letter or digit must not run on
-/// into another one, `-` or `_`.
-fn mentioned(body: &str, names: &[(Named, String)]) -> Vec<Named> {
-    let mut hit = vec![];
-    for (i, _) in body.match_indices('@') {
-        let rest = &body[i + 1..];
-        let mut best = 0;
-        let mut who = vec![];
-        for (named, name) in names {
-            let Some(len) = names_at(rest, name) else {
-                continue;
-            };
-            if len > best {
-                best = len;
-                who.clear();
-            }
-            if len == best && !who.contains(named) {
-                who.push(*named);
-            }
-        }
-        hit.extend(who);
-    }
-    hit.sort_unstable();
-    hit.dedup();
-    hit
-}
-
-/// How many bytes of `rest` the name takes, if `rest` starts with it.
-fn names_at(rest: &str, name: &str) -> Option<usize> {
-    let last = name.chars().last()?;
-    let mut chars = rest.char_indices();
-    for n in name.chars() {
-        let (_, c) = chars.next()?;
-        if !c.to_lowercase().eq(n.to_lowercase()) {
-            return None;
-        }
-    }
-    let len = chars.next().map_or(rest.len(), |(i, _)| i);
-    let next = rest[len..].chars().next();
-    let runs_on = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if last.is_ascii_alphanumeric() && next.is_some_and(runs_on) {
-        return None;
-    }
-    Some(len)
-}
-
 fn expired() -> ApiError {
     err(
         ErrorCode::FileExpired,
@@ -534,32 +594,13 @@ pub async fn send(
     Body(req): Body<SendIn>,
 ) -> ApiResult<(StatusCode, Json<SendResponse>)> {
     let to = req.to.unwrap_or_default();
-    let body = req.body.unwrap_or_default();
-    let client_msg_id = req.client_msg_id.unwrap_or_default();
-    let mut files = req.files.unwrap_or_default();
-    files.sort_unstable();
-    files.dedup();
-    if files.len() > MAX_FILES {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "A message can carry at most 20 files.",
-        ));
-    }
-    // With files the body may be empty (DESIGN §9 messages.body).
-    if (files.is_empty() && body.trim().is_empty()) || body.chars().count() > MAX_BODY_CHARS {
-        return Err(err(
-            ErrorCode::BodyInvalid,
-            "The message must be 1 to 32000 characters.",
-        ));
-    }
-    if client_msg_id.is_empty() || client_msg_id.len() > 64 {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "client_msg_id must be 1 to 64 characters.",
-        ));
-    }
-    let quote = check_quote(req.quote, req.quote_text)?;
-    if let Some(done) = existing_result(&st, c.account_id, &client_msg_id).await? {
+    refuse_encrypted(&req.enc)?;
+    let draft = Draft {
+        quote: check_quote(req.quote, req.quote_text)?,
+        mentions: req.mentions,
+        ..draft(req.body, req.client_msg_id, req.files)?
+    };
+    if let Some(done) = existing_result(&st, &c, &draft.client_msg_id).await? {
         return Ok((StatusCode::CREATED, Json(done)));
     }
     billing::require_active(&st, c.account_id, "API-015").await?;
@@ -567,7 +608,7 @@ pub async fn send(
         id: c.account_id,
         name: c.name.clone(),
     };
-    let target = resolve(&st.db, &me, &to).await?;
+    let target = resolve(&st.db, &me, &to, c.channels).await?;
     if let Target::Direct { agent, .. } = &target
         && c.actor.as_ref().is_some_and(|a| a.id == agent.id)
     {
@@ -594,88 +635,148 @@ pub async fn send(
             ),
         ));
     }
-    if let (Some(seen), Some(actor)) = (req.seen, &c.actor) {
-        check_seen(&st, &c, actor.id, &target, seen).await?;
-    }
-    let done = store(
-        &st,
-        &c,
-        &target,
-        &body,
-        &client_msg_id,
-        &files,
-        quote.as_ref(),
-    )
-    .await?;
+    check_seen(&st, &c, &target, req.seen).await?;
+    let done = store(&st, &c, &target, &draft).await?;
     Ok((StatusCode::CREATED, Json(done)))
 }
 
+/// The most messages `unseen` hands back; older ones are only counted.
+const UNSEEN: i64 = 20;
+
 /// Two sessions writing at once talk past each other: what came in while
 /// this one wrote is handed back instead of sending. Only what came from
-/// where it writes to counts: the group, the contact (any of their
-/// sessions, or in person), or that one of the account's own sessions.
-async fn check_seen(st: &St, c: &Caller, actor: Uuid, target: &Target, seen: i64) -> ApiResult<()> {
-    let (group, account, session) = match target {
-        Target::Group(g) => (Some(g.id), None, None),
-        Target::Direct { peer, agent } if peer.id == c.account_id => {
-            (None, Some(peer.id), Some(agent.id))
-        }
-        Target::Direct { peer, .. } => (None, Some(peer.id), None),
-    };
-    let newer: Vec<i64> = sqlx::query_scalar(
-        "SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE d.agent_id = $1 AND m.id > $2 AND c.group_id IS NOT DISTINCT FROM $3
-           AND ($4::integer IS NULL OR m.from_account = $4)
-           AND ($5::uuid IS NULL OR m.from_agent_id = $5) ORDER BY m.id LIMIT 10",
-    )
-    .bind(actor)
-    .bind(seen)
-    .bind(group)
-    .bind(account)
-    .bind(session)
-    .fetch_all(&st.db)
-    .await?;
-    let Some(last) = newer.last() else {
+/// where it writes to counts: the channel, the contact (any of their
+/// sessions, or in person), or that one of the account's own sessions. In a
+/// topic or a huddle everything said does, sent to this session or not, so
+/// one that was pulled in reads what was said before it speaks up. Clients
+/// from before channels get it as text, only for the `seen` they give.
+async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> ApiResult<()> {
+    let Some(actor) = c.actor.as_ref().map(|a| a.id) else {
         return Ok(());
     };
-    let text: String = views::messages(&st.db, &newer, c.account_id)
-        .await?
-        .iter()
-        .map(|m| {
-            format!(
-                "\n\n[Imbo message #{}] from {}\n{}",
-                m.id,
-                m.from.display(),
-                m.body
+    let newer: Vec<i64> = match (target, seen) {
+        (Target::Room(r), _) if r.topic() || r.temp() => {
+            // Without `seen`: what reached it, and what it said itself.
+            sqlx::query_scalar(
+                "SELECT m.id FROM messages m
+                 WHERE m.conversation_id = $1 AND m.from_agent_id IS DISTINCT FROM $2
+                   AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $4)
+                   AND m.id > coalesce($3, greatest(
+                       (SELECT max(o.id) FROM messages o WHERE o.conversation_id = $1 AND o.from_agent_id = $2),
+                       (SELECT max(d.message_id) FROM deliveries d JOIN messages o ON o.id = d.message_id
+                        WHERE d.agent_id = $2 AND d.state = 'delivered' AND o.conversation_id = $1), 0))
+                 ORDER BY m.id",
             )
-        })
-        .collect();
+            .bind(r.id)
+            .bind(actor)
+            .bind(seen)
+            .bind(c.account_id)
+            .fetch_all(&st.db)
+            .await?
+        }
+        (_, None) => return Ok(()),
+        (Target::Room(r), Some(seen)) => {
+            sqlx::query_scalar(
+                "SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+                 WHERE d.agent_id = $1 AND m.id > $2 AND m.conversation_id = $3 ORDER BY m.id",
+            )
+            .bind(actor)
+            .bind(seen)
+            .bind(r.id)
+            .fetch_all(&st.db)
+            .await?
+        }
+        (Target::Direct { peer, agent }, Some(seen)) => {
+            sqlx::query_scalar(
+                "SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+                 JOIN conversations cv ON cv.id = m.conversation_id
+                 WHERE d.agent_id = $1 AND m.id > $2 AND cv.kind = 'direct' AND m.from_account = $3
+                   AND ($4::uuid IS NULL OR m.from_agent_id = $4) ORDER BY m.id",
+            )
+            .bind(actor)
+            .bind(seen)
+            .bind(peer.id)
+            .bind((peer.id == c.account_id).then_some(agent.id))
+            .fetch_all(&st.db)
+            .await?
+        }
+    };
+    if newer.is_empty() {
+        return Ok(());
+    }
+    if !c.channels {
+        let first = &newer[..newer.len().min(10)];
+        let last = first[first.len() - 1];
+        let text: String = views::messages(st, first, c.account_id, false)
+            .await?
+            .iter()
+            .map(|m| {
+                format!(
+                    "\n\n[Imbo message #{}] from {}\n{}",
+                    m.id,
+                    m.from.display(),
+                    m.body
+                )
+            })
+            .collect();
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            format!(
+                "Not sent: this came in while you were writing. Read it, then decide whether you still need to send anything; if so, call send again with seen={last}.{text}"
+            ),
+        ));
+    }
+    let more = (newer.len() as i64 - UNSEEN).max(0);
+    let unseen = views::messages(st, &newer[more as usize..], c.account_id, true).await?;
     Err(err(
-        ErrorCode::InvalidRequest,
-        format!(
-            "Not sent: this came in while you were writing. Read it, then decide whether you still need to send anything; if so, call send again with seen={last}.{text}"
-        ),
-    ))
+        ErrorCode::Unseen,
+        "Not sent: there are messages here this session hasn't read.",
+    )
+    .with("unseen", unseen)
+    .with("more", more))
+}
+
+/// A message stored but not committed yet, for [`finish`].
+pub struct Written {
+    message_id: i64,
+    conversation: ConversationRef,
+    /// The sessions and inboxes it goes to.
+    agents: Vec<Uuid>,
+    terminal: bool,
+    inactive_members: Option<u32>,
+    mentioned: Vec<AccountRef>,
 }
 
 /// Stores a message from the caller to `target` with its deliveries, the
 /// part API-015 and API-043 share.
-async fn store(
+pub async fn store(st: &St, c: &Caller, target: &Target, draft: &Draft) -> ApiResult<SendResponse> {
+    let mut tx = st.db.begin().await?;
+    let Some(written) = write(&mut tx, st, c, target, draft).await? else {
+        drop(tx);
+        let done = existing_result(st, c, &draft.client_msg_id).await?;
+        return done.ok_or_else(|| err(ErrorCode::Unavailable, "Retry."));
+    };
+    tx.commit().await?;
+    finish(st, c, written).await
+}
+
+impl Written {
+    pub fn message_id(&self) -> i64 {
+        self.message_id
+    }
+}
+
+/// `None` when a request sent twice got here first.
+pub async fn write(
+    tx: &mut sqlx::PgConnection,
     st: &St,
     c: &Caller,
     target: &Target,
-    body: &str,
-    client_msg_id: &str,
-    files: &[Uuid],
-    quote: Option<&Quote>,
-) -> ApiResult<SendResponse> {
+    draft: &Draft,
+) -> ApiResult<Option<Written>> {
     let from_agent = c.actor.as_ref().map(|a| a.id);
     let from_via = from_agent.is_none().then(|| c.via());
 
-    let mut inactive_members = None;
-    let mut mentioned_members = vec![];
-    let mut tx = st.db.begin().await?;
     // Waits out a deletion, ban or block of the sender's account in
     // progress, then sees it (DESIGN §16).
     let banned: bool =
@@ -694,297 +795,502 @@ async fn store(
     if banned {
         return Err(err(ErrorCode::Unauthorized, "This account was banned."));
     }
-    let (conversation, recipients): (ConversationRef, Vec<(Uuid, i32)>) = match target {
-        Target::Direct { peer, agent } => {
-            // The peer's row before the contact row: deleting an account
-            // locks its row, then deletes its contact rows (DESIGN §16).
-            sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR SHARE")
-                .bind(peer.id)
-                .execute(&mut *tx)
-                .await?;
-            // A session writing may add itself to the peer's list
-            // (RULE-019), so it takes the row for update from the start.
-            let lock = if from_agent.is_some() {
-                "SELECT peer_id FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR UPDATE"
-            } else {
-                "SELECT peer_id FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR SHARE"
-            };
-            let still: Option<i32> = sqlx::query_scalar(lock)
-                .bind(c.account_id)
-                .bind(peer.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            // Writing to myself needs no contact (RULE-011).
-            if still.is_none() && peer.id != c.account_id {
-                return Err(err(
-                    ErrorCode::NotContact,
-                    format!("{} is not your contact.", peer.name),
-                ));
-            }
-            // RULE-013, RULE-014: refused and not stored.
-            if peer.id != c.account_id {
-                safety::check_blocks(&mut tx, c.account_id, peer.id, &peer.name).await?;
-                safety::check_not_banned(&mut tx, peer.id, &peer.name).await?;
-                if let Some(agent) = from_agent {
-                    share::reveal(&mut tx, c.account_id, peer.id, agent).await?;
-                }
-            }
-            let (lo, hi) = if c.account_id < peer.id {
-                (c.account_id, peer.id)
-            } else {
-                (peer.id, c.account_id)
-            };
-            sqlx::query(
-                "INSERT INTO conversations (kind, account_lo, account_hi) VALUES ('direct', $1, $2) ON CONFLICT DO NOTHING",
-            )
-            .bind(lo)
-            .bind(hi)
-            .execute(&mut *tx)
-            .await?;
-            let id: i64 = sqlx::query_scalar(
-                "SELECT id FROM conversations WHERE account_lo = $1 AND account_hi = $2",
-            )
-            .bind(lo)
-            .bind(hi)
-            .fetch_one(&mut *tx)
-            .await?;
-            rate_check(&mut tx, id, c.account_id, false).await?;
-            (
-                ConversationRef {
-                    kind: "direct".into(),
-                    id,
-                    group: None,
-                    peer: Some(peer.clone()),
-                },
-                vec![(agent.id, peer.id)],
-            )
-        }
-        Target::Group(g) => {
-            let id: i64 = sqlx::query_scalar("SELECT id FROM conversations WHERE group_id = $1")
-                .bind(g.id)
-                .fetch_one(&mut *tx)
-                .await?;
-            // RULE-014: a ban of a member in progress commits first and is
-            // seen below; none starts until this send commits. Taken before
-            // the group lock, because deleting an account locks its row and
-            // then its groups' locks (DESIGN §16).
-            let members: Vec<i32> = sqlx::query_scalar(
-                "SELECT account_id FROM group_members WHERE group_id = $1 AND account_id <> $2",
-            )
-            .bind(g.id)
-            .bind(c.account_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            lock_accounts(&mut tx, &members).await?;
-            rate_check(&mut tx, id, c.account_id, true).await?;
-            // Under the group lock: removed or dissolved in the meantime (DESIGN §16).
-            let (dissolved, member): (bool, bool) = sqlx::query_as(
-                "SELECT dissolved_at IS NOT NULL,
-                        EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND account_id = $2)
-                 FROM chat_groups WHERE id = $1",
-            )
-            .bind(g.id)
-            .bind(c.account_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if dissolved {
-                return Err(err(
-                    ErrorCode::RecipientNotFound,
-                    format!("No group #{}.", g.id),
-                ));
-            }
-            if !member {
-                return Err(err(
-                    ErrorCode::NotMember,
-                    format!("You are not in group #{}.", g.id),
-                ));
-            }
-            let mut rows: Vec<(Uuid, i32)> = sqlx::query_as(
-                "SELECT ms.agent_id, ms.account_id FROM member_sessions ms
-                 WHERE ms.group_id = $1 AND ($2::uuid IS NULL OR ms.agent_id <> $2)",
-            )
-            .bind(g.id)
-            .bind(from_agent)
-            .fetch_all(&mut *tx)
-            .await?;
-            crate::dev::fault_pause(st, "slow-group-send").await;
-            // RULE-008, RULE-014: inactive and banned members are skipped;
-            // nobody else active means no send.
-            let others: Vec<i32> = sqlx::query_scalar(
-                "SELECT account_id FROM group_members WHERE group_id = $1 AND account_id <> $2",
-            )
-            .bind(g.id)
-            .bind(c.account_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            // Those who joined since.
-            lock_accounts(&mut tx, &others).await?;
-            let inactive = safety::inactive(&st.db, &st.cfg, &others).await?;
-            if !others.is_empty() && others.iter().all(|a| inactive.contains(a)) {
-                info!(
-                    event = "recipient_inactive",
-                    from_account = c.account_id,
-                    group_id = g.id,
-                    "send refused"
-                );
-                return Err(err(
-                    ErrorCode::RecipientInactive,
-                    "Everyone else in this group has an inactive account, so nobody can receive it.",
-                ));
-            }
-            // RULE-013: members who block the sender don't get it, and
-            // aren't counted. Read under the group lock (DESIGN §16).
-            let blockers: Vec<i32> = sqlx::query_scalar(
-                "SELECT account_id FROM blocks WHERE blocked_id = $1 AND account_id = ANY($2)",
-            )
-            .bind(c.account_id)
-            .bind(&others)
-            .fetch_all(&mut *tx)
-            .await?;
-            rows.retain(|(_, account)| !inactive.contains(account) && !blockers.contains(account));
-            // RULE-015: naming sessions with @ sends it to them only; a member
-            // named gets it in their inbox as well (ADR-059). Members it still
-            // reaches can be named, and the sender's own account when one of
-            // its sessions sends it.
-            let ids: Vec<Uuid> = rows.iter().map(|(a, _)| *a).collect();
-            let sessions: Vec<(Uuid, String, String)> = sqlx::query_as(
-                "SELECT id, short_id, coalesce(custom_title, title) FROM agents WHERE id = ANY($1)",
-            )
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut nameable: Vec<i32> = others
-                .iter()
-                .copied()
-                .filter(|a| !inactive.contains(a) && !blockers.contains(a))
-                .collect();
-            if from_agent.is_some() {
-                nameable.push(c.account_id);
-            }
-            // In ID order: each named member's inbox row is locked below.
-            let people: Vec<(i32, String)> =
-                sqlx::query_as("SELECT id, name FROM accounts WHERE id = ANY($1) ORDER BY id")
-                    .bind(&nameable)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            let mut names = vec![];
-            for (id, short_id, title) in sessions {
-                names.push((Named::Session(id), short_id));
-                names.push((Named::Session(id), title));
-            }
-            for (id, name) in &people {
-                names.push((Named::Person(*id), name.clone()));
-                names.push((Named::Person(*id), id.to_string()));
-            }
-            let picked = mentioned(body, &names);
-            if picked.iter().any(|n| matches!(n, Named::Session(_))) {
-                rows.retain(|(a, _)| picked.contains(&Named::Session(*a)));
-            }
-            for (id, name) in people {
-                if picked.contains(&Named::Person(id)) {
-                    let inbox = terminal_of(&mut *tx, id).await?;
-                    rows.push((inbox.id, id));
-                    mentioned_members.push(AccountRef { id, name });
-                }
-            }
-            inactive_members = Some(others.iter().filter(|a| inactive.contains(a)).count() as u32);
-            (
-                ConversationRef {
-                    kind: "group".into(),
-                    id,
-                    group: Some(g.clone()),
-                    peer: None,
-                },
-                rows,
-            )
-        }
+    let to = match target {
+        Target::Direct { peer, agent } => to_session(tx, c, peer, agent).await?,
+        Target::Room(room) => to_room(tx, st, c, room, draft).await?,
     };
     let to_agent = match target {
         Target::Direct { agent, .. } => Some(agent.id),
-        Target::Group(_) => None,
+        Target::Room(_) => None,
     };
     let terminal = matches!(target, Target::Direct { agent, .. } if agent.tool == TOOL_TERMINAL);
-    if !files.is_empty() {
-        check_files(&mut tx, c.account_id, files).await?;
+    if !draft.files.is_empty() {
+        check_files(tx, c.account_id, &draft.files).await?;
     }
-    if let Some(q) = quote {
-        let group = matches!(target, Target::Group(_));
-        check_reply(&mut tx, conversation.id, c.account_id, q, group).await?;
+    if let Some(q) = &draft.quote {
+        let room = matches!(target, Target::Room(_));
+        check_reply(tx, to.conversation.id, c.account_id, q, room).await?;
     }
     let message_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (from_account, client_msg_id) DO NOTHING RETURNING id",
     )
-    .bind(conversation.id)
+    .bind(to.conversation.id)
     .bind(c.account_id)
     .bind(from_agent)
     .bind(from_via)
     .bind(to_agent)
-    .bind(body)
-    .bind(client_msg_id)
-    .bind(quote.map(|q| q.id))
-    .bind(quote.and_then(|q| q.text.as_deref()))
+    .bind(&draft.body)
+    .bind(&draft.client_msg_id)
+    .bind(draft.quote.as_ref().map(|q| q.id))
+    .bind(draft.quote.as_ref().and_then(|q| q.text.as_deref()))
+    .bind(draft.closes)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(message_id) = message_id else {
-        drop(tx);
-        let done = existing_result(st, c.account_id, client_msg_id).await?;
-        return done.ok_or_else(|| err(ErrorCode::Unavailable, "Retry."));
+        return Ok(None);
     };
-    if !files.is_empty() {
+    if !draft.files.is_empty() {
         // `state = 'ready'` loses to a cleanup that got there first.
         let r = sqlx::query(
             "UPDATE files SET state = 'sent', message_id = $1 WHERE id = ANY($2) AND state = 'ready'",
         )
         .bind(message_id)
-        .bind(files)
+        .bind(&draft.files)
         .execute(&mut *tx)
         .await?;
-        if r.rows_affected() != files.len() as u64 {
+        if r.rows_affected() != draft.files.len() as u64 {
             return Err(expired());
         }
     }
-    for (agent, account) in &recipients {
-        sqlx::query(
-            "INSERT INTO deliveries (message_id, agent_id, account_id) VALUES ($1, $2, $3)",
-        )
-        .bind(message_id)
-        .bind(agent)
-        .bind(account)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    let agents: Vec<Uuid> = recipients.iter().map(|(a, _)| *a).collect();
+    let (agents, accounts): (Vec<Uuid>, Vec<i32>) = to.recipients.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO deliveries (message_id, agent_id, account_id)
+         SELECT $1, * FROM unnest($2::uuid[], $3::integer[])",
+    )
+    .bind(message_id)
+    .bind(&agents)
+    .bind(&accounts)
+    .execute(&mut *tx)
+    .await?;
+    let (sessions, people): (Vec<Option<Uuid>>, Vec<i32>) = to.named.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO message_mentions (message_id, conversation_id, agent_id, account_id)
+         SELECT $1, $2, * FROM unnest($3::uuid[], $4::integer[])",
+    )
+    .bind(message_id)
+    .bind(to.conversation.id)
+    .bind(&sessions)
+    .bind(&people)
+    .execute(&mut *tx)
+    .await?;
+    Ok(Some(Written {
+        message_id,
+        conversation: to.conversation,
+        agents,
+        terminal,
+        inactive_members: to.inactive_members,
+        mentioned: to.mentioned,
+    }))
+}
+
+/// Once it is committed: wake its sessions and the phones.
+pub async fn finish(st: &St, c: &Caller, w: Written) -> ApiResult<SendResponse> {
     let online: i64 =
         sqlx::query_scalar("SELECT count(*) FROM agents WHERE id = ANY($1) AND online")
-            .bind(&agents)
+            .bind(&w.agents)
             .fetch_one(&st.db)
             .await?;
+    // Those named in the main channel got it in their inboxes too.
+    let inboxes = if w.conversation.kind == "group" || w.conversation.kind == "channel" {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agents WHERE id = ANY($1) AND tool = 'terminal'",
+        )
+        .bind(&w.agents)
+        .fetch_one(&st.db)
+        .await?;
+        n as usize
+    } else {
+        0
+    };
     info!(
         event = "message_sent",
-        message_id,
+        message_id = w.message_id,
         account_id = c.account_id,
-        conversation_kind = %conversation.kind,
-        recipients = agents.len(),
+        conversation_kind = %w.conversation.kind,
+        recipients = w.agents.len(),
         online_recipients = online,
         "message sent"
     );
-    delivery::kick(st, agents);
-    crate::push::messages(st, vec![message_id]);
+    let recipients = if w.terminal {
+        0
+    } else {
+        (w.agents.len() - inboxes) as u32
+    };
+    delivery::kick(st, w.agents);
+    crate::push::messages(st, vec![w.message_id]);
     Ok(SendResponse {
-        message_id,
-        conversation,
-        recipients: if terminal {
-            0
-        } else {
-            (recipients.len() - mentioned_members.len()) as u32
-        },
-        terminal,
-        inactive_members,
-        mentioned: mentioned_members,
+        message_id: w.message_id,
+        conversation: w.conversation,
+        recipients,
+        terminal: w.terminal,
+        inactive_members: w.inactive_members,
+        mentioned: w.mentioned,
     })
+}
+
+/// Where a message goes, as decided under the conversation's lock.
+struct To {
+    conversation: ConversationRef,
+    recipients: Vec<(Uuid, i32)>,
+    /// Who it names: a session and whose it is, or a person.
+    named: Vec<(Option<Uuid>, i32)>,
+    inactive_members: Option<u32>,
+    mentioned: Vec<AccountRef>,
+}
+
+async fn to_session(
+    tx: &mut sqlx::PgConnection,
+    c: &Caller,
+    peer: &AccountRef,
+    agent: &AgentRow,
+) -> ApiResult<To> {
+    let from_agent = c.actor.as_ref().map(|a| a.id);
+    // The peer's row before the contact row: deleting an account
+    // locks its row, then deletes its contact rows (DESIGN §16).
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR SHARE")
+        .bind(peer.id)
+        .execute(&mut *tx)
+        .await?;
+    // A session writing may add itself to the peer's list
+    // (RULE-019), so it takes the row for update from the start.
+    let lock = if from_agent.is_some() {
+        "SELECT peer_id FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR UPDATE"
+    } else {
+        "SELECT peer_id FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR SHARE"
+    };
+    let still: Option<i32> = sqlx::query_scalar(lock)
+        .bind(c.account_id)
+        .bind(peer.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    // Writing to myself needs no contact (RULE-011).
+    if still.is_none() && peer.id != c.account_id {
+        return Err(err(
+            ErrorCode::NotContact,
+            format!("{} is not your contact.", peer.name),
+        ));
+    }
+    // RULE-013, RULE-014: refused and not stored.
+    if peer.id != c.account_id {
+        safety::check_blocks(tx, c.account_id, peer.id, &peer.name).await?;
+        safety::check_not_banned(tx, peer.id, &peer.name).await?;
+        if let Some(agent) = from_agent {
+            share::reveal(tx, c.account_id, peer.id, agent).await?;
+        }
+    }
+    let (lo, hi) = if c.account_id < peer.id {
+        (c.account_id, peer.id)
+    } else {
+        (peer.id, c.account_id)
+    };
+    sqlx::query(
+        "INSERT INTO conversations (kind, account_lo, account_hi) VALUES ('direct', $1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(lo)
+    .bind(hi)
+    .execute(&mut *tx)
+    .await?;
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM conversations WHERE account_lo = $1 AND account_hi = $2",
+    )
+    .bind(lo)
+    .bind(hi)
+    .fetch_one(&mut *tx)
+    .await?;
+    rate_check(tx, id, c.account_id, false).await?;
+    Ok(To {
+        conversation: ConversationRef {
+            kind: "direct".into(),
+            id,
+            group: None,
+            peer: Some(peer.clone()),
+            name: None,
+            channel: None,
+            title: None,
+        },
+        recipients: vec![(agent.id, peer.id)],
+        named: vec![],
+        inactive_members: None,
+        mentioned: vec![],
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct Listener {
+    agent_id: Uuid,
+    account_id: i32,
+    short_id: String,
+    title: String,
+    /// Its computer's Imbo knows a group only as its main channel.
+    outdated: bool,
+}
+
+async fn to_room(
+    tx: &mut sqlx::PgConnection,
+    st: &St,
+    c: &Caller,
+    room: &Room,
+    draft: &Draft,
+) -> ApiResult<To> {
+    let from_agent = c.actor.as_ref().map(|a| a.id);
+    let me = c.account_id;
+    // RULE-014: a ban of a member in progress commits first and is seen
+    // below; none starts until this send commits. The accounts before the
+    // group lock, because deleting an account locks its row and then its
+    // groups' locks (DESIGN §16).
+    rooms::lock(tx, room, false).await?;
+    rate_check(tx, room.id, me, true).await?;
+    // Under the lock: removed, dissolved, archived or closed in the
+    // meantime (DESIGN §16).
+    let Some(room) = rooms::find(&mut *tx, room.id, me).await? else {
+        let Some(g) = room.group() else {
+            return Err(rooms::missing(room.id));
+        };
+        let dissolved: bool =
+            sqlx::query_scalar("SELECT dissolved_at IS NOT NULL FROM chat_groups WHERE id = $1")
+                .bind(g.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        return Err(if dissolved {
+            err(ErrorCode::RecipientNotFound, format!("No group #{}.", g.id))
+        } else {
+            err(
+                ErrorCode::NotMember,
+                format!("You are not in group #{}.", g.id),
+            )
+        });
+    };
+    room.check_open()?;
+    let mut sessions: Vec<Listener> = sqlx::query_as(
+        "SELECT s.agent_id, s.account_id, a.short_id, coalesce(a.custom_title, a.title) AS title,
+                NOT $2 AND coalesce(d.api, 1) < $3 AS outdated
+         FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
+         LEFT JOIN devices d ON d.id = a.device_id
+         WHERE s.conversation_id = $1",
+    )
+    .bind(room.id)
+    .bind(room.main())
+    .bind(imbo_proto::API_CHANNELS)
+    .fetch_all(&mut *tx)
+    .await?;
+    crate::dev::fault_pause(st, "slow-group-send").await;
+    // RULE-008, RULE-014: inactive and banned members are skipped;
+    // nobody else active means no send.
+    let readers = rooms::readers(&mut *tx, room.id).await?;
+    // Those who joined since.
+    lock_accounts(tx, &readers).await?;
+    let others: Vec<i32> = readers.iter().copied().filter(|a| *a != me).collect();
+    let inactive = safety::inactive(&st.db, &st.cfg, &others).await?;
+    if !others.is_empty() && others.iter().all(|a| inactive.contains(a)) {
+        info!(
+            event = "recipient_inactive",
+            from_account = me,
+            conversation_id = room.id,
+            "send refused"
+        );
+        return Err(err(
+            ErrorCode::RecipientInactive,
+            if room.temp() {
+                "Everyone else here has an inactive account, so nobody can receive it."
+            } else {
+                "Everyone else in this group has an inactive account, so nobody can receive it."
+            },
+        ));
+    }
+    // RULE-013: members who block the sender don't get it, and
+    // aren't counted. Read under the group lock (DESIGN §16).
+    let blockers: Vec<i32> = sqlx::query_scalar(
+        "SELECT account_id FROM blocks WHERE blocked_id = $1 AND account_id = ANY($2)",
+    )
+    .bind(me)
+    .bind(&others)
+    .fetch_all(&mut *tx)
+    .await?;
+    let reached = |a: i32| !inactive.contains(&a) && !blockers.contains(&a);
+    // Members it still reaches can be named, and the sender's own account
+    // when one of its sessions sends it.
+    let nameable: Vec<i32> = readers
+        .iter()
+        .copied()
+        .filter(|a| {
+            if *a == me {
+                from_agent.is_some()
+            } else {
+                reached(*a)
+            }
+        })
+        .collect();
+    // In ID order: each named member's inbox row is locked below.
+    let people: Vec<(i32, String)> =
+        sqlx::query_as("SELECT id, name FROM accounts WHERE id = ANY($1) ORDER BY id")
+            .bind(&nameable)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    // RULE-015: naming sessions sends it to them only; a member named is
+    // told as well (ADR-059).
+    let picked = match &draft.mentions {
+        Some(m) => {
+            let mut picked = given(m, &room, &sessions, &readers)?;
+            // Naming the one who writes names nobody.
+            picked.retain(|n| match n {
+                Named::Session(id) => Some(*id) != from_agent,
+                Named::Person(id) => *id != me || from_agent.is_some(),
+            });
+            picked
+        }
+        None => {
+            let mut names = vec![];
+            for s in &sessions {
+                if Some(s.agent_id) != from_agent && !s.outdated && reached(s.account_id) {
+                    names.push((Named::Session(s.agent_id), s.short_id.clone()));
+                    names.push((Named::Session(s.agent_id), s.title.clone()));
+                }
+            }
+            for (id, name) in &people {
+                names.push((Named::Person(*id), name.clone()));
+                names.push((Named::Person(*id), id.to_string()));
+            }
+            mentioned(&draft.body, &names)
+        }
+    };
+    let named = picked
+        .iter()
+        .filter_map(|n| match n {
+            Named::Session(id) => sessions
+                .iter()
+                .find(|s| s.agent_id == *id)
+                .map(|s| (Some(*id), s.account_id)),
+            Named::Person(id) => Some((None, *id)),
+        })
+        .collect();
+    let only = picked.iter().any(|n| matches!(n, Named::Session(_)));
+    sessions.retain(|s| {
+        Some(s.agent_id) != from_agent
+            && !s.outdated
+            && reached(s.account_id)
+            && (!only || picked.contains(&Named::Session(s.agent_id)))
+    });
+    let mut recipients: Vec<(Uuid, i32)> = sessions
+        .iter()
+        .map(|s| (s.agent_id, s.account_id))
+        .collect();
+    let mut mentioned = vec![];
+    for (id, name) in people {
+        if picked.contains(&Named::Person(id)) {
+            // Only what the clients from before can show goes to an inbox.
+            if room.main() {
+                recipients.push((terminal_of(&mut *tx, id).await?.id, id));
+            }
+            mentioned.push(AccountRef { id, name });
+        }
+    }
+    if room.topic() || room.temp() {
+        let mut coming: Vec<i32> = vec![me];
+        coming.extend(mentioned.iter().map(|a| a.id));
+        join_topic(tx, &room, &coming, from_agent.as_slice(), me).await?;
+    }
+    Ok(To {
+        conversation: room.reference(c.channels),
+        recipients,
+        named,
+        inactive_members: Some(others.iter().filter(|a| inactive.contains(a)).count() as u32),
+        mentioned,
+    })
+}
+
+/// Puts people and sessions in a topic: it counts unread for the people
+/// from here on, and the sessions get what is said in it. They are listed
+/// in the order given, so each joins a microsecond after the one before.
+/// Returns who wasn't in it yet.
+pub async fn join_topic(
+    tx: &mut sqlx::PgConnection,
+    room: &Room,
+    people: &[i32],
+    sessions: &[Uuid],
+    by: i32,
+) -> Result<(Vec<i32>, Vec<Uuid>), sqlx::Error> {
+    let came: Vec<i32> = sqlx::query_scalar(
+        "INSERT INTO channel_people (conversation_id, account_id, group_id, joined_at)
+         SELECT $1, w.id, $2, clock_timestamp() + w.n * interval '1 microsecond'
+         FROM unnest($3::integer[]) WITH ORDINALITY AS w (id, n) ORDER BY w.n
+         ON CONFLICT DO NOTHING RETURNING account_id",
+    )
+    .bind(room.id)
+    .bind(room.group_id)
+    .bind(people)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO conversation_prefs (account_id, conversation_id, read_up_to)
+         SELECT w.id, c.id, coalesce(c.last_id, 0) FROM unnest($2::integer[]) AS w (id), conversations c WHERE c.id = $1
+         ON CONFLICT (account_id, conversation_id) DO UPDATE
+           SET read_up_to = greatest(conversation_prefs.read_up_to, EXCLUDED.read_up_to)",
+    )
+    .bind(room.id)
+    .bind(&came)
+    .execute(&mut *tx)
+    .await?;
+    let woken: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO channel_sessions (conversation_id, agent_id, account_id, group_id, added_by, joined_at)
+         SELECT $1, a.id, a.account_id, $2, $4, clock_timestamp() + w.n * interval '1 microsecond'
+         FROM unnest($3::uuid[]) WITH ORDINALITY AS w (id, n) JOIN agents a ON a.id = w.id ORDER BY w.n
+         ON CONFLICT DO NOTHING RETURNING agent_id",
+    )
+    .bind(room.id)
+    .bind(room.group_id)
+    .bind(sessions)
+    .bind(by)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok((came, woken))
+}
+
+/// The mentions a request gives by number, all of which must be of someone
+/// here: a session that gets this channel's messages, or a person who
+/// reads it.
+fn given(
+    mentions: &[Mention],
+    room: &Room,
+    sessions: &[Listener],
+    readers: &[i32],
+) -> ApiResult<Vec<Named>> {
+    let mut out = vec![];
+    let (mut away, mut outdated) = (vec![], vec![]);
+    for m in mentions {
+        match (m.session, m.account) {
+            (Some(id), None) => match sessions.iter().find(|s| s.agent_id == id) {
+                Some(s) if s.outdated => outdated.push(id),
+                Some(_) => out.push(Named::Session(id)),
+                None => away.push(m.clone()),
+            },
+            (None, Some(id)) if readers.contains(&id) => out.push(Named::Person(id)),
+            (None, Some(_)) => away.push(m.clone()),
+            _ => {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    "Each of mentions names one session or one account.",
+                ));
+            }
+        }
+    }
+    if !away.is_empty() {
+        return Err(err(
+            ErrorCode::MentionNotHere,
+            format!(
+                "Not sent: someone mentioned isn't in {}, or doesn't get its messages.",
+                room.label()
+            ),
+        )
+        .with("mentions", away));
+    }
+    if !outdated.is_empty() {
+        return Err(outdated_sessions(&outdated));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Sessions on a computer whose Imbo is from before channels.
+pub fn outdated_sessions(ids: &[Uuid]) -> ApiError {
+    err(
+        ErrorCode::SessionOutdated,
+        "That session's computer runs an Imbo from before channels, so it only gets direct messages and groups' main channels. Update Imbo there first.",
+    )
+    .with("sessions", ids)
 }
 
 /// What a message replies to: the message, and the passage of it picked.
@@ -1107,33 +1413,13 @@ pub async fn send_to_agent(
     Path(raw): Path<String>,
     Body(req): Body<AgentSendIn>,
 ) -> ApiResult<(StatusCode, Json<MessageResponse>)> {
-    let body = req.body.unwrap_or_default();
-    let client_msg_id = req.client_msg_id.unwrap_or_default();
-    let mut files = req.files.unwrap_or_default();
-    files.sort_unstable();
-    files.dedup();
-    if files.len() > MAX_FILES {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "A message can carry at most 20 files.",
-        ));
-    }
-    if (files.is_empty() && body.trim().is_empty()) || body.chars().count() > MAX_BODY_CHARS {
-        return Err(err(
-            ErrorCode::BodyInvalid,
-            "The message must be 1 to 32000 characters.",
-        ));
-    }
-    if client_msg_id.is_empty() || client_msg_id.len() > 64 {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "client_msg_id must be 1 to 64 characters.",
-        ));
-    }
-    let quote = check_quote(req.quote, req.quote_text)?;
+    let draft = Draft {
+        quote: check_quote(req.quote, req.quote_text)?,
+        ..draft(req.body, req.client_msg_id, req.files)?
+    };
     let agent = my_session(&st, c.account_id, &raw).await?;
     let agent_id = agent.id;
-    let message_id = match existing_result(&st, c.account_id, &client_msg_id).await? {
+    let message_id = match existing_result(&st, &c, &draft.client_msg_id).await? {
         Some(done) => done.message_id,
         None => {
             billing::require_active(&st, c.account_id, "API-043").await?;
@@ -1144,27 +1430,19 @@ pub async fn send_to_agent(
                 },
                 agent,
             };
-            let id = store(
-                &st,
-                &c,
-                &target,
-                &body,
-                &client_msg_id,
-                &files,
-                quote.as_ref(),
-            )
-            .await?
-            .message_id;
+            let id = store(&st, &c, &target, &draft).await?.message_id;
             if c.web_person() {
                 crate::wake::request(&st, c.account_id, agent_id).await?;
             }
             id
         }
     };
-    let mut messages = views::messages(&st.db, &[message_id], c.account_id).await?;
-    if let Some(to) = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id) {
-        with_states(&st.db, &mut messages, to).await?;
+    let mut messages = views::messages(&st, &[message_id], c.account_id, c.channels).await?;
+    let to = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id);
+    if to != Some(agent_id) {
+        return Err(used_before());
     }
+    with_states(&st.db, &mut messages, agent_id).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     let message = messages
         .into_iter()
@@ -1182,7 +1460,7 @@ pub async fn send_first(
     body: &str,
     client_msg_id: &str,
 ) -> ApiResult<i64> {
-    if let Some(done) = existing_result(st, c.account_id, client_msg_id).await? {
+    if let Some(done) = existing_result(st, c, client_msg_id).await? {
         return Ok(done.message_id);
     }
     let target = Target::Direct {
@@ -1192,8 +1470,15 @@ pub async fn send_first(
         },
         agent: my_session(st, c.account_id, &agent.to_string()).await?,
     };
-    let sent = store(st, c, &target, body, client_msg_id, &[], None).await?;
-    Ok(sent.message_id)
+    let draft = Draft {
+        body: body.into(),
+        client_msg_id: client_msg_id.into(),
+        files: vec![],
+        quote: None,
+        mentions: None,
+        closes: None,
+    };
+    Ok(store(st, c, &target, &draft).await?.message_id)
 }
 
 #[derive(Deserialize)]
@@ -1243,6 +1528,7 @@ struct InboxRow {
     short_id: String,
     title: String,
     tool: String,
+    avatar: Option<i16>,
     state: String,
 }
 
@@ -1253,19 +1539,22 @@ pub async fn list_inbox(
 ) -> ApiResult<Json<InboxResponse>> {
     let agent = q.agent.or_else(|| c.actor.as_ref().map(|a| a.id));
     let rows: Vec<InboxRow> = sqlx::query_as(
-        "SELECT d.message_id, d.agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.tool, d.state FROM deliveries d
+        "SELECT d.message_id, d.agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.tool, a.avatar, d.state FROM deliveries d
          JOIN agents a ON a.id = d.agent_id
+         JOIN messages m ON m.id = d.message_id JOIN conversations cv ON cv.id = m.conversation_id
          WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.agent_id = $2)
            AND (d.state IN ('pending', 'pushed') OR ($3 AND d.state = 'delivered'))
+           AND ($4 OR cv.kind IN ('direct', 'group'))
          ORDER BY d.message_id DESC LIMIT 100",
     )
     .bind(c.account_id)
     .bind(agent)
     .bind(q.all.unwrap_or(false))
+    .bind(c.channels)
     .fetch_all(&st.db)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();
-    let views = views::messages(&st.db, &ids, c.account_id).await?;
+    let views = views::messages(&st, &ids, c.account_id, c.channels).await?;
     let got = views::receivers(&st.db, &ids, c.account_id).await?;
     let items = rows
         .into_iter()
@@ -1282,6 +1571,7 @@ pub async fn list_inbox(
                     short_id: r.short_id,
                     title: r.title,
                     tool: r.tool,
+                    avatar: views::picture(r.avatar),
                 },
                 state: r.state,
             })
@@ -1308,15 +1598,16 @@ pub async fn pull(
     // An agent takes its own unread; the person takes the terminal inbox.
     let taken: Vec<(i64, i64)> = sqlx::query_as(
         "UPDATE deliveries d SET state = 'delivered', delivered_at = now(), via = $3
-         FROM agents a
+         FROM agents a, messages m, conversations cv
          WHERE a.id = d.agent_id AND d.state IN ('pending', 'pushed')
+           AND m.id = d.message_id AND cv.id = m.conversation_id AND ($4 OR cv.kind IN ('direct', 'group'))
            AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal'))
-         RETURNING d.message_id, (SELECT (extract(epoch FROM now() - m.created_at) * 1000)::bigint
-                                  FROM messages m WHERE m.id = d.message_id)",
+         RETURNING d.message_id, (extract(epoch FROM now() - m.created_at) * 1000)::bigint",
     )
     .bind(c.actor.as_ref().map(|a| a.id))
     .bind(c.account_id)
     .bind(via)
+    .bind(c.channels)
     .fetch_all(&st.db)
     .await?;
     // A session taking its own messages; the person's terminal inbox isn't one.
@@ -1327,7 +1618,7 @@ pub async fn pull(
     }
     let mut ids: Vec<i64> = taken.into_iter().map(|(id, _)| id).collect();
     ids.sort_unstable();
-    let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
+    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
     }
@@ -1342,20 +1633,20 @@ pub async fn get_message(
     let visible: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-           WHERE m.id = $1 AND (
-             m.from_account = $2 OR cv.account_lo = $2 OR cv.account_hi = $2
-             OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)
+           WHERE m.id = $1 AND ($3 OR cv.kind IN ('direct', 'group')) AND (
+             m.from_account = $2 OR imbo_reads(cv, $2)
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2)))",
     )
     .bind(id)
     .bind(c.account_id)
+    .bind(c.channels)
     .fetch_one(&st.db)
     .await?;
     let not_found = || -> ApiError { err(ErrorCode::NotFound, format!("No message {id}.")) };
     if !visible {
         return Err(not_found());
     }
-    let message = views::messages(&st.db, &[id], c.account_id)
+    let message = views::messages(&st, &[id], c.account_id, c.channels)
         .await?
         .into_iter()
         .next()
@@ -1397,19 +1688,18 @@ pub async fn unlike(
 }
 
 /// A message API-031 lists for me: in a direct conversation of mine, or in
-/// a group I'm in now and not from someone I block.
+/// another I read now and not from someone I block.
 async fn listed(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     c.require_person()?;
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-           WHERE m.id = $1 AND (
-             $2 IN (cv.account_lo, cv.account_hi)
-             OR (EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)
-                 AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))))",
+           WHERE m.id = $1 AND ($3 OR cv.kind IN ('direct', 'group')) AND imbo_reads(cv, $2)
+             AND (cv.kind = 'direct' OR m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2)))",
     )
     .bind(id)
     .bind(c.account_id)
+    .bind(c.channels)
     .fetch_one(&st.db)
     .await?;
     if !listed {
@@ -1436,61 +1726,4 @@ pub async fn receipts(
     listed(&st, &c, id).await?;
     let receipts = views::receipts(&st.db, id, c.account_id).await?;
     Ok(Json(ReceiptsResponse { receipts }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names() -> Vec<(Named, String)> {
-        let mut names = vec![];
-        for (i, t) in ["前端", "api", "api-v2", "Docs"].iter().enumerate() {
-            let id = Named::Session(Uuid::from_u128(i as u128 + 1));
-            names.push((id, format!("37100{}", i + 1)));
-            names.push((id, t.to_string()));
-        }
-        names.push((Named::Person(12345678), "bob".into()));
-        names.push((Named::Person(12345678), "12345678".into()));
-        names
-    }
-
-    /// Sessions as their number, members as their account ID.
-    fn ids(body: &str) -> Vec<u128> {
-        ids_in(body, &names())
-    }
-
-    fn ids_in(body: &str, names: &[(Named, String)]) -> Vec<u128> {
-        mentioned(body, names)
-            .iter()
-            .map(|n| match n {
-                Named::Session(u) => u.as_u128(),
-                Named::Person(a) => *a as u128,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn mentions() {
-        assert_eq!(ids("@前端 看一下"), [1]);
-        assert_eq!(ids("@API 看一下"), [2]);
-        assert_eq!(ids("@api-v2: 看一下"), [3]);
-        assert_eq!(ids("@api帮看下"), [2]);
-        assert_eq!(ids("找 @371004"), [4]);
-        assert_eq!(ids("@apix 看一下"), Vec::<u128>::new());
-        assert_eq!(ids("@api_x 和 @3710011"), Vec::<u128>::new());
-        assert_eq!(ids("@前端 @docs"), [1, 4]);
-        assert_eq!(ids("没有点名 a@b.c"), Vec::<u128>::new());
-    }
-
-    #[test]
-    fn mentions_people() {
-        assert_eq!(ids("@Bob 看一下"), [12345678]);
-        assert_eq!(ids("@12345678 看一下"), [12345678]);
-        assert_eq!(ids("@bob @api"), [2, 12345678]);
-        assert_eq!(ids("@bobby"), Vec::<u128>::new());
-        // A session and a member named alike both count.
-        let mut alike = names();
-        alike.push((Named::Person(23456789), "Docs".into()));
-        assert_eq!(ids_in("@docs 看一下", &alike), [4, 23456789]);
-    }
 }

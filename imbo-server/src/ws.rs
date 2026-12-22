@@ -8,9 +8,9 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::Account;
+use imbo_proto::api::{Account, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
-use imbo_proto::text::{clean_title, short_id};
+use imbo_proto::text::{clean_title, short_id, strip_control};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -21,6 +21,8 @@ use crate::hub::Outbound;
 use crate::jobs;
 use crate::state::St;
 
+/// A folder name on macOS and Linux is at most 255 bytes.
+const MAX_PROJECT_CHARS: usize = 255;
 const PING: Duration = Duration::from_secs(10);
 /// Pings go unanswered this long: the computer is gone.
 const SILENT: Duration = Duration::from_secs(25);
@@ -119,6 +121,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
     match frame {
         ClientFrame::Hello {
             client_version,
+            api,
             sessions,
             spawn,
             programs,
@@ -126,10 +129,11 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         } => {
             st.hub.set_spawn(caller.device_id, spawn);
             sqlx::query(
-                "UPDATE devices SET client_version = $2, last_seen_at = now() WHERE id = $1",
+                "UPDATE devices SET client_version = $2, api = $3, last_seen_at = now() WHERE id = $1",
             )
             .bind(caller.device_id)
             .bind(&client_version)
+            .bind(api)
             .execute(&st.db)
             .await?;
             let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id = $1")
@@ -222,6 +226,19 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
     Ok(())
 }
 
+/// A project as reported, unless something other than this Imbo made it up.
+fn clean_project(p: &Project) -> Option<Project> {
+    let name: String = strip_control(&p.name, false)
+        .trim()
+        .chars()
+        .take(MAX_PROJECT_CHARS)
+        .collect();
+    (!name.is_empty() && !p.key.is_empty() && p.key.len() <= 64).then(|| Project {
+        key: p.key.clone(),
+        name,
+    })
+}
+
 /// Upsert reported sessions; returns the ids of sessions now online.
 async fn apply_presence(
     st: &St,
@@ -243,9 +260,10 @@ async fn apply_presence(
             continue;
         }
         let title = clean_title(&item.title, &item.session_id);
+        let project = item.project.as_ref().and_then(clean_project);
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+            "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
              ON CONFLICT (account_id, tool, session_id) DO UPDATE SET
                device_id = CASE WHEN EXCLUDED.online OR agents.device_id = EXCLUDED.device_id
                                 THEN EXCLUDED.device_id ELSE agents.device_id END,
@@ -253,6 +271,8 @@ async fn apply_presence(
                online = CASE WHEN EXCLUDED.online THEN true
                              WHEN agents.device_id = EXCLUDED.device_id THEN false
                              ELSE agents.online END,
+               project_key = coalesce(EXCLUDED.project_key, agents.project_key),
+               project_name = coalesce(EXCLUDED.project_name, agents.project_name),
                last_online_at = now()
              RETURNING id",
         )
@@ -264,6 +284,8 @@ async fn apply_presence(
         .bind(short_id(&item.session_id))
         .bind(&title)
         .bind(item.online)
+        .bind(project.as_ref().map(|p| &p.key))
+        .bind(project.as_ref().map(|p| &p.name))
         .fetch_one(&st.db)
         .await?;
         if item.online {

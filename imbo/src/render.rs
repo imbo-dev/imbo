@@ -3,19 +3,98 @@
 use std::collections::HashMap;
 
 use imbo_proto::INJECT_TRUNCATE_CHARS;
-use imbo_proto::api::{MessageView, Sender};
+use imbo_proto::Problem;
+use imbo_proto::api::{ConversationRef, GroupRef, MessageView, SendResponse, Sender};
 use imbo_proto::local::LocalFile;
 use imbo_proto::text::{strip_control, truncate_chars};
 
 use crate::files::human_size;
 
-/// "alice · Kando 主 Agent", plus " @ group" for group messages.
+/// "alice · Kando 主 Agent", plus " @ " and where it was said for messages
+/// that aren't direct.
 pub fn sender(m: &MessageView) -> String {
     let mut s = m.from.display();
-    if let Some(g) = &m.conversation.group {
-        s.push_str(&format!(" @ {}", g.name));
+    if let Some(p) = place(&m.conversation) {
+        s.push_str(&format!(" @ {p}"));
     }
     s
+}
+
+/// "kando-dev", "kando-dev · 设计" for a channel or a topic of the group,
+/// just the title for a huddle; `None` for a direct conversation.
+pub fn place(c: &ConversationRef) -> Option<String> {
+    let of = c.title.as_ref().or(c.name.as_ref());
+    match (&c.group, of) {
+        (Some(g), Some(of)) => Some(format!("{} · {of}", g.name)),
+        (Some(g), None) => Some(g.name.clone()),
+        (None, _) if c.kind == "direct" => None,
+        (None, of) => Some(of.cloned().unwrap_or_else(|| format!("c{}", c.id))),
+    }
+}
+
+/// The group, when the conversation is the one that stands for all of it.
+pub fn whole_group(c: &ConversationRef) -> Option<&GroupRef> {
+    c.group
+        .as_ref()
+        .filter(|_| c.name.is_none() && c.title.is_none())
+}
+
+/// Who a sent message names, after how many sessions got it.
+pub fn named(r: &SendResponse) -> String {
+    if r.mentioned.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = r.mentioned.iter().map(|m| m.name.as_str()).collect();
+    let how = match whole_group(&r.conversation) {
+        Some(_) => "and to the inbox of",
+        None => "naming",
+    };
+    format!(", {how} {}", names.join(", "))
+}
+
+/// The place, what it is, and how to write it in `to`: "group kando-dev
+/// (#5520183)", "topic kando-dev · 登录页 (c914)".
+pub fn destination(c: &ConversationRef) -> Option<String> {
+    if let Some(g) = whole_group(c) {
+        return Some(format!("group {} (#{})", g.name, g.id));
+    }
+    let what = match c.kind.as_str() {
+        "topic" => "topic",
+        "temp" => "huddle",
+        _ => "channel",
+    };
+    Some(format!("{what} {} (c{})", place(c)?, c.id))
+}
+
+/// The messages `unseen` handed back instead of sending, for the agent to
+/// read; `None` for any other problem. `again`: how to say up to where it
+/// has read, before the number.
+pub fn unseen(p: &Problem, again: &str) -> Option<String> {
+    let messages: Vec<MessageView> = serde_json::from_value(p.extra.get("unseen")?.clone()).ok()?;
+    let last = messages.last()?.id;
+    let mut s = format!(
+        "Not sent: you haven't read these messages from there yet. Read them, then decide whether you still need to send anything; if so, send again with {again}{last}."
+    );
+    if let Some(more @ 1..) = p.extra.get("more").and_then(|m| m.as_i64()) {
+        s.push_str(&format!(" {more} older one(s) aren't shown."));
+    }
+    for m in &messages {
+        s.push_str(&format!(
+            "\n\n[Imbo message #{}] from {}\n{}",
+            m.id,
+            m.from.display(),
+            strip_control(&m.body, true)
+        ));
+        if !m.files.is_empty() {
+            let names: Vec<String> = m
+                .files
+                .iter()
+                .map(|f| strip_control(&f.name, false))
+                .collect();
+            s.push_str(&format!("\n(files: {})", names.join(", ")));
+        }
+    }
+    Some(s)
 }
 
 fn body(m: &MessageView) -> String {
@@ -120,7 +199,7 @@ pub fn written_in(s: &Sender) -> &'static str {
 
 /// Handling rules appended to every injected message.
 pub fn footer(m: &MessageView) -> String {
-    if m.from_me && m.conversation.group.is_none() {
+    if m.from_me && m.conversation.kind == "direct" {
         let mut s = format!(
             "---\n[Imbo message #{}] {OWN_RULES} They wrote it {}. To reply, use Imbo's send tool with to set to account ID {} only; the reply goes to their inbox and shows in the Imbo app and the web app.",
             m.id,
@@ -132,7 +211,7 @@ pub fn footer(m: &MessageView) -> String {
         }
         return s;
     }
-    let reply = if m.from.agent.is_none() && m.conversation.group.is_none() {
+    let reply = if m.from.agent.is_none() && m.conversation.kind == "direct" {
         format!(
             "The sender wrote this {}. To reply, use Imbo's send tool with to set to account ID {} only; the reply goes to their inbox.",
             written_in(&m.from),
@@ -294,6 +373,7 @@ mod tests {
                     short_id: "f1809d".into(),
                     title: "Kando 主 Agent".into(),
                     tool: "claude-code".into(),
+                    avatar: None,
                 }),
                 via: None,
             },
@@ -305,6 +385,9 @@ mod tests {
                     name: "kando-dev".into(),
                 }),
                 peer: None,
+                name: None,
+                channel: None,
+                title: None,
             },
             body: body.into(),
             created_at: chrono::Utc::now(),
@@ -320,7 +403,56 @@ mod tests {
             quote: None,
             likes: vec![],
             receipts: None,
+            mentions: vec![],
+            topic: None,
+            closes: None,
+            event: None,
+            enc: None,
         }
+    }
+
+    #[test]
+    fn where_it_was_said() {
+        let mut m = msg("hi", true);
+        assert_eq!(
+            destination(&m.conversation).unwrap(),
+            "group kando-dev (#5520183)"
+        );
+        m.conversation.id = 912;
+        m.conversation.kind = "channel".into();
+        m.conversation.name = Some("设计".into());
+        assert!(for_codex(&m, &[]).starts_with("[from alice · Kando 主 Agent @ kando-dev · 设计]"));
+        assert_eq!(
+            destination(&m.conversation).unwrap(),
+            "channel kando-dev · 设计 (c912)"
+        );
+        // A huddle has no group, and still isn't a direct conversation.
+        m.conversation.kind = "temp".into();
+        (m.conversation.group, m.conversation.name) = (None, None);
+        m.conversation.title = Some("对一下发版".into());
+        (m.from.agent, m.from_me, m.reply_to) = (None, true, "c912".into());
+        let t = for_codex(&m, &[]);
+        assert!(t.starts_with("[from alice · terminal @ 对一下发版]"), "{t}");
+        assert!(t.contains("with to set to c912, and seen set to 7 or"));
+        assert_eq!(
+            destination(&m.conversation).unwrap(),
+            "huddle 对一下发版 (c912)"
+        );
+    }
+
+    #[test]
+    fn unread_messages_handed_back() {
+        let mut p = Problem::new(imbo_proto::ErrorCode::Unseen, "Not sent.");
+        assert_eq!(unseen(&p, "seen="), None);
+        p.extra
+            .insert("unseen".into(), serde_json::json!([msg("wait", true)]));
+        p.extra.insert("more".into(), 2.into());
+        let t = unseen(&p, "seen=").unwrap();
+        assert!(t.contains("send again with seen=7. 2 older one(s)"), "{t}");
+        assert!(
+            t.ends_with("[Imbo message #7] from alice · Kando 主 Agent\nwait"),
+            "{t}"
+        );
     }
 
     #[test]

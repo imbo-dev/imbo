@@ -98,6 +98,7 @@ impl Adapter for Pi {
             session_id: r.session_id,
             title: String::new(),
             online: crate::procs::alive(r.pid),
+            folder: crate::procs::cwd(r.pid),
         })
     }
 
@@ -107,6 +108,7 @@ impl Adapter for Pi {
             session_id: session_id.into(),
             title: String::new(),
             online: crate::procs::alive(s.pid),
+            folder: crate::procs::cwd(s.pid),
         })
     }
 
@@ -131,6 +133,7 @@ impl Adapter for Pi {
                         session_id,
                         title: v["title"].as_str().unwrap_or_default().to_string(),
                         online: true,
+                        folder: crate::procs::cwd(s.pid),
                     });
                 }
             }

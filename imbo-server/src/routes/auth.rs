@@ -41,7 +41,7 @@ fn code_hash(salt: &[u8], code: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+pub(super) fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     // Only trust X-Forwarded-For when the peer is local (a reverse proxy on the box).
     if peer.ip().is_loopback()
         && let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())

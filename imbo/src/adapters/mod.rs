@@ -129,6 +129,8 @@ pub struct Found {
     /// Empty when the tool has no title for it (yet).
     pub title: String,
     pub online: bool,
+    /// The folder it was opened in; `None` when the tool doesn't say.
+    pub folder: Option<PathBuf>,
 }
 
 /// Whether a tool is installed, for `imbo setup` and `imbo uninstall`.
@@ -491,7 +493,7 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
 
 /// A folder a tool trusts, by its real path, when a new session may open in
 /// it: it still exists, and it isn't the whole home directory or above it.
-fn openable(path: &str) -> Option<PathBuf> {
+pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
     let p = std::fs::canonicalize(path).ok().filter(|p| p.is_dir())?;
     let home = crate::paths::user_home();
     let home = std::fs::canonicalize(&home).unwrap_or(home);

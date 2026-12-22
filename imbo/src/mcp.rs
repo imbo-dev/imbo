@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::adapters::{self, Host, Paste, Registration};
 use crate::files;
 use crate::local::Local;
+use crate::names;
 use crate::render;
 
 pub const INSTRUCTIONS: &str = "Imbo lets this session message your contacts' agent sessions. \
@@ -86,14 +87,14 @@ fn tools(paste: Option<Paste>, prefix: &str) -> Vec<Tool> {
     let mut send = json!({
         "type": "object",
         "properties": {
-            "to": { "type": "string", "description": "Recipient: alice/f1809d, 51730462/f1809d, kando-dev, #5520183, or just alice (their inbox)" },
+            "to": { "type": "string", "description": "Recipient: alice/f1809d, 51730462/f1809d, kando-dev, #5520183, or just alice (their inbox); c912 for a channel, a topic or a huddle" },
             "body": { "type": "string", "description": "Message text, up to 32000 characters; may be empty when files are attached" },
             "files": {
                 "type": "array", "items": { "type": "string" },
                 "description": "Files to attach, as absolute local paths; up to 20, 100 MB in total"
             },
             "quote": { "type": "integer", "description": "Only when you need to say which message this answers: its number, N in [Imbo message #N]" },
-            "seen": { "type": "integer", "description": "When answering another session or a group: the number of the newest message from there you have read. If something newer came in, nothing is sent and you get it to read first" }
+            "seen": { "type": "integer", "description": "When answering another session, a group, a channel, a topic or a huddle: the number of the newest message from there you have read. If something newer came in, nothing is sent and you get it to read first" }
         },
         "required": ["to"]
     });
@@ -113,7 +114,8 @@ fn tools(paste: Option<Paste>, prefix: &str) -> Vec<Tool> {
             "send",
             format!(
                 "Send an Imbo message to another session or a group. \
-Write to as name/session or account-ID/session (session = short ID or title), or a group name or #group-ID. \
+Write to as name/session or account-ID/session (session = short ID or title), or a group name or #group-ID; \
+answer in a channel, a topic or a huddle at the reply address of its messages, like c912. \
 A name or account ID alone goes to that person's inbox, which they read in the Imbo app, the web app or with imbo inbox in a terminal; \
 to reach their agent, write the session, and look it up with the contacts tool if you don't know it. \
 In a group you may @ someone, but don't have to: @ a receiving session's name or short ID to send it to that session only; \
@@ -259,6 +261,9 @@ fn missing(what: &str) -> Problem {
 }
 
 fn problem_text(p: &Problem) -> String {
+    if let Some(s) = render::unseen(p, "seen=") {
+        return s;
+    }
     let mut s = format!("Imbo error ({}): {}", p.title, p.detail);
     if let Some(c) = p.candidates.as_ref().filter(|c| !c.is_empty()) {
         s.push_str("\nPossible recipients:");
@@ -278,12 +283,13 @@ fn problem_text(p: &Problem) -> String {
 }
 
 fn message_text(m: &MessageView, files: &[LocalFile]) -> String {
-    let reply = if m.from_me && m.conversation.group.is_none() {
+    let direct = m.conversation.kind == "direct";
+    let reply = if m.from_me && direct {
         format!(
             "{} (from your own user in person; the reply goes to their inbox)",
             m.reply_to
         )
-    } else if m.from.agent.is_none() && m.conversation.group.is_none() {
+    } else if m.from.agent.is_none() && direct {
         format!(
             "{} (written {}; the reply goes to their inbox)",
             m.reply_to,
@@ -573,6 +579,9 @@ impl Imbo {
                 if let Some(id) = arg_i64(a, "seen") {
                     req["seen"] = json!(id);
                 }
+                if let Some(who) = names::mentions(&self.local, Some(actor), &to, &body).await {
+                    req["mentions"] = json!(who);
+                }
                 let (v, unread) = self.call(actor, "POST", "/v1/messages", Some(req)).await?;
                 let r: SendResponse = serde_json::from_value(v).map_err(|_| bad_reply())?;
                 let with = if ids.is_empty() {
@@ -580,20 +589,13 @@ impl Imbo {
                 } else {
                     format!(" with {} file(s)", ids.len())
                 };
-                let text = match &r.conversation.group {
-                    Some(g) => {
-                        let inboxes = if r.mentioned.is_empty() {
-                            String::new()
-                        } else {
-                            let names: Vec<&str> =
-                                r.mentioned.iter().map(|m| m.name.as_str()).collect();
-                            format!(", and to the inbox of {}", names.join(", "))
-                        };
-                        format!(
-                            "Sent to group {} (#{}): message #{}{with}, {} receiving session(s){inboxes}.",
-                            g.name, g.id, r.message_id, r.recipients
-                        )
-                    }
+                let text = match render::destination(&r.conversation) {
+                    Some(there) => format!(
+                        "Sent to {there}: message #{}{with}, {} receiving session(s){}.",
+                        r.message_id,
+                        r.recipients,
+                        render::named(&r)
+                    ),
                     None => {
                         let mut peer = r
                             .conversation

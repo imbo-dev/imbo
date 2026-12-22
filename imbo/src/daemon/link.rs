@@ -76,6 +76,7 @@ async fn session(d: &D, ws: crate::net::Ws) {
     let n = hello.len();
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
+        api: Some(imbo_proto::API_CHANNELS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
         programs: super::jobs::places(&d.home).into_keys().collect(),
