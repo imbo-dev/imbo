@@ -259,7 +259,8 @@ def tc370():
           f"{s} {typ(r)};{s2} {typ(r2)}")
     s, r, _ = call("PATCH", f"/v1/groups/{g}", {"name": "bob370"}, bearer=b)
     det = (r or {}).get("detail") or ""
-    check(370, 4, "不是群主", s == 403 and typ(r) == "/errors/not-owner" and f"alice ({A})" in det,
+    check(370, 4, "不是群主", s == 403 and typ(r) == "/errors/not-owner"
+          and f"Only the owner and admins of core370 (#{g})" in det,
           f"{s} {typ(r)} {det}")
     rc, out = imbo("alice", "group", "rename", "core370", "agent370", env={"CLAUDE_CODE_SESSION_ID": sid})
     seen = group_named(b, g)
