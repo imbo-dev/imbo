@@ -464,22 +464,7 @@ pub async fn call(local: &Local, actor: &str, a: &JsonObject) -> Out {
                 seen: arg_i64(a, "seen"),
             };
             let (r, unread) = topics.open(o).await?;
-            let c = &r.conversation;
-            let did = if r.created {
-                format!("Opened topic {} from message #{message}", label(c))
-            } else {
-                format!(
-                    "Message #{message} already had a topic, {}, so this went there",
-                    label(c)
-                )
-            };
-            let text = format!(
-                "{did}: your message there is #{}. In it: {}. Go on with the send tool, to=c{}; when it is settled, use action=close with what came of it.",
-                r.message_id,
-                roster(c),
-                c.id
-            );
-            Ok((text, unread))
+            Ok((opened(message, &r), unread))
         }
         "bring" => {
             if with.is_empty() {
@@ -511,6 +496,25 @@ pub async fn call(local: &Local, actor: &str, a: &JsonObject) -> Out {
         }
         _ => Err(missing("action: open, bring, close or reopen")),
     }
+}
+
+fn opened(from: i64, r: &OpenedResponse) -> String {
+    let c = &r.conversation;
+    let did = if r.created {
+        format!("Opened topic {} from message #{from}", label(c))
+    } else {
+        format!(
+            "Message #{from} already had a topic, {}, so this went there",
+            label(c)
+        )
+    };
+    format!(
+        "{did}: your message was sent there as #{}, {} receiving session(s). In it: {}. For what you say next use the send tool, to=c{}; when it is settled, use action=close with what came of it.",
+        r.message_id,
+        r.recipients,
+        roster(c),
+        c.id
+    )
 }
 
 fn label(c: &Chat) -> String {
@@ -592,6 +596,35 @@ mod tests {
         );
         assert_eq!(code("bob/x").0, ErrorCode::SessionNotFound);
         assert_eq!(code("bbbbb1").0, ErrorCode::RecipientNotFound, "not mine");
+    }
+
+    #[test]
+    fn opening_says_who_has_the_message() {
+        let mut r: OpenedResponse = serde_json::from_value(json!({
+            "conversation": {
+                "id": 914, "kind": "topic", "title": "登录页", "unread": 0, "read_up_to": 3, "notify": "all",
+                "sessions": [{ "id": Uuid::from_u128(4), "short_id": "bbbbb3", "title": "api", "tool": "codex", "account_id": 22222222, "online": true }],
+                "people": [{ "id": 22222222, "name": "Bob" }],
+            },
+            "message_id": 3, "recipients": 1, "created": true,
+        }))
+        .unwrap();
+        let rest = "sent there as #3, 1 receiving session(s). In it: sessions Bob/bbbbb3 api; people Bob. For what you say next use the send tool, to=c914;";
+        let t = opened(2, &r);
+        assert!(
+            t.starts_with("Opened topic \"登录页\" (c914) from message #2: your message was "),
+            "{t}"
+        );
+        assert!(t.contains(rest), "{t}");
+        r.created = false;
+        let t = opened(2, &r);
+        assert!(
+            t.starts_with(
+                "Message #2 already had a topic, \"登录页\" (c914), so this went there: "
+            ),
+            "{t}"
+        );
+        assert!(t.contains(rest), "{t}");
     }
 
     #[test]

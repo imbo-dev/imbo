@@ -84,7 +84,10 @@ pub async fn run(cmd: TopicCmd) -> anyhow::Result<()> {
             };
             ui::ok_line(&format!(
                 "{did}  {}",
-                ui::dim(format!("your message there is #{}", r.message_id))
+                ui::dim(format!(
+                    "message #{} there, {} receiving session(s)",
+                    r.message_id, r.recipients
+                ))
             ));
             println!("  {}", ui::dim(roster(&r.conversation)));
         }

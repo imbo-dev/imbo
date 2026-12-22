@@ -909,6 +909,7 @@ async fn done_before(
     let opened = OpenedResponse {
         conversation,
         message_id: done.message_id,
+        recipients: done.recipients,
         created: false,
     };
     Ok(Some((StatusCode::OK, Json(opened))))
@@ -1058,6 +1059,7 @@ async fn say_first(
     let opened = OpenedResponse {
         conversation: rooms::chat(st, c, id).await?,
         message_id: sent.message_id,
+        recipients: sent.recipients,
         created,
     };
     let status = if created {
