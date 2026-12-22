@@ -130,6 +130,12 @@ pub struct Device {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub current: bool,
+    /// Its daemon is connected; to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    /// As shown: `macOS 26.2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     /// Tools I can open new sessions of on this computer now; empty while
     /// it is offline or doesn't allow it (FLOW-SPAWN).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -203,6 +209,28 @@ pub struct RequestItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// To clients that know channels: the pictures of `from` and of the
+    /// group, and how many people the group has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_count: Option<i64>,
+}
+
+/// An account someone is about to add, looked up by its ID or email; no
+/// `account` when nobody has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FoundResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Profile>,
+    /// Already a contact.
+    #[serde(default)]
+    pub contact: bool,
+    /// Already asked, and not answered yet.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +292,9 @@ pub struct ContactItem {
     /// I blocked this contact (RULE-013).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// Which of my sessions they see, to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareBody>,
 }
 
 fn yes() -> bool {
@@ -388,6 +419,10 @@ pub struct Agent {
     pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// The newest message between me and it, or between it and another
+    /// session of mine; to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Box<MessageView>>,
 }
 
 /// How opening an offline session on its computer went (API-014).
@@ -493,7 +528,7 @@ impl Sender {
     /// Where the person wrote it, as shown; older messages read `terminal`.
     pub fn source(&self) -> &'static str {
         match self.via.as_deref() {
-            Some("app") => "App",
+            Some("app" | "desktop") => "App",
             Some("web") => "Web",
             _ => "terminal",
         }
@@ -742,8 +777,26 @@ pub struct AppLoginRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// `ios` or `android`.
+    /// `ios` or `android`; for a computer `macos`, `windows` or `linux`.
     pub platform: String,
+    /// Required for a computer: the desktop App and the daemon there share
+    /// one sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceInfo>,
+}
+
+/// What a computer or phone says about itself when it signs in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// As people call it: `MacBook Pro`, `iPhone 15`.
+    pub name: String,
+    /// `ios`, `android`, or a computer's `macos-aarch64`.
+    pub platform: String,
+    /// As shown: `macOS 26.2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub client_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -752,6 +805,116 @@ pub struct AppLoginResponse {
     /// Shown only here; the server keeps its SHA-256 (ADR-033).
     pub token: String,
     pub new_account: bool,
+    /// The daemon's half of a computer's sign-in. Absent when the computer
+    /// already had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceToken>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceToken {
+    pub id: Uuid,
+    pub token: String,
+}
+
+// ---- Signing in with a QR code (FLOW-QR) ----
+
+/// Which side the code signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrFor {
+    /// The computer showing it; the phone that scans it agrees.
+    Computer,
+    /// The phone that scans it; the computer showing it agrees.
+    Phone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrRequest {
+    #[serde(rename = "for")]
+    pub purpose: QrFor,
+    pub device: DeviceInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrResponse {
+    /// What the picture holds. Readers take the part after `/q/` up to `?`
+    /// or `#` and ignore the rest.
+    pub url: String,
+    /// The showing side's half; never in the picture.
+    pub secret: String,
+    pub expires_in_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrScanRequest {
+    pub code: String,
+    /// Required when the code signs this phone in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrScanResponse {
+    #[serde(rename = "for")]
+    pub purpose: QrFor,
+    /// The computer showing the code.
+    pub computer: QrDevice,
+    pub same_network: bool,
+    /// The scanning phone's half.
+    pub secret: String,
+    pub expires_in_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QrDevice {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrAnswerRequest {
+    pub secret: String,
+    pub allow: bool,
+}
+
+/// Answered as soon as the state is not `seen`, or after 25 s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrWaitRequest {
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<QrState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrState {
+    /// Nobody scanned it yet.
+    Shown,
+    Scanned,
+    Allowed,
+    Refused,
+    /// The other side is signed in.
+    Done,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrWaitResponse {
+    pub state: QrState,
+    pub expires_in_s: u64,
+    /// Whose phone scanned a computer's code; without the email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
+    /// The phone that scanned a phone's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<QrDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_network: Option<bool>,
+    /// With `done`, only for the side being signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<AppLoginResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

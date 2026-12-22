@@ -56,10 +56,35 @@ struct ConvRow {
     muted: bool,
 }
 
-pub async fn list(State(st): State<St>, Extension(c): Extension<Caller>) -> ApiResult<Response> {
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// Only the direct one with this account, which the 200 latest may lack.
+    with: Option<i32>,
+}
+
+pub async fn list(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Response> {
     c.require_person()?;
     if c.channels {
-        let conversations = rooms::chats(&st, c.account_id, Which::Mine).await?;
+        let which = match q.with {
+            None => Some(Which::Mine),
+            Some(peer) => sqlx::query_scalar(
+                "SELECT id FROM conversations
+                 WHERE kind = 'direct' AND account_lo = least($1, $2) AND account_hi = greatest($1, $2)",
+            )
+            .bind(c.account_id)
+            .bind(peer)
+            .fetch_optional(&st.db)
+            .await?
+            .map(Which::One),
+        };
+        let conversations = match which {
+            Some(which) => rooms::chats(&st, c.account_id, which).await?,
+            None => vec![],
+        };
         return Ok(Json(ChatsResponse { conversations }).into_response());
     }
     // `pending` stops counting what never reached my inbox at 999, so a chat
@@ -164,8 +189,8 @@ pub async fn list(State(st): State<St>, Extension(c): Extension<Caller>) -> ApiR
     Ok(Json(ConversationsResponse { conversations }).into_response())
 }
 
-/// One conversation in full, with who is in it. A session asks for it to
-/// know who it can name there, and reads only what is sent to it.
+/// One conversation in full. A session asks for it to know who it can name
+/// there.
 pub async fn get(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -173,13 +198,7 @@ pub async fn get(
 ) -> ApiResult<Json<ChatResponse>> {
     let id = rooms::parse_id(&id)?;
     kind_of(&st, id, &c).await?;
-    let mut conversation = rooms::chat(&st, c.account_id, id).await?;
-    if c.actor.is_some() {
-        conversation.last = None;
-        if let Some(closed) = &mut conversation.closed {
-            closed.body = None;
-        }
-    }
+    let conversation = rooms::chat(&st, &c, id).await?;
     Ok(Json(ChatResponse { conversation }))
 }
 
@@ -729,6 +748,12 @@ pub async fn agent_messages(
     let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     super::messages::with_states(&st.db, &mut messages, agent).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
+    if c.channels {
+        let mut likes = views::likes(&st.db, &ids, c.account_id).await?;
+        for m in &mut messages {
+            m.likes = likes.remove(&m.id).unwrap_or_default();
+        }
+    }
     Ok(Json(MessagesPage { messages, has_more }))
 }
 

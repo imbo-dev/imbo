@@ -220,8 +220,8 @@ fn program_note(cfg: &Config, news: &ProgramNews, locale: Option<&str>) -> Note 
             "Needs you at the computer.",
         ),
         "raised" => (
-            "现在做事不再先问你。这是在电脑的终端里改的，不是你改的就马上调回去。",
-            "No longer asks you first. This was set in a terminal; if it wasn't you, set it back now.",
+            "现在做事不再先问你。这是在电脑上改的，不是你改的就马上调回去。",
+            "No longer asks you first. This was set on a computer; if it wasn't you, set it back now.",
         ),
         _ => ("有个问题等你回答。", "Has a question for you."),
     };

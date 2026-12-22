@@ -1,6 +1,8 @@
 //! API-008..013: contact requests, accept/decline (contacts, group invites
 //! and requests to join a group), contact list and removal.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -8,8 +10,9 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
     AcceptBody, AcceptResponse, AccountRef, ContactItem, ContactRequestBody, ContactsResponse,
-    GroupRef, RequestItem, RequestResponse, RequestsResponse, SHARE_ALL, SHARE_CHOSEN, SHARE_NONE,
-    SessionInfo, ShareBody, ShareDevice, ShareProject, ShareResponse, ShareSession,
+    FoundResponse, GroupRef, Profile, RequestItem, RequestResponse, RequestsResponse, SHARE_ALL,
+    SHARE_CHOSEN, SHARE_NONE, SessionInfo, ShareBody, ShareDevice, ShareProject, ShareResponse,
+    ShareSession,
 };
 use imbo_proto::text::valid_email;
 use imbo_proto::{ErrorCode, MAX_NOTE_CHARS};
@@ -72,6 +75,9 @@ impl RequestRow {
             status: self.status,
             decided_by: self.decided_by,
             created_at: self.created_at,
+            avatar_url: None,
+            group_avatar_url: None,
+            member_count: None,
         }
     }
 }
@@ -344,9 +350,111 @@ pub async fn list_requests(
         .await?;
     let show_note = !outgoing && !c.is_agent();
     let notes_hidden = !show_note && rows.iter().any(|r| r.note.is_some());
+    let mut requests: Vec<RequestItem> = rows.into_iter().map(|r| r.into_item(show_note)).collect();
+    if c.channels && !c.is_agent() {
+        with_pictures(&st, &mut requests).await?;
+    }
     Ok(Json(RequestsResponse {
-        requests: rows.into_iter().map(|r| r.into_item(show_note)).collect(),
+        requests,
         notes_hidden,
+    }))
+}
+
+/// What a card about a request shows of the person and the group.
+async fn with_pictures(st: &St, requests: &mut [RequestItem]) -> ApiResult<()> {
+    let from: Vec<i32> = requests.iter().map(|r| r.from.id).collect();
+    let people = safety::avatars(&st.db, &st.cfg, &from).await?;
+    let ids: Vec<i32> = requests
+        .iter()
+        .filter_map(|r| r.group.as_ref())
+        .map(|g| g.id)
+        .collect();
+    let groups: Vec<(i32, Option<Uuid>, i64)> = sqlx::query_as(
+        "SELECT g.id, g.avatar_id, (SELECT count(*) FROM group_members m WHERE m.group_id = g.id)
+         FROM chat_groups g WHERE g.id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    for r in requests {
+        r.avatar_url = people.get(&r.from.id).cloned();
+        let group = r.group.as_ref().map(|g| g.id);
+        if let Some((_, picture, members)) = groups.iter().find(|g| Some(g.0) == group) {
+            r.group_avatar_url = crate::avatar::url_of(&st.cfg, *picture);
+            r.member_count = Some(*members);
+        }
+    }
+    Ok(())
+}
+
+/// Lookups an account can make in an hour.
+const FINDS: usize = 60;
+
+#[derive(Deserialize)]
+pub struct FindQuery {
+    q: Option<String>,
+}
+
+/// `GET /v1/accounts/find`: who has this ID or email, before asking them.
+/// It tells no more than asking them does (ADR-051), and less often.
+pub async fn find(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Query(q): Query<FindQuery>,
+) -> ApiResult<Json<FoundResponse>> {
+    c.require_person()?;
+    let q = q.q.unwrap_or_default();
+    let q = q.trim();
+    if let Err(wait) = st.limiter.hit(
+        &format!("find:{}", c.account_id),
+        FINDS,
+        std::time::Duration::from_secs(3600),
+    ) {
+        return Err(rate_limited(
+            "find",
+            Some(c.account_id),
+            "Too many lookups in the last hour. Try again later.",
+            wait,
+        ));
+    }
+    let id = match q.parse::<i32>() {
+        Ok(id) => id,
+        Err(_) if q.contains('@') => match account_by_email(&st, &c, q).await {
+            Ok(id) => id,
+            Err(e) if e.0.code() == Some(ErrorCode::AccountNotFound) => {
+                return Ok(Json(FoundResponse::default()));
+            }
+            Err(e) => return Err(e),
+        },
+        Err(_) => return Ok(Json(FoundResponse::default())),
+    };
+    if id == c.account_id {
+        return Err(err(
+            ErrorCode::CannotAddSelf,
+            "That is your own account ID.",
+        ));
+    }
+    let Some(peer) = views::account_ref(&st.db, id).await? else {
+        return Ok(Json(FoundResponse::default()));
+    };
+    let (contact, asked): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM contacts WHERE account_id = $1 AND peer_id = $2),
+                EXISTS (SELECT 1 FROM requests WHERE kind = 'contact' AND from_account = $1
+                          AND to_account = $2 AND status = 'pending')",
+    )
+    .bind(c.account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    let avatar_url = safety::avatars(&st.db, &st.cfg, &[id]).await?.remove(&id);
+    Ok(Json(FoundResponse {
+        account: Some(Profile {
+            id,
+            name: peer.name,
+            avatar_url,
+        }),
+        contact,
+        asked,
     }))
 }
 
@@ -744,6 +852,7 @@ pub async fn list_contacts(
                 active: true,
                 avatar_url: None,
                 blocked: false,
+                share: None,
             });
         }
         if let (Some(short_id), Some(title), Some(tool), Some(online)) =
@@ -765,7 +874,13 @@ pub async fn list_contacts(
     let inactive = safety::inactive(&st.db, &st.cfg, &ids).await?;
     let mut avatars = safety::avatars(&st.db, &st.cfg, &ids).await?;
     let blocked = safety::blocked_by(&st.db, c.account_id, &ids).await?;
+    let mut shares = if c.channels && !c.is_agent() {
+        shares_of(&st, c.account_id).await?
+    } else {
+        Default::default()
+    };
     for x in &mut contacts {
+        x.share = shares.remove(&x.id);
         x.active = !inactive.contains(&x.id);
         x.avatar_url = avatars.remove(&x.id);
         x.blocked = blocked.contains(&x.id);
@@ -824,6 +939,45 @@ pub async fn remove_contact(
         None,
     );
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Which of `me`'s sessions each contact sees, as API-082 takes it.
+async fn shares_of(st: &St, me: i32) -> ApiResult<HashMap<i32, ShareBody>> {
+    type Row = (i32, String, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>, Vec<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.peer_id, c.share,
+                array(SELECT s.device_id FROM contact_shares s
+                      WHERE s.account_id = $1 AND s.peer_id = c.peer_id AND s.device_id IS NOT NULL ORDER BY 1),
+                array(SELECT s.agent_id FROM contact_shares s
+                      WHERE s.account_id = $1 AND s.peer_id = c.peer_id AND s.agent_id IS NOT NULL ORDER BY 1),
+                array(SELECT p.device_id FROM contact_projects p
+                      WHERE p.account_id = $1 AND p.peer_id = c.peer_id ORDER BY p.device_id, p.project_key),
+                array(SELECT p.project_key FROM contact_projects p
+                      WHERE p.account_id = $1 AND p.peer_id = c.peer_id ORDER BY p.device_id, p.project_key)
+         FROM contacts c WHERE c.account_id = $1",
+    )
+    .bind(me)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(peer, share, devices, sessions, on, keys)| {
+            let chosen = share == SHARE_CHOSEN;
+            let projects = on.into_iter().zip(keys);
+            let projects = projects.map(|(device, key)| ShareProject {
+                device,
+                key,
+                name: None,
+            });
+            let body = ShareBody {
+                share,
+                devices: chosen.then_some(devices),
+                sessions: chosen.then_some(sessions),
+                projects: chosen.then(|| projects.collect()),
+            };
+            (peer, body)
+        })
+        .collect())
 }
 
 /// Most devices and sessions one contact's list may hold (API-082).

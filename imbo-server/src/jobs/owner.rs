@@ -424,7 +424,7 @@ pub async fn update(
     st.events.send(c.account_id, "programs");
     // Someone at the computer can pass for its owner; the phone can't be
     // reached from there.
-    if raised && via == "terminal" {
+    if raised && matches!(via, "terminal" | "desktop") {
         crate::push::program_raised(&st, id);
     }
     get(State(st), Extension(c), Path(id)).await

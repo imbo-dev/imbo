@@ -60,6 +60,9 @@ pub enum ErrorCode {
     AppStoreRenewing,
     ReplyNotFound,
     FileAlreadySent,
+    QrUsed,
+    QrExpired,
+    QrWrongSide,
     Unseen,
     MentionNotHere,
     SessionOutdated,
@@ -72,7 +75,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 65] = [
+    pub const ALL: [ErrorCode; 68] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -129,6 +132,9 @@ impl ErrorCode {
         Self::AppStoreRenewing,
         Self::ReplyNotFound,
         Self::FileAlreadySent,
+        Self::QrUsed,
+        Self::QrExpired,
+        Self::QrWrongSide,
         Self::Unseen,
         Self::MentionNotHere,
         Self::SessionOutdated,
@@ -198,6 +204,9 @@ impl ErrorCode {
             Self::AppStoreRenewing => "app-store-renewing",
             Self::ReplyNotFound => "reply-not-found",
             Self::FileAlreadySent => "file-already-sent",
+            Self::QrUsed => "qr-used",
+            Self::QrExpired => "qr-expired",
+            Self::QrWrongSide => "qr-wrong-side",
             Self::Unseen => "unseen",
             Self::MentionNotHere => "mention-not-here",
             Self::SessionOutdated => "session-outdated",
@@ -254,6 +263,8 @@ impl ErrorCode {
             | Self::OtherAccount
             | Self::AppStoreRenewing
             | Self::FileAlreadySent
+            | Self::QrUsed
+            | Self::QrWrongSide
             | Self::Unseen
             | Self::SessionOutdated
             | Self::TopicClosed
@@ -261,7 +272,7 @@ impl ErrorCode {
             | Self::MainChannel
             | Self::ChannelsChanged
             | Self::NotInGroup => 409,
-            Self::CodeExpired | Self::FileExpired | Self::LinkClosed => 410,
+            Self::CodeExpired | Self::FileExpired | Self::LinkClosed | Self::QrExpired => 410,
             Self::FileTooLarge => 413,
             Self::ClientOutdated => 426,
             Self::NameRequired
@@ -339,6 +350,9 @@ impl ErrorCode {
             Self::AppStoreRenewing => "App Store subscription still renews",
             Self::ReplyNotFound => "Can't find the message to reply to",
             Self::FileAlreadySent => "File already sent",
+            Self::QrUsed => "Code already used",
+            Self::QrExpired => "Code expired",
+            Self::QrWrongSide => "This code is for the other side",
             Self::Unseen => "New messages here",
             Self::MentionNotHere => "Someone mentioned is not here",
             Self::SessionOutdated => "That session runs an old Imbo",

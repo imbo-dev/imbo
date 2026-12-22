@@ -212,6 +212,32 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `imbo start`: leave a daemon that is at least this new alone; otherwise
+/// this program takes its place.
+pub async fn start() -> anyhow::Result<()> {
+    let home = Home::resolve();
+    // Not through `Local`, which wouldn't start one before a sign-in, and
+    // would start the installed one, perhaps older, after it.
+    let running = match tokio::net::UnixStream::connect(home.socket()).await {
+        Ok(_) => daemon_status().await,
+        Err(_) => None,
+    };
+    if running.is_some_and(|s| !crate::update::newer(crate::VERSION, &s.version)) {
+        return Ok(());
+    }
+    service::install(&home)?;
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(home.socket()).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!(
+        "the background daemon didn't start; see {}",
+        home.logs().join("daemon.log").display()
+    )
+}
+
 pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     let home = Home::resolve();
     if !a.yes && ui::is_interactive() {

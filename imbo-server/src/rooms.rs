@@ -350,7 +350,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
              ORDER BY c.id DESC LIMIT $6",
             "c.id DESC",
         ),
-        Which::One(_) => ("WHERE c.id = $3", "c.id"),
+        Which::One(_) => ("WHERE c.id = $3 AND imbo_reads(c, $1)", "c.id"),
     };
     let (number, channel, before, limit) = match which {
         Which::Mine => (200, None, None, 0),
@@ -498,13 +498,22 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
         .collect())
 }
 
-/// One conversation `me` reads, in full.
-pub async fn chat(st: &St, me: i32, id: i64) -> ApiResult<Chat> {
-    chats(st, me, Which::One(id))
+/// One conversation the caller reads, in full, with who is in it. A session
+/// reads only what is sent to it, so it gets neither the last message nor
+/// what came of a topic.
+pub async fn chat(st: &St, c: &Caller, id: i64) -> ApiResult<Chat> {
+    let mut chat = chats(st, c.account_id, Which::One(id))
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| missing(id))
+        .ok_or_else(|| missing(id))?;
+    if c.actor.is_some() {
+        chat.last = None;
+        if let Some(closed) = &mut chat.closed {
+            closed.body = None;
+        }
+    }
+    Ok(chat)
 }
 
 /// Who is in each topic and huddle, first in first.
