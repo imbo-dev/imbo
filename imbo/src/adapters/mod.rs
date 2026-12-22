@@ -96,19 +96,93 @@ pub fn host(client: &str) -> Host {
     }
 }
 
+/// How a tool Imbo doesn't work with shows that its agent runs a command.
+enum Mark {
+    /// It sets this variable for the command.
+    Env(&'static str),
+    /// It sets none; a process above the command is this program.
+    Program(&'static str),
+}
+
+/// The marks and what to call the tool; the first one found counts.
+const MARKS: [(Mark, &str); 5] = [
+    (Mark::Env("VIBE_SESSION"), "Mistral Vibe"),
+    (Mark::Env("LETTA_AGENT_ID"), "Letta"),
+    (Mark::Program("cn"), "Continue"),
+    (Mark::Env("AI_AGENT"), "an AI tool"),
+    (Mark::Env("AGENT"), "an AI tool"),
+];
+
+/// Why a terminal command can't act as anyone (RULE-005).
+#[derive(Debug, PartialEq)]
+pub enum Unsure {
+    /// Inside this tool's session, but not which one.
+    Session(&'static str),
+    /// Run by the agent of a tool Imbo doesn't work with; `mark` gave it
+    /// away.
+    Tool { name: &'static str, mark: String },
+}
+
 /// The session behind a terminal command as `<tool>:<session>`, from its
-/// environment (ADR-008). `Err(tool name)` when the command runs inside a
-/// tool's session that can't be told apart (RULE-005).
-pub fn terminal_actor() -> Result<Option<String>, &'static str> {
+/// environment (ADR-008); `None` when a person runs it.
+pub fn terminal_actor() -> Result<Option<String>, Unsure> {
     for a in ALL {
         if let Some(s) = a.session(&[]) {
             return Ok(Some(format!("{}:{s}", a.id())));
         }
         if a.marked() {
-            return Err(a.name());
+            return Err(Unsure::Session(a.name()));
         }
     }
-    Ok(None)
+    match other_agent(env, |program| {
+        crate::procs::ancestors()
+            .into_iter()
+            .any(|pid| runs(&crate::procs::args(pid), program))
+    }) {
+        Some(tool) => Err(tool),
+        None => Ok(None),
+    }
+}
+
+/// The agent of a tool without an adapter that runs this command, by
+/// `MARKS`; `None` when a person does.
+fn other_agent(
+    env: impl Fn(&str) -> Option<String>,
+    above: impl Fn(&str) -> bool,
+) -> Option<Unsure> {
+    MARKS.iter().find_map(|(mark, name)| {
+        let mark = match mark {
+            Mark::Env(var) => {
+                let value = env(var)?;
+                if ["", "0", "false"].contains(&value.to_lowercase().as_str()) {
+                    return None;
+                }
+                format!("{var}={value}")
+            }
+            Mark::Program(program) => {
+                if !above(program) {
+                    return None;
+                }
+                format!("started by {program}")
+            }
+        };
+        Some(Unsure::Tool { name, mark })
+    })
+}
+
+/// Whether a process started with `args` is `program`, on its own or as a
+/// script.
+fn runs(args: &[String], program: &str) -> bool {
+    let name = |a: &String| a.rsplit('/').next().unwrap_or_default().to_string();
+    let Some(first) = args.first().map(name) else {
+        return false;
+    };
+    first == program
+        || (["node", "bun"].contains(&first.as_str())
+            && args[1..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|a| name(a) == program))
 }
 
 /// What a tool process tells the daemon about its session (API-LOCAL-001).
@@ -783,6 +857,69 @@ pub fn read_stdin() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agent(var: &str, value: &str) -> Option<Unsure> {
+        other_agent(|k| (k == var).then(|| value.to_string()), |_| false)
+    }
+
+    fn found(name: &'static str, mark: &str) -> Option<Unsure> {
+        Some(Unsure::Tool {
+            name,
+            mark: mark.into(),
+        })
+    }
+
+    #[test]
+    fn mistral_vibe_is_not_the_person() {
+        assert_eq!(
+            agent("VIBE_SESSION", "1"),
+            found("Mistral Vibe", "VIBE_SESSION=1")
+        );
+    }
+
+    #[test]
+    fn letta_is_not_the_person() {
+        assert_eq!(
+            agent("LETTA_AGENT_ID", "agent-local-0"),
+            found("Letta", "LETTA_AGENT_ID=agent-local-0")
+        );
+    }
+
+    #[test]
+    fn continue_is_not_the_person() {
+        let args = |l: &[&str]| l.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let tool = |l: &[&str]| other_agent(|_| None, |p| runs(&args(l), p));
+        let cn = found("Continue", "started by cn");
+        assert_eq!(tool(&["node", "/home/me/.npm-global/bin/cn", "--auto"]), cn);
+        assert_eq!(tool(&["node", "--no-warnings", "/opt/bin/cn"]), cn);
+        assert_eq!(tool(&["/usr/local/bin/cn"]), cn);
+        assert_eq!(tool(&["vim", "cn"]), None);
+        assert_eq!(tool(&["node", "server.js", "cn"]), None);
+        assert_eq!(tool(&[]), None);
+    }
+
+    #[test]
+    fn ai_agent_is_not_the_person() {
+        assert_eq!(
+            agent("AI_AGENT", "crush"),
+            found("an AI tool", "AI_AGENT=crush")
+        );
+    }
+
+    #[test]
+    fn agent_is_not_the_person() {
+        assert_eq!(agent("AGENT", "goose"), found("an AI tool", "AGENT=goose"));
+        assert_eq!(agent("AGENT", "1"), found("an AI tool", "AGENT=1"));
+    }
+
+    #[test]
+    fn without_marks_the_person_acts() {
+        assert_eq!(other_agent(|_| None, |_| false), None);
+        for off in ["", "0", "false", "False"] {
+            assert_eq!(agent("AGENT", off), None);
+            assert_eq!(agent("AI_AGENT", off), None);
+        }
+    }
 
     #[test]
     fn a_turn_is_asked_again_only_after_its_listener_handed_messages_over() {
