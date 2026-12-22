@@ -119,23 +119,16 @@ pub async fn send(
         n => format!(" with {n} files"),
     };
     match render::place(&r.conversation) {
-        Some(place) => {
-            let mut to = sessions(r.recipients);
-            if !r.mentioned.is_empty() {
-                let names: Vec<&str> = r.mentioned.iter().map(|m| m.name.as_str()).collect();
-                to.push_str(&format!(", and to the inbox of {}", names.join(", ")));
-            }
-            ui::ok_line(&format!(
-                "Sent #{}{with} to {} {}  {}",
-                r.message_id,
-                ui::heading(place),
-                ui::dim(match (&r.conversation.group, &r.conversation.name) {
-                    (Some(g), None) if r.conversation.title.is_none() => format!("#{}", g.id),
-                    _ => format!("c{}", r.conversation.id),
-                }),
-                ui::dim(to)
-            ))
-        }
+        Some(place) => ui::ok_line(&format!(
+            "Sent #{}{with} to {} {}  {}",
+            r.message_id,
+            ui::heading(place),
+            ui::dim(match render::whole_group(&r.conversation) {
+                Some(g) => format!("#{}", g.id),
+                None => format!("c{}", r.conversation.id),
+            }),
+            ui::dim(sessions(r.recipients) + &render::named(&r))
+        )),
         None => {
             let peer = r
                 .conversation

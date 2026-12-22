@@ -299,7 +299,7 @@ const COUNT: &str = "SELECT
         AND (c.kind NOT IN ('direct', 'group') OR NOT EXISTS (
              SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
              WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal'))
-      LIMIT 999) some)
+      LIMIT 999) AS counted)
     ELSE 0 END) END AS unread,
   CASE WHEN c.kind = 'direct' OR (c.kind = 'topic' AND p.account_id IS NULL)
          OR c.last_id IS NULL OR c.last_id <= c.read_up_to THEN 0
@@ -310,7 +310,7 @@ const COUNT: &str = "SELECT
         AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
                         WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal'
                           AND d.state = 'delivered')
-      LIMIT 999) some) END AS at";
+      LIMIT 999) AS counted) END AS at";
 
 pub async fn blocked(db: impl PgExecutor<'_>, me: i32) -> Result<Vec<i32>, sqlx::Error> {
     sqlx::query_scalar("SELECT blocked_id FROM blocks WHERE account_id = $1")
