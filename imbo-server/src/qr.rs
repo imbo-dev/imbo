@@ -65,7 +65,11 @@ pub struct Codes {
 
 impl Code {
     fn settle(&mut self) {
-        let open = matches!(self.state, QrState::Shown | QrState::Scanned);
+        let open = match self.state {
+            QrState::Shown | QrState::Scanned => true,
+            QrState::Allowed => !self.signing,
+            _ => false,
+        };
         if open && Instant::now() >= self.until {
             self.state = QrState::Expired;
         }
@@ -499,17 +503,24 @@ mod tests {
     }
 
     #[test]
-    fn only_unanswered_codes_run_out() {
+    fn codes_run_out_until_the_sign_in_is_taken() {
         let past = Instant::now() - Duration::from_secs(1);
         for (was, then) in [
             (QrState::Shown, QrState::Expired),
             (QrState::Scanned, QrState::Expired),
+            (QrState::Allowed, QrState::Expired),
             (QrState::Refused, QrState::Refused),
             (QrState::Done, QrState::Done),
         ] {
             let (codes, secret) = ticket(was, past);
             assert_eq!(codes.with(&secret, |c| c.state), Some(then));
         }
+        // Taken in time, however long writing it takes.
+        let (codes, secret) = ticket(QrState::Allowed, past);
+        for c in codes.map.lock().unwrap().values_mut() {
+            c.signing = true;
+        }
+        assert_eq!(codes.with(&secret, |c| c.state), Some(QrState::Allowed));
         let (codes, secret) = ticket(QrState::Shown, Instant::now() + LIVE);
         assert_eq!(codes.with(&secret, |c| c.state), Some(QrState::Shown));
         assert!(codes.with(&token_hash("other"), |_| ()).is_none());
