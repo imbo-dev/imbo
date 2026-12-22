@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, open_ro, our_hook, server_env,
+    env, hook_command, object, open_ro, server_env, set_hook,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 
@@ -254,7 +254,7 @@ impl Adapter for Zcode {
             let events = object(hooks, "events")?;
             for event in EVENTS {
                 let command = hook_command(home, &format!("hook zcode {event}"));
-                set_hook(events, event, home, Some(&command))?;
+                set_hook(events, event, home, self.id(), Some(&command))?;
             }
             let allowed = object(root, "permission")?
                 .entry("allowedTools")
@@ -291,7 +291,7 @@ impl Adapter for Zcode {
                 && let Some(Value::Object(events)) = hooks.get_mut("events")
             {
                 for event in EVENTS {
-                    set_hook(events, event, home, None)?;
+                    set_hook(events, event, home, self.id(), None)?;
                 }
                 drop_empty(hooks, "events");
             }
@@ -340,37 +340,6 @@ fn allowed_names() -> Vec<Value> {
         .into_iter()
         .map(|t| json!(format!("mcp__imbo__{t}")))
         .collect()
-}
-
-/// Put Imbo's hook for `event` in `events`, replacing the one an earlier
-/// setup wrote; `None` only takes it out.
-fn set_hook(
-    events: &mut Map<String, Value>,
-    event: &str,
-    home: &Home,
-    command: Option<&str>,
-) -> Result<(), String> {
-    let groups = events
-        .entry(event)
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| format!("`hooks.events.{event}` isn't a list"))?;
-    for g in groups.iter_mut() {
-        if let Some(Value::Array(hooks)) = g.get_mut("hooks") {
-            hooks.retain(|h| {
-                !h["command"]
-                    .as_str()
-                    .is_some_and(|c| our_hook(c, home, imbo_proto::TOOL_ZCODE))
-            });
-        }
-    }
-    groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
-    if let Some(command) = command {
-        groups
-            .push(json!({ "hooks": [ { "type": "command", "command": command, "timeout": 15 } ] }));
-    }
-    drop_empty(events, event);
-    Ok(())
 }
 
 /// The stop hook's request when no listener waits (API-LOCAL-011).
@@ -547,34 +516,6 @@ mod tests {
             std::fs::remove_dir(&app).unwrap();
         }
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn hooks_are_replaced_and_taken_out_leaving_others() {
-        let home = Home {
-            dir: user_home().join(".imbo"),
-        };
-        let mut events = json!({
-            "Stop": [
-                { "hooks": [ { "type": "command", "command": "/old/imbo hook zcode Stop" } ] },
-                { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] }
-            ]
-        });
-        let events = events.as_object_mut().unwrap();
-        set_hook(events, "Stop", &home, Some("/new/imbo hook zcode Stop")).unwrap();
-        let commands: Vec<_> = events["Stop"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
-            .collect();
-        assert_eq!(commands, ["my-stop.sh", "/new/imbo hook zcode Stop"]);
-        set_hook(events, "Stop", &home, None).unwrap();
-        set_hook(events, "UserPromptSubmit", &home, None).unwrap();
-        assert_eq!(
-            Value::Object(events.clone()),
-            json!({ "Stop": [ { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] } ] })
-        );
     }
 
     #[test]

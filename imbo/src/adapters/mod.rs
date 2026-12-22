@@ -5,6 +5,7 @@
 pub mod agy;
 pub mod claude;
 pub mod cmdcode;
+pub mod codebuddy;
 pub mod codewhale;
 pub mod codex;
 pub mod copilot;
@@ -38,7 +39,7 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 17] = [
+static ALL: [&dyn Adapter; 18] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
@@ -49,6 +50,7 @@ static ALL: [&dyn Adapter; 17] = [
     &copilot::COPILOT,
     &cmdcode::CMDCODE,
     &codewhale::CODEWHALE,
+    &codebuddy::CODEBUDDY,
     &grok::GROK,
     &hermes::HERMES,
     &dsh::DSH,
@@ -377,6 +379,12 @@ pub trait Adapter: Send + Sync {
     /// Messages go to the session's listener (FLOW-LISTEN) instead of
     /// `deliver`.
     fn listens(&self) -> bool {
+        false
+    }
+
+    /// Messages reach the session over the MCP connection itself, so
+    /// `imbo mcp` waits for them and pushes them there (see `mcp::push`).
+    fn channel_push(&self) -> bool {
         false
     }
 
@@ -834,6 +842,38 @@ fn drop_empty(parent: &mut Map<String, Value>, key: &str) {
     }
 }
 
+/// Put Imbo's hook for `event` in `events`, replacing the one an earlier
+/// setup wrote; `None` only takes it out.
+fn set_hook(
+    events: &mut Map<String, Value>,
+    event: &str,
+    home: &Home,
+    tool: &str,
+    command: Option<&str>,
+) -> Result<(), String> {
+    let groups = events
+        .entry(event)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("the `{event}` hooks aren't a list"))?;
+    for g in groups.iter_mut() {
+        if let Some(Value::Array(hooks)) = g.get_mut("hooks") {
+            hooks.retain(|h| {
+                !h["command"]
+                    .as_str()
+                    .is_some_and(|c| our_hook(c, home, tool))
+            });
+        }
+    }
+    groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+    if let Some(command) = command {
+        groups
+            .push(json!({ "hooks": [ { "type": "command", "command": command, "timeout": 15 } ] }));
+    }
+    drop_empty(events, event);
+    Ok(())
+}
+
 /// Add `rule` to `permissions.allow` of a tool's settings, once, or take it
 /// out.
 fn allow_rule(root: &mut Map<String, Value>, rule: &str, add: bool) -> Result<(), String> {
@@ -1116,6 +1156,41 @@ mod tests {
         ] {
             assert!(!ask_for_listener(&st, false) && !ask_for_listener(&st, true));
         }
+    }
+
+    #[test]
+    fn hooks_are_replaced_and_taken_out_leaving_others() {
+        let home = Home {
+            dir: crate::paths::user_home().join(".imbo"),
+        };
+        let mut events = json!({
+            "Stop": [
+                { "hooks": [ { "type": "command", "command": "/old/imbo hook zcode Stop" } ] },
+                { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] }
+            ]
+        });
+        let events = events.as_object_mut().unwrap();
+        set_hook(
+            events,
+            "Stop",
+            &home,
+            "zcode",
+            Some("/new/imbo hook zcode Stop"),
+        )
+        .unwrap();
+        let commands: Vec<_> = events["Stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands, ["my-stop.sh", "/new/imbo hook zcode Stop"]);
+        set_hook(events, "Stop", &home, "zcode", None).unwrap();
+        set_hook(events, "UserPromptSubmit", &home, "zcode", None).unwrap();
+        assert_eq!(
+            Value::Object(events.clone()),
+            json!({ "Stop": [ { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] } ] })
+        );
     }
 
     #[test]
