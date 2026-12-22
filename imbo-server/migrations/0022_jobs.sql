@@ -36,6 +36,8 @@ CREATE TABLE program_changes (
     program_id   uuid NOT NULL REFERENCES programs (id) ON DELETE CASCADE,
     at           timestamptz NOT NULL DEFAULT now(),
     what         text NOT NULL,
+    -- What it was set to, for a name or a number.
+    value        text,
     via          text NOT NULL
 );
 CREATE INDEX program_changes_program ON program_changes (program_id, id);
@@ -89,8 +91,8 @@ CREATE TABLE job_questions (
 
 CREATE TABLE job_contents (
     job_id       uuid NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
-    -- task, input, schema, result, note or reason; question and answer
-    -- with the number of the question.
+    -- task, input, schema, result, note or reason; question, command and
+    -- answer with the number of the question.
     part         text NOT NULL,
     n            integer NOT NULL DEFAULT 0,
     -- JSON as it came.

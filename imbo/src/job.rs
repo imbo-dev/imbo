@@ -41,7 +41,7 @@ pub fn first(o: &JobOrder, tool: &str) -> String {
         if o.access == ACCESS_FULL {
             FULL.to_string()
         } else {
-            format!("{ASK_FIRST} Ask with `{tool}`, action=ask, one question that says exactly what you want to do, then end your turn. The answer comes as a new message from Imbo of its own.")
+            format!("{ASK_FIRST} Ask with `{tool}`, action=ask, one question that says exactly what you want to do (and the command in `command`, if it is one command), then end your turn. The answer comes as a new message from Imbo of its own.")
         },
         if o.content.schema.is_some() {
             ", which has to fit <result-schema>"
@@ -156,8 +156,8 @@ mod tests {
     #[test]
     fn answers() {
         let c = QuestionContent {
-            text: None,
             answer: Some(" only the 2024 one ".into()),
+            ..Default::default()
         };
         let s = answered(2, "delete", true, &c);
         assert!(s.starts_with("[Imbo] The owner answered question 2 of your job: yes."));

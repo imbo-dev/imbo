@@ -191,6 +191,7 @@ action=done hands in the result and ends the job; ask puts one question to the o
                     "note": { "type": "string", "description": "For done, optional: a word to the program's owner on the result, such as what you left out and why" },
                     "about": { "type": "string", "enum": ASK_ABOUT, "description": "For ask: what you want a yes for; other for anything else you need from them" },
                     "question": { "type": "string", "description": "For ask: what exactly you want to do or know, with names and places; they see nothing else of this session" },
+                    "command": { "type": "string", "description": "For ask, when it comes down to one command: that command, exactly as you will run it" },
                     "reason": { "type": "string", "description": "For fail: why it can't be done" }
                 },
                 "required": ["action"]
@@ -449,6 +450,7 @@ impl Imbo {
             result: a.get("result").cloned(),
             note: arg_str(a, "note"),
             question: arg_str(a, "question"),
+            command: arg_str(a, "command"),
             reason: arg_str(a, "reason"),
             ..Default::default()
         };

@@ -277,10 +277,10 @@ def case_ask():
     id, actor = begin(pc, key, timeout_s=100)
     s, b, _ = pc.report(id, actor, "ask", "everything", question="?")
     ok("问的类别只能是定好的几种", s == 400, f"{s}")
-    s, b, _ = pc.report(id, actor, "ask", "delete", question="Delete /tmp/x?")
+    s, b, _ = pc.report(id, actor, "ask", "delete", question="Delete /tmp/x?", command="rm /tmp/x")
     j = job(key, id)
     ok("问了就是 waiting，计时停住，24 小时没人答才过期", j["state"] == "waiting" and j["question"]["about"] == "delete"
-       and j["content"]["question"] == "Delete /tmp/x?", f"{j['state']} due_at={j['due_at']}")
+       and j["content"]["question"] == "Delete /tmp/x?" and j["content"]["command"] == "rm /tmp/x", f"{j['state']} due_at={j['due_at']}")
     s, _, _ = pc.report(id, actor, "ask", "delete", question="And?")
     ok("一次只问一件", s == 400, f"{s}")
     path = f"/v1/programs/jobs/{id}/answer"
@@ -483,6 +483,9 @@ def case_stop():
     ok("全部加起来的上限到了，关掉再开不清零", s == 429 and "together" in r["detail"], f"{s} {r.get('detail')}")
     s1, _, _ = req("PATCH", f"/v1/programs/{b}", app, {"per_day": 9})
     ok("调高不能超过账号的", s1 == 400, f"{s1}")
+    req("PATCH", f"/v1/programs/{b}", app, {"per_day": 5, "name": "Bee"})
+    ch = req("GET", f"/v1/programs/{b}", app)[1]["changes"]
+    ok("改动记录写着改成了什么", {(c["what"], c.get("to")) for c in ch} == {("per_day", "5"), ("renamed", "Bee"), ("created", None)}, str(ch)[:200])
     s, _, _ = req("DELETE", f"/v1/programs/{b}", app)
     s2, _, _ = req("GET", f"/v1/jobs/{first}", kb)
     state = req("GET", f"/v1/programs/jobs/{first}", app)[1]["job"]
