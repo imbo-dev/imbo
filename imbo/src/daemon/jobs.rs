@@ -312,7 +312,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     {
         let held = Held {
             tool: place.tool,
-            folder,
+            folder: folder.clone(),
             session: q.session_id.clone(),
             schema: o.content.schema.clone(),
             owed: None,
@@ -339,7 +339,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
             return Ok(());
         }
     }
-    a.note(&session, &job::first(o, &tool_name(a)))
+    a.tell(&folder, &session, &job::first(o, &tool_name(a)))
         .await
         .map_err(|e| no(format!("It opened but didn't take the job: {e}")))
 }
@@ -359,7 +359,7 @@ async fn close(d: D, id: Uuid) {
     let until = Instant::now() + Duration::from_secs(20);
     while h.handed_in && Instant::now() < until {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if a.doing(&h.session).await != Some(Doing::Working) {
+        if a.doing(&h.folder, &h.session).await != Some(Doing::Working) {
             break;
         }
     }
@@ -516,24 +516,31 @@ async fn look(d: &D, id: Uuid, h: Held, looks: u32) {
         })
         .unwrap_or_default()
     };
+    // Both put idle sessions to sleep. Claude Code's go offline and are opened
+    // again before anything goes in; Codex's are loaded again by `tell`, so
+    // for those being online says nothing.
+    let claude = h.tool == imbo_proto::TOOL_CLAUDE;
     if !h.answers.is_empty() {
-        if online || closed {
+        if online || closed || !claude {
             d.jobs.lock().unwrap().see(id, |s| s.busy = true);
             tokio::spawn(hear(d.clone(), id, h));
         }
         return;
     }
-    if closed {
-        // Claude Code puts idle sessions to sleep; one that waits for the
-        // owner is opened again when their answer comes.
-        if !(h.asked && h.tool == imbo_proto::TOOL_CLAUDE) {
+    if closed && claude {
+        if !h.asked {
             over(d, id, "session_closed", "");
         }
         return;
     }
-    if online && looks.is_multiple_of(ASK_EVERY) {
-        let doing = a.doing(&h.session).await;
-        notice(d, a, id, &h, doing).await;
+    if (online || !claude) && looks.is_multiple_of(ASK_EVERY) {
+        let doing = a.doing(&h.folder, &h.session).await;
+        let lost = closed && doing.is_none() && !h.asked;
+        if lost || doing == Some(Doing::Gone) {
+            over(d, id, "session_closed", "");
+        } else {
+            notice(d, a, id, &h, doing).await;
+        }
     }
 }
 
@@ -555,7 +562,12 @@ async fn hear(d: D, id: Uuid, h: Held) {
     let key = (h.tool, h.session);
     let (folder, answers) = (h.folder, h.answers);
     let a = adapters::get(&key.0);
-    if let Err(e) = d.open(&key).await {
+    let opened = if key.0 == imbo_proto::TOOL_CLAUDE {
+        d.open(&key).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = opened {
         over(&d, id, "session_closed", &e);
     } else if let Some(a) = a {
         for (n, text) in answers {
@@ -567,8 +579,12 @@ async fn hear(d: D, id: Uuid, h: Held) {
                 }
                 break;
             }
-            if let Err(e) = a.note(&key.1, &text).await {
-                warn!(job = %id, n, error = %e, "the answer didn't go in; trying again");
+            if let Err(e) = a.tell(&folder, &key.1, &text).await {
+                if a.doing(&folder, &key.1).await == Some(Doing::Gone) {
+                    over(&d, id, "session_closed", &e);
+                } else {
+                    warn!(job = %id, n, error = %e, "the answer didn't go in; trying again");
+                }
                 break;
             }
             d.jobs.lock().unwrap().change(id, |h| {
@@ -626,7 +642,8 @@ async fn notice(d: &D, a: &'static dyn Adapter, id: Uuid, h: &Held, doing: Optio
     }
     if remind {
         info!(job = %id, "reminded the session of its open job");
-        if let Err(e) = a.note(&h.session, &job::nudge(&tool_name(a))).await {
+        let text = job::nudge(&tool_name(a));
+        if let Err(e) = a.tell(&h.folder, &h.session, &text).await {
             warn!(job = %id, error = %e, "couldn't remind the session");
         }
     }

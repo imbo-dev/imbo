@@ -157,7 +157,12 @@ impl Adapter for Codex {
                 }
             }
             let mut st = self.state.lock().unwrap();
-            st.adopted.retain(|_, a| a.at.elapsed() < ADOPTED_TTL);
+            let ttl = if super::fault("short-stay") {
+                Duration::from_secs(10)
+            } else {
+                ADOPTED_TTL
+            };
+            st.adopted.retain(|_, a| a.at.elapsed() < ttl);
             st.loaded = threads
                 .iter()
                 .map(|(t, home)| (t.id.clone(), home.clone()))
@@ -220,6 +225,28 @@ impl Adapter for Codex {
         })
     }
 
+    /// Codex unloads a thread nobody has open a minute after its last turn.
+    fn tell<'a>(
+        &'a self,
+        folder: &'a Folder,
+        session_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if super::fault(imbo_proto::TOOL_CODEX) {
+                return Err("fault injected".into());
+            }
+            let mut rpc = serve(&folder.config).await?;
+            if !rpc.loaded_ids().await?.iter().any(|id| id == session_id) {
+                rpc.call("thread/resume", json!({ "threadId": session_id }))
+                    .await?;
+            }
+            let r = inject(&mut rpc, session_id, text).await;
+            rpc.close().await;
+            r.map(|_| ())
+        })
+    }
+
     fn folders(&self) -> Vec<Folder> {
         let mut out: Vec<Folder> = vec![];
         for config in self.homes() {
@@ -259,17 +286,7 @@ impl Adapter for Codex {
     /// A thread begun in the app-server itself.
     fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
-            let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
-            let started = tokio::process::Command::new(codex)
-                .args(["app-server", "daemon", "start"])
-                .env("CODEX_HOME", &folder.config)
-                .stdin(std::process::Stdio::null())
-                .output();
-            tokio::time::timeout(Duration::from_secs(20), started)
-                .await
-                .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
-                .map_err(|e| format!("Codex's server didn't start: {e}"))?;
-            let mut rpc = Rpc::connect(&folder.config).await?;
+            let mut rpc = serve(&folder.config).await?;
             let r = rpc
                 .call("thread/start", json!({ "cwd": folder.path }))
                 .await?;
@@ -305,17 +322,28 @@ impl Adapter for Codex {
         })
     }
 
-    fn doing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+    fn doing<'a>(
+        &'a self,
+        folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Option<Doing>> {
         Box::pin(async move {
-            let Where::Loaded(home) = self.home_of(session_id) else {
-                return None;
-            };
-            let mut rpc = Rpc::connect(&home).await.ok()?;
+            let mut rpc = Rpc::connect(&folder.config).await.ok()?;
             let r = rpc
                 .call("thread/read", json!({ "threadId": session_id }))
                 .await;
             rpc.close().await;
-            let status = &r.ok()?["thread"]["status"];
+            let r = match r {
+                Ok(r) => r,
+                // How Codex answers for a thread it has no record of.
+                Err(e) if e.contains("thread not loaded") => return Some(Doing::Gone),
+                Err(_) => return None,
+            };
+            let path = Path::new(r["thread"]["path"].as_str().unwrap_or_default());
+            if path.parent().and_then(Path::file_name) == Some("archived_sessions".as_ref()) {
+                return Some(Doing::Gone);
+            }
+            let status = &r["thread"]["status"];
             let flags = status["activeFlags"]
                 .as_array()
                 .cloned()
@@ -730,7 +758,6 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
     if super::fault(imbo_proto::TOOL_CODEX) {
         return Err("fault injected".into());
     }
-    let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
     let (home, queue_home) = match at {
         Where::Loaded(home) => (home.clone(), Some(home)),
         Where::Called(home) => (home.clone().unwrap_or_else(config_dir), home),
@@ -740,48 +767,68 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
     {
         let loaded = rpc.loaded_ids().await.unwrap_or_default();
         if loaded.iter().any(|id| id == thread) {
-            let read = rpc
-                .call("thread/read", json!({ "threadId": thread }))
-                .await?;
-            let active = read["thread"]["status"]["type"].as_str() == Some("active");
-            if active
-                && let Ok(turns) = rpc
-                    .call(
-                        "thread/turns/list",
-                        json!({ "threadId": thread, "limit": 1, "itemsView": "notLoaded" }),
-                    )
-                    .await
-            {
-                let current = turns["data"]
-                    .as_array()
-                    .and_then(|d| {
-                        d.iter()
-                            .find(|t| t["status"].as_str() == Some("inProgress"))
-                    })
-                    .and_then(|t| t["id"].as_str())
-                    .map(str::to_string);
-                if let Some(turn) = current {
-                    let r = rpc
-                        .call(
-                            "turn/steer",
-                            json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
-                        )
-                        .await;
-                    if r.is_ok() {
-                        rpc.close().await;
-                        return Ok("steer");
-                    }
-                }
-            }
-            let r = rpc
-                .call("turn/start", json!({ "threadId": thread, "input": input }))
-                .await;
+            let r = inject(&mut rpc, thread, text).await;
             rpc.close().await;
-            return r.map(|_| "start");
+            return r;
         }
         rpc.close().await;
     }
     queue(thread, text, queue_home.as_deref()).await
+}
+
+/// Into a loaded thread: its running turn, or a new one.
+async fn inject(rpc: &mut Rpc, thread: &str, text: &str) -> Result<&'static str, String> {
+    let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
+    let read = rpc
+        .call("thread/read", json!({ "threadId": thread }))
+        .await?;
+    let active = read["thread"]["status"]["type"].as_str() == Some("active");
+    if active
+        && let Ok(turns) = rpc
+            .call(
+                "thread/turns/list",
+                json!({ "threadId": thread, "limit": 1, "itemsView": "notLoaded" }),
+            )
+            .await
+    {
+        let current = turns["data"]
+            .as_array()
+            .and_then(|d| {
+                d.iter()
+                    .find(|t| t["status"].as_str() == Some("inProgress"))
+            })
+            .and_then(|t| t["id"].as_str())
+            .map(str::to_string);
+        if let Some(turn) = current {
+            let r = rpc
+                .call(
+                    "turn/steer",
+                    json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
+                )
+                .await;
+            if r.is_ok() {
+                return Ok("steer");
+            }
+        }
+    }
+    rpc.call("turn/start", json!({ "threadId": thread, "input": input }))
+        .await
+        .map(|_| "start")
+}
+
+/// Connect to the app-server of `home`, started if it isn't running.
+async fn serve(home: &Path) -> Result<Rpc, String> {
+    let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
+    let started = tokio::process::Command::new(codex)
+        .args(["app-server", "daemon", "start"])
+        .env("CODEX_HOME", home)
+        .stdin(std::process::Stdio::null())
+        .output();
+    tokio::time::timeout(Duration::from_secs(20), started)
+        .await
+        .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
+        .map_err(|e| format!("Codex's server didn't start: {e}"))?;
+    Rpc::connect(home).await
 }
 
 /// `home` is the thread's `CODEX_HOME` when known; otherwise `codex` uses

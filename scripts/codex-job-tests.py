@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Jobs in Codex sessions that Codex itself has put to sleep: it unloads a
+session nobody has open a minute after its last turn.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/codex-job-tests.py <RUN-ID> [case ...]
+
+A real Codex runs under bob's daemon with the test CODEX_HOME and a model
+played by this script, so no sign-in is needed or touched. Codex's minute is
+set to 8 seconds, and in `days` a session counts as online for 10 seconds
+after its last Imbo call instead of 30 minutes. Lines go to
+docs/test-runs/<run>-codex-jobs-<case>.txt; exits 1 when any step failed.
+About four minutes in all.
+"""
+
+import http.server
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("jobs", os.path.join(HERE, "job-tests.py"))
+J = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(J)
+P, L, OUT, ok = J.P, J.L, J.OUT, J.ok
+CODEX, WORK = f"{L}/codex-home", f"{L}/work"
+UNLOAD = 8
+SCHEMA = {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+HEARD = []
+
+
+# ---- The model ----
+
+
+def text(m):
+    c = m.get("content")
+    return c if isinstance(c, str) else "".join(p.get("text", "") for p in c or [])
+
+
+def reply(items):
+    """What the model does next: a call of the job tool, or words."""
+    said = [(i, text(m)) for i, m in enumerate(items) if m.get("type") == "message" and m.get("role") == "user"]
+    at, last = next(((i, t) for i, t in reversed(said) if "[Imbo]" in t), (0, ""))
+    if any(m.get("type") == "function_call_output" for m in items[at:]):
+        return None, "ok"
+    HEARD.append(last)
+    if "The owner answered" in last:
+        return {"action": "done", "result": {"n": 9}}, None
+    if "still open" in last:
+        return {"action": "fail", "reason": "reminded"}, None
+    if "ASK" in last:
+        return {"action": "ask", "about": "delete", "question": "Delete old.log?"}, None
+    return None, "I am done."
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        call, words = reply(req.get("input") or [])
+        if call:
+            name, space = next(((u["name"], t.get("name") if t.get("tools") else None)
+                                for t in req.get("tools", []) for u in t.get("tools") or [t]
+                                if (u.get("name") or "").endswith("job")), ("missing", None))
+            item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex,
+                    "name": name, "arguments": json.dumps(call), **({"namespace": space} if space else {})}
+        else:
+            item = {"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant",
+                    "content": [{"type": "output_text", "text": words}]}
+        rid = "resp_" + uuid.uuid4().hex
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for e in ({"type": "response.created", "response": {"id": rid}},
+                  {"type": "response.output_item.done", "output_index": 0, "item": item},
+                  {"type": "response.completed", "response": {"id": rid, "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}):
+            self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"models":[],"data":[]}')
+
+    def log_message(self, *_):
+        pass
+
+
+MODEL = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+threading.Thread(target=MODEL.serve_forever, daemon=True).start()
+
+
+# ---- The computer ----
+
+
+def up(**env):
+    """A server, and bob's computer with Codex and one program."""
+    P.up("alice:bob", **{"IMBO_WEB_ORIGIN": P.ORIGIN, "IMBO_FAULT_INJECT": "", **env})
+    os.makedirs(WORK, exist_ok=True)
+    open(f"{CODEX}/config.toml", "w").write(f"""thread_unload_delay_secs = {UNLOAD}
+model = "fake"
+model_provider = "fake"
+approval_policy = "never"
+[model_providers.fake]
+name = "fake"
+base_url = "http://127.0.0.1:{MODEL.server_port}/v1"
+wire_api = "responses"
+[projects."{os.path.realpath(WORK)}"]
+trust_level = "trusted"
+[mcp_servers.imbo]
+command = "{P.IMBO}"
+args = ["mcp"]
+default_tools_approval_mode = "approve"
+env_vars = ["CODEX_HOME"]
+[mcp_servers.imbo.env]
+IMBO_HOST = "codex"
+IMBO_HOME = "{L}/bob"
+""")
+    return add(), P.app_token("bob@imbo.test")
+
+
+def add():
+    """`imbo program add`, which refuses inside an AI session."""
+    place = {"name": "Monitor", "tool": "codex", "path": os.path.realpath(WORK), "config": CODEX}
+    s, b, _ = J.req("POST", "/v1/programs", P.computer_token(f"{L}/bob"), {"name": place["name"], "tool": place["tool"], "folder": place["path"]})
+    assert s == 201, (s, b)
+    json.dump({b["program"]["id"]: place}, open(f"{L}/bob/programs.json", "w"))
+    return b["key"]
+
+
+def codex(method, **params):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "codex-rpc.py"), CODEX, method, json.dumps(params)],
+                       capture_output=True, text=True, timeout=20)
+    lines = r.stdout.strip().splitlines()
+    return json.loads(lines[-1]) if lines else {}
+
+
+def held(id):
+    return json.load(open(f"{L}/bob/state/jobs/{id}.json"))
+
+
+def asleep(session, secs=40):
+    """Seconds until Codex had unloaded the session; None if it hasn't."""
+    began = time.time()
+    while time.time() - began < secs:
+        if session not in codex("thread/loaded/list").get("result", {}).get("data", [session]):
+            return round(time.time() - began, 1)
+        time.sleep(0.5)
+    return None
+
+
+def offline(session, secs=60):
+    """Whether bob's daemon stopped counting the session as online."""
+    end = time.time() + secs
+    while time.time() < end:
+        log = P.ANSI.sub("", open(f"{L}/bob/daemon.log").read())
+        seen = [l for l in log.splitlines() if "presence" in l and session in l]
+        if seen and "online=false" in seen[-1]:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def ask(key):
+    """A job that waits for its owner: (id, session)."""
+    id = J.start(key, "ASK", content={"schema": SCHEMA})[1]["job"]["id"]
+    j = J.until(key, id, lambda j: j.get("state") == "waiting", 60)
+    ok("会话停下来问本人", j["state"] == "waiting", j["state"])
+    return id, held(id)["session"]
+
+
+def say_yes(app, id):
+    return J.req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": 1, "allow": True, "content": {}})[0]
+
+
+def goes_on(key, id):
+    j = J.until(key, id, lambda j: j.get("finished_at"), 30)
+    ok("回答送进去了，活接着做完", j["state"] == "done" and j["content"].get("result") == {"n": 9},
+       f"{j['state']} {j.get('error') or ''} {j['content'].get('result')}")
+    ok("回答只送了一次", sum("The owner answered" in t for t in HEARD) == 1, f"{sum('The owner answered' in t for t in HEARD)} 次")
+
+
+# ---- Cases ----
+
+
+def case_minute():
+    """The owner answers after Codex has unloaded the session."""
+    key, app = up()
+    id, s = ask(key)
+    ok("Codex 把闲着的会话卸掉了", (t := asleep(s)) is not None, f"{t} 秒")
+    ok("本人回答", (c := say_yes(app, id)) == 200, c)
+    goes_on(key, id)
+
+
+def case_days():
+    """The owner answers after the session has long stopped counting as online."""
+    key, app = up(IMBO_FAULT_INJECT="short-stay")
+    id, s = ask(key)
+    ok("会话早已不算在线", asleep(s) is not None and offline(s), "")
+    time.sleep(20)
+    j = J.job(key, id)
+    ok("还在等本人，没有算失败", j["state"] == "waiting", f"{j['state']} {j.get('error') or ''}")
+    ok("本人回答", (c := say_yes(app, id)) == 200, c)
+    goes_on(key, id)
+
+
+def case_server():
+    """Codex's background server was stopped while the job waited."""
+    key, app = up()
+    id, s = ask(key)
+    subprocess.run(["codex", "app-server", "daemon", "stop"], capture_output=True, env={**os.environ, "CODEX_HOME": CODEX}, timeout=30)
+    ok("Codex 的后台服务停了", not codex("thread/loaded/list").get("result"), "")
+    ok("本人回答", (c := say_yes(app, id)) == 200, c)
+    goes_on(key, id)
+
+
+def case_gone():
+    """The person archives the session while the job waits."""
+    key, app = up()
+    id, s = ask(key)
+    asleep(s)
+    codex("thread/archive", threadId=s)
+    began = time.time()
+    j = J.until(key, id, lambda j: j.get("finished_at"), 20)
+    ok("会话被本人收走，活马上算失败", j.get("error") == "session_closed", f"{j['state']} {j.get('error') or ''} {time.time() - began:.1f}s")
+
+
+def case_reminder():
+    """A session that stopped without handing in is reminded, asleep or not."""
+    key, app = up()
+    id = J.start(key, "FORGET", content={"schema": SCHEMA})[1]["job"]["id"]
+    J.until(key, id, lambda j: j.get("state") == "working", 60)
+    ok("Codex 把闲着的会话卸掉了", (t := asleep(held(id)["session"])) is not None, f"{t} 秒")
+    j = J.until(key, id, lambda j: j.get("finished_at"), 60)
+    ok("睡着的会话也催得到", j.get("error") == "gave_up" and j["content"].get("reason") == "reminded", f"{j['state']} {j.get('error') or ''} {j['content'].get('reason')}")
+
+
+def main():
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        J.CASE, J.STEP = f"codex-{name}", 0
+        OUT.clear()
+        HEARD.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-codex-jobs-{name}.txt"), "w").write("\n".join(([head] if head else []) + OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()
