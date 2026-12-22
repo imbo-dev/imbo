@@ -544,7 +544,7 @@ async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
     .await?;
     let mut room: HashMap<Uuid, i64> = HashMap::new();
     for (job, device) in waiting {
-        if !st.hub.connected(device) {
+        if !st.hub.takes_jobs(device) {
             continue;
         }
         let left = match room.get(&device) {
@@ -576,6 +576,7 @@ async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
 }
 
 async fn order(st: &St, job: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
+    let mut parts = parts(st, &[job], &["task", "input", "schema"]).await?;
     let sent: Option<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE jobs j SET sent_at = now() FROM programs p
          WHERE p.id = j.program_id AND j.id = $1 AND j.state = 'queued' AND j.sent_at IS NULL
@@ -587,7 +588,6 @@ async fn order(st: &St, job: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
     let Some((program_id, program, access)) = sent else {
         return Ok(false);
     };
-    let mut parts = parts(st, &[job], &["task", "input", "schema"]).await?;
     let order = JobOrder {
         job_id: job,
         program_id,

@@ -20,6 +20,8 @@ struct Conn {
     tx: mpsc::UnboundedSender<Outbound>,
     /// What the computer lets its owner open (FLOW-SPAWN).
     spawn: Vec<SpawnTool>,
+    /// It has said which jobs it has, and can be given more.
+    takes_jobs: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +47,7 @@ impl Hub {
                 account_id,
                 tx,
                 spawn: vec![],
+                takes_jobs: false,
             },
         );
         if let Some(old) = old {
@@ -83,6 +86,17 @@ impl Hub {
         if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
             c.spawn = tools;
         }
+    }
+
+    pub fn set_takes_jobs(&self, device: Uuid) {
+        if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
+            c.takes_jobs = true;
+        }
+    }
+
+    pub fn takes_jobs(&self, device: Uuid) -> bool {
+        let conns = self.conns.lock().unwrap();
+        conns.get(&device).is_some_and(|c| c.takes_jobs)
     }
 
     pub fn spawn(&self, device: Uuid) -> Vec<SpawnTool> {

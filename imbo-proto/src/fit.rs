@@ -9,7 +9,7 @@ pub fn schema(schema: &Value) -> Result<Validator, String> {
     jsonschema::validator_for(schema).map_err(|e| e.to_string())
 }
 
-/// What in `result` doesn't fit, at most five things.
+/// What in `result` doesn't fit, at most five things, each cut short.
 pub fn misfits(schema: &Validator, result: &Value) -> Vec<String> {
     schema
         .iter_errors(result)
@@ -17,7 +17,7 @@ pub fn misfits(schema: &Validator, result: &Value) -> Vec<String> {
         .map(|e| {
             let at = e.instance_path().to_string();
             let at = if at.is_empty() { "(top level)" } else { &at };
-            format!("{at}: {e}")
+            format!("{at}: {e}").chars().take(500).collect()
         })
         .collect()
 }

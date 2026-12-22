@@ -62,6 +62,31 @@ pub fn name(pid: u32) -> Option<String> {
     Some(s.trim().to_string())
 }
 
+/// Bytes of memory `pid` holds.
+#[cfg(target_os = "macos")]
+pub fn memory(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn memory(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    Some(kb.split_whitespace().next()?.parse::<u64>().ok()? << 10)
+}
+
 /// The arguments `pid` was started with, its program first; empty once the
 /// process is gone.
 #[cfg(target_os = "macos")]

@@ -249,6 +249,14 @@ def case_flow():
     t = threading.Thread(target=lambda: held.update(r=req("GET", f"/v1/jobs/{id}?wait=20&rev={j['rev']}", key)))
     t.start()
     time.sleep(0.3)
+    subprocess.run([os.environ["S"], "dev", "seed", "--homes", f"{L}/extra", "--names", "dave,erin", "--contacts", "dave:erin"],
+                   check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
+    pc.sessions[str(uuid.uuid4())] = "Plain one"
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    time.sleep(0.5)
+    s, b, _ = req("GET", "/v1/contacts", P.app_token("erin@imbo.test"))
+    seen = [x["title"] for c in b["contacts"] for x in c["sessions"]]
+    ok("联系人看得到本人别的会话，看不到干活的会话", seen == ["Plain one"], str(seen))
     began = time.time()
     s, b, _ = pc.report(id, actor, "done", result={"n": 1}, note="left one out")
     t.join()
@@ -391,10 +399,11 @@ def case_order():
 def case_away():
     """The computer goes away and comes back."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    up = time.time()
     pc = Computer(home())
     _, key, _ = add(pc)
     id, actor = begin(pc, key)
-    time.sleep(31 - min(31, time.time() - os.path.getmtime(f"{L}/server.pid")))
+    time.sleep(max(0, up + 31 - time.time()))
     pc.leave()
     began = time.time()
     j = until(key, id, lambda j: not j["computer_online"], 12)
@@ -414,6 +423,18 @@ def case_away():
     pc.connect()
     j = until(key, id, lambda j: j["state"] == "failed")
     ok("电脑回来时已经没有那个会话，算失败", j["error"] == "session_closed", f"{j['state']} {j.get('error')}")
+    pc.leave()
+    time.sleep(0.5)
+    late = start(key)[1]["job"]["id"]
+    app = P.app_token("dave@imbo.test")
+    device = req("GET", "/v1/programs", app)[1]["programs"][0]["computer"]["id"]
+    req("PUT", f"/v1/programs/computers/{device}", app, {"at_once": 5})
+    home()
+    pc.token = P.computer_token(f"{L}/extra/dave")
+    pc.connect()
+    got = pc.got("job", late)
+    c = req("GET", "/v1/programs", app)[1]["programs"][0]["computer"]
+    ok("重新登录是一台新设备，程序和同时几件跟过来", got and c["id"] != device and c["at_once"] == 5, f"at_once={c['at_once']}")
     old = str(uuid.uuid4())
     pc.jobs.append(old)
     pc.leave()
@@ -452,6 +473,19 @@ def case_access():
     a = [req("GET", f"/v1/programs/jobs/{i}", app)[1]["job"]["access"] for i in (j2, waiting)]
     ok("网页里随时能降，还在排队的跟着降", s == 200 and b["changes"][0]["what"] == "lowered" and b["changes"][0]["by"] == "web"
        and a == ["full", "ask_first"], str(a))
+    req("PATCH", path, app, {"access": "full"})
+    device = req("GET", "/v1/programs", app)[1]["programs"][0]["computer"]["id"]
+    req("PUT", f"/v1/programs/computers/{device}", app, {"at_once": 10})
+    lost = start(key)[1]["job"]["id"]
+    first = pc.got("job", lost)
+    req("PATCH", path, app, {"access": "ask_first"})
+    pc.frames.clear()
+    pc.leave()
+    time.sleep(0.5)
+    pc.connect()
+    again = pc.got("job", lost)
+    ok("发出去没送到的，降档后重发时按低的来", first and again and (first["access"], again["access"]) == ("full", "ask_first"),
+       f"{(first or {}).get('access')} 变 {(again or {}).get('access')}")
     req("PATCH", path, pc.token, {"access": "full"})
     time.sleep(0.5)
     log = open(P.LOG, errors="replace").read()
