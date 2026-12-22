@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use super::{
     Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, changed, clean_argv, env, hook_command, on_path, run, server_env, shown,
+    Registration, changed, clean_argv, env, hook_command, on_path, run, server_env, shown, visible,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -411,6 +411,18 @@ impl Adapter for Claude {
         folder: Option<&Path>,
     ) -> Option<(&'static str, AskContent)> {
         asked(name, input, folder)
+    }
+
+    fn opened_in(&self, transcript: &Path) -> Option<PathBuf> {
+        let file = std::fs::File::open(transcript).ok()?;
+        std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| l.contains("\"cwd\""))
+            .find_map(|l| {
+                let v: Value = serde_json::from_str(&l).ok()?;
+                v["cwd"].as_str().map(PathBuf::from)
+            })
     }
 
     fn refused(&self, transcript: &Path, name: &str, input: &Value) -> bool {
@@ -1273,7 +1285,7 @@ fn asked(name: &str, input: &Value, folder: Option<&Path>) -> Option<(&'static s
             let (command, more) = shown(text("command")?);
             let content = AskContent {
                 command: Some(command),
-                why: text("description").map(String::from),
+                why: text("description").map(visible),
                 more,
                 ..Default::default()
             };

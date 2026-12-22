@@ -37,6 +37,7 @@ struct Row {
     agent_id: Uuid,
     about: String,
     content: String,
+    partial: bool,
     asked_at: DateTime<Utc>,
     answered_at: Option<DateTime<Utc>>,
     allow: Option<bool>,
@@ -51,6 +52,7 @@ impl From<Row> for AskView {
             agent_id: r.agent_id,
             about: r.about,
             content: serde_json::from_str(&r.content).unwrap_or_default(),
+            partial: r.partial,
             asked_at: r.asked_at,
             answered_at: r.answered_at,
             allow: r.allow,
@@ -100,7 +102,7 @@ pub async fn asked(
     id: Uuid,
     (tool, session): (&str, &str),
     about: &str,
-    content: &serde_json::Value,
+    (content, partial): (&serde_json::Value, bool),
 ) -> Result<(), sqlx::Error> {
     let content = content.to_string();
     if !ASKS.contains(&about) || content.len() > MAX_CONTENT_BYTES {
@@ -119,8 +121,8 @@ pub async fn asked(
     // One the computer lost sight of for a moment, as when its daemon
     // restarts, is open again.
     let new = sqlx::query(
-        "INSERT INTO asks (id, account_id, device_id, agent_id, about, content)
-         SELECT $1, $2, $3, a.id, $6, $7 FROM agents a
+        "INSERT INTO asks (id, account_id, device_id, agent_id, about, content, partial)
+         SELECT $1, $2, $3, a.id, $6, $7, $8 FROM agents a
          WHERE a.account_id = $2 AND a.tool = $4 AND a.session_id = $5
          ON CONFLICT (id) DO UPDATE SET ended_at = NULL
            WHERE asks.device_id = EXCLUDED.device_id AND asks.ended_at IS NOT NULL",
@@ -132,6 +134,7 @@ pub async fn asked(
     .bind(session)
     .bind(about)
     .bind(&content)
+    .bind(partial)
     .execute(&st.db)
     .await?;
     if new.rows_affected() > 0 {
@@ -215,7 +218,7 @@ pub async fn sweep(st: &St) -> Result<(), sqlx::Error> {
 // ---- The owner's side ----
 
 const SELECT: &str =
-    "SELECT q.id, q.agent_id, q.about, q.content, q.asked_at, q.answered_at, q.allow, q.via,
+    "SELECT q.id, q.agent_id, q.about, q.content, q.partial, q.asked_at, q.answered_at, q.allow, q.via,
             coalesce(q.ended_at, CASE WHEN q.heard_at IS NULL THEN d.revoked_at END) AS ended_at
      FROM asks q JOIN devices d ON d.id = q.device_id";
 
@@ -256,7 +259,8 @@ pub struct AnswerIn {
 }
 
 /// `POST /v1/asks/{id}/answer`, once. Only the apps may call it: a session
-/// with this computer's token can't say yes to itself.
+/// with this computer's token can't say yes to itself. Nor can anyone say
+/// yes here to what the card shows only the start of.
 pub async fn answer(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -266,7 +270,7 @@ pub async fn answer(
     let device: Option<Uuid> = sqlx::query_scalar(
         "UPDATE asks q SET answered_at = now(), allow = $3, via = $4 FROM devices d
          WHERE q.id = $1 AND q.account_id = $2 AND d.id = q.device_id AND d.revoked_at IS NULL
-           AND q.answered_at IS NULL AND q.ended_at IS NULL
+           AND q.answered_at IS NULL AND q.ended_at IS NULL AND NOT (q.partial AND $3)
          RETURNING q.device_id",
     )
     .bind(id)
@@ -286,6 +290,12 @@ pub async fn answer(
         // The reply was lost and it asks again.
         if row.allow == Some(req.allow) && row.via.as_deref() == Some(c.via()) {
             return Ok(Json(AskResponse { ask: row.into() }));
+        }
+        if req.allow && row.partial && row.answered_at.is_none() && row.ended_at.is_none() {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                imbo_proto::api::READ_IT_THERE,
+            ));
         }
         return Err(err(
             ErrorCode::RequestClosed,

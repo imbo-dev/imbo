@@ -109,7 +109,8 @@ pub enum LocalRequest {
         transcript: Option<PathBuf>,
     },
     /// The desktop App answers one of this computer's asks; `always` lets
-    /// everything pass that sessions in that folder ask from now on.
+    /// sessions in that folder run commands and change its files from now
+    /// on.
     AnswerAsk {
         ask_id: uuid::Uuid,
         allow: bool,

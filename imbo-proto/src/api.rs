@@ -1882,8 +1882,13 @@ pub struct JobReport {
 /// something else its tool asks about.
 pub const ASKS: [&str; 3] = ["command", "edit", "other"];
 
+/// The answer to a yes to a [`AskView::partial`] one.
+pub const READ_IT_THERE: &str =
+    "This is too long to show in full here. Read it in the session's terminal and allow it there.";
+
 /// What it wants to do, written by its computer. The server hands it on
-/// unread.
+/// unread. Characters that can't be seen, or that change how the rest is
+/// read, are written as `⟨U+202E⟩`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AskContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1917,6 +1922,9 @@ pub struct AskView {
     pub about: String,
     /// An [`AskContent`].
     pub content: serde_json::Value,
+    /// `content` is only the start of it: a yes is given in the session's
+    /// terminal, where all of it can be read; a no from anywhere.
+    pub partial: bool,
     pub asked_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<DateTime<Utc>>,

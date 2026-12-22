@@ -508,6 +508,12 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// The folder the session with this record was opened in. Its process
+    /// may have moved on since: the agent can take it to another worktree.
+    fn opened_in(&self, _transcript: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// Whether its record says the person said no to this in the tool's own
     /// prompt.
     fn refused(&self, _transcript: &Path, _name: &str, _input: &Value) -> bool {
@@ -650,10 +656,48 @@ const SHOWN: usize = 8000;
 fn shown(text: &str) -> (String, Option<u32>) {
     match text.char_indices().nth(SHOWN) {
         Some((at, _)) => (
-            text[..at].into(),
+            visible(&text[..at]),
             Some(text[at..].chars().count().try_into().unwrap_or(u32::MAX)),
         ),
-        None => (text.into(), None),
+        None => (visible(text), None),
+    }
+}
+
+/// `text` with every character that can't be seen, or that turns the rest
+/// around, written as `⟨U+202E⟩`: the person allows what they read, and the
+/// tool does what is there.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unseen(c) {
+            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The joiners U+200C and U+200D stay as they are: emoji and several
+/// scripts are written with them.
+fn unseen(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{AD}'
+        | '\u{61C}'
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{180E}'
+        | '\u{200B}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{E0000}'..='\u{E007F}' => true,
+        _ => c.is_control(),
     }
 }
 
@@ -667,11 +711,12 @@ fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> Ask
     });
     let real = real.unwrap_or_else(|_| path.into());
     let (removed, added) = lines_changed(before, after);
+    let path = match folder.and_then(|f| real.strip_prefix(f).ok()) {
+        Some(inside) => inside.display().to_string(),
+        None => crate::paths::tilde(&real),
+    };
     AskFile {
-        path: match folder.and_then(|f| real.strip_prefix(f).ok()) {
-            Some(inside) => inside.display().to_string(),
-            None => crate::paths::tilde(&real),
-        },
+        path: visible(&path),
         added,
         removed,
     }
@@ -1207,6 +1252,27 @@ mod tests {
     use super::*;
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
+
+    #[test]
+    fn what_cannot_be_seen_is_written_out() {
+        for (text, seen) in [
+            ("rm -rf build\n\tmake", "rm -rf build\n\tmake"),
+            ("echo \u{202E}cod.sh", "echo ⟨U+202E⟩cod.sh"),
+            (
+                "a\u{200B}b\u{FEFF}\u{2066}c\u{E0041}",
+                "a⟨U+200B⟩b⟨U+FEFF⟩⟨U+2066⟩c⟨U+E0041⟩",
+            ),
+            ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
+            ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
+        ] {
+            assert_eq!(super::visible(text), seen);
+        }
+        let (start, more) = super::shown(&"\u{200B}".repeat(super::SHOWN + 5));
+        assert_eq!(
+            (start.matches("⟨U+200B⟩").count(), more),
+            (super::SHOWN, Some(5))
+        );
+    }
 
     #[test]
     fn only_the_lines_that_differ_count() {

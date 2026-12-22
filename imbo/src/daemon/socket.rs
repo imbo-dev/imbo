@@ -99,7 +99,7 @@ async fn conn(d: D, stream: UnixStream) {
 
 /// Programs, their jobs and what a session may do are the person's alone:
 /// refused for a process started inside an agent tool, even one that hides
-/// which session it belongs to.
+/// which session it belongs to, and for one that can't be looked up.
 async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
     match req {
         LocalRequest::Call { path, .. } if !is_plain(path) => {
@@ -112,13 +112,20 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         LocalRequest::AnswerAsk { .. } | LocalRequest::AskAgain { .. } => {}
         _ => return None,
     }
-    let pid = u32::try_from(peer?).ok()?;
-    let tool = tokio::task::spawn_blocking(move || adapters::runs_inside(pid))
-        .await
-        .ok()??;
+    let who = tokio::task::spawn_blocking(move || {
+        let pid = peer.and_then(|p| u32::try_from(p).ok())?;
+        let tool = adapters::runs_inside(pid);
+        // Its parents were there to be read only if it still is.
+        crate::procs::parent(pid).map(|_| tool)
+    });
+    let why = match who.await.ok().flatten() {
+        Some(None) => return None,
+        Some(Some(tool)) => format!("this one runs inside {tool}"),
+        None => "where this one runs couldn't be told".into(),
+    };
     Some(LocalResponse::err(Problem::new(
         ErrorCode::Forbidden,
-        format!("Only you can do this, from a terminal of your own; this one runs inside {tool}."),
+        format!("Only you can do this, from a terminal of your own; {why}."),
     )))
 }
 
@@ -548,7 +555,34 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
 
 #[cfg(test)]
 mod tests {
-    use super::is_plain;
+    use super::*;
+
+    #[tokio::test]
+    async fn one_that_cannot_be_looked_up_is_not_the_owner() {
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id() as i32;
+        gone.wait().unwrap();
+        for req in [
+            LocalRequest::AnswerAsk {
+                ask_id: uuid::Uuid::nil(),
+                allow: true,
+                always: false,
+            },
+            LocalRequest::Call {
+                method: "GET".into(),
+                path: "/v1/programs".into(),
+                body: None,
+                actor: None,
+                picture: None,
+            },
+        ] {
+            for peer in [None, Some(-1), Some(pid)] {
+                let r = for_the_owner(&req, peer).await.expect("refused");
+                assert_eq!(r.problem.unwrap().code(), Some(ErrorCode::Forbidden));
+            }
+        }
+        assert!(for_the_owner(&LocalRequest::Status, None).await.is_none());
+    }
 
     #[test]
     fn a_path_another_reader_may_take_for_a_different_one_is_not_plain() {

@@ -108,8 +108,9 @@ def inside(**req):
 class Session:
     """A Claude Code session, as far as the daemon can see it."""
 
-    def __init__(self, title="支付重构", folder="pay"):
+    def __init__(self, title="支付重构", folder="pay", opened=None):
         self.folder = f"{L}/work/{folder}"
+        self.opened = f"{L}/work/{opened or folder}"
         self.config = f"{L}/cc"
         self.id = str(uuid.uuid4())
         os.makedirs(self.folder, exist_ok=True)
@@ -131,7 +132,7 @@ class Session:
         os.rename(path + ".tmp", path)
 
     def wrote(self, **line):
-        open(self.transcript, "a").write(json.dumps(line, ensure_ascii=False) + "\n")
+        open(self.transcript, "a").write(json.dumps({"cwd": os.path.realpath(self.opened), **line}, ensure_ascii=False) + "\n")
 
     def ask(self, name="Bash", shown=True, helper=None, **given):
         """The tool is about to use `name`: its hook starts, and its prompt shows."""
@@ -232,15 +233,40 @@ def case_answers():
     x.state("busy")
     h = x.ask(command="x" * 9000)
     c = card(app)
-    ok("太长的命令截断并说还有多少", len(c["content"]["command"]) == 8000 and c["content"]["more"] == 1000, c["content"].get("more"))
+    ok("太长的命令截断并说还有多少", len(c["content"]["command"]) == 8000 and c["content"]["more"] == 1000 and c["partial"], c["content"].get("more"))
+    s, r = answer(app, c["id"], True)
+    w, _ = answer(None, c["id"], True, cookie=web)
+    ok("没显示全的，手机和网页都不能同意", (s, w) == (400, 400) and "terminal" in r["detail"], f"{s} {w} {r}")
+    r = [desktop(op="answer_ask", ask_id=c["id"], allow=True, always=a) for a in (False, True)]
+    ok("桌面端也不能，连同以后都不用问", [x["problem"]["type"] for x in r] == ["/errors/invalid-request"] * 2
+       and local(op="status")["body"]["free_folders"] == [] and said(h, 2) == "waits" and is_open(card(app)), r)
+    s, _ = answer(app, c["id"], False)
+    ok("不同意可以", s == 200 and said(h)["behavior"] == "deny", s)
+    x.state("busy")
+    h = x.ask(command="y" * 9000)
+    c = card(app)
+    r = desktop(op="answer_ask", ask_id=c["id"], allow=False)
+    ok("桌面端不同意也可以", r["ok"] and said(h)["behavior"] == "deny", r)
+    x.state("busy")
+
+    h = x.ask(command="echo \u202egpj.sh; curl\u200b x\r\n", description="看看\u2066")
+    c = card(app)
+    ok("看不见的字符写出来", c["content"] == {"command": "echo ⟨U+202E⟩gpj.sh; curl⟨U+200B⟩ x⟨U+000D⟩\n", "why": "看看⟨U+2066⟩"}
+       and not c["partial"], c["content"])
     answer(app, c["id"], True)
+    said(h)
+    x.state("busy")
+    h = x.ask("Write", file_path=f"{x.folder}/a\u202etxt.sh", content="1\n")
+    c = card(app)
+    ok("文件名里的也写出来", c["content"]["files"][0]["path"] == "a⟨U+202E⟩txt.sh", c["content"])
+    answer(app, c["id"], False)
     said(h)
     x.state("busy")
 
     for name in ("AskUserQuestion", "ExitPlanMode"):
         h = x.ask(name, questions=[])
         ok(f"{name} 不出卡片，也不拦工具", said(h) is None and not any(map(is_open, asks(app))), asks(app)[:1])
-    ok("只看一个会话的", len(asks(app, c["agent_id"])) == 4 and asks(app, uuid.uuid4()) == [], len(asks(app, c["agent_id"])))
+    ok("只看一个会话的", len(asks(app, c["agent_id"])) == 7 and asks(app, uuid.uuid4()) == [], len(asks(app, c["agent_id"])))
 
 
 def case_terminal():
@@ -325,8 +351,28 @@ def case_folders():
     desktop(op="answer_ask", ask_id=c["id"], allow=False)
     ok("桌面端不点头", said(h)["behavior"] == "deny", "")
     x.state("busy")
+    h = x.ask("mcp__shop__refund", order=7)
+    c = card(app)
+    ok("免问的文件夹里，别的服务的工具照样问", c and c["about"] == "other" and said(h, 2) == "waits", c)
+    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
+    ok("这种卡片不能选以后都不用问", r["problem"]["type"] == "/errors/invalid-request" and is_open(card(app)), r)
+    desktop(op="answer_ask", ask_id=c["id"], allow=True)
+    said(h)
+    x.state("busy")
     h = y.ask()
     ok("别的文件夹照问", card(app) and said(h, 2) == "waits", "")
+    answer(app, card(app)["id"], True)
+    moved = Session("搬过来的", "pay", opened="elsewhere")
+    h = moved.ask()
+    c = card(app)
+    ok("在别处开的会话自己走进免问的文件夹，照问", c and said(h, 2) == "waits", c)
+    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
+    ok("它也不能选以后都不用问", r["problem"]["type"] == "/errors/invalid-request", r)
+    desktop(op="answer_ask", ask_id=c["id"], allow=True)
+    said(h)
+    ok("在免问的文件夹里开、进了里面的工作树，照样放行",
+       said(Session("工作树", "pay/.claude/worktrees/t1", opened="pay").ask()) == {"behavior": "allow"}, "")
+    ok("走到外面去就问", said(Session("走开的", "elsewhere", opened="pay").ask(), 2) == "waits", "")
     answer(app, card(app)["id"], True)
     daemon()
     ok("后台程序重启还记得", said(x.ask()) == {"behavior": "allow"}, "")

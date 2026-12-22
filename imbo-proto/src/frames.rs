@@ -119,6 +119,8 @@ pub enum ClientFrame {
         session_id: String,
         about: String,
         content: serde_json::Value,
+        /// `content` is only the start of it.
+        partial: bool,
     },
     /// The owner's answer reached the tool.
     AskHeard {

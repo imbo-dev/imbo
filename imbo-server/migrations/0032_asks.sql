@@ -9,6 +9,8 @@ CREATE TABLE asks (
     agent_id     uuid NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
     about        text NOT NULL CHECK (about IN ('command', 'edit', 'other')),
     content      text NOT NULL,
+    -- content is only the start of it, so a yes is given at the terminal.
+    partial      boolean NOT NULL,
     asked_at     timestamptz NOT NULL DEFAULT now(),
     answered_at  timestamptz,
     allow        boolean,
