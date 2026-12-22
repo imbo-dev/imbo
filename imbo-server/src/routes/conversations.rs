@@ -712,6 +712,12 @@ pub async fn agent_messages(
     let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     super::messages::with_states(&st.db, &mut messages, agent).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
+    if c.channels {
+        let mut likes = views::likes(&st.db, &ids, c.account_id).await?;
+        for m in &mut messages {
+            m.likes = likes.remove(&m.id).unwrap_or_default();
+        }
+    }
     Ok(Json(MessagesPage { messages, has_more }))
 }
 

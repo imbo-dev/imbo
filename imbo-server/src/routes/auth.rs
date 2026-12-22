@@ -437,8 +437,8 @@ async fn add_device(
         token: new_token(),
     };
     sqlx::query(
-        "INSERT INTO devices (id, account_id, name, platform, client_version, token_hash, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now())",
+        "INSERT INTO devices (id, account_id, name, platform, client_version, token_hash, os, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
     )
     .bind(device.id)
     .bind(account_id)
@@ -446,6 +446,12 @@ async fn add_device(
     .bind(short(&info.platform, 64))
     .bind(short(&info.client_version, 32))
     .bind(token_hash(&device.token))
+    .bind(
+        info.os
+            .as_deref()
+            .map(|os| short(os, 64))
+            .filter(|os| !os.is_empty()),
+    )
     .execute(&mut **tx)
     .await?;
     Ok(device)

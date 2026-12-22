@@ -37,6 +37,7 @@ pub fn router(st: St) -> Router {
         .route("/v1/devices/{id}/sessions", post(crate::spawn::open))
         .route("/v1/spawns/{id}", get(crate::spawn::get))
         .route("/v1/contacts/requests", post(contacts::request_contact))
+        .route("/v1/accounts/find", get(contacts::find))
         .route("/v1/contacts", get(contacts::list_contacts))
         .route(
             "/v1/contacts/{account_id}",

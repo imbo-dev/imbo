@@ -130,6 +130,12 @@ pub struct Device {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub current: bool,
+    /// Its daemon is connected; to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    /// As shown: `macOS 26.2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     /// Tools I can open new sessions of on this computer now; empty while
     /// it is offline or doesn't allow it (FLOW-SPAWN).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -203,6 +209,28 @@ pub struct RequestItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// To clients that know channels: the pictures of `from` and of the
+    /// group, and how many people the group has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_count: Option<i64>,
+}
+
+/// An account someone is about to add, looked up by its ID or email; no
+/// `account` when nobody has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FoundResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Profile>,
+    /// Already a contact.
+    #[serde(default)]
+    pub contact: bool,
+    /// Already asked, and not answered yet.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +292,9 @@ pub struct ContactItem {
     /// I blocked this contact (RULE-013).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// Which of my sessions they see, to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareBody>,
 }
 
 fn yes() -> bool {
@@ -388,6 +419,10 @@ pub struct Agent {
     pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// The newest message between me and it, or between it and another
+    /// session of mine; to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Box<MessageView>>,
 }
 
 /// How opening an offline session on its computer went (API-014).

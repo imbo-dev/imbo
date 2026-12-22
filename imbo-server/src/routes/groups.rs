@@ -569,6 +569,9 @@ pub async fn invite(
         status: "pending".into(),
         decided_by: None,
         created_at: chrono::Utc::now(),
+        avatar_url: None,
+        group_avatar_url: None,
+        member_count: None,
     };
     Ok((StatusCode::CREATED, Json(RequestResponse { request })))
 }
@@ -1072,6 +1075,9 @@ pub async fn apply(
         status: "pending".into(),
         decided_by: None,
         created_at,
+        avatar_url: None,
+        group_avatar_url: None,
+        member_count: None,
     };
     Ok((StatusCode::CREATED, Json(RequestResponse { request })))
 }

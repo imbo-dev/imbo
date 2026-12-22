@@ -123,8 +123,16 @@ pub async fn list_devices(
     Extension(c): Extension<Caller>,
 ) -> ApiResult<Json<DevicesResponse>> {
     c.require_person()?;
-    let rows: Vec<(Uuid, String, String, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT id, name, platform, created_at, last_seen_at FROM devices
+    type Row = (
+        Uuid,
+        String,
+        String,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, name, platform, created_at, last_seen_at, os FROM devices
          WHERE account_id = $1 AND revoked_at IS NULL ORDER BY created_at",
     )
     .bind(c.account_id)
@@ -132,19 +140,23 @@ pub async fn list_devices(
     .await?;
     let devices = rows
         .into_iter()
-        .map(|(id, name, platform, created_at, last_seen_at)| Device {
-            current: id == c.device_id,
-            spawn: if c.web_person() {
-                st.hub.spawn(id)
-            } else {
-                vec![]
+        .map(
+            |(id, name, platform, created_at, last_seen_at, os)| Device {
+                current: id == c.device_id,
+                online: c.channels.then(|| st.hub.connected(id)),
+                os,
+                spawn: if c.web_person() {
+                    st.hub.spawn(id)
+                } else {
+                    vec![]
+                },
+                id,
+                name,
+                platform,
+                created_at,
+                last_seen_at,
             },
-            id,
-            name,
-            platform,
-            created_at,
-            last_seen_at,
-        })
+        )
         .collect();
     Ok(Json(DevicesResponse { devices }))
 }
@@ -166,8 +178,44 @@ pub async fn list_agents(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
 ) -> ApiResult<Json<AgentsResponse>> {
-    let agents = agents_of(&st, c.account_id, None).await?;
+    let mut agents = agents_of(&st, c.account_id, None).await?;
+    if c.channels && c.actor.is_none() {
+        with_last(&st, c.account_id, &mut agents).await?;
+    }
     Ok(Json(AgentsResponse { agents }))
+}
+
+/// The newest message each of them has with me or another session of mine.
+async fn with_last(st: &St, me: i32, agents: &mut [Agent]) -> ApiResult<()> {
+    let ids: Vec<Uuid> = agents.iter().map(|a| a.id).collect();
+    let last: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT a.id, greatest(
+             (SELECT m.id FROM messages m WHERE m.from_agent_id = a.id AND m.conversation_id = own.id
+              ORDER BY m.id DESC LIMIT 1),
+             (SELECT m.id FROM messages m WHERE m.to_agent_id = a.id AND m.conversation_id = own.id
+              ORDER BY m.id DESC LIMIT 1)) AS last
+         FROM unnest($2::uuid[]) AS a (id)
+         JOIN conversations own ON own.account_lo = $1 AND own.account_hi = $1",
+    )
+    .bind(me)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .filter_map(|(a, m): (Uuid, Option<i64>)| Some((a, m?)))
+    .collect();
+    let mut wanted: Vec<i64> = last.iter().map(|(_, m)| *m).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let views = views::messages(st, &wanted, me, true).await?;
+    for a in agents {
+        a.last = last
+            .iter()
+            .find(|(id, _)| *id == a.id)
+            .and_then(|(_, m)| views.iter().find(|v| v.id == *m))
+            .map(|v| Box::new(v.clone()));
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -256,6 +304,7 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                 .job
                 .zip(r.program)
                 .map(|(id, program)| JobRef { id, program }),
+            last: None,
         })
         .collect())
 }

@@ -428,6 +428,7 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/temps/{id}/channel"),
     (Method::POST, "/v1/links/{code}/join"),
     (Method::PUT, "/v1/agents/{id}/avatar"),
+    (Method::GET, "/v1/accounts/find"),
 ];
 
 /// What only the web app and the App may call.
