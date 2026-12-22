@@ -1,6 +1,8 @@
 //! API-018..022, API-037..039, API-077, API-087..090: groups, their owner and
 //! admins, finding and asking to join one, removing and dissolving.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -20,9 +22,9 @@ use super::Body;
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::state::St;
-use crate::{avatar, delivery, notify, push, safety, views};
+use crate::{avatar, delivery, notify, push, rooms, safety, views};
 
-async fn owned_sessions(st: &St, c: &Caller, ids: &[Uuid]) -> ApiResult<Vec<Uuid>> {
+pub(super) async fn owned_sessions(st: &St, c: &Caller, ids: &[Uuid]) -> ApiResult<Vec<Uuid>> {
     let mut want = ids.to_vec();
     want.sort();
     want.dedup();
@@ -164,7 +166,7 @@ pub(super) async fn cancel_group(
     sqlx::query_as(
         "UPDATE deliveries d SET state = 'canceled', canceled_at = now(), cancel_reason = $3
          FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-         WHERE d.message_id = m.id AND cv.group_id = $1 AND ($2::integer IS NULL OR d.account_id = $2)
+         WHERE d.message_id = m.id AND cv.in_group = $1 AND ($2::integer IS NULL OR d.account_id = $2)
            AND d.state IN ('pending', 'pushed')
          RETURNING d.message_id, d.agent_id",
     )
@@ -246,62 +248,107 @@ pub(super) async fn post_notice(
     Ok((inbox, message))
 }
 
-async fn view(st: &St, c: &Caller, g: GroupRef) -> ApiResult<GroupView> {
-    let (picture, discoverable): (Option<Uuid>, bool) =
-        sqlx::query_as("SELECT avatar_id, discoverable FROM chat_groups WHERE id = $1")
-            .bind(g.id)
-            .fetch_one(&st.db)
-            .await?;
-    let members: Vec<(i32, String, String)> = sqlx::query_as(
-        "SELECT a.id, a.name, m.role FROM group_members m JOIN accounts a ON a.id = m.account_id
-         WHERE m.group_id = $1 ORDER BY m.joined_at",
+pub(super) async fn view(st: &St, c: &Caller, g: GroupRef) -> ApiResult<GroupView> {
+    let gone = || err(ErrorCode::NotFound, "No such group.");
+    views_of(st, c, vec![g]).await?.pop().ok_or_else(gone)
+}
+
+/// Groups as API-019 lists them, in the order given.
+async fn views_of(st: &St, c: &Caller, groups: Vec<GroupRef>) -> ApiResult<Vec<GroupView>> {
+    let ids: Vec<i32> = groups.iter().map(|g| g.id).collect();
+    let about: HashMap<i32, (Option<Uuid>, bool)> = sqlx::query_as::<_, (i32, Option<Uuid>, bool)>(
+        "SELECT id, avatar_id, discoverable FROM chat_groups WHERE id = ANY($1)",
     )
-    .bind(g.id)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .map(|(id, picture, discoverable)| (id, (picture, discoverable)))
+    .collect();
+    let rows: Vec<(i32, i32, String, String)> = sqlx::query_as(
+        "SELECT m.group_id, a.id, a.name, m.role FROM group_members m JOIN accounts a ON a.id = m.account_id
+         WHERE m.group_id = ANY($1) ORDER BY m.group_id, m.joined_at",
+    )
+    .bind(&ids)
     .fetch_all(&st.db)
     .await?;
+    let mut people: Vec<i32> = rows.iter().map(|r| r.1).collect();
+    people.sort_unstable();
+    people.dedup();
+    let mut members: HashMap<i32, Vec<(i32, String, String)>> = HashMap::new();
+    for (group, id, name, role) in rows {
+        members.entry(group).or_default().push((id, name, role));
+    }
     // Everyone's picked sessions, listed to pick from when typing @ (API-019).
-    let picked: Vec<(i32, Uuid)> =
-        sqlx::query_as("SELECT account_id, agent_id FROM member_sessions WHERE group_id = $1")
-            .bind(g.id)
-            .fetch_all(&st.db)
-            .await?;
-    let all: Vec<Uuid> = picked.iter().map(|(_, a)| *a).collect();
+    let picked: Vec<(i32, i32, Uuid)> = sqlx::query_as(
+        "SELECT group_id, account_id, agent_id FROM member_sessions WHERE group_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    let mut all: Vec<Uuid> = picked.iter().map(|p| p.2).collect();
+    all.sort_unstable();
+    all.dedup();
     let refs = views::agent_refs(&st.db, &all).await?;
-    let sessions_of = |account: i32| -> Vec<AgentRef> {
-        refs.iter()
-            .filter(|r| picked.contains(&(account, r.id)))
-            .cloned()
-            .collect()
+    let place: HashMap<Uuid, usize> = refs.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    let mut sessions: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (group, account, agent) in picked {
+        if let Some(i) = place.get(&agent) {
+            sessions.entry((group, account)).or_default().push(*i);
+        }
+    }
+    // In the order of `refs`, by title.
+    sessions.values_mut().for_each(|s| s.sort_unstable());
+    let sessions_of = |group: i32, account: i32| -> Vec<AgentRef> {
+        sessions
+            .get(&(group, account))
+            .map(|s| s.iter().map(|i| refs[*i].clone()).collect())
+            .unwrap_or_default()
     };
-    let owner = members
-        .iter()
-        .find(|(_, _, role)| role == "owner")
-        .map(|(id, name, _)| AccountRef {
-            id: *id,
-            name: name.clone(),
-        });
-    let ids: Vec<i32> = members.iter().map(|m| m.0).collect();
-    let inactive = safety::inactive(&st.db, &st.cfg, &ids).await?;
-    let mut avatars = safety::avatars(&st.db, &st.cfg, &ids).await?;
-    Ok(GroupView {
-        id: g.id,
-        name: g.name,
-        owner,
-        members: members
-            .into_iter()
-            .map(|(id, name, role)| MemberRef {
-                id,
-                name,
-                avatar_url: avatars.remove(&id),
-                active: !inactive.contains(&id),
-                sessions: sessions_of(id),
-                role: Some(role),
-            })
-            .collect(),
-        my_sessions: sessions_of(c.account_id),
-        avatar_url: avatar::url_of(&st.cfg, picture),
-        discoverable,
-    })
+    let inactive = safety::inactive(&st.db, &st.cfg, &people).await?;
+    let avatars = safety::avatars(&st.db, &st.cfg, &people).await?;
+    let mut summaries = if c.channels {
+        rooms::summaries(st, c.account_id, &ids).await?
+    } else {
+        HashMap::new()
+    };
+    Ok(groups
+        .into_iter()
+        .map(|g| {
+            let members = members.remove(&g.id).unwrap_or_default();
+            let (picture, discoverable) = about.get(&g.id).copied().unwrap_or_default();
+            let summary = summaries.remove(&g.id);
+            GroupView {
+                id: g.id,
+                name: g.name,
+                owner: members
+                    .iter()
+                    .find(|(_, _, role)| role == "owner")
+                    .map(|(id, name, _)| AccountRef {
+                        id: *id,
+                        name: name.clone(),
+                    }),
+                members: members
+                    .into_iter()
+                    .map(|(id, name, role)| MemberRef {
+                        id,
+                        name,
+                        avatar_url: avatars.get(&id).cloned(),
+                        active: !inactive.contains(&id),
+                        sessions: sessions_of(g.id, id),
+                        role: Some(role),
+                    })
+                    .collect(),
+                my_sessions: sessions_of(g.id, c.account_id),
+                avatar_url: avatar::url_of(&st.cfg, picture),
+                discoverable,
+                main: summary.as_ref().map(|s| s.main),
+                unread: summary.as_ref().map(|s| s.unread),
+                at: summary.as_ref().map(|s| s.at),
+                muted: summary.map(|s| s.muted),
+            }
+        })
+        .collect())
 }
 
 pub async fn create(
@@ -371,11 +418,43 @@ pub async fn list(
     .bind(c.account_id)
     .fetch_all(&st.db)
     .await?;
-    let mut groups = vec![];
-    for (id, name) in rows {
-        groups.push(view(&st, &c, GroupRef { id, name }).await?);
-    }
+    let groups = rows
+        .into_iter()
+        .map(|(id, name)| GroupRef { id, name })
+        .collect();
+    let groups = views_of(&st, &c, groups).await?;
     Ok(Json(GroupsResponse { groups }))
+}
+
+#[derive(Deserialize)]
+pub struct MuteBody {
+    muted: bool,
+}
+
+/// Silences the whole group for me, whatever its channels are set to, or
+/// lets each go back to its own.
+pub async fn mute(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(raw): Path<String>,
+    Body(req): Body<MuteBody>,
+) -> ApiResult<Json<GroupResponse>> {
+    c.require_person()?;
+    let g = require_member(&st, &c, &raw).await?;
+    let mut tx = st.db.begin().await?;
+    role_locked(&mut tx, &g, c.account_id).await?;
+    sqlx::query(
+        "INSERT INTO group_prefs (account_id, group_id, muted) VALUES ($1, $2, $3)
+         ON CONFLICT (account_id, group_id) DO UPDATE SET muted = EXCLUDED.muted",
+    )
+    .bind(c.account_id)
+    .bind(g.id)
+    .bind(req.muted)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let group = view(&st, &c, g).await?;
+    Ok(Json(GroupResponse { group }))
 }
 
 pub async fn invite(
@@ -575,6 +654,7 @@ async fn leave_group(st: &St, c: &Caller, g: &GroupRef) -> ApiResult<StatusCode>
         .bind(c.account_id)
         .execute(&mut *tx)
         .await?;
+    rooms::happened_in_group(&mut tx, g.id, "left", c, c.account_id).await?;
     let canceled = cancel_group(&mut tx, g.id, Some(c.account_id), "left_group").await?;
     tx.commit().await?;
     delivery::notify_canceled(st, canceled).await;
@@ -638,6 +718,7 @@ pub async fn remove(
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    rooms::happened_in_group(&mut tx, g.id, "removed", &c, target).await?;
     let canceled = cancel_group(&mut tx, g.id, Some(target), "removed_from_group").await?;
     let mut notices = vec![];
     if active {

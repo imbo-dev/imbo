@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
     AccountRef, AgentRef, ChatEvent, ConversationRef, Cover, FileView, GroupRef, Mention,
-    MessageView, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard, TopicRef,
+    MessageView, Project, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard, TopicRef,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -16,6 +16,18 @@ use crate::state::St;
 /// A session's picture as the apps name it.
 pub fn picture(n: Option<i16>) -> Option<String> {
     n.map(|n| format!("a{n:03}"))
+}
+
+/// The number of a picture named so.
+pub fn parse_picture(name: &str) -> Option<i16> {
+    let n = name.strip_prefix('a').filter(|n| n.len() == 3)?;
+    n.parse().ok().filter(|n| (1..=160).contains(n))
+}
+
+/// The project folder a session was opened in, when its computer told.
+pub fn project(key: Option<String>, name: Option<String>) -> Option<Project> {
+    let (key, name) = key.zip(name)?;
+    Some(Project { key, name })
 }
 
 #[derive(sqlx::FromRow)]
@@ -297,10 +309,7 @@ pub fn kind_for(kind: &str, channels: bool) -> &str {
 }
 
 /// Who each of the messages names, sessions first.
-async fn mentions_of(
-    db: &PgPool,
-    ids: &[i64],
-) -> Result<HashMap<i64, Vec<Mention>>, sqlx::Error> {
+async fn mentions_of(db: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Vec<Mention>>, sqlx::Error> {
     let rows: Vec<(i64, Option<Uuid>, i32, String)> = sqlx::query_as(
         "SELECT mm.message_id, mm.agent_id, mm.account_id, coalesce(a.custom_title, a.title, ac.name)
          FROM message_mentions mm JOIN accounts ac ON ac.id = mm.account_id
@@ -732,25 +741,26 @@ pub async fn receipts(db: &PgPool, id: i64, viewer: i32) -> Result<Vec<Receipt>,
          ORDER BY ac.id, 3, a.short_id"
     );
     type Row = (Uuid, String, String, String, Option<i16>, i32, String, bool);
-    let rows: Vec<Row> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(id)
-            .bind(viewer)
-            .fetch_all(db)
-            .await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(viewer)
+        .fetch_all(db)
+        .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, short_id, title, tool, avatar, account, name, read)| Receipt {
-            agent: AgentRef {
-                id,
-                short_id,
-                title,
-                tool,
-                avatar: picture(avatar),
+        .map(
+            |(id, short_id, title, tool, avatar, account, name, read)| Receipt {
+                agent: AgentRef {
+                    id,
+                    short_id,
+                    title,
+                    tool,
+                    avatar: picture(avatar),
+                },
+                account: AccountRef { id: account, name },
+                read,
             },
-            account: AccountRef { id: account, name },
-            read,
-        })
+        )
         .collect())
 }
 

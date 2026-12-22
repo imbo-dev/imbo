@@ -940,6 +940,14 @@ pub struct OpenedResponse {
     pub created: bool,
 }
 
+/// A topic just closed, and the message in its channel that says what came
+/// of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedResponse {
+    pub conversation: Chat,
+    pub message_id: MessageId,
+}
+
 /// New messages of all my conversations. `next` is where to go on from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewMessages {

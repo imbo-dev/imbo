@@ -139,7 +139,7 @@ async fn take_back(
          FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
          WHERE d.message_id = m.id AND d.state IN ('pending', 'pushed')
            AND ((cv.kind = 'direct' AND cv.account_lo = $1 AND cv.account_hi = $2)
-                OR (cv.kind = 'group' AND m.from_account = $4 AND d.account_id = $3))
+                OR (cv.kind <> 'direct' AND m.from_account = $4 AND d.account_id = $3))
          RETURNING d.message_id, d.agent_id",
     )
     .bind(lo)
@@ -231,7 +231,7 @@ async fn snapshot(
             sqlx::query_as(
                 "SELECT m.id, m.from_account, m.body, m.created_at FROM messages m
                  JOIN conversations cv ON cv.id = m.conversation_id
-                 WHERE cv.group_id = $1 AND m.from_account = $2
+                 WHERE cv.in_group = $1 AND m.from_account = $2
                  ORDER BY m.id DESC LIMIT $3",
             )
             .bind(gid)

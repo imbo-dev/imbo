@@ -18,3 +18,14 @@ CREATE TABLE group_link_uses (
     joined_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (link_id, account_id)
 );
+
+-- Someone's links stop working when they leave the group or are removed.
+CREATE FUNCTION imbo_group_left() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE group_links SET revoked_at = now()
+    WHERE group_id = OLD.group_id AND created_by = OLD.account_id AND revoked_at IS NULL;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER group_members_left AFTER DELETE ON group_members
+    FOR EACH ROW EXECUTE FUNCTION imbo_group_left();

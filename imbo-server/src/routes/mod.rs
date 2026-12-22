@@ -3,11 +3,13 @@ mod app;
 mod auth;
 pub(crate) mod avatars;
 mod billing;
+mod channels;
 mod contacts;
 mod conversations;
 mod files;
 mod groups;
 mod health;
+mod links;
 mod me;
 pub mod messages;
 mod safety;
@@ -16,7 +18,7 @@ use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use imbo_proto::ErrorCode;
 use serde::de::DeserializeOwned;
 
@@ -48,7 +50,10 @@ pub fn router(st: St) -> Router {
         .route("/v1/requests/{id}/accept", post(contacts::accept))
         .route("/v1/requests/{id}/decline", post(contacts::decline))
         .route("/v1/agents", get(me::list_agents))
-        .route("/v1/messages", post(messages::send))
+        .route(
+            "/v1/messages",
+            post(messages::send).get(conversations::new_messages),
+        )
         .route("/v1/messages/{id}", get(messages::get_message))
         .route(
             "/v1/messages/{id}/like",
@@ -84,6 +89,39 @@ pub fn router(st: St) -> Router {
         )
         .route("/v1/ws", get(ws::upgrade))
         .route("/v1/events", get(events::upgrade))
+        .route(
+            "/v1/groups/{id}/channels",
+            get(channels::list).post(channels::create),
+        )
+        .route("/v1/groups/{id}/channels/order", put(channels::order))
+        .route("/v1/groups/{id}/topics", get(channels::closed_topics))
+        .route("/v1/groups/{id}/sections", post(channels::create_section))
+        .route("/v1/groups/{id}/mute", put(groups::mute))
+        .route(
+            "/v1/groups/{id}/links",
+            get(links::list).post(links::create),
+        )
+        .route("/v1/groups/{id}/links/{link}", delete(links::revoke))
+        .route("/v1/channels/{id}", patch(channels::update))
+        .route(
+            "/v1/sections/{id}",
+            patch(channels::rename_section).delete(channels::delete_section),
+        )
+        .route("/v1/topics", post(channels::open_topic))
+        .route("/v1/topics/{id}", patch(channels::retitle))
+        .route("/v1/topics/{id}/close", post(channels::close))
+        .route("/v1/topics/{id}/reopen", post(channels::reopen))
+        .route("/v1/temps", post(channels::open_temp))
+        .route("/v1/temps/{id}/channel", post(channels::to_channel))
+        .route("/v1/links/{code}/join", post(links::join))
+        .route("/v1/conversations/{id}", get(conversations::get))
+        .route(
+            "/v1/conversations/{id}/sessions/{agent}",
+            put(channels::add_session).delete(channels::remove_session),
+        )
+        .route("/v1/conversations/{id}/pull", post(channels::pull))
+        .route("/v1/conversations/{id}/people/me", delete(channels::leave))
+        .route("/v1/agents/{id}/avatar", put(me::set_avatar))
         .route("/v1/web/session", delete(auth::web_logout))
         .route("/v1/conversations", get(conversations::list))
         .route(
@@ -190,6 +228,7 @@ pub fn router(st: St) -> Router {
             post(billing::app_store_notification),
         )
         .route("/v1/avatars/{file}", get(avatars::get))
+        .route("/v1/links/{code}", get(links::preview))
         // A program's own key, checked there.
         .route("/v1/jobs", post(jobs::program::start))
         .route("/v1/jobs/{id}", get(jobs::program::get))

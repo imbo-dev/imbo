@@ -48,6 +48,17 @@ pub struct SendIn {
     enc: Option<serde_json::Value>,
 }
 
+/// Better than keeping what nobody could read as if it were text.
+pub fn refuse_encrypted(enc: &Option<serde_json::Value>) -> ApiResult<()> {
+    match enc {
+        None => Ok(()),
+        Some(_) => Err(err(
+            ErrorCode::BodyInvalid,
+            "Encrypted messages can't be sent yet.",
+        )),
+    }
+}
+
 /// A message about to be stored.
 pub struct Draft {
     pub body: String,
@@ -615,12 +626,7 @@ pub async fn send(
     Body(req): Body<SendIn>,
 ) -> ApiResult<(StatusCode, Json<SendResponse>)> {
     let to = req.to.unwrap_or_default();
-    if req.enc.is_some() {
-        return Err(err(
-            ErrorCode::BodyInvalid,
-            "Encrypted messages can't be sent yet.",
-        ));
-    }
+    refuse_encrypted(&req.enc)?;
     let draft = Draft {
         quote: check_quote(req.quote, req.quote_text)?,
         mentions: req.mentions,
@@ -752,12 +758,7 @@ pub struct Written {
 
 /// Stores a message from the caller to `target` with its deliveries, the
 /// part API-015 and API-043 share.
-pub async fn store(
-    st: &St,
-    c: &Caller,
-    target: &Target,
-    draft: &Draft,
-) -> ApiResult<SendResponse> {
+pub async fn store(st: &St, c: &Caller, target: &Target, draft: &Draft) -> ApiResult<SendResponse> {
     let mut tx = st.db.begin().await?;
     let Some(written) = write(&mut tx, st, c, target, draft).await? else {
         drop(tx);
@@ -766,6 +767,12 @@ pub async fn store(
     };
     tx.commit().await?;
     finish(st, c, written).await
+}
+
+impl Written {
+    pub fn message_id(&self) -> i64 {
+        self.message_id
+    }
 }
 
 /// `None` when a request sent twice got here first.
@@ -1046,10 +1053,7 @@ async fn to_room(
                 .fetch_one(&mut *tx)
                 .await?;
         return Err(if dissolved {
-            err(
-                ErrorCode::RecipientNotFound,
-                format!("No group #{}.", g.id),
-            )
+            err(ErrorCode::RecipientNotFound, format!("No group #{}.", g.id))
         } else {
             err(
                 ErrorCode::NotMember,
@@ -1160,8 +1164,10 @@ async fn to_room(
             && reached(s.account_id)
             && (!only || picked.contains(&Named::Session(s.agent_id)))
     });
-    let mut recipients: Vec<(Uuid, i32)> =
-        sessions.iter().map(|s| (s.agent_id, s.account_id)).collect();
+    let mut recipients: Vec<(Uuid, i32)> = sessions
+        .iter()
+        .map(|s| (s.agent_id, s.account_id))
+        .collect();
     let mut mentioned = vec![];
     for (id, name) in people {
         if picked.contains(&Named::Person(id)) {
@@ -1172,7 +1178,7 @@ async fn to_room(
             mentioned.push(AccountRef { id, name });
         }
     }
-    if room.topic() {
+    if room.topic() || room.temp() {
         let mut coming: Vec<i32> = vec![me];
         coming.extend(mentioned.iter().map(|a| a.id));
         join_topic(tx, &room, &coming, from_agent.as_slice(), me).await?;

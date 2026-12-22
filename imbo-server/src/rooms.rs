@@ -110,11 +110,7 @@ LEFT JOIN conversations up ON up.id = c.channel_id
 WHERE c.kind <> 'direct' AND g.dissolved_at IS NULL AND imbo_reads(c, $2) AND";
 
 /// The room `id` when `me` reads it now.
-pub async fn find(
-    db: impl PgExecutor<'_>,
-    id: i64,
-    me: i32,
-) -> Result<Option<Room>, sqlx::Error> {
+pub async fn find(db: impl PgExecutor<'_>, id: i64, me: i32) -> Result<Option<Room>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!("{FIND} c.id = $1")))
         .bind(id)
         .bind(me)
@@ -404,12 +400,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
 }
 
 /// `one`: a single conversation on its own, with everyone in it.
-async fn fill(
-    st: &St,
-    me: i32,
-    rows: Vec<ChatRow>,
-    one: bool,
-) -> Result<Vec<Chat>, sqlx::Error> {
+async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Chat>, sqlx::Error> {
     let last: Vec<i64> = rows.iter().filter_map(|r| r.last_id).collect();
     let mut last: HashMap<i64, _> = views::messages(st, &last, me, true)
         .await?
@@ -472,8 +463,14 @@ async fn fill(
                 name: r.name,
                 channel: r.channel_id,
                 root: r.root_id,
-                state: topic
-                    .then(|| if r.closed_at.is_some() { "closed" } else { "open" }.into()),
+                state: topic.then(|| {
+                    if r.closed_at.is_some() {
+                        "closed"
+                    } else {
+                        "open"
+                    }
+                    .into()
+                }),
                 closed: r.closed_at.map(|at| Closed {
                     by: r
                         .closed_by
@@ -486,7 +483,8 @@ async fn fill(
                 title: r.title,
                 messages: r.messages,
                 joined: topic.then_some(r.joined),
-                quiet_at: temp.then(|| last.as_ref().map_or(r.created_at, |m| m.created_at) + QUIET),
+                quiet_at: temp
+                    .then(|| last.as_ref().map_or(r.created_at, |m| m.created_at) + QUIET),
                 people: people.remove(&r.id).filter(|_| !channel),
                 sessions: full
                     .contains(&r.id)
@@ -527,7 +525,8 @@ async fn people_of(st: &St, ids: &[i64]) -> Result<HashMap<i64, Vec<Profile>>, s
     Ok(out)
 }
 
-const SESSION: &str = "a.id, a.short_id, coalesce(a.custom_title, a.title), a.tool, a.avatar, a.account_id, a.online";
+const SESSION: &str =
+    "a.id, a.short_id, coalesce(a.custom_title, a.title), a.tool, a.avatar, a.account_id, a.online";
 type SessionRow = (Uuid, String, String, String, Option<i16>, i32, bool);
 
 fn session((id, short_id, title, tool, avatar, account_id, online): SessionRow) -> ChatSession {
@@ -544,10 +543,7 @@ fn session((id, short_id, title, tool, avatar, account_id, online): SessionRow) 
     }
 }
 
-async fn sessions_of(
-    st: &St,
-    ids: &[i64],
-) -> Result<HashMap<i64, Vec<ChatSession>>, sqlx::Error> {
+async fn sessions_of(st: &St, ids: &[i64]) -> Result<HashMap<i64, Vec<ChatSession>>, sqlx::Error> {
     let sql = format!(
         "SELECT s.conversation_id, {SESSION}
          FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id

@@ -147,6 +147,9 @@ INSERT INTO channel_events (conversation_id, kind, by_account)
 SELECT c.id, 'migrated', g.created_by FROM conversations c JOIN chat_groups g ON g.id = c.group_id
 WHERE g.dissolved_at IS NULL ORDER BY c.id;
 
+-- A session's own messages, newest first.
+CREATE INDEX messages_from_agent ON messages (from_agent_id, id) WHERE from_agent_id IS NOT NULL;
+
 -- `all`, `mentions` or `none`; empty for the usual one of its kind. `muted`
 -- stays the two-way switch the clients before had: on unless it is `all`.
 ALTER TABLE conversation_prefs ADD COLUMN notify text CHECK (notify IN ('all', 'mentions', 'none'));
@@ -189,6 +192,18 @@ BEGIN
 END $$;
 CREATE TRIGGER group_members_joined AFTER INSERT ON group_members
     FOR EACH ROW EXECUTE FUNCTION imbo_group_joined();
+
+-- What was said before each member joined, which the clients before told
+-- from what is unread by its time.
+INSERT INTO conversation_prefs (account_id, conversation_id, read_up_to)
+SELECT m.account_id, c.id, b.last_id
+FROM group_members m JOIN conversations c ON c.group_id = m.group_id
+CROSS JOIN LATERAL (SELECT max(id) AS last_id FROM messages
+                    WHERE conversation_id = c.id AND created_at < m.joined_at) b
+WHERE b.last_id IS NOT NULL
+ON CONFLICT (account_id, conversation_id) DO UPDATE
+    SET read_up_to = EXCLUDED.read_up_to
+    WHERE conversation_prefs.read_up_to < EXCLUDED.read_up_to;
 
 -- Who sees a conversation.
 CREATE FUNCTION imbo_readers(c conversations) RETURNS integer[]
