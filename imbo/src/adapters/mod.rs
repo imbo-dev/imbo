@@ -10,8 +10,10 @@ pub mod dsh;
 pub mod hermes;
 pub mod kimi;
 pub mod mcode;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
+mod sockets;
 pub mod zcode;
 
 use std::path::{Path, PathBuf};
@@ -31,11 +33,12 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 11] = [
+static ALL: [&dyn Adapter; 12] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
     &kimi::KIMI,
+    &omp::OMP,
     &pi::PI,
     &hermes::HERMES,
     &dsh::DSH,

@@ -28,6 +28,7 @@ pub const TOOL_MCODE: &str = "minimax-code";
 pub const TOOL_ZCODE: &str = "zcode";
 pub const TOOL_KIMI: &str = "kimi-code";
 pub const TOOL_PI: &str = "pi";
+pub const TOOL_OMP: &str = "oh-my-pi";
 pub const TOOL_HERMES: &str = "hermes";
 pub const TOOL_DSH: &str = "deepseek-harness";
 pub const TOOL_AGY: &str = "antigravity";
