@@ -41,6 +41,7 @@ pub async fn serve(d: D, listener: UnixListener) {
 }
 
 async fn conn(d: D, stream: UnixStream) {
+    let peer = stream.peer_cred().ok().and_then(|c| c.pid());
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -59,7 +60,10 @@ async fn conn(d: D, stream: UnixStream) {
             }) => {
                 return super::listen::serve(&d, tool, session_id, pid, lines, w).await;
             }
-            Ok(req) => handle(&d, req).await,
+            Ok(req) => match for_the_owner(&req, peer).await {
+                Some(no) => no,
+                None => handle(&d, req).await,
+            },
             Err(e) => LocalResponse::err(Problem::new(
                 ErrorCode::InvalidRequest,
                 format!("bad request: {e}"),
@@ -71,6 +75,39 @@ async fn conn(d: D, stream: UnixStream) {
             return;
         }
     }
+}
+
+/// Programs and their jobs are the person's alone: refused for a process
+/// started inside an agent tool, even one that hides which session it
+/// belongs to.
+async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
+    let LocalRequest::Call { path, .. } = req else {
+        return None;
+    };
+    if !is_plain(path) {
+        return Some(LocalResponse::err(Problem::new(
+            ErrorCode::InvalidRequest,
+            "path must be a plain path from /.",
+        )));
+    }
+    if !path.starts_with("/v1/programs") {
+        return None;
+    }
+    let pid = u32::try_from(peer?).ok()?;
+    let tool = tokio::task::spawn_blocking(move || adapters::runs_inside(pid))
+        .await
+        .ok()??;
+    Some(LocalResponse::err(Problem::new(
+        ErrorCode::Forbidden,
+        format!("Only you can do this, from a terminal of your own; this one runs inside {tool}."),
+    )))
+}
+
+/// Whether the server reads `path` the way it is written here: no address of
+/// a server, nothing a proxy on the way may rewrite.
+fn is_plain(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    path.starts_with('/') && !["//", "/.", "\\", "%"].iter().any(|s| path.contains(s))
 }
 
 async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
@@ -161,6 +198,11 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             d.flush_presence();
             LocalResponse::ok(200, Value::Null, None)
         }
+        LocalRequest::Report {
+            tool,
+            session_id,
+            report,
+        } => super::jobs::report(d, &tool, &session_id, report).await,
         LocalRequest::FakeSession {
             tool,
             session_id,
@@ -437,4 +479,26 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
         json!({ "context": crate::render::for_hook(&messages, &files, limit) }),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain;
+
+    #[test]
+    fn a_path_another_reader_may_take_for_a_different_one_is_not_plain() {
+        for path in ["/v1/programs", "/v1/groups/search?q=%E5%A5%BD//.."] {
+            assert!(is_plain(path), "{path}");
+        }
+        for path in [
+            "http://127.0.0.1/v1/programs",
+            "v1/programs",
+            "//v1/programs",
+            "/v1/me/../programs",
+            "/v1/%70rograms",
+            "/v1\\programs",
+        ] {
+            assert!(!is_plain(path), "{path}");
+        }
+    }
 }

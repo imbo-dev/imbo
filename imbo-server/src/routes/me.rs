@@ -8,7 +8,7 @@ use imbo_proto::ErrorCode;
 use imbo_proto::MAX_TITLE_CHARS;
 use imbo_proto::api::{
     Account, AccountResponse, Agent, AgentResponse, AgentsResponse, Device, DeviceRef,
-    DevicesResponse, MeResponse, RenameRequest,
+    DevicesResponse, JobRef, MeResponse, RenameRequest,
 };
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
 use imbo_proto::text::{strip_control, validate_name};
@@ -179,6 +179,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
         i64,
         Option<String>,
         Option<DateTime<Utc>>,
+        Option<Uuid>,
+        Option<String>,
     )> = sqlx::query_as(
         "SELECT ag.id, ag.short_id, ag.session_id, coalesce(ag.custom_title, ag.title), ag.title, ag.tool, ag.online, ag.device_id, d.name, ag.last_online_at,
                 (SELECT count(*) FROM deliveries dl JOIN messages m ON m.id = dl.message_id
@@ -187,7 +189,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                    AND dl.state IN ('pending', 'pushed')) AS unread,
                 d.client_version,
                 greatest(sent.at, (SELECT m.created_at FROM messages m
-                                   WHERE m.id = got.id AND m.created_at > now() - interval '7 days'))
+                                   WHERE m.id = got.id AND m.created_at > now() - interval '7 days')),
+                job.id, job.program
          FROM (SELECT * FROM agents
                WHERE account_id = $1 AND tool <> 'terminal' AND (online OR last_online_at > now() - interval '7 days')
                  AND ($2::uuid IS NULL OR id = $2)
@@ -203,6 +206,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                             CROSS JOIN LATERAL (SELECT dl.message_id AS id FROM deliveries dl
                                                 WHERE dl.agent_id = ag.id AND dl.state = st.state
                                                 ORDER BY dl.message_id DESC LIMIT 1) newest) got ON true
+         LEFT JOIN LATERAL (SELECT j.id, p.name AS program FROM jobs j JOIN programs p ON p.id = j.program_id
+                            WHERE j.agent_id = ag.id LIMIT 1) job ON true
          ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST",
     )
     .bind(me)
@@ -226,6 +231,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                 unread,
                 client_version,
                 last_message_at,
+                job,
+                program,
             )| Agent {
                 wakeable: !online
                     && tool == imbo_proto::TOOL_CLAUDE
@@ -244,6 +251,7 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                 last_online_at,
                 unread,
                 last_message_at,
+                job: job.zip(program).map(|(id, program)| JobRef { id, program }),
             },
         )
         .collect())

@@ -2,6 +2,8 @@
 //! the problem envelope, the local daemon protocol and a few validators.
 
 pub mod api;
+#[cfg(feature = "fit")]
+pub mod fit;
 pub mod frames;
 pub mod local;
 pub mod problem;

@@ -365,6 +365,18 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::GET, "/v1/events"),
+    (Method::GET, "/v1/programs"),
+    (Method::POST, "/v1/programs/off"),
+    (Method::GET, "/v1/programs/{id}"),
+    (Method::PATCH, "/v1/programs/{id}"),
+    (Method::DELETE, "/v1/programs/{id}"),
+    (Method::PUT, "/v1/programs/{id}/avatar"),
+    (Method::DELETE, "/v1/programs/{id}/avatar"),
+    (Method::PUT, "/v1/programs/computers/{id}"),
+    (Method::GET, "/v1/programs/jobs"),
+    (Method::GET, "/v1/programs/jobs/{id}"),
+    (Method::POST, "/v1/programs/jobs/{id}/answer"),
+    (Method::POST, "/v1/programs/jobs/{id}/cancel"),
 ];
 
 /// What only the web app and the App may call.

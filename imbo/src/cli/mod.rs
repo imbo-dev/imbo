@@ -8,6 +8,7 @@ pub mod group;
 pub mod hook;
 pub mod login;
 mod messages;
+pub mod program;
 pub mod setup;
 pub mod spawn;
 mod status;
@@ -58,11 +59,12 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Get { message_id } => messages::get(message_id).await,
         Cmd::Inbox { message_id, all } => messages::inbox(message_id, all).await,
         Cmd::Spawn { cmd } => spawn::run(cmd).await,
+        Cmd::Program { cmd } => program::run(cmd).await,
         Cmd::Status => status::status().await,
         Cmd::Update => crate::update::update().await,
         Cmd::Wait => wait::wait().await,
         Cmd::Dev(c) => dev::run(c).await,
-        Cmd::Daemon | Cmd::Mcp | Cmd::Hook { .. } => unreachable!("handled in main"),
+        Cmd::Daemon | Cmd::Mcp | Cmd::Fit | Cmd::Hook { .. } => unreachable!("handled in main"),
     };
     if hint {
         crate::update::hint();

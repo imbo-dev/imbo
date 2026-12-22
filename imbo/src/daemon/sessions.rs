@@ -131,12 +131,12 @@ impl Sessions {
         }
     }
 
-    /// Everything online, for `hello`. Marks it all as reported.
-    pub fn hello(&mut self) -> Vec<PresenceItem> {
+    /// Everything online but `hidden`, for `hello`. Marks it all as reported.
+    pub fn hello(&mut self, hidden: &[Key]) -> Vec<PresenceItem> {
         self.reported.clear();
         let mut items = vec![];
         for (k, e) in &self.map {
-            if e.online {
+            if e.online && !is_one(hidden, k) {
                 let p = e.presence();
                 self.reported.insert(k.clone(), (p.title.clone(), true));
                 items.push(p);
@@ -145,11 +145,15 @@ impl Sessions {
         items
     }
 
-    /// Changes since the last report. Offline entries that were reported are
-    /// dropped from the map once their offline state is sent.
-    pub fn changes(&mut self) -> Vec<PresenceItem> {
+    /// Changes since the last report, but for `hidden`. Offline entries that
+    /// were reported are dropped from the map once their offline state is
+    /// sent.
+    pub fn changes(&mut self, hidden: &[Key]) -> Vec<PresenceItem> {
         let mut items = vec![];
         for (k, e) in &self.map {
+            if is_one(hidden, k) {
+                continue;
+            }
             let p = e.presence();
             let before = self.reported.get(k);
             let changed = match before {
@@ -197,6 +201,13 @@ impl Sessions {
     }
 }
 
+/// Whether `k` is one of `keys`; a session just opened may be known only by
+/// the start of its ID.
+fn is_one(keys: &[Key], k: &Key) -> bool {
+    keys.iter()
+        .any(|(tool, start)| *tool == k.0 && k.1.starts_with(start.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,16 +226,28 @@ mod tests {
         let mut s = Sessions::default();
         s.set_fake("codex", "pin", "pinned", false);
         s.apply("codex", vec![found("a", "Alpha"), found("b", "Beta")]);
-        assert_eq!(s.changes().len(), 3);
+        assert_eq!(s.changes(&[]).len(), 3);
 
         s.apply("codex", vec![found("a", "")]);
         let a = s.get(&key("a")).unwrap();
         assert_eq!((a.title.as_str(), a.online), ("Alpha", true));
         assert!(s.get(&key("pin")).unwrap().online);
         assert_eq!(s.get(&key("pin")).unwrap().channel(), "none");
-        let gone = s.changes();
+        let gone = s.changes(&[]);
         assert_eq!(gone.len(), 1);
         assert_eq!((gone[0].session_id.as_str(), gone[0].online), ("b", false));
         assert!(s.get(&key("b")).is_none());
+    }
+
+    #[test]
+    fn a_session_whose_job_has_not_begun_is_not_reported() {
+        let hidden = [("codex".to_string(), "new-".to_string())];
+        let mut s = Sessions::default();
+        s.apply("codex", vec![found("a", "Alpha"), found("new-1", "Job")]);
+        assert_eq!(s.hello(&hidden).len(), 1);
+        assert!(s.changes(&hidden).is_empty());
+        let begun = s.changes(&[]);
+        assert_eq!(begun.len(), 1);
+        assert_eq!(begun[0].session_id, "new-1");
     }
 }

@@ -5,7 +5,9 @@ mod adapters;
 mod cli;
 mod daemon;
 mod files;
+mod fit;
 mod hc;
+mod job;
 mod local;
 mod mcp;
 mod net;
@@ -82,6 +84,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<cli::spawn::SpawnCmd>,
     },
+    /// Programs that may hand jobs to this computer, and their jobs.
+    Program {
+        #[command(subcommand)]
+        cmd: Option<cli::program::ProgramCmd>,
+    },
     /// Daemon, connection and sessions on this computer.
     Status,
     /// Download and install the latest version, keeping your sign-in and tools.
@@ -96,6 +103,9 @@ enum Cmd {
     /// MiniMax Code, ZCode and Kimi Code agents).
     #[command(hide = true)]
     Wait,
+    /// Check a job's result against its schema, for the daemon.
+    #[command(hide = true)]
+    Fit,
     /// Hook entry points: `imbo hook prompt` (Claude Code), `imbo hook <tool> <event>`.
     #[command(hide = true)]
     Hook { args: Vec<String> },
@@ -109,6 +119,7 @@ fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let code = match cli.cmd {
         Cmd::Daemon => run_async(daemon::run()),
+        Cmd::Fit => fit::child(),
         Cmd::Mcp => run_current(mcp::run()),
         Cmd::Hook { args } => run_current(cli::hook::hook(args)),
         cmd => {

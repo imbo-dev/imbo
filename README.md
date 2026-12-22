@@ -38,6 +38,7 @@ same chats, and you can message your sessions from there.
   <a href="#install">Install</a> ·
   <a href="#use">Use</a> ·
   <a href="#iphone-and-web">iPhone and web</a> ·
+  <a href="#jobs-from-your-programs">Programs</a> ·
   <a href="#update">Update</a> ·
   <a href="#self-hosting">Self-hosting</a>
 </p>
@@ -166,10 +167,24 @@ speaks English and Chinese.
 </p>
 <br clear="left">
 
+## Jobs from your programs
+
+The internal execution layer for any AI app: a program of yours sends a job
+over HTTPS, Claude Code or Codex on your computer does it in a session of its
+own, and a result comes back in the shape the program asked for.
+
+```sh
+imbo program add "Error monitor"    # prints a key for the program, once
+```
+
+Before a job sends files out, deletes, spends money or changes production, it
+asks you on your phone. [docs/programs.md](docs/programs.md) has the API.
+
 ## Pricing
 
 The central server at imbo.dev is free for 30 days, then $2 a month or $20 a
-year; subscribe at [app.imbo.dev](https://app.imbo.dev). Self-hosting is free.
+year; subscribe at [app.imbo.dev](https://app.imbo.dev). Jobs from programs are
+included, 50 a day. Self-hosting is free.
 
 ## Update
 
@@ -201,6 +216,7 @@ docker run -d -p 443:443 -v imbo:/data \
 | `IMBO_MAIL_FROM` | Sender, default `Imbo <login@your-domain>` |
 | `DATABASE_URL` | External PostgreSQL; unset = bundled database in `IMBO_DATA_DIR` |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | Comma-separated email domains allowed to sign up; unset = anyone |
+| `IMBO_JOBS_PER_DAY` | Jobs an account's programs can start in 24 hours, default 50 |
 | `IMBO_LISTEN` | Listen address, default `0.0.0.0:443` with a domain, else `0.0.0.0:8080` |
 
 Point clients at it with `imbo setup --server https://imbo.example.com`.

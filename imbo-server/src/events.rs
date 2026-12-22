@@ -26,6 +26,7 @@ const AREAS: &[&str] = &[
     "requests",
     "groups",
     "likes",
+    "programs",
 ];
 /// Sent when notifications may have been missed: fetch everything.
 const ALL: &str = "all";

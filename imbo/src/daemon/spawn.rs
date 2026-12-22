@@ -171,7 +171,7 @@ fn known(d: &D, a: &'static dyn Adapter, id: &str) -> Option<String> {
         .map(|e| e.session_id.clone())
 }
 
-async fn online(d: &D, a: &'static dyn Adapter, id: &str) -> Option<String> {
+pub(super) async fn online(d: &D, a: &'static dyn Adapter, id: &str) -> Option<String> {
     let deadline = tokio::time::Instant::now() + ONLINE_WITHIN;
     while tokio::time::Instant::now() < deadline {
         if let Some(s) = known(d, a, id) {
