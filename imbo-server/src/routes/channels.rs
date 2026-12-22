@@ -7,8 +7,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use imbo_proto::api::{
-    AccountRef, ChannelsResponse, ChatResponse, ClosedResponse, GroupRef, Mention, OpenedResponse,
-    Section, SectionResponse, TopicsResponse,
+    ChannelsResponse, ChatResponse, ClosedResponse, GroupRef, Mention, OpenedResponse, Section,
+    SectionResponse, TopicsResponse,
 };
 use imbo_proto::text::strip_control;
 use imbo_proto::{
@@ -1224,10 +1224,7 @@ pub async fn to_channel(
             g.id,
             names.join(", ")
         );
-        let outside: Vec<AccountRef> = outside
-            .into_iter()
-            .map(|(id, name)| AccountRef { id, name })
-            .collect();
+        let outside: Vec<i32> = outside.iter().map(|(id, _)| *id).collect();
         return Err(err(ErrorCode::NotInGroup, detail).with("accounts", outside));
     }
     let place = next_place(&mut tx, g.id).await?;
