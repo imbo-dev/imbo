@@ -332,4 +332,17 @@ mod tests {
         let found = super::exe(std::process::id()).unwrap();
         assert_eq!(std::fs::canonicalize(found).unwrap(), me);
     }
+
+    #[test]
+    fn a_process_holds_more_memory_as_it_fills_it() {
+        let me = std::process::id();
+        let before = super::memory(me).unwrap();
+        let filled = vec![1u8; 64 << 20];
+        let after = super::memory(me).unwrap();
+        assert!(
+            after >= before + (32 << 20),
+            "{before} {after} {}",
+            filled[9]
+        );
+    }
 }
