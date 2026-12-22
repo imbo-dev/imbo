@@ -19,7 +19,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::Body;
-use crate::auth::Caller;
+use crate::auth::{Caller, revoked};
 use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::state::St;
 use crate::{avatar, delivery, notify, push, rooms, safety, views};
@@ -519,7 +519,7 @@ pub async fn invite(
             .fetch_one(&mut *tx)
             .await?;
     if banned {
-        return Err(err(ErrorCode::Unauthorized, "This account was banned."));
+        return Err(revoked("This account was banned."));
     }
     safety::check_blocks(&mut tx, c.account_id, target, &to.name).await?;
     safety::check_not_banned(&mut tx, target, &to.name).await?;

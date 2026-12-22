@@ -7,13 +7,14 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use imbo_proto::frames::SIGN_IN_REVOKED;
 use imbo_proto::{
     API_CHANNELS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_REQUEST_ID, HEADER_UNREAD,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::error::{ApiResult, REQUEST_ID, err, rate_limited};
+use crate::error::{ApiError, ApiResult, REQUEST_ID, err, rate_limited};
 use crate::state::St;
 
 pub fn new_token() -> String {
@@ -133,6 +134,23 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Why a row of `app_sessions` or `web_sessions` is no sign-in any more;
+/// null while it is one.
+pub(crate) const ENDED: &str =
+    "CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at <= now() THEN 'expired' END";
+
+/// A 401 that says why the sign-in ended: [`SIGN_IN_EXPIRED`] or
+/// [`SIGN_IN_REVOKED`].
+fn signed_out(reason: &str, detail: &str) -> ApiError {
+    let mut e = err(ErrorCode::Unauthorized, detail);
+    e.0.extra.insert("reason".into(), reason.into());
+    e
+}
+
+pub(crate) fn revoked(detail: &str) -> ApiError {
+    signed_out(SIGN_IN_REVOKED, detail)
+}
+
 /// Resolve a device token to (account, name, device).
 pub async fn device_for_token(st: &St, token: &str) -> ApiResult<(i32, String, Uuid)> {
     let row: Option<(i32, String, Uuid)> = sqlx::query_as(
@@ -143,10 +161,7 @@ pub async fn device_for_token(st: &St, token: &str) -> ApiResult<(i32, String, U
     .fetch_optional(&st.db)
     .await?;
     row.ok_or_else(|| {
-        err(
-            ErrorCode::Unauthorized,
-            "This computer is not signed in, or its sign-in was revoked. Run `imbo login`.",
-        )
+        revoked("This computer is not signed in, or its sign-in was revoked. Run `imbo login`.")
     })
 }
 
@@ -166,19 +181,24 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
-    let row: Option<(Uuid, i32, String)> = sqlx::query_as(
-        "SELECT w.id, a.id, a.name FROM web_sessions w JOIN accounts a ON a.id = w.account_id
-         WHERE w.token_hash = $1 AND w.revoked_at IS NULL AND w.expires_at > now()",
-    )
-    .bind(token_hash(token))
-    .fetch_optional(&st.db)
-    .await?;
-    let (web, account_id, name) = row.ok_or_else(|| {
-        err(
-            ErrorCode::Unauthorized,
-            "Your web sign-in has expired. Sign in again.",
-        )
-    })?;
+    let sql = format!(
+        "SELECT w.id, a.id, a.name, w.ended FROM (SELECT *, {ENDED} AS ended FROM web_sessions) w
+         JOIN accounts a ON a.id = w.account_id WHERE w.token_hash = $1"
+    );
+    let row: Option<(Uuid, i32, String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(token_hash(token))
+        .fetch_optional(&st.db)
+        .await?;
+    let (web, account_id, name) = match row {
+        Some((web, account_id, name, None)) => (web, account_id, name),
+        ended => {
+            let reason = ended.and_then(|r| r.3);
+            return Err(signed_out(
+                reason.as_deref().unwrap_or(SIGN_IN_REVOKED),
+                "Your web sign-in has expired. Sign in again.",
+            ));
+        }
+    };
     if let Err(wait) = st
         .limiter
         .hit(&format!("web:{web}"), 600, Duration::from_secs(60))
@@ -202,19 +222,26 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
 }
 
 async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
-    let row: Option<(Uuid, i32, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT s.id, a.id, a.name, s.device_id FROM app_sessions s JOIN accounts a ON a.id = s.account_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()",
-    )
-    .bind(token_hash(token))
-    .fetch_optional(&st.db)
-    .await?;
-    let (app, account_id, name, device) = row.ok_or_else(|| {
-        err(
-            ErrorCode::Unauthorized,
-            "You are signed out here. Sign in again.",
-        )
-    })?;
+    let sql = format!(
+        "SELECT s.id, a.id, a.name, s.device_id, s.ended
+         FROM (SELECT *, {ENDED} AS ended FROM app_sessions) s
+         JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = $1"
+    );
+    let row: Option<(Uuid, i32, String, Option<Uuid>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(token_hash(token))
+            .fetch_optional(&st.db)
+            .await?;
+    let (app, account_id, name, device) = match row {
+        Some((app, account_id, name, device, None)) => (app, account_id, name, device),
+        ended => {
+            let reason = ended.and_then(|r| r.4);
+            return Err(signed_out(
+                reason.as_deref().unwrap_or(SIGN_IN_REVOKED),
+                "You are signed out here. Sign in again.",
+            ));
+        }
+    };
     if let Err(wait) = st
         .limiter
         .hit(&format!("app:{app}"), 600, Duration::from_secs(60))

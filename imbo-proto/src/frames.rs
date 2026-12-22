@@ -9,6 +9,13 @@ use crate::api::{
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
+
+/// Why a sign-in ended: the `reason` of an `unauthorized` problem and of a
+/// 4401 close on `/v1/events`. An app keeps what it stored when its sign-in
+/// only ran out, and deletes it when the sign-in was taken away.
+pub const SIGN_IN_EXPIRED: &str = "expired";
+/// Signed out from elsewhere, banned, deleted, or never heard of.
+pub const SIGN_IN_REVOKED: &str = "revoked";
 /// Close code: the same device opened a second connection.
 pub const CLOSE_REPLACED: u16 = 4409;
 

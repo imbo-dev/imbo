@@ -12,10 +12,11 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
+use imbo_proto::frames::{CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::auth::Caller;
+use crate::auth::{Caller, ENDED};
 use crate::state::St;
 
 const CHANNEL: &str = "imbo_events";
@@ -210,10 +211,10 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
                 Some(Ok(_)) => {}
             },
             _ = ping.tick() => {
-                if !signed_in(&st, &caller).await {
+                if let Some(reason) = signed_out(&st, &caller).await {
                     let _ = sink.send(Message::Close(Some(CloseFrame {
-                        code: imbo_proto::frames::CLOSE_UNAUTHORIZED,
-                        reason: "signed out".into(),
+                        code: CLOSE_UNAUTHORIZED,
+                        reason: reason.into(),
                     }))).await;
                     break;
                 }
@@ -224,24 +225,22 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     st.events.unregister(id);
 }
 
-/// Signing out, a ban and deleting the account all revoke the sign-in.
-async fn signed_in(st: &St, caller: &Caller) -> bool {
-    let (sql, id) = match (caller.web, caller.app) {
-        (Some(w), _) => (
-            "SELECT EXISTS (SELECT 1 FROM web_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > now())",
-            w,
-        ),
-        (_, Some(a)) => (
-            "SELECT EXISTS (SELECT 1 FROM app_sessions WHERE id = $1 AND revoked_at IS NULL AND expires_at > now())",
-            a,
-        ),
-        _ => return false,
+/// Why the sign-in ended, `None` while it goes on. Signing out, a ban and
+/// deleting the account all revoke it.
+async fn signed_out(st: &St, caller: &Caller) -> Option<String> {
+    let gone = || Some(SIGN_IN_REVOKED.to_string());
+    let (table, id) = match (caller.web, caller.app) {
+        (Some(w), _) => ("web_sessions", w),
+        (_, Some(a)) => ("app_sessions", a),
+        _ => return gone(),
     };
-    sqlx::query_scalar::<_, bool>(sql)
+    let sql = format!("SELECT {} FROM {table} WHERE id = $1", ENDED);
+    let row = sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
         .bind(id)
-        .fetch_one(&st.db)
-        .await
-        .unwrap_or(true)
+        .fetch_optional(&st.db)
+        .await;
+    // Can't tell: it goes on.
+    row.map_or(None, |r| r.unwrap_or_else(gone))
 }
 
 #[cfg(test)]

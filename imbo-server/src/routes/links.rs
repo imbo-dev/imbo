@@ -17,7 +17,7 @@ use rand::distr::Alphanumeric;
 use uuid::Uuid;
 
 use super::groups::{lock_group, require_member, view};
-use crate::auth::Caller;
+use crate::auth::{Caller, revoked};
 use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::state::St;
 use crate::{avatar, rooms};
@@ -255,7 +255,7 @@ pub async fn join(
             .fetch_one(&mut *tx)
             .await?;
     if banned {
-        return Err(err(ErrorCode::Unauthorized, "This account was banned."));
+        return Err(revoked("This account was banned."));
     }
     lock_group(&mut tx, gid).await?;
     let (id, name, expires_at, revoked, member, removed): (

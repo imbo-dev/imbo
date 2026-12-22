@@ -22,7 +22,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::Body;
-use crate::auth::Caller;
+use crate::auth::{Caller, revoked};
 use crate::error::{ApiResult, err, rate_limited};
 use crate::state::St;
 use crate::{delivery, notify, rooms, safety, views};
@@ -200,7 +200,7 @@ pub async fn request_contact(
             .fetch_one(&mut *tx)
             .await?;
     if banned {
-        return Err(err(ErrorCode::Unauthorized, "This account was banned."));
+        return Err(revoked("This account was banned."));
     }
     safety::check_blocks(&mut tx, c.account_id, target, &peer.name).await?;
     safety::check_not_banned(&mut tx, target, &peer.name).await?;

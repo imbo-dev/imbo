@@ -457,6 +457,26 @@ def lists():
     check("its page carries likes", [l["id"] for l in r["likes"]] == [x], r)
 
 
+def endings():
+    print("-- why a sign-in ended")
+    old = "UPDATE {} SET expires_at = now() WHERE account_id = {}"
+    why = lambda token: (r := call("GET", "/v1/me", token=token))[0] == 401 and r[1].get("reason")
+    a = phone("ends@example.com", "Ends")
+    b = desktop("ends@example.com")
+    x = a["account"]["id"]
+    ears, eyes = Live(a["token"]), Live(b["token"])
+    check("nobody by that token", why("imboapp_nobody") == "revoked" and why("imbo_nobody") == "revoked", why("imboapp_nobody"))
+    call("DELETE", "/v1/app/session", token=b["token"])
+    check("signed out: revoked, its computer too", why(b["token"]) == "revoked" and why(b["device"]["token"]) == "revoked", why(b["token"]))
+    sql(old.format("app_sessions", x))
+    check("not used for 90 days: expired", why(a["token"]) == "expired", why(a["token"]))
+    check("one signed out before that stays revoked", why(b["token"]) == "revoked", why(b["token"]))
+    check("an open connection hears why, 4401 and the reason", ears.hears(b"\x11\x31expired", 35))
+    check("and why the other one ended", eyes.hears(b"\x11\x31revoked", 35))
+    a = phone("ends@example.com")
+    check("deleting the account", call("DELETE", "/v1/account", {"confirm": "DELETE"}, a["token"])[0] == 204 and why(a["token"]) == "revoked", why(a["token"]))
+
+
 def restart(ph):
     print("-- the server restarts")
     q = show("computer")
@@ -501,6 +521,7 @@ def main():
     mac = qr_computer(old)
     qr_phone(mac, old)
     lists()
+    endings()
     restart(old)
 
 
