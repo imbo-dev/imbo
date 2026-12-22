@@ -52,7 +52,7 @@ impl Adapter for Pi {
     /// The extension gives the MCP server the session; pi gives it to shell
     /// commands.
     fn session(&self, _meta: &[&Map<String, Value>]) -> Option<String> {
-        env("PI_SESSION_ID")
+        own_session(env("PI_SESSION_ID")?, env("OMP_BASH_SESSION").as_deref())
     }
 
     fn marked(&self) -> bool {
@@ -240,6 +240,14 @@ impl Adapter for Pi {
     }
 }
 
+/// Oh My Pi, a fork of pi, gives its shell commands `PI_SESSION_ID` too,
+/// and names the same session in `OMP_BASH_SESSION` as `<session>@<pid>`.
+/// A pi started from such a command inherits that one with another session.
+fn own_session(id: String, omp: Option<&str>) -> Option<String> {
+    let omp = omp.and_then(|s| s.split_once('@')).map(|(s, _)| s);
+    (omp != Some(id.as_str())).then_some(id)
+}
+
 fn agent_dir() -> PathBuf {
     env("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
@@ -287,6 +295,15 @@ fn version_of(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_of_oh_my_pi_is_not_pis() {
+        let id = || "019b".to_string();
+        assert_eq!(own_session(id(), None), Some(id()));
+        assert_eq!(own_session(id(), Some("019b@4711")), None);
+        assert_eq!(own_session(id(), Some("019a@4711")), Some(id()));
+        assert_eq!(own_session(id(), Some("019b7@4711")), Some(id()));
+    }
 
     #[test]
     fn reads_versions() {
