@@ -89,7 +89,7 @@ impl Adapter for Codewhale {
         open_sessions()
             .into_iter()
             .find(|(id, _, _)| id == session_id)
-            .map(|(id, pid, _)| found(&id, pid))
+            .map(|(id, pid, socket)| found(&id, pid, &socket))
     }
 
     fn poll_every(&self) -> Duration {
@@ -101,7 +101,7 @@ impl Adapter for Codewhale {
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         let list = open_sessions()
             .into_iter()
-            .map(|(id, pid, _)| found(&id, pid))
+            .map(|(id, pid, socket)| found(&id, pid, &socket))
             .collect();
         Box::pin(std::future::ready(Ok(list)))
     }
@@ -273,12 +273,14 @@ fn loaded_tools(config: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn found(session_id: &str, pid: u32) -> Found {
+fn found(session_id: &str, pid: u32, socket: &Path) -> Found {
     Found {
         session_id: session_id.into(),
         title: String::new(),
         online: true,
-        folder: crate::procs::cwd(pid),
+        // Linux shows nobody the folder Codewhale's process is in.
+        folder: crate::procs::cwd(pid)
+            .or_else(|| workspace(&record(socket.parent()?.to_path_buf())?)),
     }
 }
 
@@ -307,14 +309,26 @@ fn socket_of(session_id: &str) -> Option<PathBuf> {
 /// the saved name, but both still point back at that first directory. Imbo
 /// takes it as the session's id so that one session stays one session.
 fn lasting_id(name: &str) -> String {
-    let saved = dir().join("sessions").join(format!("{name}.json"));
+    // Not saved yet: this directory is the runtime one.
+    record(dir().join("sessions").join(name))
+        .and_then(|head| runtime_dir(&head))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The start of the file the session with this directory is saved in.
+fn record(mut session: PathBuf) -> Option<String> {
+    session.set_extension("json");
     let mut head = [0u8; 8192];
-    let read = std::fs::File::open(saved).and_then(|mut f| f.read(&mut head));
-    let Ok(n) = read else {
-        // Not saved yet: this directory is the runtime one.
-        return name.to_string();
-    };
-    runtime_dir(&String::from_utf8_lossy(&head[..n])).unwrap_or_else(|| name.to_string())
+    let mut file = std::fs::File::open(session).ok()?;
+    let n = file.read(&mut head).ok()?;
+    Some(String::from_utf8_lossy(&head[..n]).into_owned())
+}
+
+/// The folder in `"workspace": "…"`.
+fn workspace(head: &str) -> Option<PathBuf> {
+    let (_, rest) = head.split_once("\"workspace\":")?;
+    let mut value = serde_json::Deserializer::from_str(rest).into_iter::<PathBuf>();
+    value.next()?.ok()
 }
 
 /// The directory in `"data_dir": "…/sessions/<name>/runtime"`.
@@ -441,13 +455,15 @@ mod tests {
     const CONFIG: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
 
     #[test]
-    fn a_saved_session_points_back_at_the_directory_it_started_in() {
-        let head = r#"{"schema_version":2,"metadata":{"id":"13b3522f-2636-41c7-a057-de345ccdc95e","runtime_store":{"data_dir":"/home/node/.codewhale/sessions/724878a3-a515-4e18-994e-24fc310bc5e2/runtime","execution_scope":"b6a9"},"title":"say ok"#;
+    fn a_saved_session_says_where_it_started_and_its_folder() {
+        let head = r#"{"schema_version":2,"metadata":{"id":"13b3522f-2636-41c7-a057-de345ccdc95e","runtime_store":{"data_dir":"/home/node/.codewhale/sessions/724878a3-a515-4e18-994e-24fc310bc5e2/runtime","execution_scope":"b6a9"},"title":"say \"workspace\": ok","workspace":"/home/node/a","mode":"ag"#;
         assert_eq!(
             runtime_dir(head).as_deref(),
             Some("724878a3-a515-4e18-994e-24fc310bc5e2")
         );
         assert_eq!(runtime_dir("{\"schema_version\":2}"), None);
+        assert_eq!(workspace(head), Some("/home/node/a".into()));
+        assert_eq!(workspace("{\"schema_version\":2}"), None);
     }
 
     #[test]
