@@ -5,6 +5,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod cursor;
 pub mod dsh;
 pub mod hermes;
@@ -34,7 +35,7 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 13] = [
+static ALL: [&dyn Adapter; 14] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
@@ -42,6 +43,7 @@ static ALL: [&dyn Adapter; 13] = [
     &omp::OMP,
     &pi::PI,
     &qwen::QWEN,
+    &copilot::COPILOT,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
@@ -445,6 +447,14 @@ pub trait Adapter: Send + Sync {
 
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
+
+    /// A setting of the tool that Imbo needs and that changes more than
+    /// Imbo, as the question `imbo setup` asks before it connects the tool;
+    /// without a yes the tool is skipped. `None` when there is none, or it
+    /// is on already.
+    fn consent(&self) -> Option<String> {
+        None
+    }
 
     /// One line on what connecting changes, shown before it's done
     /// (ADR-013).

@@ -30,6 +30,7 @@ pub const TOOL_KIMI: &str = "kimi-code";
 pub const TOOL_PI: &str = "pi";
 pub const TOOL_OMP: &str = "oh-my-pi";
 pub const TOOL_QWEN: &str = "qwen-code";
+pub const TOOL_COPILOT: &str = "copilot-cli";
 pub const TOOL_HERMES: &str = "hermes";
 pub const TOOL_DSH: &str = "deepseek-harness";
 pub const TOOL_AGY: &str = "antigravity";
