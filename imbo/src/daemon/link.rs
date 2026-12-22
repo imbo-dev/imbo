@@ -71,7 +71,8 @@ pub async fn run(d: D) {
 async fn session(d: &D, ws: crate::net::Ws) {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
-    let hello = d.sessions.lock().unwrap().hello();
+    let hidden = d.jobs.lock().unwrap().not_begun();
+    let hello = d.sessions.lock().unwrap().hello(&hidden);
     let n = hello.len();
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),

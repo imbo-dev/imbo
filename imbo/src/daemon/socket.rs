@@ -77,14 +77,20 @@ async fn conn(d: D, stream: UnixStream) {
     }
 }
 
-/// Changing a program, or answering it, is the person's: refused for a
-/// process started inside an agent tool, even one that hides which session
-/// it belongs to.
+/// Programs and their jobs are the person's alone: refused for a process
+/// started inside an agent tool, even one that hides which session it
+/// belongs to.
 async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
-    let LocalRequest::Call { method, path, .. } = req else {
+    let LocalRequest::Call { path, .. } = req else {
         return None;
     };
-    if method == "GET" || !path.starts_with("/v1/programs") {
+    if !is_plain(path) {
+        return Some(LocalResponse::err(Problem::new(
+            ErrorCode::InvalidRequest,
+            "path must be a plain path from /.",
+        )));
+    }
+    if !path.starts_with("/v1/programs") {
         return None;
     }
     let pid = u32::try_from(peer?).ok()?;
@@ -95,6 +101,13 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         ErrorCode::Forbidden,
         format!("Only you can do this, from a terminal of your own; this one runs inside {tool}."),
     )))
+}
+
+/// Whether the server reads `path` the way it is written here: no address of
+/// a server, nothing a proxy on the way may rewrite.
+fn is_plain(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    path.starts_with('/') && !["//", "/.", "\\", "%"].iter().any(|s| path.contains(s))
 }
 
 async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
@@ -467,4 +480,26 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
         json!({ "context": crate::render::for_hook(&messages, &files, limit) }),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain;
+
+    #[test]
+    fn a_path_another_reader_may_take_for_a_different_one_is_not_plain() {
+        for path in ["/v1/programs", "/v1/groups/search?q=%E5%A5%BD//.."] {
+            assert!(is_plain(path), "{path}");
+        }
+        for path in [
+            "http://127.0.0.1/v1/programs",
+            "v1/programs",
+            "//v1/programs",
+            "/v1/me/../programs",
+            "/v1/%70rograms",
+            "/v1\\programs",
+        ] {
+            assert!(!is_plain(path), "{path}");
+        }
+    }
 }

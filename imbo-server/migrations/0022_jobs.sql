@@ -121,6 +121,11 @@ CREATE TABLE job_computers (
     at_once      integer NOT NULL
 );
 
+-- Sessions opened for a job. Kept apart from jobs, whose records go sooner.
+CREATE TABLE job_sessions (
+    agent_id     uuid PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE
+);
+
 -- RULE-018 as in 0014, but a session opened for a job shows only to a
 -- contact it wrote to (RULE-019), not to everyone who sees all of them.
 CREATE OR REPLACE FUNCTION imbo_session_visible(owner integer, viewer integer, agent uuid, device uuid) RETURNS boolean
@@ -132,5 +137,5 @@ LANGUAGE sql STABLE AS $$
         WHERE sc.account_id = owner AND sc.peer_id = viewer AND sc.share <> 'none'
           AND (cs.agent_id = agent
                OR ((sc.share = 'all' OR cs.device_id = device)
-                   AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.agent_id = agent))));
+                   AND NOT EXISTS (SELECT 1 FROM job_sessions j WHERE j.agent_id = agent))));
 $$;

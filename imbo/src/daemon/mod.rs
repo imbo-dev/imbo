@@ -98,7 +98,8 @@ impl Daemon {
 
     /// Send presence changes now (if connected).
     pub fn flush_presence(&self) {
-        let changes = self.sessions.lock().unwrap().changes();
+        let hidden = self.jobs.lock().unwrap().not_begun();
+        let changes = self.sessions.lock().unwrap().changes(&hidden);
         if !changes.is_empty() {
             for c in &changes {
                 info!(tool = %c.tool, session = %c.session_id, title = %c.title, online = c.online, "presence");
