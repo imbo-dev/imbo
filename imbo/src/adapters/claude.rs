@@ -310,11 +310,9 @@ impl Adapter for Claude {
     fn launch(&self, folder: &Folder) -> Option<Launch> {
         let claude = claude_bin()?.to_string_lossy().into_owned();
         let id = uuid::Uuid::new_v4().to_string();
+        let plugin = plugin_args();
         let mut argv = vec![claude.as_str(), "--session-id", &id];
-        let plugin = env("IMBO_WAKE_PLUGIN_DIR");
-        if let Some(p) = &plugin {
-            argv.extend(["--plugin-dir", p]);
-        }
+        argv.extend(plugin.iter().map(String::as_str));
         let argv = if folder.config == default_dir() {
             clean_argv(&[], &["CLAUDE_CONFIG_DIR"], &argv)
         } else {
@@ -331,7 +329,12 @@ impl Adapter for Claude {
         Box::pin(async move {
             let f = folder.clone();
             let text = tokio::task::spawn_blocking(move || {
-                background(&f.config, &f.path, &[], &uuid::Uuid::new_v4().to_string())
+                background(
+                    &f.config,
+                    &f.path,
+                    &plugin_args(),
+                    &uuid::Uuid::new_v4().to_string(),
+                )
             })
             .await
             .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
@@ -629,11 +632,60 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     if open_in(&dir, session_id) {
         return Err("It's open in a window that isn't connected to Imbo.".into());
     }
-    let mut args = vec!["--resume", session_id];
-    if let Some(m) = &mode {
-        args.extend(["--permission-mode", m]);
+    let mut args = vec!["--resume".to_string(), session_id.into()];
+    // Flags on a session that has run in the background before make Claude
+    // Code open a copy of it; it keeps the ones it started with.
+    if !ran_in_background(&dir, session_id) {
+        args.extend(plugin_args());
+        if let Some(m) = mode {
+            args.extend(["--permission-mode".into(), m]);
+        }
     }
     background(&dir, Path::new(&cwd), &args, session_id).map(|_| ())
+}
+
+/// Whether Claude Code's background service keeps the session, running or
+/// stopped.
+fn ran_in_background(dir: &Path, session_id: &str) -> bool {
+    let Some(claude) = claude_bin() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(claude);
+    cmd.args(["agents", "--json", "--all"])
+        .stdin(std::process::Stdio::null());
+    in_dir(&mut cmd, dir);
+    let list: Value = cmd
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default();
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| a["sessionId"] == session_id && a["id"].is_string())
+}
+
+/// Test sessions load the plugin from a folder rather than the installed one.
+fn plugin_args() -> Vec<String> {
+    env("IMBO_WAKE_PLUGIN_DIR")
+        .map(|p| vec!["--plugin-dir".into(), p])
+        .unwrap_or_default()
+}
+
+/// Run `cmd` with the config directory `dir`, as no session.
+fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
+    if dir == default_dir() {
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+    } else {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    for k in [
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+    ] {
+        cmd.env_remove(k);
+    }
 }
 
 /// Folders Claude Code's trust question was answered yes for, in every
@@ -695,7 +747,7 @@ fn project_dir(path: &Path) -> String {
 /// Run `claude --bg` with `args` in `cwd` and return what it printed, once it
 /// has handed the session to Claude Code's background service. `label` names
 /// its output file.
-fn background(dir: &Path, cwd: &Path, args: &[&str], label: &str) -> Result<String, String> {
+fn background(dir: &Path, cwd: &Path, args: &[String], label: &str) -> Result<String, String> {
     let claude = claude_bin().ok_or("Claude Code isn't installed where Imbo can find it.")?;
     let log = crate::paths::Home::resolve()
         .state()
@@ -711,22 +763,7 @@ fn background(dir: &Path, cwd: &Path, args: &[&str], label: &str) -> Result<Stri
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err);
-    // Test sessions load the plugin from a folder rather than the installed one.
-    if let Some(p) = env("IMBO_WAKE_PLUGIN_DIR") {
-        cmd.arg("--plugin-dir").arg(p);
-    }
-    if dir == default_dir() {
-        cmd.env_remove("CLAUDE_CONFIG_DIR");
-    } else {
-        cmd.env("CLAUDE_CONFIG_DIR", dir);
-    }
-    for k in [
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_MESSAGING_SOCKET",
-        "CLAUDE_CODE_MESSAGING_TOKEN",
-    ] {
-        cmd.env_remove(k);
-    }
+    in_dir(&mut cmd, dir);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Claude Code couldn't open it: {e}"))?;
