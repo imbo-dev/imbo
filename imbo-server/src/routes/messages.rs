@@ -420,20 +420,31 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
     }
 }
 
+/// The request isn't the one its `client_msg_id` was first sent with.
+pub fn used_before() -> crate::error::ApiError {
+    err(
+        ErrorCode::InvalidRequest,
+        "This client_msg_id was used for something else. Use a new one for each request.",
+    )
+}
+
 pub async fn existing_result(
     st: &St,
     c: &Caller,
     client_msg_id: &str,
 ) -> ApiResult<Option<SendResponse>> {
     let me = c.account_id;
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT id, conversation_id FROM messages WHERE from_account = $1 AND client_msg_id = $2",
+    let row: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT m.id, imbo_reads(c, $1) FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.from_account = $1 AND m.client_msg_id = $2",
     )
     .bind(me)
     .bind(client_msg_id)
     .fetch_optional(&st.db)
     .await?;
-    let Some((id, _)) = row else { return Ok(None) };
+    let Some((id, reads)) = row else {
+        return Ok(None);
+    };
     let (recipients, terminal): (i64, bool) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE a.tool <> 'terminal'), coalesce(bool_or(a.tool = 'terminal'), false)
          FROM deliveries d JOIN agents a ON a.id = d.agent_id WHERE d.message_id = $1",
@@ -441,13 +452,18 @@ pub async fn existing_result(
     .bind(id)
     .fetch_one(&st.db)
     .await?;
-    let Some(v) = views::messages(st, &[id], me, c.channels)
+    let Some(mut v) = views::messages(st, &[id], me, c.channels)
         .await?
         .into_iter()
         .next()
     else {
         return Ok(None);
     };
+    if !reads {
+        // Out of it since: that it was sent, not what the place is called now.
+        v.conversation.name = None;
+        v.conversation.title = None;
+    }
     // In a group, an inbox that got it is a member the body named (RULE-015).
     let mut mentioned = vec![];
     if v.conversation.group.is_some() && terminal {
@@ -1422,9 +1438,11 @@ pub async fn send_to_agent(
         }
     };
     let mut messages = views::messages(&st, &[message_id], c.account_id, c.channels).await?;
-    if let Some(to) = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id) {
-        with_states(&st.db, &mut messages, to).await?;
+    let to = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id);
+    if to != Some(agent_id) {
+        return Err(used_before());
     }
+    with_states(&st.db, &mut messages, agent_id).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     let message = messages
         .into_iter()

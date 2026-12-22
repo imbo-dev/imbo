@@ -411,6 +411,92 @@ def topics():
     ok("a session opens one, for its owner and itself", s == 201 and [p["name"] for p in r["conversation"]["people"]] == ["bob"] and [x["title"] for x in r["conversation"]["sessions"]] == ["b2"], r)
 
 
+def resends():
+    """A request sent again gives what it gave the first time, and only to
+    someone who still reads it; an ID used for something else opens nothing."""
+    g, main = group("rs", "bob", "carol", "dave")
+    c = channel(g, "secret name")
+    root = said("bob", c, "root")
+    t = topic("alice", root, "secret title", "secret words", accounts=[A["bob"]])[1]["conversation"]["id"]
+    h = temp("alice", "secret title", "secret words", accounts=[A["bob"]])[1]["conversation"]["id"]
+    said("alice", str(A["bob"]), "secret words")
+    d = sql("SELECT id FROM conversations WHERE kind = 'direct' AND %s IN (account_lo, account_hi) AND %s IN (account_lo, account_hi)", A["alice"], A["bob"])[0][0]
+    close = lambda who, x, key, body="outcome": ask("POST", f"/v1/topics/{x}/close", who, {"body": body, "client_msg_id": key})
+    clean = lambda r: "secret" not in json.dumps(r)
+
+    # An ID of one's own, with someone else's number in the path.
+    key = cid()
+    said("eve", str(A["alice"]), "mine", client_msg_id=key)
+    r = {x: close("eve", x, key) for x in (t, h, d, c, main)}
+    ok("closing with an ID used before shows an outsider nothing: topic, huddle, direct, channel, main", [code(x) for x in r.values()] == [(404, "not-found")] * 5 and clean(list(r.values())), r)
+    key = cid()
+    said("dave", c, "just a message", client_msg_id=key)
+    r = [close("dave", x, key) for x in (h, d)]
+    ok("nor someone of the group what isn't theirs", [x[0] for x in r] == [404] * 2 and clean(r), r)
+
+    # In the group, with the ID of an ordinary message.
+    said("bob", c, "just a message", client_msg_id=(kb := cid()))
+    r = [close("dave", t, key), close("bob", t, kb)]
+    ok("the ID of another message closes nothing", [code(x) for x in r] == [(400, "invalid-request")] * 2 and chat("alice", t)["state"] == "open" and not [m for m in page("alice", c) if m.get("closes")], r)
+    r = [ask("POST", "/v1/topics", "bob", {"message": said("bob", c, "root 2"), "title": "T", "body": "b", "client_msg_id": kb}),
+         ask("POST", "/v1/temps", "bob", {"title": "T", "body": "b", "accounts": [A["alice"]], "client_msg_id": kb})]
+    ok("nor opens a topic or a huddle", [code(x) for x in r] == [(400, "invalid-request")] * 2 and sql("SELECT count(*) FROM conversations WHERE title = 'T' AND opened_by = %s AND created_at > now() - interval '5 s'", A["bob"])[0][0] == 0, r)
+
+    # As it should be, while still in it.
+    kt, kh, kc = cid(), cid(), cid()
+    opening = {"message": said("carol", c, "root 3"), "title": "hers", "body": "first", "client_msg_id": kt}
+    huddle = {"title": "hers", "body": "first", "accounts": [A["alice"]], "client_msg_id": kh}
+    a, b = (ask("POST", "/v1/topics", "carol", opening) for _ in range(2))
+    x, y = (ask("POST", "/v1/temps", "carol", huddle) for _ in range(2))
+    same = lambda p, q: p[1]["message_id"] == q[1]["message_id"] and p[1]["conversation"]["id"] == q[1]["conversation"]["id"]
+    ok("sent again while in it: the same topic, the same huddle", same(a, b) and same(x, y) and [z[0] for z in (a, b, x, y)] == [201, 200, 201, 200], [a[0], b[0], x[0], y[0]])
+    t2, h2 = a[1]["conversation"]["id"], x[1]["conversation"]["id"]
+    a, b = close("carol", t2, kc), close("carol", t2, kc)
+    ok("the same outcome, said once", a[0] == b[0] == 200 and same(a, b) and b[1]["conversation"]["closed"]["body"] == "outcome" and len([m for m in page("alice", c) if m.get("closes")]) == 1, [a[0], b[0]])
+    said("carol", c, "her own", client_msg_id=(km := cid()))
+    mine = [m for m in page("carol", c) if m["body"] == "her own"][0]["id"]
+    said("carol", t, "in the topic", client_msg_id=(ks := cid()))
+
+    # Out of it since.
+    do("DELETE", f"/v1/conversations/{h2}/people/me", "carol")
+    do("DELETE", f"/v1/groups/{g}/members/{A['carol']}", "alice")
+    topic("alice", mine, "secret title", "secret words")
+    said("alice", h2, "secret words")
+    r = [ask("POST", "/v1/topics", "carol", opening), ask("POST", "/v1/temps", "carol", huddle), close("carol", t2, kc)]
+    ok("sent again once out of it: not found, nothing said since", [code(x) for x in r] == [(404, "not-found")] * 3 and clean(r), r)
+    r = [say("carol", c, "her own", client_msg_id=km), say("carol", t, "in the topic", client_msg_id=ks)]
+    ok("a message sent again: that it went, not what the place is called now", [x[0] for x in r] == [201] * 2 and r[0][1]["message_id"] == mine and clean(r), r)
+    r = ask("POST", f"/v1/agents/{S['c1'][0]}/messages", "carol", {"body": "x", "client_msg_id": km})
+    ok("nor through a session of hers", code(r) == (400, "invalid-request") and clean(r), r)
+    k = cid()
+    a, b = (ask("POST", f"/v1/agents/{S['c1'][0]}/messages", "carol", {"body": "to my session", "client_msg_id": k}) for _ in range(2))
+    ok("to one's own session twice: one message", a[0] == b[0] == 201 and a[1]["message"]["id"] == b[1]["message"]["id"], [a, b])
+
+
+def session_view():
+    """What a session gets back of a conversation: who is there, never what
+    was said there."""
+    g, main = group("sv", "bob")
+    c = channel(g, "c", "b1", "b2")
+    m = said("alice", c, "root")
+    sees = lambda b: [k for k in ("last",) if k in b["conversation"]] + (["outcome"] if "body" in b["conversation"].get("closed", {}) else [])
+    post = lambda path, body, actor="b1": ask("POST", path, None, body, actor=actor)
+    r = {"open": post("/v1/topics", {"message": m, "title": "T", "body": "words", "client_msg_id": cid()})}
+    t = r["open"][1]["conversation"]["id"]
+    r["huddle"] = post("/v1/temps", {"title": "H", "body": "words", "accounts": [A["alice"]], "client_msg_id": cid()})
+    r["pull"] = post(f"/v1/conversations/{t}/pull", {"sessions": [S["b2"][0]]})
+    r["add"] = ask("PUT", f"/v1/conversations/{t}/sessions/{S['b1'][0]}", None, actor="b2")
+    r["close"] = post(f"/v1/topics/{t}/close", {"body": "what came of it", "client_msg_id": (k := cid())})
+    r["close again"] = post(f"/v1/topics/{t}/close", {"body": "what came of it", "client_msg_id": k})
+    r["get"] = ask("GET", f"/v1/conversations/{t}", None, actor="b1")
+    r["get channel"] = ask("GET", f"/v1/conversations/{c}", None, actor="b1")
+    r["reopen"] = post(f"/v1/topics/{t}/reopen", {})
+    ok("every answer to a session leaves out the last message and the outcome", all(x[0] < 300 and not sees(x[1]) for x in r.values()), {k: (x[0], sees(x[1]) if x[0] < 300 else x[1]) for k, x in r.items()})
+    ok("and says who is there", {x["title"] for x in r["pull"][1]["conversation"]["sessions"]} == {"b1", "b2"} and [x["name"] for x in r["huddle"][1]["conversation"]["people"]] == ["bob", "alice"])
+    do("POST", f"/v1/topics/{t}/close", "bob", {"body": "what came of it", "client_msg_id": cid()})
+    ok("its owner gets both", sees({"conversation": chat("bob", t)}) == ["last", "outcome"])
+
+
 def temps():
     g, main = group("te", "bob")
     s, r = temp("alice", "发版", "对一下", accounts=[A["eve"]], sessions=[S["b1"][0]])
@@ -717,7 +803,7 @@ def endings():
     ok("a huddle needs no group", chat("bob", h)["id"] == h and say("bob", h, "alone")[0] == 201)
 
 
-CASES = [channels, listening, unread, rings, topics, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings]
+CASES = [channels, listening, unread, rings, topics, resends, session_view, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings]
 
 
 def main():
