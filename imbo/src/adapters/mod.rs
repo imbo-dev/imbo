@@ -10,6 +10,7 @@ pub mod codex;
 pub mod copilot;
 pub mod cursor;
 pub mod dsh;
+pub mod grok;
 pub mod hermes;
 pub mod kimi;
 pub mod mcode;
@@ -37,7 +38,7 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 16] = [
+static ALL: [&dyn Adapter; 17] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
@@ -48,6 +49,7 @@ static ALL: [&dyn Adapter; 16] = [
     &copilot::COPILOT,
     &cmdcode::CMDCODE,
     &codewhale::CODEWHALE,
+    &grok::GROK,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
@@ -853,6 +855,109 @@ fn allow_rule(root: &mut Map<String, Value>, rule: &str, add: bool) -> Result<()
 }
 
 /// `imbo` as a hook command, with `IMBO_HOME` for a second home (tests).
+/// Put back what Imbo replaced, unless the user changed it since.
+fn put_back(text: &str, section: &str, key: &str, before: &Value) -> String {
+    match before[format!("{section}.{key}")].as_str() {
+        Some(was) => set_key(text, section, key, was).0,
+        None => drop_key(text, section, key),
+    }
+}
+
+/// Lines of `[section]`, as the range after its header.
+fn table(lines: &[&str], section: &str) -> Option<(usize, usize)> {
+    let head = lines
+        .iter()
+        .position(|l| l.trim() == format!("[{section}]"))?;
+    let end = lines[head + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map_or(lines.len(), |i| head + 1 + i);
+    Some((head, end))
+}
+
+/// The lines `key` takes in `lines[range]`, a list that runs over several
+/// lines included.
+fn key_lines(lines: &[&str], range: (usize, usize), key: &str) -> Option<(usize, usize)> {
+    let at = (range.0 + 1..range.1).find(|i| {
+        lines[*i]
+            .trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })?;
+    let value = lines[at].split_once('=').map_or("", |(_, v)| v).trim();
+    if !value.starts_with('[') || value.contains(']') {
+        return Some((at, at + 1));
+    }
+    let close = (at + 1..range.1)
+        .find(|i| lines[*i].contains(']'))
+        .unwrap_or(at);
+    Some((at, close + 1))
+}
+
+/// Set `key` in a TOML `[section]` to `value`, writing the table or the key
+/// when it isn't there yet; the second value is what was there before. For
+/// tools whose own `config set` can't reach a nested key.
+fn set_key(config: &str, section: &str, key: &str, value: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = config.lines().collect();
+    let line = format!("{key} = {value}");
+    let Some(range) = table(&lines, section) else {
+        let mut text = config.trim_end().to_string();
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("[{section}]\n{line}\n"));
+        return (text, None);
+    };
+    let Some((from, to)) = key_lines(&lines, range, key) else {
+        let mut out = lines[..=range.0].to_vec();
+        out.push(&line);
+        out.extend(&lines[range.0 + 1..]);
+        return (joined(&out, config), None);
+    };
+    let was = lines[from..to]
+        .iter()
+        .map(|l| l.split_once('=').map_or(*l, |(_, v)| v))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    let mut out = lines[..from].to_vec();
+    out.push(&line);
+    out.extend(&lines[to..]);
+    (joined(&out, config), Some(was))
+}
+
+/// Take `key` out of `[section]`, and the table with it once it is empty.
+fn drop_key(config: &str, section: &str, key: &str) -> String {
+    let lines: Vec<&str> = config.lines().collect();
+    let Some(range) = table(&lines, section) else {
+        return config.to_string();
+    };
+    let Some((from, to)) = key_lines(&lines, range, key) else {
+        return config.to_string();
+    };
+    let alone =
+        (range.0 + 1..range.1).all(|i| (from..to).contains(&i) || lines[i].trim().is_empty());
+    let (from, to) = if alone {
+        // The table header was written with a blank line before it; take that back too.
+        let head = range.0 - usize::from(range.0 > 0 && lines[range.0 - 1].trim().is_empty());
+        (head, range.1)
+    } else {
+        (from, to)
+    };
+    let mut out = lines[..from].to_vec();
+    out.extend(&lines[to..]);
+    joined(&out, config)
+}
+
+fn joined(lines: &[&str], like: &str) -> String {
+    let mut s = lines.join("\n");
+    if like.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
 fn hook_command(home: &crate::paths::Home, args: &str) -> String {
     let exe = sh_quote(&crate::paths::exe().to_string_lossy());
     if home.is_primary() {
@@ -896,6 +1001,35 @@ pub fn read_stdin() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
+
+    #[test]
+    fn a_toml_key_is_replaced_and_put_back() {
+        let (text, was) = set_key(TOML, "control_socket", "enabled", "true");
+        assert_eq!(was.as_deref(), Some("false"));
+        assert!(text.contains("[control_socket]\nenabled = true\n"));
+        assert!(text.contains("trust_level = \"trusted\""));
+        let back = put_back(
+            &text,
+            "control_socket",
+            "enabled",
+            &json!({ "control_socket.enabled": was }),
+        );
+        assert_eq!(back, TOML);
+    }
+
+    #[test]
+    fn a_toml_table_goes_away_with_the_key_imbo_added() {
+        let plain = "provider = \"deepseek\"\n";
+        let (text, was) = set_key(plain, "control_socket", "enabled", "true");
+        assert_eq!(was, None);
+        assert_eq!(
+            text,
+            "provider = \"deepseek\"\n\n[control_socket]\nenabled = true\n"
+        );
+        assert_eq!(drop_key(&text, "control_socket", "enabled"), plain);
+    }
 
     fn agent(var: &str, value: &str) -> Option<Unsure> {
         other_agent(|k| (k == var).then(|| value.to_string()), |_| false)

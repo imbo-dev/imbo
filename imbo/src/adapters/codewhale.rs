@@ -18,8 +18,8 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, edit_json, env, object, on_path, run,
-    server_env, write_text,
+    Adapter, Connected, Found, Install, Paste, PastedImage, edit_json, env, object, on_path,
+    put_back, run, server_env, set_key, write_text,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -258,14 +258,6 @@ fn turn_on(saved: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Put back what Imbo replaced, unless the user changed it since.
-fn put_back(text: &str, section: &str, key: &str, before: &Value) -> String {
-    match before[format!("{section}.{key}")].as_str() {
-        Some(was) => set_key(text, section, key, was).0,
-        None => drop_key(text, section, key),
-    }
-}
-
 /// The tools `[tools] always_load` lists.
 fn loaded_tools(config: &str) -> Vec<String> {
     toml::from_str::<toml::Table>(config)
@@ -279,100 +271,6 @@ fn loaded_tools(config: &str) -> Vec<String> {
             )
         })
         .unwrap_or_default()
-}
-
-/// Lines of `[section]`, as the range after its header.
-fn table(lines: &[&str], section: &str) -> Option<(usize, usize)> {
-    let head = lines
-        .iter()
-        .position(|l| l.trim() == format!("[{section}]"))?;
-    let end = lines[head + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .map_or(lines.len(), |i| head + 1 + i);
-    Some((head, end))
-}
-
-/// The lines `key` takes in `lines[range]`, a list that runs over several
-/// lines included.
-fn key_lines(lines: &[&str], range: (usize, usize), key: &str) -> Option<(usize, usize)> {
-    let at = (range.0 + 1..range.1).find(|i| {
-        lines[*i]
-            .trim_start()
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
-    })?;
-    let value = lines[at].split_once('=').map_or("", |(_, v)| v).trim();
-    if !value.starts_with('[') || value.contains(']') {
-        return Some((at, at + 1));
-    }
-    let close = (at + 1..range.1)
-        .find(|i| lines[*i].contains(']'))
-        .unwrap_or(at);
-    Some((at, close + 1))
-}
-
-/// Set `key` in `[section]` to `value`, writing the table or the key when it
-/// isn't there yet; the second value is what was there before.
-fn set_key(config: &str, section: &str, key: &str, value: &str) -> (String, Option<String>) {
-    let lines: Vec<&str> = config.lines().collect();
-    let line = format!("{key} = {value}");
-    let Some(range) = table(&lines, section) else {
-        let mut text = config.trim_end().to_string();
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&format!("[{section}]\n{line}\n"));
-        return (text, None);
-    };
-    let Some((from, to)) = key_lines(&lines, range, key) else {
-        let mut out = lines[..=range.0].to_vec();
-        out.push(&line);
-        out.extend(&lines[range.0 + 1..]);
-        return (joined(&out, config), None);
-    };
-    let was = lines[from..to]
-        .iter()
-        .map(|l| l.split_once('=').map_or(*l, |(_, v)| v))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    let mut out = lines[..from].to_vec();
-    out.push(&line);
-    out.extend(&lines[to..]);
-    (joined(&out, config), Some(was))
-}
-
-/// Take `key` out of `[section]`, and the table with it once it is empty.
-fn drop_key(config: &str, section: &str, key: &str) -> String {
-    let lines: Vec<&str> = config.lines().collect();
-    let Some(range) = table(&lines, section) else {
-        return config.to_string();
-    };
-    let Some((from, to)) = key_lines(&lines, range, key) else {
-        return config.to_string();
-    };
-    let alone =
-        (range.0 + 1..range.1).all(|i| (from..to).contains(&i) || lines[i].trim().is_empty());
-    let (from, to) = if alone {
-        // The table header was written with a blank line before it; take that back too.
-        let head = range.0 - usize::from(range.0 > 0 && lines[range.0 - 1].trim().is_empty());
-        (head, range.1)
-    } else {
-        (from, to)
-    };
-    let mut out = lines[..from].to_vec();
-    out.extend(&lines[to..]);
-    joined(&out, config)
-}
-
-fn joined(lines: &[&str], like: &str) -> String {
-    let mut s = lines.join("\n");
-    if like.ends_with('\n') {
-        s.push('\n');
-    }
-    s
 }
 
 fn found(session_id: &str) -> Found {
@@ -552,21 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_the_control_socket_on_keeps_what_was_there() {
-        let (text, was) = set_key(CONFIG, "control_socket", "enabled", "true");
-        assert_eq!(was.as_deref(), Some("false"));
-        assert!(text.contains("[control_socket]\nenabled = true\n"));
-        assert!(text.contains("trust_level = \"trusted\""));
-        let back = put_back(
-            &text,
-            "control_socket",
-            "enabled",
-            &json!({ "control_socket.enabled": was }),
-        );
-        assert_eq!(back, CONFIG);
-    }
-
-    #[test]
     fn imbos_tools_join_the_users_own_and_leave_again() {
         let loaded = loaded_tools(CONFIG);
         assert_eq!(loaded, vec!["mine"]);
@@ -584,17 +467,5 @@ mod tests {
             &json!({ "tools.always_load": was }),
         );
         assert_eq!(loaded_tools(&back), vec!["mine"]);
-    }
-
-    #[test]
-    fn a_table_imbo_added_goes_away_with_its_key() {
-        let plain = "provider = \"deepseek\"\n";
-        let (text, was) = set_key(plain, "control_socket", "enabled", "true");
-        assert_eq!(was, None);
-        assert_eq!(
-            text,
-            "provider = \"deepseek\"\n\n[control_socket]\nenabled = true\n"
-        );
-        assert_eq!(drop_key(&text, "control_socket", "enabled"), plain);
     }
 }

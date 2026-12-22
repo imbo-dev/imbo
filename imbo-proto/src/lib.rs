@@ -24,6 +24,7 @@ pub const TOOL_CLAUDE: &str = "claude-code";
 pub const TOOL_CODEX: &str = "codex";
 pub const TOOL_OPENCODE: &str = "opencode";
 pub const TOOL_CURSOR: &str = "cursor";
+pub const TOOL_GROK: &str = "grok";
 pub const TOOL_MCODE: &str = "minimax-code";
 pub const TOOL_ZCODE: &str = "zcode";
 pub const TOOL_KIMI: &str = "kimi-code";

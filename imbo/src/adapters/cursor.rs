@@ -196,6 +196,10 @@ impl Adapter for Cursor {
     fn find(&self) -> Install {
         let own = user_home().join(".local/bin/cursor-agent");
         match crate::paths::which("cursor-agent").or_else(|| own.is_file().then_some(own)) {
+            // Grok Build's installer takes this name over when it is free.
+            // What the program says it is decides, not the name, and Grok
+            // Build has an adapter of its own.
+            Some(p) if super::grok::is_grok(&p) => Install::Missing,
             Some(p) => Install::Found(p),
             None => Install::Missing,
         }
@@ -326,6 +330,11 @@ fn open_chats(pid: u32) -> Vec<String> {
 }
 
 /// Cursor reads these two from the home folder whatever its settings say.
+/// Whether Imbo's MCP server is in the Cursor CLI's config.
+pub(super) fn connected() -> bool {
+    super::read_json(&mcp_file()).is_ok_and(|v| v["mcpServers"]["imbo"].is_object())
+}
+
 fn mcp_file() -> PathBuf {
     user_home().join(".cursor/mcp.json")
 }
