@@ -46,16 +46,25 @@ impl Adapter for Grok {
         "Grok Build"
     }
 
-    /// Grok puts the session in the environment of everything it runs, the
-    /// MCP server included.
+    /// Grok puts the session in the environment of the commands it runs. The
+    /// unified package clears that of the MCP server, whose session is the
+    /// one the hooks reported for a process above it.
     fn session(&self, _meta: &[&Map<String, Value>]) -> Option<String> {
-        env("GROK_SESSION_ID")
+        env("GROK_SESSION_ID").or_else(|| {
+            crate::procs::ancestors()
+                .into_iter()
+                .find_map(|pid| remembered(self.id(), pid))
+        })
     }
 
-    /// Grok says `Cursor` at initialize, the name the Cursor CLI it grew out
-    /// of used; `IMBO_HOST` is what tells the two apart (see `host`).
     fn mcp_client(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The unified package says `Cursor` at initialize, the name of the CLI
+    /// it grew out of.
+    fn owns_mcp(&self, client: &str) -> bool {
+        client == "Cursor"
     }
 
     /// Grok calls MCP tools as `imbo__<tool>`, so Imbo's names stay bare.
@@ -373,6 +382,18 @@ fn dir() -> PathBuf {
     user_home().join(".grok")
 }
 
+/// Whether the tool that runs this process is Grok Build.
+pub(super) fn above() -> bool {
+    super::tool_process()
+        .and_then(|pid| crate::procs::args(pid).into_iter().next())
+        .is_some_and(|program| is_program(&program))
+}
+
+/// Grok Build runs from its own folder, or as `grok`.
+fn is_program(program: &str) -> bool {
+    program.contains("/.grok/") || program.rsplit('/').next() == Some("grok")
+}
+
 /// Whether the program at `path` is Grok Build, whatever it is called.
 pub(super) fn is_grok(path: &Path) -> bool {
     version(&super::run(path, &["--version"]).unwrap_or_default()).is_some()
@@ -414,6 +435,18 @@ mod tests {
         );
         assert_eq!(version("cursor-agent 2026.12.15-99da7c2"), None);
         assert!(version("grok 1.0.9").unwrap() < MIN_VERSION);
+    }
+
+    #[test]
+    fn grok_is_told_from_the_cursor_cli_by_the_program_that_runs() {
+        assert!(is_program(
+            "/home/me/.grok/runtime/aa217650/host-dist/bin/node"
+        ));
+        assert!(is_program("grok"));
+        assert!(!is_program(
+            "/home/me/.local/share/cursor-agent/versions/1/node"
+        ));
+        assert!(!is_program("cursor-agent"));
     }
 
     #[test]

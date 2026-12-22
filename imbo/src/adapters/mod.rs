@@ -37,10 +37,11 @@ use crate::paths::Home;
 /// Every tool Imbo works with. Without `IMBO_HOST` a session is recognised
 /// by the first adapter that claims it, so the order matters when two tools
 /// leave the same marks: ZCode sets Claude Code's session variable for its
-/// hooks, and tools started from a Claude Code or Codex shell inherit theirs
-/// (ADR-018).
+/// hooks, Grok Build sets the Cursor CLI's for its commands, and tools
+/// started from a Claude Code or Codex shell inherit theirs (ADR-018).
 static ALL: [&dyn Adapter; 18] = [
     &zcode::ZCODE,
+    &grok::GROK,
     &cursor::CURSOR,
     &mcode::MCODE,
     &kimi::KIMI,
@@ -51,7 +52,6 @@ static ALL: [&dyn Adapter; 18] = [
     &cmdcode::CMDCODE,
     &codewhale::CODEWHALE,
     &codebuddy::CODEBUDDY,
-    &grok::GROK,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
@@ -97,9 +97,16 @@ pub fn host(client: &str) -> Host {
         .copied()
         .find(|a| a.mcp_client().is_some_and(|c| client.starts_with(c)));
     if let Some(a) = env("IMBO_HOST").and_then(|h| get(&h)) {
-        return match by_name {
-            Some(b) if b.id() != a.id() => Host::Imported,
-            _ => Host::Tool(a),
+        // Grok Build calls itself Cursor, and besides its own config loads
+        // what Imbo wrote for other tools.
+        let imported = match by_name {
+            Some(b) if b.id() != a.id() => !a.owns_mcp(client),
+            _ => a.id() != imbo_proto::TOOL_GROK && grok::above(),
+        };
+        return if imported {
+            Host::Imported
+        } else {
+            Host::Tool(a)
         };
     }
     if by_name.is_some_and(|b| b.id() == imbo_proto::TOOL_CURSOR) {
