@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::adapters::Unsure;
 use crate::paths::Home;
 
 pub struct Local {
@@ -26,17 +27,20 @@ pub enum Heard {
 }
 
 /// Acting session from the environment (ADR-008): a terminal command run
-/// inside an agent session acts as that session. `Err` inside a tool's
-/// session that can't be told apart: the command must not act as the
-/// person (RULE-005).
+/// inside an agent session acts as that session. `Err` when an agent runs
+/// it and Imbo can't tell which session that is: the command must not act
+/// as the person (RULE-005).
 pub fn env_actor() -> Result<Option<String>, Problem> {
-    crate::adapters::terminal_actor().map_err(|tool| {
-        Problem::new(
-            ErrorCode::InvalidRequest,
-            format!(
+    crate::adapters::terminal_actor().map_err(|why| {
+        let text = match why {
+            Unsure::Session(tool) => format!(
                 "This command runs inside a {tool} session, but Imbo can't tell which one. Use Imbo's tools in that session instead."
             ),
-        )
+            Unsure::Tool { name, mark } => format!(
+                "The agent of {name} runs this command ({mark}), and Imbo doesn't work with that tool, so it won't act as you. To do this yourself, run it in your own terminal."
+            ),
+        };
+        Problem::new(ErrorCode::InvalidRequest, text)
     })
 }
 

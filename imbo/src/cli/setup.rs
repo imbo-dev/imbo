@@ -159,6 +159,20 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         let picked = pick.initial_values(ticked).interact()?;
         chosen.retain(|(a, _)| picked.contains(&a.id()));
     }
+    let mut agreed = vec![];
+    for (a, bin) in chosen {
+        if let Some(question) = a.consent()
+            && !(console::Term::stderr().is_term()
+                && cliclack::confirm(question)
+                    .initial_value(false)
+                    .interact()?)
+        {
+            cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))?;
+            continue;
+        }
+        agreed.push((a, bin));
+    }
+    let chosen = agreed;
     let changes: Vec<String> = chosen.iter().map(|(a, _)| a.changes()).collect();
     if !changes.is_empty() {
         cliclack::log::info(format!(
@@ -277,6 +291,9 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Said of a tool whose `consent` was not given.
+const NEEDS_YES: &str = "Imbo needs that setting; run `imbo setup` again to turn it on";
+
 /// The tools the last setup connected (ADR-026): `imbo update` reconnects these.
 fn tools_path(home: &Home) -> PathBuf {
     home.state().join("tools")
@@ -319,6 +336,9 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
             continue;
         };
         match a.find() {
+            Install::Found(_) if a.consent().is_some() => {
+                ui::warn_line(&format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))
+            }
             Install::Found(bin) => match a.connect(home, &bin) {
                 Ok(done) => {
                     reconnected = true;

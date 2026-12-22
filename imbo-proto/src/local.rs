@@ -174,6 +174,9 @@ pub struct ListenerStatus {
     /// handing over anything: stop asking the agent to start another.
     #[serde(default)]
     pub stalled: bool,
+    /// A listener has handed over messages since this was last asked.
+    #[serde(default)]
+    pub handed: bool,
 }
 
 /// `imbo status` payload.

@@ -96,6 +96,8 @@ pub async fn send(
                 .into_owned()
         })
         .collect();
+    // Before the files go up in anyone's name.
+    env_actor().map_err(|p| report(&p))?;
     let uploaded = upload(&paths).await?;
     let mut req =
         json!({ "to": to, "body": body, "client_msg_id": uuid::Uuid::now_v7().to_string() });
