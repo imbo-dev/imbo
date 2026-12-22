@@ -28,14 +28,9 @@ use crate::render;
 const MIN_VERSION: [u32; 3] = [0, 10, 5];
 /// Codewhale waits this long for an answer, and so does Imbo.
 const CALL_LIMIT: Duration = Duration::from_secs(6);
-/// Imbo's tools, as Codewhale names them once it has loaded them.
-const TOOLS: [&str; 5] = [
-    "mcp_imbo_send",
-    "mcp_imbo_inbox",
-    "mcp_imbo_contacts",
-    "mcp_imbo_groups",
-    "mcp_imbo_accept",
-];
+/// What Codewhale puts before the names of Imbo's tools once it has loaded
+/// them.
+const PREFIX: &str = "mcp_imbo_";
 
 pub static CODEWHALE: Codewhale = Codewhale;
 
@@ -186,7 +181,7 @@ impl Adapter for Codewhale {
             "args": ["mcp"],
             "env": server_env(home, self.id()),
             // Imbo's tools run without asking each time (ADR-013).
-            "always_allow_tools": ["send", "inbox", "contacts", "groups", "accept"],
+            "always_allow_tools": crate::mcp::tool_names(),
         });
         edit_json(&mcp_file(), "servers.imbo", |root| {
             object(root, "servers")?.insert("imbo".into(), server);
@@ -228,33 +223,36 @@ fn saved(home: &Home) -> PathBuf {
 /// tables itself and keeps what was there to put back.
 fn turn_on(saved: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(config_file()).unwrap_or_default();
-    let loaded = loaded_tools(&text);
-    if control_socket_on() && TOOLS.iter().all(|t| loaded.iter().any(|l| l == t)) {
+    let mut loaded = loaded_tools(&text);
+    let missing: Vec<String> = crate::mcp::tool_names()
+        .into_iter()
+        .map(|t| format!("{PREFIX}{t}"))
+        .filter(|t| !loaded.contains(t))
+        .collect();
+    if control_socket_on() && missing.is_empty() {
         return Ok(());
     }
     let (text, control) = set_key(&text, "control_socket", "enabled", "true");
     // Without always_load the model doesn't see the tools and runs
     // `codewhale mcp` from a shell instead, asking every time.
-    let mut all = loaded.clone();
-    all.extend(
-        TOOLS
-            .iter()
-            .filter(|t| !loaded.iter().any(|l| l == *t))
-            .map(|t| (*t).to_string()),
-    );
-    let list = all
+    loaded.extend(missing);
+    let list = loaded
         .iter()
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(", ");
     let (text, tools) = set_key(&text, "tools", "always_load", &format!("[{list}]"));
     write_text(&config_file(), &text).map_err(|e| e.to_string())?;
-    let _ = crate::paths::write_private(
-        saved,
-        json!({ "control_socket.enabled": control, "tools.always_load": tools })
-            .to_string()
-            .as_bytes(),
-    );
+    // Setting up again adds the tools Imbo has got since; what the user had
+    // is what the first time found.
+    if !saved.exists() {
+        let _ = crate::paths::write_private(
+            saved,
+            json!({ "control_socket.enabled": control, "tools.always_load": tools })
+                .to_string()
+                .as_bytes(),
+        );
+    }
     Ok(())
 }
 
