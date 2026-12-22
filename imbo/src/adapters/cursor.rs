@@ -13,8 +13,8 @@ use imbo_proto::local::{LocalFile, LocalRequest};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, our_hook, remember, remembered_all, server_env,
+    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, allow_rule, drop_empty,
+    edit_json, env, hook_command, object, our_hook, remember, remembered_all, server_env,
 };
 use crate::local::{Heard, Local};
 use crate::paths::{Home, exe, tilde, user_home};
@@ -233,7 +233,7 @@ impl Adapter for Cursor {
         let warning = edit_json(
             &cli_config(),
             &format!("\"{RULE}\" in permissions.allow, or Cursor asks before each Imbo tool"),
-            |root| allow(root, true),
+            |root| allow_rule(root, RULE, true),
         )
         .err();
         Ok(Connected {
@@ -250,7 +250,7 @@ impl Adapter for Cursor {
             Ok(())
         });
         let _ = edit_json(&hooks_file(), "", |root| set_hooks(root, home, false));
-        let _ = edit_json(&cli_config(), "", |root| allow(root, false));
+        let _ = edit_json(&cli_config(), "", |root| allow_rule(root, RULE, false));
     }
 }
 
@@ -385,24 +385,6 @@ fn set_hooks(root: &mut Map<String, Value>, home: &Home, add: bool) -> Result<()
     Ok(())
 }
 
-fn allow(root: &mut Map<String, Value>, add: bool) -> Result<(), String> {
-    if !add && !root.contains_key("permissions") {
-        return Ok(());
-    }
-    let rules = object(root, "permissions")?
-        .entry("allow")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("`permissions.allow` isn't a list")?;
-    let has = rules.iter().any(|r| r == RULE);
-    if add && !has {
-        rules.push(json!(RULE));
-    } else if !add {
-        rules.retain(|r| r != RULE);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,19 +424,5 @@ mod tests {
                 "stop": [ { "command": "notify.sh" } ],
                 "afterFileEdit": [ { "command": "fmt.sh" } ] } })
         );
-    }
-
-    #[test]
-    fn allow_rule_is_added_once_and_removed() {
-        let mut v = json!({ "permissions": { "allow": ["Shell(ls)"], "deny": [] }, "model": "x" });
-        let root = v.as_object_mut().unwrap();
-        allow(root, true).unwrap();
-        allow(root, true).unwrap();
-        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)", RULE]));
-        allow(root, false).unwrap();
-        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)"]));
-        let mut empty = Map::new();
-        allow(&mut empty, false).unwrap();
-        assert!(empty.is_empty());
     }
 }

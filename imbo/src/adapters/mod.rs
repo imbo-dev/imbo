@@ -13,6 +13,7 @@ pub mod mcode;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
+pub mod qwen;
 mod sockets;
 pub mod zcode;
 
@@ -33,13 +34,14 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 12] = [
+static ALL: [&dyn Adapter; 13] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
     &kimi::KIMI,
     &omp::OMP,
     &pi::PI,
+    &qwen::QWEN,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
@@ -816,6 +818,26 @@ fn drop_empty(parent: &mut Map<String, Value>, key: &str) {
     }
 }
 
+/// Add `rule` to `permissions.allow` of a tool's settings, once, or take it
+/// out.
+fn allow_rule(root: &mut Map<String, Value>, rule: &str, add: bool) -> Result<(), String> {
+    if !add && !root.contains_key("permissions") {
+        return Ok(());
+    }
+    let rules = object(root, "permissions")?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("`permissions.allow` isn't a list")?;
+    let has = rules.iter().any(|r| r == rule);
+    if add && !has {
+        rules.push(json!(rule));
+    } else if !add {
+        rules.retain(|r| r != rule);
+    }
+    Ok(())
+}
+
 /// `imbo` as a hook command, with `IMBO_HOME` for a second home (tests).
 fn hook_command(home: &crate::paths::Home, args: &str) -> String {
     let exe = sh_quote(&crate::paths::exe().to_string_lossy());
@@ -946,5 +968,20 @@ mod tests {
         ] {
             assert!(!ask_for_listener(&st, false) && !ask_for_listener(&st, true));
         }
+    }
+
+    #[test]
+    fn allow_rule_is_added_once_and_removed() {
+        const RULE: &str = "Mcp(imbo:*)";
+        let mut v = json!({ "permissions": { "allow": ["Shell(ls)"], "deny": [] }, "model": "x" });
+        let root = v.as_object_mut().unwrap();
+        allow_rule(root, RULE, true).unwrap();
+        allow_rule(root, RULE, true).unwrap();
+        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)", RULE]));
+        allow_rule(root, RULE, false).unwrap();
+        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)"]));
+        let mut empty = Map::new();
+        allow_rule(&mut empty, RULE, false).unwrap();
+        assert!(empty.is_empty());
     }
 }
