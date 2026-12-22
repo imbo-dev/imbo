@@ -341,7 +341,7 @@ pub async fn run() -> anyhow::Result<()> {
         creds: RwLock::new(home.credentials()),
         dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
         home: home.clone(),
-        sessions: Mutex::new(Sessions::default()),
+        sessions: Mutex::new(Sessions::new(home.folders_key())),
         out: Mutex::new(None),
         link: Mutex::new(LinkState::default()),
         notices: Mutex::new(VecDeque::new()),

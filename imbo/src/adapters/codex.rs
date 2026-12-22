@@ -138,6 +138,7 @@ impl Adapter for Codex {
             session_id: session_id.into(),
             title: String::new(),
             online: true,
+            folder: None,
         })
     }
 
@@ -169,12 +170,14 @@ impl Adapter for Codex {
                     session_id: id.clone(),
                     title: String::new(),
                     online: true,
+                    folder: None,
                 })
                 .collect();
             list.extend(threads.into_iter().map(|(t, _)| Found {
                 session_id: t.id,
                 title: t.title,
                 online: true,
+                folder: Some(t.cwd),
             }));
             Ok(list)
         })

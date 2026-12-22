@@ -2,6 +2,8 @@
 //! Client, MCP process and daemon are the same binary, so this is not a
 //! public contract.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -93,6 +95,8 @@ pub enum LocalRequest {
         tool: String,
         session_id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
         #[serde(default)]
         remove: bool,
     },

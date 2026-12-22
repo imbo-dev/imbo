@@ -164,16 +164,22 @@ pub async fn list(State(st): State<St>, Extension(c): Extension<Caller>) -> ApiR
     Ok(Json(ConversationsResponse { conversations }).into_response())
 }
 
-/// One conversation in full, with who is in it.
+/// One conversation in full, with who is in it. A session asks for it to
+/// know who it can name there, and reads only what is sent to it.
 pub async fn get(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ChatResponse>> {
-    c.require_person()?;
     let id = rooms::parse_id(&id)?;
     kind_of(&st, id, &c).await?;
-    let conversation = rooms::chat(&st, c.account_id, id).await?;
+    let mut conversation = rooms::chat(&st, c.account_id, id).await?;
+    if c.actor.is_some() {
+        conversation.last = None;
+        if let Some(closed) = &mut conversation.closed {
+            closed.body = None;
+        }
+    }
     Ok(Json(ChatResponse { conversation }))
 }
 
@@ -620,7 +626,7 @@ pub async fn prefs(
         pinned,
         marked_unread,
         muted: now_muted,
-        notify: Some(notify).filter(|_| c.channels),
+        notify: c.channels.then_some(notify),
     }))
 }
 

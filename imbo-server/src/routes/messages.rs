@@ -9,7 +9,7 @@ use imbo_proto::api::{
     AccountRef, AgentRef, ConversationRef, GroupRef, InboxItem, InboxResponse, LikesResponse,
     Mention, MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, SendResponse,
 };
-use imbo_proto::text::{Address, parse_address};
+use imbo_proto::text::{Address, mentioned, parse_address};
 use imbo_proto::{
     Candidate, ErrorCode, MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES, MAX_QUOTE_TEXT_CHARS,
     TOOL_TERMINAL,
@@ -531,54 +531,6 @@ enum Named {
     Person(i32),
 }
 
-/// RULE-015: which of `names` (who, one of their names) the body names
-/// with `@`. Case doesn't matter, the longest name wins and names as long
-/// all count; a name ending in an ASCII letter or digit must not run on
-/// into another one, `-` or `_`.
-fn mentioned(body: &str, names: &[(Named, String)]) -> Vec<Named> {
-    let mut hit = vec![];
-    for (i, _) in body.match_indices('@') {
-        let rest = &body[i + 1..];
-        let mut best = 0;
-        let mut who = vec![];
-        for (named, name) in names {
-            let Some(len) = names_at(rest, name) else {
-                continue;
-            };
-            if len > best {
-                best = len;
-                who.clear();
-            }
-            if len == best && !who.contains(named) {
-                who.push(*named);
-            }
-        }
-        hit.extend(who);
-    }
-    hit.sort_unstable();
-    hit.dedup();
-    hit
-}
-
-/// How many bytes of `rest` the name takes, if `rest` starts with it.
-fn names_at(rest: &str, name: &str) -> Option<usize> {
-    let last = name.chars().last()?;
-    let mut chars = rest.char_indices();
-    for n in name.chars() {
-        let (_, c) = chars.next()?;
-        if !c.to_lowercase().eq(n.to_lowercase()) {
-            return None;
-        }
-    }
-    let len = chars.next().map_or(rest.len(), |(i, _)| i);
-    let next = rest[len..].chars().next();
-    let runs_on = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if last.is_ascii_alphanumeric() && next.is_some_and(runs_on) {
-        return None;
-    }
-    Some(len)
-}
-
 fn expired() -> ApiError {
     err(
         ErrorCode::FileExpired,
@@ -680,9 +632,10 @@ const UNSEEN: i64 = 20;
 /// where it writes to counts: the channel, the contact (any of their
 /// sessions, or in person), or that one of the account's own sessions. In a
 /// topic or a huddle everything said does, sent to this session or not, so
-/// one that was pulled in reads what was said before it speaks up.
+/// one that was pulled in reads what was said before it speaks up. Clients
+/// from before channels get it as text, only for the `seen` they give.
 async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> ApiResult<()> {
-    let Some(actor) = c.actor.as_ref().filter(|_| c.channels).map(|a| a.id) else {
+    let Some(actor) = c.actor.as_ref().map(|a| a.id) else {
         return Ok(());
     };
     let newer: Vec<i64> = match (target, seen) {
@@ -734,6 +687,28 @@ async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> 
     };
     if newer.is_empty() {
         return Ok(());
+    }
+    if !c.channels {
+        let first = &newer[..newer.len().min(10)];
+        let last = first[first.len() - 1];
+        let text: String = views::messages(st, first, c.account_id, false)
+            .await?
+            .iter()
+            .map(|m| {
+                format!(
+                    "\n\n[Imbo message #{}] from {}\n{}",
+                    m.id,
+                    m.from.display(),
+                    m.body
+                )
+            })
+            .collect();
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            format!(
+                "Not sent: this came in while you were writing. Read it, then decide whether you still need to send anything; if so, call send again with seen={last}.{text}"
+            ),
+        ));
     }
     let more = (newer.len() as i64 - UNSEEN).max(0);
     let unseen = views::messages(st, &newer[more as usize..], c.account_id, true).await?;
@@ -1131,7 +1106,15 @@ async fn to_room(
     // RULE-015: naming sessions sends it to them only; a member named is
     // told as well (ADR-059).
     let picked = match &draft.mentions {
-        Some(m) => given(m, &room, &sessions, &readers)?,
+        Some(m) => {
+            let mut picked = given(m, &room, &sessions, &readers)?;
+            // Naming the one who writes names nobody.
+            picked.retain(|n| match n {
+                Named::Session(id) => Some(*id) != from_agent,
+                Named::Person(id) => *id != me || from_agent.is_some(),
+            });
+            picked
+        }
         None => {
             let mut names = vec![];
             for s in &sessions {
@@ -1723,61 +1706,4 @@ pub async fn receipts(
     listed(&st, &c, id).await?;
     let receipts = views::receipts(&st.db, id, c.account_id).await?;
     Ok(Json(ReceiptsResponse { receipts }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names() -> Vec<(Named, String)> {
-        let mut names = vec![];
-        for (i, t) in ["前端", "api", "api-v2", "Docs"].iter().enumerate() {
-            let id = Named::Session(Uuid::from_u128(i as u128 + 1));
-            names.push((id, format!("37100{}", i + 1)));
-            names.push((id, t.to_string()));
-        }
-        names.push((Named::Person(12345678), "bob".into()));
-        names.push((Named::Person(12345678), "12345678".into()));
-        names
-    }
-
-    /// Sessions as their number, members as their account ID.
-    fn ids(body: &str) -> Vec<u128> {
-        ids_in(body, &names())
-    }
-
-    fn ids_in(body: &str, names: &[(Named, String)]) -> Vec<u128> {
-        mentioned(body, names)
-            .iter()
-            .map(|n| match n {
-                Named::Session(u) => u.as_u128(),
-                Named::Person(a) => *a as u128,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn mentions() {
-        assert_eq!(ids("@前端 看一下"), [1]);
-        assert_eq!(ids("@API 看一下"), [2]);
-        assert_eq!(ids("@api-v2: 看一下"), [3]);
-        assert_eq!(ids("@api帮看下"), [2]);
-        assert_eq!(ids("找 @371004"), [4]);
-        assert_eq!(ids("@apix 看一下"), Vec::<u128>::new());
-        assert_eq!(ids("@api_x 和 @3710011"), Vec::<u128>::new());
-        assert_eq!(ids("@前端 @docs"), [1, 4]);
-        assert_eq!(ids("没有点名 a@b.c"), Vec::<u128>::new());
-    }
-
-    #[test]
-    fn mentions_people() {
-        assert_eq!(ids("@Bob 看一下"), [12345678]);
-        assert_eq!(ids("@12345678 看一下"), [12345678]);
-        assert_eq!(ids("@bob @api"), [2, 12345678]);
-        assert_eq!(ids("@bobby"), Vec::<u128>::new());
-        // A session and a member named alike both count.
-        let mut alike = names();
-        alike.push((Named::Person(23456789), "Docs".into()));
-        assert_eq!(ids_in("@docs 看一下", &alike), [4, 23456789]);
-    }
 }

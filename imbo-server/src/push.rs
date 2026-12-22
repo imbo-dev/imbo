@@ -449,7 +449,8 @@ mod tests {
         assert_eq!(n.body, "lunch?");
         assert_eq!(
             n.data,
-            json!({ "conversation_id": 7, "sender": { "id": 2, "name": "bob" }, "to": "2/0a1b2c" })
+            json!({ "conversation_id": 7, "message_id": 70, "kind": "direct",
+                    "sender": { "id": 2, "name": "bob" }, "to": "2/0a1b2c" })
         );
         // The contact themselves, from the web, the App or a terminal: their inbox.
         let mut r = recipient(2, "lunch?");

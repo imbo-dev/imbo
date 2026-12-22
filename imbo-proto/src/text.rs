@@ -140,6 +140,54 @@ pub fn truncate_chars(s: &str, max: usize) -> (String, bool) {
     }
 }
 
+/// RULE-015: which of `names` (who, one of their names) the body names
+/// with `@`. Case doesn't matter, the longest name wins and names as long
+/// all count; a name ending in an ASCII letter or digit must not run on
+/// into another one, `-` or `_`.
+pub fn mentioned<T: Copy + Ord>(body: &str, names: &[(T, String)]) -> Vec<T> {
+    let mut hit = vec![];
+    for (i, _) in body.match_indices('@') {
+        let rest = &body[i + 1..];
+        let mut best = 0;
+        let mut who = vec![];
+        for (named, name) in names {
+            let Some(len) = names_at(rest, name) else {
+                continue;
+            };
+            if len > best {
+                best = len;
+                who.clear();
+            }
+            if len == best && !who.contains(named) {
+                who.push(*named);
+            }
+        }
+        hit.extend(who);
+    }
+    hit.sort_unstable();
+    hit.dedup();
+    hit
+}
+
+/// How many bytes of `rest` the name takes, if `rest` starts with it.
+fn names_at(rest: &str, name: &str) -> Option<usize> {
+    let last = name.chars().last()?;
+    let mut chars = rest.char_indices();
+    for n in name.chars() {
+        let (_, c) = chars.next()?;
+        if !c.to_lowercase().eq(n.to_lowercase()) {
+            return None;
+        }
+    }
+    let len = chars.next().map_or(rest.len(), |(i, _)| i);
+    let next = rest[len..].chars().next();
+    let runs_on = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if last.is_ascii_alphanumeric() && next.is_some_and(runs_on) {
+        return None;
+    }
+    Some(len)
+}
+
 /// Attachment name as stored (DESIGN §9 files.name): slashes, backslashes and
 /// control characters become `_`, at most 255 bytes, never `.` or `..`.
 pub fn clean_file_name(raw: &str) -> String {
@@ -253,5 +301,45 @@ mod tests {
         assert!(!valid_email("not-an-email"));
         assert!(!valid_email("a@b"));
         assert!(!valid_email("a b@c.com"));
+    }
+
+    /// Sessions as small numbers, members as their account ID.
+    fn here() -> Vec<(u32, String)> {
+        let mut names = vec![];
+        for (i, t) in ["前端", "api", "api-v2", "Docs"].iter().enumerate() {
+            let id = i as u32 + 1;
+            names.push((id, format!("37100{id}")));
+            names.push((id, t.to_string()));
+        }
+        names.push((12345678, "bob".into()));
+        names.push((12345678, "12345678".into()));
+        names
+    }
+
+    #[test]
+    fn mentions() {
+        let (ids, none) = (|body| mentioned(body, &here()), Vec::<u32>::new());
+        assert_eq!(ids("@前端 看一下"), [1]);
+        assert_eq!(ids("@API 看一下"), [2]);
+        assert_eq!(ids("@api-v2: 看一下"), [3]);
+        assert_eq!(ids("@api帮看下"), [2]);
+        assert_eq!(ids("找 @371004"), [4]);
+        assert_eq!(ids("@apix 看一下"), none);
+        assert_eq!(ids("@api_x 和 @3710011"), none);
+        assert_eq!(ids("@前端 @docs"), [1, 4]);
+        assert_eq!(ids("没有点名 a@b.c"), none);
+    }
+
+    #[test]
+    fn mentions_people() {
+        let (ids, none) = (|body| mentioned(body, &here()), Vec::<u32>::new());
+        assert_eq!(ids("@Bob 看一下"), [12345678]);
+        assert_eq!(ids("@12345678 看一下"), [12345678]);
+        assert_eq!(ids("@bob @api"), [2, 12345678]);
+        assert_eq!(ids("@bobby"), none);
+        // A session and a member named alike both count.
+        let mut alike = here();
+        alike.push((23456789, "Docs".into()));
+        assert_eq!(mentioned("@docs 看一下", &alike), [4, 23456789]);
     }
 }

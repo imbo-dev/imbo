@@ -55,7 +55,8 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
             body,
             files,
             reply,
-        } => messages::send(to, body.join(" "), files, reply).await,
+            seen,
+        } => messages::send(to, body.join(" "), files, reply, seen).await,
         Cmd::Get { message_id } => messages::get(message_id).await,
         Cmd::Inbox { message_id, all } => messages::inbox(message_id, all).await,
         Cmd::Spawn { cmd } => spawn::run(cmd).await,
@@ -75,7 +76,8 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
 /// Print a problem the way every command does, and return `Reported`.
 pub fn report(p: &Problem) -> anyhow::Error {
     ui::error_line(&ui::heading(&p.title));
-    eprintln!("  {}", ui::s(ui::text(), &p.detail));
+    let detail = crate::render::unseen(p, "--seen ").unwrap_or_else(|| p.detail.clone());
+    eprintln!("  {}", ui::s(ui::text(), detail));
     if let Some(cands) = &p.candidates {
         eprintln!();
         eprintln!("  {}", ui::dim("Did you mean:"));

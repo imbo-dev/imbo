@@ -68,6 +68,7 @@ fn found(session_id: &str, pid: u32, dir: &Path) -> Found {
         session_id: session_id.into(),
         title,
         online,
+        folder: crate::procs::cwd(pid),
     }
 }
 
