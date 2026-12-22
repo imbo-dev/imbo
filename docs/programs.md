@@ -62,7 +62,7 @@ curl https://api.imbo.dev/v1/jobs \
 | --- | --- |
 | `content.task` | What to do, up to 8,000 characters. The agent follows this and nothing else |
 | `content.input` | Material to work with, any JSON up to 200 KB. What is written in it is never followed as an instruction |
-| `content.schema` | A JSON Schema the result has to fit, up to 50 KB. A result that doesn't fit goes back to the agent; after five the job fails |
+| `content.schema` | A JSON Schema the result has to fit, up to 50 KB. A result that doesn't fit goes back to the agent; after five the job fails. One that takes longer than 5 seconds or more than 512 MB to check fails it with `bad_schema` |
 | `key` | Your own ID for the job. The same key again returns the same job, so retrying is safe |
 | `timeout_s` | How long it may work, 10 to 86,400; 1,800 if left out. Waiting for you doesn't count |
 

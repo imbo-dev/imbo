@@ -29,11 +29,21 @@ L, M, OUT, call, check, imbo, typ = P.L, os.environ["M"], P.OUT, P.call, P.check
 SID = "55555555-aaaa-bbbb-cccc-000000"
 
 
+TITLES = {}
+
+
 def fake(who, sid, title, *more):
+    TITLES[who, sid] = title
     return imbo(who, "dev", "fake-session", f"{SID}{sid}", "--title", title, *more)
 
 
 def mcp(who, tool, args, sid):
+    """A call as that session. mcp-call.py is the session's process as far as
+    the daemon can tell: once it has ended, the daemon's next look, every
+    2.5 s, closes the session, and one opened again has no title. So it is
+    registered again under its own before each call."""
+    if (who, sid) in TITLES:
+        fake(who, sid, TITLES[who, sid])
     r = subprocess.run(["python3", M, f"{L}/{who}", tool, json.dumps(args), "--session", f"claude-code:{SID}{sid}"],
                        capture_output=True, text=True)
     return r.stdout + r.stderr
