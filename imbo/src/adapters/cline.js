@@ -98,10 +98,11 @@ export default {
 			if (!isOpen() || (windows && !(await windows.check()))) throw nobody;
 			ctx.emitEvent("steer_message", { prompt: text });
 		};
-		const inbox = await openInbox("cline", deliver, async () => {
+		const title = async () => {
 			if (!isOpen()) throw nobody;
 			return record(sessionId)?.metadata?.title?.split("\n")[0].slice(0, 200) ?? "";
-		});
+		};
+		const inbox = await openInbox("cline", deliver, title, () => record(sessionId)?.cwd);
 		const imbo = new ImboTools(IMBO, {
 			...ENV,
 			IMBO_CLINE_SESSION: sessionId,

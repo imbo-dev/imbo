@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Extension;
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -26,24 +26,45 @@ const AREAS: &[&str] = &[
     "requests",
     "groups",
     "likes",
+    "programs",
+    "messages",
+    "channels",
+    "receipts",
 ];
+/// Areas whose two-part notice says less than the three-part one that comes
+/// with it (migration 0023).
+const TWICE: &[&str] = &["conversations", "likes"];
 /// Sent when notifications may have been missed: fetch everything.
 const ALL: &str = "all";
 /// A ping keeps proxies from closing the connection; each one also checks
 /// the sign-in is still good.
 const PING: Duration = Duration::from_secs(30);
 
+/// What changed: the area, and which conversation or group when it names one.
+type Change = (&'static str, Option<i64>);
+
+struct Conn {
+    account: i32,
+    channels: bool,
+    tx: mpsc::UnboundedSender<Change>,
+}
+
 #[derive(Default)]
 pub struct Events {
-    conns: Mutex<HashMap<u64, (i32, mpsc::UnboundedSender<&'static str>)>>,
+    conns: Mutex<HashMap<u64, Conn>>,
     next: AtomicU64,
 }
 
 impl Events {
-    fn register(&self, account_id: i32) -> (u64, mpsc::UnboundedReceiver<&'static str>) {
+    fn register(&self, account: i32, channels: bool) -> (u64, mpsc::UnboundedReceiver<Change>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.conns.lock().unwrap().insert(id, (account_id, tx));
+        let conn = Conn {
+            account,
+            channels,
+            tx,
+        };
+        self.conns.lock().unwrap().insert(id, conn);
         (id, rx)
     }
 
@@ -53,24 +74,77 @@ impl Events {
 
     /// Tell every connection of the account that `area` changed.
     pub fn send(&self, account_id: i32, area: &'static str) {
-        for (account, tx) in self.conns.lock().unwrap().values() {
-            if *account == account_id {
-                let _ = tx.send(area);
+        self.pass(Notice {
+            account: account_id,
+            area,
+            about: None,
+        });
+    }
+
+    fn pass(&self, n: Notice) {
+        for c in self.conns.lock().unwrap().values() {
+            if c.account == n.account
+                && let Some(about) = n.reaches(c.channels)
+            {
+                let _ = c.tx.send((n.area, about));
             }
         }
     }
 
     fn send_all(&self, area: &'static str) {
-        for (_, tx) in self.conns.lock().unwrap().values() {
-            let _ = tx.send(area);
+        for c in self.conns.lock().unwrap().values() {
+            let _ = c.tx.send((area, None));
         }
     }
 }
 
-/// `<account id>:<area>` from the database.
-fn parse(payload: &str) -> Option<(i32, &'static str)> {
-    let (account, area) = payload.split_once(':')?;
-    Some((account.parse().ok()?, AREAS.iter().find(|a| **a == area)?))
+/// `<account id>:<area>` from the database, for everyone, or
+/// `<account id>:<area>:<number>` for the clients that know channels.
+#[derive(Debug, PartialEq)]
+struct Notice {
+    account: i32,
+    area: &'static str,
+    about: Option<i64>,
+}
+
+impl Notice {
+    fn parse(payload: &str) -> Option<Self> {
+        let mut parts = payload.split(':');
+        let account = parts.next()?.parse().ok()?;
+        let area = parts.next()?;
+        let area = AREAS.iter().find(|a| **a == area)?;
+        let about = parts.next().map(str::parse).transpose().ok()?;
+        Some(Self {
+            account,
+            area,
+            about,
+        })
+    }
+
+    /// What a client gets of it, if anything.
+    fn reaches(&self, channels: bool) -> Option<Option<i64>> {
+        match (self.about, channels) {
+            (Some(0), true) => Some(None),
+            (Some(n), true) => Some(Some(n)),
+            (Some(_), false) => None,
+            (None, true) if TWICE.contains(&self.area) => None,
+            (None, _) => Some(None),
+        }
+    }
+}
+
+/// The frame for a change; `messages`, `receipts` and `likes` are about a
+/// conversation, `channels` about a group.
+fn frame((area, about): Change) -> String {
+    let mut v = serde_json::json!({ "type": "changed", "area": area });
+    if let Some(n) = about {
+        v[if area == "channels" {
+            "group"
+        } else {
+            "conversation"
+        }] = n.into();
+    }
+    v.to_string()
 }
 
 pub fn spawn_listener(st: St) {
@@ -91,33 +165,41 @@ async fn listen(st: &St) -> Result<(), sqlx::Error> {
     listener.listen(CHANNEL).await?;
     st.events.send_all(ALL);
     while let Some(n) = listener.try_recv().await? {
-        if let Some((account, area)) = parse(n.payload()) {
-            st.events.send(account, area);
+        if let Some(n) = Notice::parse(n.payload()) {
+            st.events.pass(n);
         }
     }
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+pub struct Version {
+    api: Option<String>,
+}
+
+/// A page can't set a header on a WebSocket, so the version is in the query.
+///
 /// Only web and App sign-ins get here (auth::WEB_ONLY); a web sign-in's
 /// `Origin` is checked like a write's (ADR-023).
 pub async fn upgrade(
     State(st): State<St>,
-    Extension(caller): Extension<Caller>,
+    Extension(mut caller): Extension<Caller>,
+    Query(v): Query<Version>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    caller.channels |= crate::auth::knows_channels(v.api.as_deref());
     ws.on_upgrade(move |socket| run(st, caller, socket))
 }
 
 async fn run(st: St, caller: Caller, socket: WebSocket) {
-    let (id, mut rx) = st.events.register(caller.account_id);
+    let (id, mut rx) = st.events.register(caller.account_id, caller.channels);
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
     loop {
         tokio::select! {
-            area = rx.recv() => {
-                let Some(area) = area else { break };
-                let text = serde_json::json!({ "type": "changed", "area": area }).to_string();
-                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+            change = rx.recv() => {
+                let Some(change) = change else { break };
+                if sink.send(Message::Text(frame(change).into())).await.is_err() { break; }
             }
             msg = stream.next() => match msg {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -162,28 +244,90 @@ async fn signed_in(st: &St, caller: &Caller) -> bool {
 mod tests {
     use super::*;
 
+    fn notice(account: i32, area: &'static str, about: Option<i64>) -> Notice {
+        Notice {
+            account,
+            area,
+            about,
+        }
+    }
+
     #[test]
     fn parses_known_areas_only() {
-        assert_eq!(parse("12345678:groups"), Some((12345678, "groups")));
-        assert_eq!(parse("12345678:all"), None);
-        assert_eq!(parse("x:groups"), None);
-        assert_eq!(parse("12345678"), None);
+        assert_eq!(
+            Notice::parse("12345678:groups"),
+            Some(notice(12345678, "groups", None))
+        );
+        assert_eq!(
+            Notice::parse("12345678:messages:912"),
+            Some(notice(12345678, "messages", Some(912)))
+        );
+        assert_eq!(Notice::parse("12345678:all"), None);
+        assert_eq!(Notice::parse("12345678:messages:x"), None);
+        assert_eq!(Notice::parse("x:groups"), None);
+        assert_eq!(Notice::parse("12345678"), None);
     }
 
     #[test]
     fn sends_to_the_accounts_connections() {
         let e = Events::default();
-        let (a1, mut r1) = e.register(1);
-        let (_, mut r2) = e.register(1);
-        let (_, mut r3) = e.register(2);
+        let (a1, mut r1) = e.register(1, false);
+        let (_, mut r2) = e.register(1, true);
+        let (_, mut r3) = e.register(2, false);
         e.send(1, "agents");
-        assert_eq!(r1.try_recv().ok(), Some("agents"));
-        assert_eq!(r2.try_recv().ok(), Some("agents"));
+        assert_eq!(r1.try_recv().ok(), Some(("agents", None)));
+        assert_eq!(r2.try_recv().ok(), Some(("agents", None)));
         assert!(r3.try_recv().is_err());
         e.unregister(a1);
         e.send_all(ALL);
         assert!(r1.try_recv().is_err());
-        assert_eq!(r2.try_recv().ok(), Some(ALL));
-        assert_eq!(r3.try_recv().ok(), Some(ALL));
+        assert_eq!(r2.try_recv().ok(), Some((ALL, None)));
+        assert_eq!(r3.try_recv().ok(), Some((ALL, None)));
+    }
+
+    #[test]
+    fn clients_from_before_channels_hear_only_of_what_they_know() {
+        let e = Events::default();
+        let (_, mut old) = e.register(1, false);
+        let (_, mut new) = e.register(1, true);
+        for p in [
+            "1:conversations",
+            "1:messages:912",
+            "1:conversations:0",
+            "1:channels:4820193",
+            "1:likes",
+            "1:likes:912",
+            "1:groups",
+        ] {
+            e.pass(Notice::parse(p).unwrap());
+        }
+        let drain = |rx: &mut mpsc::UnboundedReceiver<Change>| {
+            std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            drain(&mut old),
+            [("conversations", None), ("likes", None), ("groups", None)]
+        );
+        assert_eq!(
+            drain(&mut new),
+            [
+                ("messages", Some(912)),
+                ("conversations", None),
+                ("channels", Some(4820193)),
+                ("likes", Some(912)),
+                ("groups", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn frames_name_what_they_are_about() {
+        let parse = |c| serde_json::from_str::<serde_json::Value>(&frame(c)).unwrap();
+        assert_eq!(
+            parse(("groups", None)),
+            serde_json::json!({ "type": "changed", "area": "groups" })
+        );
+        assert_eq!(parse(("messages", Some(9)))["conversation"], 9);
+        assert_eq!(parse(("channels", Some(9)))["group"], 9);
     }
 }

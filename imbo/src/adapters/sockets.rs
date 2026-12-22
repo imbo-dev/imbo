@@ -3,6 +3,7 @@
 //! the title.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -91,7 +92,17 @@ impl Sockets {
             session_id: session_id.into(),
             title: String::new(),
             online: !s.silent && crate::procs::alive(s.pid),
+            folder: self.folder(s.pid),
         })
+    }
+
+    /// The folder of a process with one session; a shared one is in none of
+    /// its sessions' folders, and their extension says where each is.
+    fn folder(&self, pid: u32) -> Option<PathBuf> {
+        if self.shared {
+            return None;
+        }
+        crate::procs::cwd(pid)
     }
 
     /// Each session's extension is asked for its title; one that doesn't
@@ -104,8 +115,8 @@ impl Sockets {
         };
         let mut found = vec![];
         for (session_id, s) in list {
-            let title = match s.inbox {
-                None => String::new(),
+            let (title, folder) = match s.inbox {
+                None => Default::default(),
                 Some((socket, token)) => {
                     let req = json!({ "token": token, "op": "info" });
                     let answer = socket_call(&socket, &req, Duration::from_secs(1)).await;
@@ -113,7 +124,10 @@ impl Sockets {
                         s.silent = answer.is_err();
                     }
                     match answer {
-                        Ok(v) => v["title"].as_str().unwrap_or_default().to_string(),
+                        Ok(v) => (
+                            v["title"].as_str().unwrap_or_default().to_string(),
+                            v["folder"].as_str().map(PathBuf::from),
+                        ),
                         Err(_) => continue,
                     }
                 }
@@ -122,6 +136,7 @@ impl Sockets {
                 session_id,
                 title,
                 online: true,
+                folder: folder.or_else(|| self.folder(s.pid)),
             });
         }
         found

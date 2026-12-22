@@ -395,6 +395,7 @@ async fn share(who: String, items: Vec<String>) -> anyhow::Result<()> {
                 share: one.clone(),
                 devices: None,
                 sessions: None,
+                projects: None,
             };
             api_as("PUT", &path, Some(serde_json::to_value(body)?)).await?
         }
@@ -417,6 +418,7 @@ async fn share(who: String, items: Vec<String>) -> anyhow::Result<()> {
                 share: SHARE_CHOSEN.into(),
                 devices: Some(on),
                 sessions: Some(sessions),
+                projects: None,
             };
             api_as("PUT", &path, Some(serde_json::to_value(body)?)).await?
         }

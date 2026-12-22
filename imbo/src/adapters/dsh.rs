@@ -114,6 +114,7 @@ impl Adapter for Dsh {
             session_id: session_id.into(),
             title: title(session_id),
             online: crate::procs::alive(s.pid) && !archived().contains(session_id),
+            folder: crate::procs::cwd(s.pid),
         })
     }
 
@@ -159,6 +160,7 @@ impl Adapter for Dsh {
                             title: title(&id),
                             session_id: id,
                             online: true,
+                            folder: crate::procs::cwd(pid),
                         });
                     }
                 }

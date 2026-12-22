@@ -180,23 +180,31 @@ pub fn kick(st: &St, agents: impl IntoIterator<Item = Uuid>) {
 pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
     let lock = st.push_lock(agent);
     let _guard = lock.lock().await;
-    let row: Option<(Option<Uuid>, String, String, bool, i32)> = sqlx::query_as(
-        "SELECT device_id, tool, session_id, online, account_id FROM agents WHERE id = $1",
+    let row: Option<(Option<Uuid>, String, String, bool, i32, bool)> = sqlx::query_as(
+        "SELECT a.device_id, a.tool, a.session_id, a.online, a.account_id, coalesce(d.api, 1) >= $2
+         FROM agents a LEFT JOIN devices d ON d.id = a.device_id WHERE a.id = $1",
     )
     .bind(agent)
+    .bind(imbo_proto::API_CHANNELS)
     .fetch_optional(&st.db)
     .await?;
-    let Some((Some(device), tool, session_id, true, account_id)) = row else {
+    let Some((Some(device), tool, session_id, true, account_id, channels)) = row else {
         return Ok(());
     };
     if !st.hub.connected(device) {
         return Ok(());
     }
     let pending: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT message_id, next_push_at FROM deliveries
-         WHERE agent_id = $1 AND state = 'pending' ORDER BY message_id LIMIT 50",
+        // A session that moved to a computer from before channels leaves what
+        // waits for it from them waiting.
+        "SELECT d.message_id, d.next_push_at FROM deliveries d
+         WHERE d.agent_id = $1 AND d.state = 'pending'
+           AND ($2 OR EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                              WHERE m.id = d.message_id AND c.kind IN ('direct', 'group')))
+         ORDER BY d.message_id LIMIT 50",
     )
     .bind(agent)
+    .bind(channels)
     .fetch_all(&st.db)
     .await?;
     let now = Utc::now();
@@ -221,7 +229,7 @@ pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
         return Ok(());
     }
     let pushed: Vec<i64> = attempts.iter().map(|(id, _)| *id).collect();
-    let mut views = views::messages(&st.db, &pushed, account_id).await?;
+    let mut views = views::messages(st, &pushed, account_id, channels).await?;
     views::with_siblings(&st.db, &mut views, account_id, agent).await?;
     let mut failed = vec![];
     for message in views {

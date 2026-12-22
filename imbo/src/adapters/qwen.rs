@@ -427,6 +427,7 @@ fn found(session_id: &str, s: &Session) -> Found {
         session_id: session_id.into(),
         title: title(&s.dir, session_id).unwrap_or_default(),
         online: crate::procs::alive(s.pid),
+        folder: crate::procs::cwd(s.pid),
     }
 }
 

@@ -5,9 +5,12 @@ mod adapters;
 mod cli;
 mod daemon;
 mod files;
+mod fit;
 mod hc;
+mod job;
 mod local;
 mod mcp;
+mod names;
 mod net;
 mod paths;
 mod procs;
@@ -57,7 +60,7 @@ enum Cmd {
     Group(cli::group::GroupCmd),
     /// Send a message: imbo send <to> <message> [--file <path>]... [--reply <message-ID>]
     Send {
-        /// name/session, account-ID/session, a group name or #group-ID; a name or account ID alone goes to their inbox.
+        /// name/session, account-ID/session, a group name or #group-ID, or c912 for a channel, a topic or a huddle; a name or account ID alone goes to their inbox.
         to: String,
         /// The message; may be left out when sending files.
         body: Vec<String>,
@@ -67,6 +70,9 @@ enum Cmd {
         /// Reply to this message, in the same chat or group.
         #[arg(long = "reply", value_name = "MESSAGE_ID")]
         reply: Option<i64>,
+        /// The newest message from there you have read; when something newer came in, it is shown and nothing is sent.
+        #[arg(long, value_name = "MESSAGE_ID")]
+        seen: Option<i64>,
     },
     /// Download a message's files to ~/.imbo/files/<message-ID>/.
     Get { message_id: i64 },
@@ -82,6 +88,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<cli::spawn::SpawnCmd>,
     },
+    /// Programs that may hand jobs to this computer, and their jobs.
+    Program {
+        #[command(subcommand)]
+        cmd: Option<cli::program::ProgramCmd>,
+    },
     /// Daemon, connection and sessions on this computer.
     Status,
     /// Download and install the latest version, keeping your sign-in and tools.
@@ -96,6 +107,9 @@ enum Cmd {
     /// MiniMax Code, ZCode and Kimi Code agents).
     #[command(hide = true)]
     Wait,
+    /// Check a job's result against its schema, for the daemon.
+    #[command(hide = true)]
+    Fit,
     /// Hook entry points: `imbo hook prompt` (Claude Code), `imbo hook <tool> <event>`.
     #[command(hide = true)]
     Hook { args: Vec<String> },
@@ -109,6 +123,7 @@ fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let code = match cli.cmd {
         Cmd::Daemon => run_async(daemon::run()),
+        Cmd::Fit => fit::child(),
         Cmd::Mcp => run_current(mcp::run()),
         Cmd::Hook { args } => run_current(cli::hook::hook(args)),
         cmd => {

@@ -73,14 +73,14 @@ impl Adapter for Kimi {
 
     fn register(&self, r: Registration) -> Option<Found> {
         super::remember(self.id(), r.pid, &r.session_id);
-        Some(found(&r.session_id, crate::procs::alive(r.pid)))
+        Some(found(&r.session_id, r.pid, crate::procs::alive(r.pid)))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
         let (pid, _) = remembered_all(self.id())
             .into_iter()
             .find(|(_, s)| s == session_id)?;
-        Some(found(session_id, crate::procs::alive(pid)))
+        Some(found(session_id, pid, crate::procs::alive(pid)))
     }
 
     fn poll_every(&self) -> Duration {
@@ -91,7 +91,7 @@ impl Adapter for Kimi {
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         let list = remembered_all(self.id())
             .into_iter()
-            .map(|(_, id)| found(&id, true))
+            .map(|(pid, id)| found(&id, pid, true))
             .collect();
         Box::pin(std::future::ready(Ok(list)))
     }
@@ -258,11 +258,12 @@ fn config_file() -> PathBuf {
     data_dir().join("config.toml")
 }
 
-fn found(session_id: &str, online: bool) -> Found {
+fn found(session_id: &str, pid: u32, online: bool) -> Found {
     Found {
         session_id: session_id.into(),
         title: title(session_id).unwrap_or_default(),
         online,
+        folder: crate::procs::cwd(pid),
     }
 }
 

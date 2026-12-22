@@ -78,10 +78,11 @@ pub async fn register_push(
         .bind(app)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE app_sessions SET push_token = $1, locale = $3 WHERE id = $2")
+    sqlx::query("UPDATE app_sessions SET push_token = $1, locale = $3, api = $4 WHERE id = $2")
         .bind(token)
         .bind(app)
         .bind(&req.locale)
+        .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -233,6 +234,18 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .bind(me)
         .execute(&mut *tx)
         .await?;
+    // Huddles are left as groups are, and a topic's or a huddle's title is
+    // something its opener wrote.
+    sqlx::query("DELETE FROM channel_people WHERE account_id = $1")
+        .bind(me)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE conversations SET title = '' WHERE opened_by = $1 AND kind IN ('topic', 'temp')",
+    )
+    .bind(me)
+    .execute(&mut *tx)
+    .await?;
     // Direct conversations nothing is left in, his own included.
     sqlx::query(
         "DELETE FROM conversations c
@@ -242,6 +255,12 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     .bind(me)
     .execute(&mut *tx)
     .await?;
+    let programs: Vec<Option<Uuid>> =
+        sqlx::query_scalar("DELETE FROM programs WHERE account_id = $1 RETURNING avatar_id")
+            .bind(me)
+            .fetch_all(&mut *tx)
+            .await?;
+    avatars.extend(programs.into_iter().flatten());
     sqlx::query("DELETE FROM agents WHERE account_id = $1")
         .bind(me)
         .execute(&mut *tx)

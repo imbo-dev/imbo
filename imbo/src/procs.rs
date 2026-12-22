@@ -62,6 +62,31 @@ pub fn name(pid: u32) -> Option<String> {
     Some(s.trim().to_string())
 }
 
+/// Bytes of memory `pid` holds.
+#[cfg(target_os = "macos")]
+pub fn memory(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn memory(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    Some(kb.split_whitespace().next()?.parse::<u64>().ok()? << 10)
+}
+
 /// The arguments `pid` was started with, its program first; empty once the
 /// process is gone.
 #[cfg(target_os = "macos")]
@@ -144,8 +169,11 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 /// This process's parent, grandparent and so on, nearest first, up to but
 /// not including launchd/init.
 pub fn ancestors() -> Vec<u32> {
+    ancestors_of(std::process::id())
+}
+
+pub fn ancestors_of(mut pid: u32) -> Vec<u32> {
     let mut out = vec![];
-    let mut pid = std::process::id();
     while let Some(p) = parent(pid) {
         if p <= 1 || out.len() >= 64 {
             break;
@@ -303,5 +331,18 @@ mod tests {
         let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         let found = super::exe(std::process::id()).unwrap();
         assert_eq!(std::fs::canonicalize(found).unwrap(), me);
+    }
+
+    #[test]
+    fn a_process_holds_more_memory_as_it_fills_it() {
+        let me = std::process::id();
+        let before = super::memory(me).unwrap();
+        let filled = vec![1u8; 64 << 20];
+        let after = super::memory(me).unwrap();
+        assert!(
+            after >= before + (32 << 20),
+            "{before} {after} {}",
+            filled[9]
+        );
     }
 }

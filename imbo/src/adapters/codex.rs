@@ -20,8 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, Registration,
-    clean_argv, env, on_path, run,
+    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Registration, clean_argv, env, on_path, run,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -138,6 +138,7 @@ impl Adapter for Codex {
             session_id: session_id.into(),
             title: String::new(),
             online: true,
+            folder: None,
         })
     }
 
@@ -169,12 +170,14 @@ impl Adapter for Codex {
                     session_id: id.clone(),
                     title: String::new(),
                     online: true,
+                    folder: None,
                 })
                 .collect();
             list.extend(threads.into_iter().map(|(t, _)| Found {
                 session_id: t.id,
                 title: t.title,
                 online: true,
+                folder: Some(t.cwd),
             }));
             Ok(list)
         })
@@ -279,6 +282,64 @@ impl Adapter for Codex {
                 attach: format!("codex resume {id}"),
             })
         })
+    }
+
+    fn opens_quietly(&self) -> bool {
+        true
+    }
+
+    /// Archiving takes the thread out of the server, which ends what it is
+    /// doing; `codex resume` still opens it.
+    fn close<'a>(
+        &'a self,
+        folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut rpc = Rpc::connect(&folder.config).await?;
+            let r = rpc
+                .call("thread/archive", json!({ "threadId": session_id }))
+                .await;
+            rpc.close().await;
+            r.map(|_| ())
+        })
+    }
+
+    fn doing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+        Box::pin(async move {
+            let Where::Loaded(home) = self.home_of(session_id) else {
+                return None;
+            };
+            let mut rpc = Rpc::connect(&home).await.ok()?;
+            let r = rpc
+                .call("thread/read", json!({ "threadId": session_id }))
+                .await;
+            rpc.close().await;
+            let status = &r.ok()?["thread"]["status"];
+            let flags = status["activeFlags"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Some(match status["type"].as_str()? {
+                "active" if !flags.is_empty() => {
+                    let what: Vec<&str> = flags.iter().filter_map(Value::as_str).collect();
+                    Doing::Waiting(what.join(", "))
+                }
+                "active" => Doing::Working,
+                _ => Doing::Idle,
+            })
+        })
+    }
+
+    fn endpoints(&self, folder: &Folder) -> Vec<String> {
+        let text = std::fs::read_to_string(folder.config.join("config.toml")).unwrap_or_default();
+        let v: toml::Table = toml::from_str(&text).unwrap_or_default();
+        v.get("model_providers")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, p)| p.get("base_url")?.as_str().map(String::from))
+            .collect()
     }
 
     fn paste(&self) -> Paste {

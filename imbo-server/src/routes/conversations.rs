@@ -5,11 +5,13 @@
 //! App.
 
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
-    ConversationItem, ConversationLikes, ConversationPrefs, ConversationsResponse, FileView,
-    LastMessage, MessageLikes, MessageView, MessagesPage, Profile, ReadResponse,
+    ChatResponse, ChatsResponse, ConversationItem, ConversationLikes, ConversationPrefs,
+    ConversationsResponse, FileView, LastMessage, MessageLikes, MessageView, MessagesPage,
+    NewMessages, Profile, ReadResponse,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -19,6 +21,7 @@ use super::Body;
 use super::messages::ReadIn;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
+use crate::rooms::{self, WAITING, Which};
 use crate::state::St;
 use crate::{avatar, safety, views};
 
@@ -53,14 +56,16 @@ struct ConvRow {
     muted: bool,
 }
 
-pub async fn list(
-    State(st): State<St>,
-    Extension(c): Extension<Caller>,
-) -> ApiResult<Json<ConversationsResponse>> {
+pub async fn list(State(st): State<St>, Extension(c): Extension<Caller>) -> ApiResult<Response> {
     c.require_person()?;
+    if c.channels {
+        let conversations = rooms::chats(&st, c.account_id, Which::Mine).await?;
+        return Ok(Json(ChatsResponse { conversations }).into_response());
+    }
     // `pending` stops counting what never reached my inbox at 999, so a chat
-    // nobody opens costs no more to list than one that is read.
-    let rows: Vec<ConvRow> = sqlx::query_as(
+    // nobody opens costs no more to list than one that is read. A count and
+    // not NOT EXISTS there: the planner would join the whole of deliveries.
+    let sql = format!(
         "WITH mine AS (
            SELECT cv.id, cv.kind, cv.group_id,
                   CASE WHEN cv.account_lo = $1 THEN cv.account_hi ELSE cv.account_lo END AS peer_id
@@ -68,21 +73,18 @@ pub async fn list(
            WHERE (cv.kind = 'direct' AND $1 IN (cv.account_lo, cv.account_hi)
                   AND cv.account_lo <> cv.account_hi)
               OR cv.group_id IN (SELECT group_id FROM group_members WHERE account_id = $1)
-         )
+         ), waiting AS ({WAITING})
          SELECT mine.id, mine.kind, mine.group_id, g.name AS group_name, g.avatar_id AS group_avatar,
                 mine.peer_id, p.name AS peer_name,
                 (SELECT max(m.id) FROM messages m WHERE m.conversation_id = mine.id
                    AND (mine.kind = 'direct' OR m.from_account NOT IN
                         (SELECT blocked_id FROM blocks WHERE account_id = $1))) AS last_id,
-                (SELECT count(*) FROM deliveries d JOIN messages m ON m.id = d.message_id
-                 JOIN agents t ON t.id = d.agent_id
-                 WHERE m.conversation_id = mine.id AND d.account_id = $1 AND t.tool = 'terminal'
-                   AND d.state IN ('pending', 'pushed'))
-                + (SELECT count(*) FROM (SELECT 1 FROM messages m
+                coalesce(w.n, 0) + (SELECT count(*) FROM (SELECT 1 FROM messages m
                    WHERE m.conversation_id = mine.id AND m.id > coalesce(cp.read_up_to, 0)
                      AND m.from_account <> $1
-                     AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
-                                     WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal')
+                     AND (SELECT count(*) FROM deliveries d
+                          WHERE d.message_id = m.id AND d.agent_id = ANY (ARRAY(
+                            SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))) = 0
                      AND (mine.kind = 'direct'
                           OR (m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $1)
                               AND m.created_at >= (SELECT joined_at FROM group_members
@@ -90,15 +92,19 @@ pub async fn list(
                    LIMIT 999) unread)
                   AS pending,
                 coalesce(cp.pinned, false) AS pinned, coalesce(cp.marked_unread, false) AS marked_unread,
-                coalesce(cp.muted, false) AS muted
+                coalesce(cp.muted, false)
+                  OR EXISTS (SELECT 1 FROM group_prefs gp
+                             WHERE gp.account_id = $1 AND gp.group_id = mine.group_id AND gp.muted) AS muted
          FROM mine
+         LEFT JOIN waiting w ON w.id = mine.id
          LEFT JOIN chat_groups g ON g.id = mine.group_id
          LEFT JOIN accounts p ON p.id = mine.peer_id
-         LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = mine.id",
-    )
-    .bind(c.account_id)
-    .fetch_all(&st.db)
-    .await?;
+         LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = mine.id"
+    );
+    let rows: Vec<ConvRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.account_id)
+        .fetch_all(&st.db)
+        .await?;
     let mut rows: Vec<ConvRow> = rows
         .into_iter()
         .filter(|r| r.kind == "group" || r.last_id.is_some())
@@ -112,7 +118,7 @@ pub async fn list(
     });
     rows.truncate(200);
     let last_ids: Vec<i64> = rows.iter().filter_map(|r| r.last_id).collect();
-    let mut last = views::messages(&st.db, &last_ids, c.account_id).await?;
+    let mut last = views::messages(&st, &last_ids, c.account_id, false).await?;
     let peers: Vec<i32> = rows.iter().filter_map(|r| r.peer_id).collect();
     let mut avatars = safety::avatars(&st.db, &st.cfg, &peers).await?;
     let conversations = rows
@@ -155,7 +161,26 @@ pub async fn list(
             }
         })
         .collect();
-    Ok(Json(ConversationsResponse { conversations }))
+    Ok(Json(ConversationsResponse { conversations }).into_response())
+}
+
+/// One conversation in full, with who is in it. A session asks for it to
+/// know who it can name there, and reads only what is sent to it.
+pub async fn get(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ChatResponse>> {
+    let id = rooms::parse_id(&id)?;
+    kind_of(&st, id, &c).await?;
+    let mut conversation = rooms::chat(&st, c.account_id, id).await?;
+    if c.actor.is_some() {
+        conversation.last = None;
+        if let Some(closed) = &mut conversation.closed {
+            closed.body = None;
+        }
+    }
+    Ok(Json(ChatResponse { conversation }))
 }
 
 #[derive(Deserialize)]
@@ -165,17 +190,23 @@ pub struct PageQuery {
     limit: Option<i64>,
 }
 
-/// Message ids of one page, oldest first: of a conversation, or sent by or
-/// delivered to a session.
-/// `hide_blocked_by`: leave out messages from accounts this one blocks
-/// (RULE-013, group conversations).
-async fn page(
-    st: &St,
-    conv: Option<i64>,
-    agent: Option<Uuid>,
-    hide_blocked_by: Option<i32>,
-    q: &PageQuery,
-) -> ApiResult<(Vec<i64>, bool)> {
+/// Whose messages a page is of.
+enum Of {
+    /// A conversation's, less those from accounts `hide_blocked_by` blocks
+    /// (RULE-013, all but direct ones), with what happened in it for the
+    /// clients that show it.
+    Conversation {
+        id: i64,
+        hide_blocked_by: Option<i32>,
+        events: bool,
+    },
+    /// Sent by or delivered to a session; `channels`: in any conversation.
+    Session { id: Uuid, channels: bool },
+}
+
+/// Ids of one page, oldest first, each with whether it is something that
+/// happened instead of a message, and whether there are more.
+async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bool)> {
     let limit = q.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(err(ErrorCode::InvalidRequest, "limit must be 1 to 100."));
@@ -187,44 +218,100 @@ async fn page(
         ));
     }
     let order = if q.after.is_some() { "ASC" } else { "DESC" };
-    let sql = format!(
-        "SELECT m.id FROM messages m
-         WHERE ($1::bigint IS NULL OR m.conversation_id = $1)
-           AND ($2::uuid IS NULL OR m.from_agent_id = $2
-                OR m.id IN (SELECT message_id FROM deliveries WHERE agent_id = $2))
-           AND ($3::bigint IS NULL OR m.id < $3) AND ($4::bigint IS NULL OR m.id > $4)
-           AND ($6::integer IS NULL OR m.from_account NOT IN
-                (SELECT blocked_id FROM blocks WHERE account_id = $6))
-         ORDER BY m.id {order} LIMIT $5"
-    );
-    let mut ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(conv)
-        .bind(agent)
-        .bind(q.before)
-        .bind(q.after)
-        .bind(limit + 1)
-        .bind(hide_blocked_by)
-        .fetch_all(&st.db)
-        .await?;
+    let (before, after) = (q.before.unwrap_or(i64::MAX), q.after.unwrap_or(0));
+    let mut ids: Vec<(i64, bool)> = match of {
+        Of::Conversation {
+            id,
+            hide_blocked_by,
+            events,
+        } => {
+            let sql = format!(
+                "(SELECT m.id, false FROM messages m
+                  WHERE m.conversation_id = $1 AND m.id < $2 AND m.id > $3
+                    AND ($5::integer IS NULL OR m.from_account NOT IN
+                         (SELECT blocked_id FROM blocks WHERE account_id = $5))
+                  ORDER BY m.id {order} LIMIT $4)
+                 UNION ALL
+                 (SELECT e.id, true FROM channel_events e
+                  WHERE $6 AND e.conversation_id = $1 AND e.id < $2 AND e.id > $3
+                  ORDER BY e.id {order} LIMIT $4)
+                 ORDER BY 1 {order} LIMIT $4"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .bind(before)
+                .bind(after)
+                .bind(limit + 1)
+                .bind(hide_blocked_by)
+                .bind(events)
+                .fetch_all(&st.db)
+                .await?
+        }
+        Of::Session { id, channels } => {
+            const SEEN: &str = "($5 OR EXISTS (SELECT 1 FROM conversations c
+                                WHERE c.id = m.conversation_id AND c.kind IN ('direct', 'group')))";
+            let sql = format!(
+                "SELECT id, false FROM (
+                   (SELECT m.id FROM messages m
+                    WHERE m.from_agent_id = $1 AND m.id < $2 AND m.id > $3 AND {SEEN}
+                    ORDER BY m.id {order} LIMIT $4)
+                   UNION
+                   (SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+                    WHERE d.agent_id = $1 AND d.message_id < $2 AND d.message_id > $3 AND {SEEN}
+                    ORDER BY d.message_id {order} LIMIT $4)) AS shown
+                 ORDER BY id {order} LIMIT $4"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .bind(before)
+                .bind(after)
+                .bind(limit + 1)
+                .bind(channels)
+                .fetch_all(&st.db)
+                .await?
+        }
+    };
     let has_more = ids.len() as i64 > limit;
     ids.truncate(limit as usize);
     ids.sort_unstable();
     Ok((ids, has_more))
 }
 
-/// The kind of conversation `id` when `me` may read it: one side of the
-/// direct conversation, or in the group now.
-async fn kind_of(st: &St, id: i64, me: i32) -> ApiResult<String> {
+/// The kind of conversation `id` when the caller may read it, and knows
+/// there is such a kind.
+async fn kind_of(st: &St, id: i64, c: &Caller) -> ApiResult<String> {
     let kind: Option<String> = sqlx::query_scalar(
-        "SELECT cv.kind FROM conversations cv WHERE cv.id = $1 AND (
-           $2 IN (cv.account_lo, cv.account_hi)
-           OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2))",
+        "SELECT c.kind FROM conversations c
+         WHERE c.id = $1 AND imbo_reads(c, $2) AND ($3 OR c.kind IN ('direct', 'group'))",
     )
     .bind(id)
-    .bind(me)
+    .bind(c.account_id)
+    .bind(c.channels)
     .fetch_optional(&st.db)
     .await?;
-    kind.ok_or_else(|| err(ErrorCode::NotFound, format!("No conversation {id}.")))
+    kind.ok_or_else(|| rooms::missing(id))
+}
+
+/// Views of a page of a conversation or of several, with everything API-031
+/// shows on them.
+async fn shown(st: &St, c: &Caller, page: &[(i64, bool)]) -> ApiResult<Vec<MessageView>> {
+    let ids = |event| -> Vec<i64> {
+        page.iter()
+            .filter(|(_, e)| *e == event)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let said = ids(false);
+    let mut messages = views::messages(st, &said, c.account_id, c.channels).await?;
+    with_waiting(&st.db, &mut messages, c.account_id).await?;
+    views::with_receipts(&st.db, &mut messages, c.account_id).await?;
+    let mut likes = views::likes(&st.db, &said, c.account_id).await?;
+    for m in &mut messages {
+        m.likes = likes.remove(&m.id).unwrap_or_default();
+    }
+    messages.extend(views::events(st, &ids(true), c.account_id).await?);
+    messages.sort_by_key(|m| m.id);
+    Ok(messages)
 }
 
 /// On messages that reached `me`'s sessions but none of them has taken
@@ -261,17 +348,117 @@ pub async fn messages(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<MessagesPage>> {
     c.require_person()?;
-    let kind = kind_of(&st, id, c.account_id).await?;
-    let hide = (kind == "group").then_some(c.account_id);
-    let (ids, has_more) = page(&st, Some(id), None, hide, &q).await?;
-    let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
-    with_waiting(&st.db, &mut messages, c.account_id).await?;
-    views::with_receipts(&st.db, &mut messages, c.account_id).await?;
-    let mut likes = views::likes(&st.db, &ids, c.account_id).await?;
-    for m in &mut messages {
-        m.likes = likes.remove(&m.id).unwrap_or_default();
-    }
+    let kind = kind_of(&st, id, &c).await?;
+    let of = Of::Conversation {
+        id,
+        hide_blocked_by: (kind != "direct").then_some(c.account_id),
+        events: c.channels,
+    };
+    let (ids, has_more) = page(&st, of, &q).await?;
+    let messages = shown(&st, &c, &ids).await?;
     Ok(Json(MessagesPage { messages, has_more }))
+}
+
+/// The most messages one request for what is new gets.
+const NEW: i64 = 200;
+/// A message sent before one that is there already may still be on its way
+/// in, so a client starts again from this far back.
+const SETTLED: &str = "now() - interval '10 seconds'";
+
+#[derive(Deserialize)]
+pub struct NewQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// What is new after a message in all my conversations, oldest first, for
+/// an App that keeps them. Without `after`, only where to start from.
+pub async fn new_messages(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Query(q): Query<NewQuery>,
+) -> ApiResult<Json<NewMessages>> {
+    c.require_person()?;
+    let limit = q.limit.unwrap_or(100);
+    if !(1..=NEW).contains(&limit) {
+        return Err(err(ErrorCode::InvalidRequest, "limit must be 1 to 200."));
+    }
+    let mut found: Vec<(i64, bool)> = match q.after {
+        None => vec![],
+        // One page is among the `$3` conversations whose first new line is
+        // the oldest, and no newer than the last of those lines: the others
+        // have at least that many lines before their own.
+        Some(after) => {
+            sqlx::query_as(
+                "WITH mine AS MATERIALIZED (
+                   SELECT id, kind, last_id FROM conversations
+                   WHERE ($4 OR kind = 'group') AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
+                   UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_lo = $1
+                   UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
+                   UNION ALL SELECT c.id, c.kind, c.last_id FROM channel_people p JOIN conversations c ON c.id = p.conversation_id
+                   WHERE $4 AND p.account_id = $1 AND p.group_id IS NULL
+                 ), firsts AS MATERIALIZED (
+                   SELECT c.id, c.kind, false AS event, f.id AS first FROM mine c
+                   CROSS JOIN LATERAL (
+                     SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.id > $2
+                       AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                     ORDER BY m.id LIMIT 1) f
+                   WHERE c.last_id > $2
+                   UNION ALL
+                   SELECT c.id, c.kind, true, f.id FROM mine c
+                   CROSS JOIN LATERAL (
+                     SELECT e.id FROM channel_events e WHERE e.conversation_id = c.id AND e.id > $2
+                     ORDER BY e.id LIMIT 1) f
+                   WHERE $4 AND c.kind <> 'direct'
+                   ORDER BY first LIMIT $3
+                 ), upto AS (
+                   SELECT CASE WHEN count(*) = $3 THEN max(first) ELSE 9223372036854775807 END AS id FROM firsts
+                 )
+                 SELECT l.id, c.event FROM firsts c
+                 CROSS JOIN LATERAL (
+                   (SELECT m.id FROM messages m
+                    WHERE NOT c.event AND m.conversation_id = c.id AND m.id >= c.first AND m.id <= (SELECT id FROM upto)
+                      AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                    ORDER BY m.id LIMIT $3)
+                   UNION ALL
+                   (SELECT e.id FROM channel_events e
+                    WHERE c.event AND e.conversation_id = c.id AND e.id >= c.first AND e.id <= (SELECT id FROM upto)
+                    ORDER BY e.id LIMIT $3)) l
+                 ORDER BY l.id LIMIT $3",
+            )
+            .bind(c.account_id)
+            .bind(after)
+            .bind(limit + 1)
+            .bind(c.channels)
+            .bind(rooms::blocked(&st.db, c.account_id).await?)
+            .fetch_all(&st.db)
+            .await?
+        }
+    };
+    let more = found.len() as i64 > limit;
+    found.truncate(limit as usize);
+    // Only the last page starts again from further back: a full one that did
+    // would be the same page over and over while 200 messages in 10 seconds
+    // keep coming.
+    let next = match found.last() {
+        Some((id, _)) if more => *id,
+        _ => {
+            let sql = format!(
+                "SELECT greatest(
+                   (SELECT id FROM messages WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
+                   (SELECT id FROM channel_events WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1), 0)"
+            );
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&st.db)
+                .await?
+        }
+    };
+    let messages = shown(&st, &c, &found).await?;
+    Ok(Json(NewMessages {
+        messages,
+        next,
+        more,
+    }))
 }
 
 /// What API-093 returns at most.
@@ -291,8 +478,8 @@ pub async fn likes(
     Query(q): Query<LikesQuery>,
 ) -> ApiResult<Json<ConversationLikes>> {
     c.require_person()?;
-    let kind = kind_of(&st, id, c.account_id).await?;
-    let hide = (kind == "group").then_some(c.account_id);
+    let kind = kind_of(&st, id, &c).await?;
+    let hide = (kind != "direct").then_some(c.account_id);
     let mut ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT l.message_id FROM message_likes l JOIN messages m ON m.id = l.message_id
          WHERE m.conversation_id = $1 AND l.message_id > $2
@@ -332,7 +519,7 @@ pub async fn mark_read(
     let Some(up_to) = req.up_to else {
         return Err(err(ErrorCode::InvalidRequest, "up_to is required."));
     };
-    kind_of(&st, id, c.account_id).await?;
+    kind_of(&st, id, &c).await?;
     let marked = sqlx::query(
         "UPDATE deliveries d SET state = 'delivered', delivered_at = now(), via = $3
          FROM messages m, agents t
@@ -372,6 +559,7 @@ pub struct PrefsIn {
     pinned: Option<bool>,
     marked_unread: Option<bool>,
     muted: Option<bool>,
+    notify: Option<String>,
 }
 
 /// API-085: my own pin, unread mark and mute for a conversation in my list;
@@ -383,45 +571,79 @@ pub async fn prefs(
     Body(req): Body<PrefsIn>,
 ) -> ApiResult<Json<ConversationPrefs>> {
     c.require_person()?;
-    if req.pinned.is_none() && req.marked_unread.is_none() && req.muted.is_none() {
+    if req.pinned.is_none()
+        && req.marked_unread.is_none()
+        && req.muted.is_none()
+        && req.notify.is_none()
+    {
         return Err(err(
             ErrorCode::InvalidRequest,
-            "Give pinned, marked_unread or muted.",
+            "Give pinned, marked_unread, muted or notify.",
         ));
     }
+    if req
+        .notify
+        .as_deref()
+        .is_some_and(|n| !["all", "mentions", "none"].contains(&n))
+    {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "notify must be all, mentions or none.",
+        ));
+    }
+    // `muted` is `notify` as the clients from before know it: on unless it
+    // is `all`.
+    let muted = req.notify.as_deref().map(|n| n != "all").or(req.muted);
     // The conversations API-030 lists: not the one with myself.
-    let listed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM conversations cv WHERE cv.id = $1 AND (
-           (cv.kind = 'direct' AND $2 IN (cv.account_lo, cv.account_hi) AND cv.account_lo <> cv.account_hi)
-           OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)))",
+    let in_group: Option<Option<i32>> = sqlx::query_scalar(
+        "SELECT c.in_group FROM conversations c
+         WHERE c.id = $1 AND imbo_reads(c, $2) AND ($3 OR c.kind IN ('direct', 'group'))
+           AND c.account_lo IS NOT DISTINCT FROM nullif(c.account_lo, c.account_hi)",
     )
     .bind(id)
     .bind(c.account_id)
-    .fetch_one(&st.db)
+    .bind(c.channels)
+    .fetch_optional(&st.db)
     .await?;
-    if !listed {
-        return Err(err(ErrorCode::NotFound, format!("No conversation {id}.")));
-    }
-    let (pinned, marked_unread, muted) = sqlx::query_as(
-        "INSERT INTO conversation_prefs (account_id, conversation_id, pinned, marked_unread, muted)
-         VALUES ($1, $2, coalesce($3, false), coalesce($4, false), coalesce($5, false))
+    let Some(in_group) = in_group else {
+        return Err(rooms::missing(id));
+    };
+    let mut tx = st.db.begin().await?;
+    let (pinned, marked_unread, now_muted, notify): (bool, bool, bool, String) = sqlx::query_as(
+        "INSERT INTO conversation_prefs AS p (account_id, conversation_id, pinned, marked_unread, muted, notify)
+         VALUES ($1, $2, coalesce($3, false), coalesce($4, false), coalesce($5, false), $6)
          ON CONFLICT (account_id, conversation_id) DO UPDATE SET
-           pinned = coalesce($3, conversation_prefs.pinned),
-           marked_unread = coalesce($4, conversation_prefs.marked_unread),
-           muted = coalesce($5, conversation_prefs.muted)
-         RETURNING pinned, marked_unread, muted",
+           pinned = coalesce($3, p.pinned),
+           marked_unread = coalesce($4, p.marked_unread),
+           muted = coalesce($5, p.muted),
+           notify = CASE WHEN $6::text IS NOT NULL THEN $6
+                         WHEN (p.notify <> 'all') = coalesce($5, p.muted) THEN p.notify END
+         RETURNING pinned, marked_unread, muted,
+                   (SELECT imbo_notify_level(c.kind, p.notify, p.muted) FROM conversations c WHERE c.id = p.conversation_id)",
     )
     .bind(c.account_id)
     .bind(id)
     .bind(req.pinned)
     .bind(req.marked_unread)
-    .bind(req.muted)
-    .fetch_one(&st.db)
+    .bind(muted)
+    .bind(&req.notify)
+    .fetch_one(&mut *tx)
     .await?;
+    // The clients from before see a group silenced as a whole as this
+    // conversation muted, so unmuting it there has to undo that.
+    if !c.channels && muted == Some(false) {
+        sqlx::query("DELETE FROM group_prefs WHERE account_id = $1 AND group_id = $2")
+            .bind(c.account_id)
+            .bind(in_group)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(Json(ConversationPrefs {
         pinned,
         marked_unread,
-        muted,
+        muted: now_muted,
+        notify: c.channels.then_some(notify),
     }))
 }
 
@@ -449,8 +671,8 @@ pub async fn search(
             "q must be 1 to 100 characters.",
         ));
     }
-    let kind = kind_of(&st, id, c.account_id).await?;
-    let hide = (kind == "group").then_some(c.account_id);
+    let kind = kind_of(&st, id, &c).await?;
+    let hide = (kind != "direct").then_some(c.account_id);
     let like = format!(
         "%{}%",
         q.replace('\\', "\\\\")
@@ -472,7 +694,7 @@ pub async fn search(
     .await?;
     let has_more = ids.len() as i64 > FOUND;
     ids.truncate(FOUND as usize);
-    let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
+    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     messages.reverse();
     Ok(Json(MessagesPage { messages, has_more }))
 }
@@ -498,8 +720,13 @@ pub async fn agent_messages(
     if !listed {
         return Err(not_found());
     }
-    let (ids, has_more) = page(&st, None, Some(agent), None, &q).await?;
-    let mut messages = views::messages(&st.db, &ids, c.account_id).await?;
+    let of = Of::Session {
+        id: agent,
+        channels: c.channels,
+    };
+    let (ids, has_more) = page(&st, of, &q).await?;
+    let ids: Vec<i64> = ids.into_iter().map(|(id, _)| id).collect();
+    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     super::messages::with_states(&st.db, &mut messages, agent).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     Ok(Json(MessagesPage { messages, has_more }))

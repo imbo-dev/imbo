@@ -60,10 +60,19 @@ pub enum ErrorCode {
     AppStoreRenewing,
     ReplyNotFound,
     FileAlreadySent,
+    Unseen,
+    MentionNotHere,
+    SessionOutdated,
+    TopicClosed,
+    ChannelArchived,
+    MainChannel,
+    ChannelsChanged,
+    NotInGroup,
+    LinkClosed,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 56] = [
+    pub const ALL: [ErrorCode; 65] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -120,6 +129,15 @@ impl ErrorCode {
         Self::AppStoreRenewing,
         Self::ReplyNotFound,
         Self::FileAlreadySent,
+        Self::Unseen,
+        Self::MentionNotHere,
+        Self::SessionOutdated,
+        Self::TopicClosed,
+        Self::ChannelArchived,
+        Self::MainChannel,
+        Self::ChannelsChanged,
+        Self::NotInGroup,
+        Self::LinkClosed,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -180,6 +198,15 @@ impl ErrorCode {
             Self::AppStoreRenewing => "app-store-renewing",
             Self::ReplyNotFound => "reply-not-found",
             Self::FileAlreadySent => "file-already-sent",
+            Self::Unseen => "unseen",
+            Self::MentionNotHere => "mention-not-here",
+            Self::SessionOutdated => "session-outdated",
+            Self::TopicClosed => "topic-closed",
+            Self::ChannelArchived => "channel-archived",
+            Self::MainChannel => "main-channel",
+            Self::ChannelsChanged => "channels-changed",
+            Self::NotInGroup => "not-in-group",
+            Self::LinkClosed => "link-closed",
         }
     }
 
@@ -226,8 +253,15 @@ impl ErrorCode {
             | Self::ReportClosed
             | Self::OtherAccount
             | Self::AppStoreRenewing
-            | Self::FileAlreadySent => 409,
-            Self::CodeExpired | Self::FileExpired => 410,
+            | Self::FileAlreadySent
+            | Self::Unseen
+            | Self::SessionOutdated
+            | Self::TopicClosed
+            | Self::ChannelArchived
+            | Self::MainChannel
+            | Self::ChannelsChanged
+            | Self::NotInGroup => 409,
+            Self::CodeExpired | Self::FileExpired | Self::LinkClosed => 410,
             Self::FileTooLarge => 413,
             Self::ClientOutdated => 426,
             Self::NameRequired
@@ -237,7 +271,8 @@ impl ErrorCode {
             | Self::BodyInvalid
             | Self::FileHashMismatch
             | Self::ImageInvalid
-            | Self::ReplyNotFound => 422,
+            | Self::ReplyNotFound
+            | Self::MentionNotHere => 422,
             Self::RateLimited | Self::CodeLocked | Self::UploadQuotaExceeded => 429,
             Self::EmailSendFailed | Self::PaymentProviderFailed => 502,
             Self::Unavailable | Self::ServerUnreachable | Self::DaemonUnavailable => 503,
@@ -304,6 +339,15 @@ impl ErrorCode {
             Self::AppStoreRenewing => "App Store subscription still renews",
             Self::ReplyNotFound => "Can't find the message to reply to",
             Self::FileAlreadySent => "File already sent",
+            Self::Unseen => "New messages here",
+            Self::MentionNotHere => "Someone mentioned is not here",
+            Self::SessionOutdated => "That session runs an old Imbo",
+            Self::TopicClosed => "This topic is closed",
+            Self::ChannelArchived => "This channel is archived",
+            Self::MainChannel => "The main channel stays",
+            Self::ChannelsChanged => "The channels changed meanwhile",
+            Self::NotInGroup => "Not everyone is in the group",
+            Self::LinkClosed => "This link no longer works",
         }
     }
 }
@@ -333,6 +377,9 @@ pub struct Problem {
     pub retry_after_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts_left: Option<u32>,
+    /// What only some errors carry, such as the messages `unseen` hands back.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Problem {
@@ -346,6 +393,7 @@ impl Problem {
             candidates: None,
             retry_after_s: None,
             attempts_left: None,
+            extra: Default::default(),
         }
     }
 

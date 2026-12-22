@@ -83,6 +83,25 @@ impl Home {
     pub fn config_path(&self) -> PathBuf {
         self.dir.join("config.toml")
     }
+    /// The programs set up on this computer.
+    pub fn programs_path(&self) -> PathBuf {
+        self.dir.join("programs.json")
+    }
+    /// What numbers the folders sessions are opened in: random, made on
+    /// first use and never sent, so a number says nothing about its path.
+    pub fn folders_key(&self) -> String {
+        let path = self.dir.join("folders.key");
+        if let Ok(key) = std::fs::read_to_string(&path)
+            && key.len() == 64
+        {
+            return key;
+        }
+        let key = hex::encode(rand::random::<[u8; 32]>());
+        if let Err(e) = write_private(&path, key.as_bytes()) {
+            tracing::warn!(error = %e, "can't keep the key that numbers folders");
+        }
+        key
+    }
     pub fn logs(&self) -> PathBuf {
         self.dir.join("logs")
     }

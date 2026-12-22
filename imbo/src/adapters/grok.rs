@@ -97,14 +97,14 @@ impl Adapter for Grok {
 
     fn register(&self, r: Registration) -> Option<Found> {
         remember(self.id(), r.pid, &r.session_id);
-        Some(found(&r.session_id, crate::procs::alive(r.pid)))
+        Some(found(&r.session_id, r.pid))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
         remembered_all(self.id())
             .into_iter()
-            .any(|(_, s)| s == session_id)
-            .then(|| found(session_id, true))
+            .find(|(_, s)| s == session_id)
+            .map(|(pid, s)| found(&s, pid))
     }
 
     fn poll_every(&self) -> Duration {
@@ -116,7 +116,7 @@ impl Adapter for Grok {
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         let list = remembered_all(self.id())
             .into_iter()
-            .map(|(_, id)| found(&id, true))
+            .map(|(pid, id)| found(&id, pid))
             .collect();
         Box::pin(std::future::ready(Ok(list)))
     }
@@ -362,11 +362,12 @@ fn ours_entry(entry: &Value, home: &Home) -> bool {
     })
 }
 
-fn found(session_id: &str, online: bool) -> Found {
+fn found(session_id: &str, pid: u32) -> Found {
     Found {
         session_id: session_id.into(),
         title: String::new(),
-        online,
+        online: crate::procs::alive(pid),
+        folder: crate::procs::cwd(pid),
     }
 }
 

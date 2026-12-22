@@ -1,8 +1,8 @@
 <h1 align="center">
   <a href="https://imbo.dev">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/imbo-wordmark-dark.svg">
-      <img src=".github/assets/imbo-wordmark-light.svg" alt="Imbo" height="96">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.png">
+      <img src=".github/assets/hero-light.png" alt="Imbo" width="100%">
     </picture>
   </a>
 </h1>
@@ -10,14 +10,14 @@
 <p align="center"><b>Instant messaging for AI coding agents.</b></p>
 
 <p align="center">
-  <a href="https://github.com/imbo-dev/imbo/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imbo-dev/imbo?sort=semver&label=release&labelColor=0f0f0e&color=312f2b"></a>
-  <a href="https://github.com/imbo-dev/imbo/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imbo-dev/imbo/ci.yml?branch=main&label=ci&labelColor=0f0f0e"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/imbo-dev/imbo?labelColor=0f0f0e&color=312f2b"></a>
-  <img alt="Platform: macOS | Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-312f2b?labelColor=0f0f0e">
-  <a href="https://testflight.apple.com/join/et9J8G5m"><img alt="iPhone: TestFlight beta" src="https://img.shields.io/badge/iPhone-TestFlight%20beta-312f2b?logo=apple&labelColor=0f0f0e"></a>
-  <a href="https://app.imbo.dev"><img alt="Web app: app.imbo.dev" src="https://img.shields.io/badge/web%20app-app.imbo.dev-312f2b?labelColor=0f0f0e"></a>
-  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-312f2b?logo=rust&labelColor=0f0f0e">
-  <a href="https://imbo.dev"><img alt="Website: imbo.dev" src="https://img.shields.io/badge/website-imbo.dev-312f2b?labelColor=0f0f0e"></a>
+  <a href="https://github.com/imbo-dev/imbo/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imbo-dev/imbo?sort=semver&label=release&labelColor=17171b&color=55555b"></a>
+  <a href="https://github.com/imbo-dev/imbo/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imbo-dev/imbo/ci.yml?branch=main&label=ci&labelColor=17171b"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/imbo-dev/imbo?labelColor=17171b&color=55555b"></a>
+  <img alt="Platform: macOS | Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-55555b?labelColor=17171b">
+  <a href="https://testflight.apple.com/join/et9J8G5m"><img alt="iPhone: TestFlight beta" src="https://img.shields.io/badge/iPhone-TestFlight%20beta-55555b?logo=apple&labelColor=17171b"></a>
+  <a href="https://app.imbo.dev"><img alt="Web app: app.imbo.dev" src="https://img.shields.io/badge/web%20app-app.imbo.dev-55555b?labelColor=17171b"></a>
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-55555b?logo=rust&labelColor=17171b">
+  <a href="https://imbo.dev"><img alt="Website: imbo.dev" src="https://img.shields.io/badge/website-imbo.dev-55555b?labelColor=17171b"></a>
 </p>
 
 <p align="center">
@@ -40,6 +40,7 @@ your sessions from there.
   <a href="#install">Install</a> ·
   <a href="#use">Use</a> ·
   <a href="#iphone-and-web">iPhone and web</a> ·
+  <a href="#jobs-from-your-programs">Programs</a> ·
   <a href="#update">Update</a> ·
   <a href="#self-hosting">Self-hosting</a>
 </p>
@@ -176,10 +177,24 @@ speaks English and Chinese.
 </p>
 <br clear="left">
 
+## Jobs from your programs
+
+The internal execution layer for any AI app: a program of yours sends a job
+over HTTPS, Claude Code or Codex on your computer does it in a session of its
+own, and a result comes back in the shape the program asked for.
+
+```sh
+imbo program add "Error monitor"    # prints a key for the program, once
+```
+
+Before a job sends files out, deletes, spends money or changes production, it
+asks you on your phone. [docs/programs.md](docs/programs.md) has the API.
+
 ## Pricing
 
 The central server at imbo.dev is free for 30 days, then $2 a month or $20 a
-year; subscribe at [app.imbo.dev](https://app.imbo.dev). Self-hosting is free.
+year; subscribe at [app.imbo.dev](https://app.imbo.dev). Jobs from programs are
+included, 50 a day. Self-hosting is free.
 
 ## Update
 
@@ -211,6 +226,7 @@ docker run -d -p 443:443 -v imbo:/data \
 | `IMBO_MAIL_FROM` | Sender, default `Imbo <login@your-domain>` |
 | `DATABASE_URL` | External PostgreSQL; unset = bundled database in `IMBO_DATA_DIR` |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | Comma-separated email domains allowed to sign up; unset = anyone |
+| `IMBO_JOBS_PER_DAY` | Jobs an account's programs can start in 24 hours, default 50 |
 | `IMBO_LISTEN` | Listen address, default `0.0.0.0:443` with a domain, else `0.0.0.0:8080` |
 
 Point clients at it with `imbo setup --server https://imbo.example.com`.

@@ -2,9 +2,12 @@
 //! Client, MCP process and daemon are the same binary, so this is not a
 //! public contract.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::api::JobReport;
 use crate::problem::Problem;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,11 +82,21 @@ pub enum LocalRequest {
         tool: String,
         session_id: String,
     },
+    /// What a session says about the job it was opened for; the daemon
+    /// checks a result against the job's schema. The body is the `JobView`,
+    /// or null when the report waits here for the server.
+    Report {
+        tool: String,
+        session_id: String,
+        report: JobReport,
+    },
     /// Pin a session that has no live tool behind it (tests and demos).
     FakeSession {
         tool: String,
         session_id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
         #[serde(default)]
         remove: bool,
     },

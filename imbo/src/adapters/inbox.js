@@ -6,8 +6,9 @@ import { join } from "node:path";
 
 // A socket for one session whose token only Imbo's background daemon knows.
 // One request per connection, one JSON line each way: `deliver` puts a
-// message into the session, `info` says it is still this one.
-async function openInbox(tool, deliver, title) {
+// message into the session, `info` says it is still this one. `folder` is for
+// a tool whose process runs elsewhere than its sessions.
+async function openInbox(tool, deliver, title, folder) {
 	const token = randomBytes(24).toString("hex");
 	const dir = mkdtempSync(join(tmpdir(), `imbo-${tool}-`));
 	const socket = join(dir, "in.sock");
@@ -18,7 +19,7 @@ async function openInbox(tool, deliver, title) {
 			await deliver(req.text);
 			return { ok: true };
 		}
-		if (req.op === "info") return { ok: true, title: await title() };
+		if (req.op === "info") return { ok: true, title: await title(), folder: folder?.() };
 		throw new Error("unknown request");
 	};
 	const server = createServer((conn) => {

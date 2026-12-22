@@ -88,8 +88,8 @@ impl Adapter for Codewhale {
     fn adopt(&self, session_id: &str) -> Option<Found> {
         open_sessions()
             .into_iter()
-            .any(|(id, _, _)| id == session_id)
-            .then(|| found(session_id))
+            .find(|(id, _, _)| id == session_id)
+            .map(|(id, pid, _)| found(&id, pid))
     }
 
     fn poll_every(&self) -> Duration {
@@ -101,7 +101,7 @@ impl Adapter for Codewhale {
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         let list = open_sessions()
             .into_iter()
-            .map(|(id, _, _)| found(&id))
+            .map(|(id, pid, _)| found(&id, pid))
             .collect();
         Box::pin(std::future::ready(Ok(list)))
     }
@@ -273,11 +273,12 @@ fn loaded_tools(config: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn found(session_id: &str) -> Found {
+fn found(session_id: &str, pid: u32) -> Found {
     Found {
         session_id: session_id.into(),
         title: String::new(),
         online: true,
+        folder: crate::procs::cwd(pid),
     }
 }
 

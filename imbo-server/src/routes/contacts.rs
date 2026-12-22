@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use imbo_proto::api::{
     AcceptBody, AcceptResponse, AccountRef, ContactItem, ContactRequestBody, ContactsResponse,
     GroupRef, RequestItem, RequestResponse, RequestsResponse, SHARE_ALL, SHARE_CHOSEN, SHARE_NONE,
-    SessionInfo, ShareBody, ShareDevice, ShareResponse, ShareSession,
+    SessionInfo, ShareBody, ShareDevice, ShareProject, ShareResponse, ShareSession,
 };
 use imbo_proto::text::valid_email;
 use imbo_proto::{ErrorCode, MAX_NOTE_CHARS};
@@ -22,7 +22,7 @@ use super::Body;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
 use crate::state::St;
-use crate::{delivery, notify, safety, views};
+use crate::{delivery, notify, rooms, safety, views};
 
 #[derive(sqlx::FromRow)]
 struct RequestRow {
@@ -531,6 +531,7 @@ pub async fn accept(
             .bind(c.account_id)
             .execute(&mut *tx)
             .await?;
+        rooms::happened_in_group(&mut tx, gid, "joined", &c, c.account_id).await?;
         for agent in &sessions {
             sqlx::query("INSERT INTO member_sessions (group_id, account_id, agent_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
                 .bind(gid)
@@ -627,6 +628,7 @@ async fn accept_join(st: &St, c: &Caller, row: RequestRow) -> ApiResult<Response
         .bind(row.from_account)
         .execute(&mut *tx)
         .await?;
+    rooms::happened_in_group(&mut tx, gid, "joined", c, row.from_account).await?;
     tx.commit().await?;
     notify::send(
         st,
@@ -701,6 +703,10 @@ pub struct ContactsQuery {
 struct ContactSessionRow {
     peer_id: i32,
     peer_name: String,
+    id: Option<Uuid>,
+    avatar: Option<i16>,
+    project_key: Option<String>,
+    project_name: Option<String>,
     short_id: Option<String>,
     title: Option<String>,
     tool: Option<String>,
@@ -715,7 +721,7 @@ pub async fn list_contacts(
 ) -> ApiResult<Json<ContactsResponse>> {
     let offline = q.offline.unwrap_or(false);
     let rows: Vec<ContactSessionRow> = sqlx::query_as(
-        "SELECT a.id AS peer_id, a.name AS peer_name, ag.short_id, coalesce(ag.custom_title, ag.title) AS title, ag.tool, ag.online, ag.last_online_at
+        "SELECT a.id AS peer_id, a.name AS peer_name, ag.id, ag.avatar, ag.project_key, ag.project_name, ag.short_id, coalesce(ag.custom_title, ag.title) AS title, ag.tool, ag.online, ag.last_online_at
          FROM contacts ct
          JOIN accounts a ON a.id = ct.peer_id
          LEFT JOIN agents ag ON ag.account_id = a.id AND ag.tool <> 'terminal'
@@ -744,6 +750,9 @@ pub async fn list_contacts(
             (r.short_id, r.title, r.tool, r.online)
         {
             contacts.last_mut().unwrap().sessions.push(SessionInfo {
+                id: r.id,
+                avatar: views::picture(r.avatar),
+                project: views::project(r.project_key, r.project_name),
                 short_id,
                 title,
                 tool,
@@ -826,6 +835,9 @@ struct SharedSessionRow {
     short_id: String,
     title: String,
     tool: String,
+    avatar: Option<i16>,
+    project_key: Option<String>,
+    project_name: Option<String>,
     device_id: Option<Uuid>,
     online: bool,
 }
@@ -854,7 +866,7 @@ async fn share_view(db: &mut sqlx::PgConnection, me: i32, peer: i32) -> ApiResul
     .fetch_all(&mut *db)
     .await?;
     let sessions: Vec<SharedSessionRow> = sqlx::query_as(
-        "SELECT ag.id, ag.short_id, coalesce(ag.custom_title, ag.title) AS title, ag.tool, ag.device_id, ag.online
+        "SELECT ag.id, ag.short_id, coalesce(ag.custom_title, ag.title) AS title, ag.tool, ag.avatar, ag.project_key, ag.project_name, ag.device_id, ag.online
          FROM contact_shares cs JOIN agents ag ON ag.id = cs.agent_id
          WHERE cs.account_id = $1 AND cs.peer_id = $2
          ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST, ag.id",
@@ -863,7 +875,22 @@ async fn share_view(db: &mut sqlx::PgConnection, me: i32, peer: i32) -> ApiResul
     .bind(peer)
     .fetch_all(&mut *db)
     .await?;
+    let projects: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT p.device_id, p.project_key,
+                (SELECT a.project_name FROM agents a
+                 WHERE a.account_id = $1 AND a.device_id = p.device_id AND a.project_key = p.project_key
+                 ORDER BY a.last_online_at DESC NULLS LAST LIMIT 1) AS name
+         FROM contact_projects p WHERE p.account_id = $1 AND p.peer_id = $2 ORDER BY 3, 1, 2",
+    )
+    .bind(me)
+    .bind(peer)
+    .fetch_all(&mut *db)
+    .await?;
     Ok(ShareResponse {
+        projects: projects
+            .into_iter()
+            .map(|(device, key, name)| ShareProject { device, key, name })
+            .collect(),
         share,
         devices: devices
             .into_iter()
@@ -876,6 +903,8 @@ async fn share_view(db: &mut sqlx::PgConnection, me: i32, peer: i32) -> ApiResul
                 short_id: r.short_id,
                 title: r.title,
                 tool: r.tool,
+                avatar: views::picture(r.avatar),
+                project: views::project(r.project_key, r.project_name),
                 device_id: r.device_id,
                 online: r.online,
             })
@@ -908,22 +937,27 @@ pub async fn set_share(
             "share must be all, chosen or none.",
         ));
     }
-    let (mut devices, mut sessions) = if share == SHARE_CHOSEN {
+    let (mut devices, mut sessions, projects) = if share == SHARE_CHOSEN {
         (
             req.devices.unwrap_or_default(),
             req.sessions.unwrap_or_default(),
+            req.projects.unwrap_or_default(),
         )
     } else {
-        (vec![], vec![])
+        Default::default()
     };
+    let mut projects: Vec<(Uuid, String)> =
+        projects.into_iter().map(|p| (p.device, p.key)).collect();
+    projects.sort_unstable();
+    projects.dedup();
     devices.sort_unstable();
     devices.dedup();
     sessions.sort_unstable();
     sessions.dedup();
-    if devices.len() + sessions.len() > MAX_SHARED {
+    if devices.len() + sessions.len() + projects.len() > MAX_SHARED {
         return Err(err(
             ErrorCode::InvalidRequest,
-            format!("Choose at most {MAX_SHARED} computers and sessions."),
+            format!("Choose at most {MAX_SHARED} computers, projects and sessions."),
         ));
     }
     let mut tx = st.db.begin().await?;
@@ -966,6 +1000,26 @@ pub async fn set_share(
             "Some of those sessions aren't yours.",
         ));
     }
+    let (project_devices, keys): (Vec<Uuid>, Vec<String>) = projects.into_iter().unzip();
+    let mine: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM unnest($2::uuid[], $3::text[]) AS p (device, key)
+         JOIN devices d ON d.id = p.device AND d.account_id = $1 AND d.revoked_at IS NULL
+         WHERE EXISTS (SELECT 1 FROM agents a WHERE a.account_id = $1 AND a.device_id = p.device AND a.project_key = p.key)
+            OR EXISTS (SELECT 1 FROM contact_projects c
+                       WHERE c.account_id = $1 AND c.peer_id = $4 AND c.device_id = p.device AND c.project_key = p.key)",
+    )
+    .bind(c.account_id)
+    .bind(&project_devices)
+    .bind(&keys)
+    .bind(peer)
+    .fetch_one(&mut *tx)
+    .await?;
+    if mine as usize != keys.len() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "Some of those project folders aren't on a computer of yours.",
+        ));
+    }
     sqlx::query("UPDATE contacts SET share = $3 WHERE account_id = $1 AND peer_id = $2")
         .bind(c.account_id)
         .bind(peer)
@@ -977,6 +1031,23 @@ pub async fn set_share(
         .bind(peer)
         .execute(&mut *tx)
         .await?;
+    // Without `projects`, as from an App that doesn't show them, none stay:
+    // what it saves is all the contact sees.
+    sqlx::query("DELETE FROM contact_projects WHERE account_id = $1 AND peer_id = $2")
+        .bind(c.account_id)
+        .bind(peer)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO contact_projects (account_id, peer_id, device_id, project_key)
+         SELECT $1, $2, * FROM unnest($3::uuid[], $4::text[])",
+    )
+    .bind(c.account_id)
+    .bind(peer)
+    .bind(&project_devices)
+    .bind(&keys)
+    .execute(&mut *tx)
+    .await?;
     let ids: Vec<Uuid> = (0..devices.len() + sessions.len())
         .map(|_| Uuid::now_v7())
         .collect();
@@ -1009,6 +1080,7 @@ pub async fn set_share(
         share,
         devices = devices.len(),
         sessions = sessions.len(),
+        projects = keys.len(),
         "contact share set"
     );
     Ok(Json(view?))

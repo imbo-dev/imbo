@@ -318,8 +318,7 @@ async fn readable(st: &St, raw: &str, account: i32) -> ApiResult<Readable> {
          WHERE f.id = $1 AND (f.account_id = $2 OR EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
            WHERE m.id = f.message_id AND (
-             m.from_account = $2 OR cv.account_lo = $2 OR cv.account_hi = $2
-             OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)
+             m.from_account = $2 OR imbo_reads(cv, $2)
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2))))",
     )
     .bind(id)

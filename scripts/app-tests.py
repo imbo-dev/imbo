@@ -227,7 +227,8 @@ def tc142():
     got = wait_pushes(n, A)
     conv = conversation_with(TA, B)
     check(142, 3, len(got) == 1 and got[0]["title"] == "bob" and got[0]["body"] == "T142 lunch at noon?"
-          and got[0]["data"] == {"conversation_id": conv["id"], "sender": {"id": B, "name": "bob"}, "to": str(B)},
+          and got[0]["data"] == {"conversation_id": conv["id"], "message_id": int(got[0]["message_id"]), "kind": "direct",
+                                 "sender": {"id": B, "name": "bob"}, "to": str(B)},
           "bob writes alice: one push titled bob, body, conversation_id, sender and where a reply goes", got)
     n = len(pushes())
     imbo("alice", "send", str(A), "T142 note to self")

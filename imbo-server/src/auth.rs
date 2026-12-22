@@ -7,7 +7,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use imbo_proto::{ErrorCode, HEADER_ACTOR, HEADER_REQUEST_ID, HEADER_UNREAD};
+use imbo_proto::{
+    API_CHANNELS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_REQUEST_ID, HEADER_UNREAD,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -58,6 +60,15 @@ pub struct Caller {
     pub web: Option<Uuid>,
     /// The App sign-in the request came with (ROLE-WebPerson, ADR-033).
     pub app: Option<Uuid>,
+    /// The client knows channels; the others see each group as one
+    /// conversation, its main channel.
+    pub channels: bool,
+}
+
+/// Whether the version of the interface a client gives knows channels.
+pub fn knows_channels(api: Option<&str>) -> bool {
+    api.and_then(|v| v.trim().parse::<i16>().ok())
+        .is_some_and(|v| v >= API_CHANNELS)
 }
 
 impl Caller {
@@ -175,6 +186,7 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: Some(web),
         app: None,
+        channels: false,
     })
 }
 
@@ -219,6 +231,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: None,
         app: Some(app),
+        channels: false,
     })
 }
 
@@ -291,6 +304,7 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         actor,
         web: None,
         app: None,
+        channels: false,
     })
 }
 
@@ -365,6 +379,44 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::GET, "/v1/events"),
+    (Method::GET, "/v1/programs"),
+    (Method::POST, "/v1/programs/off"),
+    (Method::GET, "/v1/programs/{id}"),
+    (Method::PATCH, "/v1/programs/{id}"),
+    (Method::DELETE, "/v1/programs/{id}"),
+    (Method::PUT, "/v1/programs/{id}/avatar"),
+    (Method::DELETE, "/v1/programs/{id}/avatar"),
+    (Method::PUT, "/v1/programs/computers/{id}"),
+    (Method::GET, "/v1/programs/jobs"),
+    (Method::GET, "/v1/programs/jobs/{id}"),
+    (Method::POST, "/v1/programs/jobs/{id}/answer"),
+    (Method::POST, "/v1/programs/jobs/{id}/cancel"),
+    (Method::GET, "/v1/messages"),
+    (Method::GET, "/v1/conversations/{id}"),
+    (Method::PUT, "/v1/conversations/{id}/sessions/{agent}"),
+    (Method::DELETE, "/v1/conversations/{id}/sessions/{agent}"),
+    (Method::POST, "/v1/conversations/{id}/pull"),
+    (Method::DELETE, "/v1/conversations/{id}/people/me"),
+    (Method::GET, "/v1/groups/{id}/channels"),
+    (Method::POST, "/v1/groups/{id}/channels"),
+    (Method::PUT, "/v1/groups/{id}/channels/order"),
+    (Method::GET, "/v1/groups/{id}/topics"),
+    (Method::POST, "/v1/groups/{id}/sections"),
+    (Method::PUT, "/v1/groups/{id}/mute"),
+    (Method::GET, "/v1/groups/{id}/links"),
+    (Method::POST, "/v1/groups/{id}/links"),
+    (Method::DELETE, "/v1/groups/{id}/links/{link}"),
+    (Method::PATCH, "/v1/channels/{id}"),
+    (Method::PATCH, "/v1/sections/{id}"),
+    (Method::DELETE, "/v1/sections/{id}"),
+    (Method::POST, "/v1/topics"),
+    (Method::PATCH, "/v1/topics/{id}"),
+    (Method::POST, "/v1/topics/{id}/close"),
+    (Method::POST, "/v1/topics/{id}/reopen"),
+    (Method::POST, "/v1/temps"),
+    (Method::POST, "/v1/temps/{id}/channel"),
+    (Method::POST, "/v1/links/{code}/join"),
+    (Method::PUT, "/v1/agents/{id}/avatar"),
 ];
 
 /// What only the web app and the App may call.
@@ -383,6 +435,7 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/agents/{id}/messages"),
     (Method::POST, "/v1/agents/{id}/read"),
     (Method::PUT, "/v1/agents/{id}/title"),
+    (Method::PUT, "/v1/agents/{id}/avatar"),
     (Method::POST, "/v1/conversations/{id}/read"),
     (Method::POST, "/v1/conversations/{id}/prefs"),
     (Method::GET, "/v1/conversations/{id}/search"),
@@ -496,7 +549,7 @@ pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "content-type, imbo-request-id, imbo-file-name, imbo-file-sha256",
+                "content-type, imbo-api, imbo-request-id, imbo-file-name, imbo-file-sha256",
             ),
         );
         h.insert(
@@ -523,10 +576,11 @@ pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
 
 /// Authenticate, attach [`Caller`], and add `Imbo-Unread` for agent calls.
 pub async fn require(State(st): State<St>, mut req: Request, next: Next) -> Response {
-    let caller = match resolve(&st, req.headers()).await {
+    let mut caller = match resolve(&st, req.headers()).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
+    caller.channels = knows_channels(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
     if let Err(e) = permitted(&st, &caller, &req) {
         return e.into_response();
     }

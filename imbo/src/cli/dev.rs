@@ -24,6 +24,9 @@ pub enum DevCmd {
         title: String,
         #[arg(long, default_value = imbo_proto::TOOL_CLAUDE)]
         tool: String,
+        /// The project folder it is in.
+        #[arg(long)]
+        folder: Option<PathBuf>,
         #[arg(long)]
         remove: bool,
     },
@@ -56,12 +59,14 @@ pub async fn run(cmd: DevCmd) -> anyhow::Result<()> {
             session_id,
             title,
             tool,
+            folder,
             remove,
         } => {
             let req = LocalRequest::FakeSession {
                 tool,
                 session_id,
                 title,
+                folder,
                 remove,
             };
             if let Err(p) = Local::new().send(&req).await {

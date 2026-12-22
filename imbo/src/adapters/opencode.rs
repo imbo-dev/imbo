@@ -108,6 +108,7 @@ impl Adapter for Opencode {
             session_id: r.session_id,
             title: String::new(),
             online: true,
+            folder: crate::procs::cwd(r.pid),
         })
     }
 
@@ -119,6 +120,7 @@ impl Adapter for Opencode {
             session_id: session_id.into(),
             title: String::new(),
             online: true,
+            folder: pid.and_then(crate::procs::cwd),
         })
     }
 
@@ -132,23 +134,24 @@ impl Adapter for Opencode {
     /// that called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
-            let called: Vec<String> = {
+            let called: Vec<(String, Option<u32>)> = {
                 let mut c = self.called.lock().unwrap();
                 c.retain(|_, (t, _)| t.elapsed() < CALLED_TTL);
-                c.keys().cloned().collect()
+                c.iter().map(|(id, (_, pid))| (id.clone(), *pid)).collect()
             };
             if service_of(None).is_none() {
                 return Ok(called
                     .into_iter()
-                    .map(|session_id| Found {
+                    .map(|(session_id, pid)| Found {
                         session_id,
                         title: String::new(),
                         online: true,
+                        folder: pid.and_then(crate::procs::cwd),
                     })
                     .collect());
             }
             let mut ids: BTreeSet<String> = tabs().into_iter().collect();
-            ids.extend(called);
+            ids.extend(called.into_iter().map(|(id, _)| id));
             let mut busy = BTreeSet::new();
             if let Ok((200, v)) = api(None, "GET", "/api/session/active", None).await
                 && let Some(active) = v.as_object()
@@ -168,6 +171,7 @@ impl Adapter for Opencode {
                         session_id: s.id,
                         title: s.title,
                         online: true,
+                        folder: s.folder,
                     });
                 }
             }
@@ -542,6 +546,7 @@ struct Info {
     title: String,
     archived: bool,
     revert: bool,
+    folder: Option<PathBuf>,
 }
 
 /// `None` when the service has no such session.
@@ -561,6 +566,10 @@ async fn info(session_id: &str) -> Result<Option<Info>, String> {
             title: v["title"].as_str().unwrap_or_default().to_string(),
             archived: v["time"]["archived"].is_number(),
             revert: !v["revert"].is_null(),
+            folder: v["directory"]
+                .as_str()
+                .or(v["location"]["directory"].as_str())
+                .map(PathBuf::from),
         })),
         (status, v) => Err(format!("opencode answered HTTP {status}: {}", short(&v))),
     }

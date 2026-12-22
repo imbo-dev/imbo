@@ -90,14 +90,14 @@ impl Adapter for CodeBuddy {
 
     fn register(&self, r: Registration) -> Option<Found> {
         remember(self.id(), r.pid, &r.session_id);
-        Some(found(&r.session_id))
+        Some(found(&r.session_id, r.pid))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
         open_sessions()
             .into_iter()
-            .any(|(id, _)| id == session_id)
-            .then(|| found(session_id))
+            .find(|(id, _)| id == session_id)
+            .map(|(id, pid)| found(&id, pid))
     }
 
     fn poll_every(&self) -> Duration {
@@ -109,7 +109,7 @@ impl Adapter for CodeBuddy {
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         let list = open_sessions()
             .into_iter()
-            .map(|(id, _)| found(&id))
+            .map(|(id, pid)| found(&id, pid))
             .collect();
         Box::pin(std::future::ready(Ok(list)))
     }
@@ -318,11 +318,12 @@ fn started(session_id: &str) -> bool {
         .any(|kind| session_id.starts_with(kind))
 }
 
-fn found(session_id: &str) -> Found {
+fn found(session_id: &str, pid: u32) -> Found {
     Found {
         session_id: session_id.into(),
         title: String::new(),
         online: true,
+        folder: crate::procs::cwd(pid),
     }
 }
 

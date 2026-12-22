@@ -313,6 +313,7 @@ def tc494():
     # The database as it was before migration 0014.
     sql("DROP TABLE contact_shares")
     sql("DROP TRIGGER contacts_share_events ON contacts")
+    sql("DROP TRIGGER contact_projects_events ON contact_projects")
     sql("DROP FUNCTION imbo_shares_changed()")
     sql("ALTER TABLE contacts DROP COLUMN share")
     sql(re.search(r"CREATE FUNCTION imbo_agents_changed\(\).*?END \$\$;", open(MIG13).read(), re.S).group(0)

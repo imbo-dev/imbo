@@ -30,6 +30,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use imbo_proto::api::MessageView;
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::local::Local;
@@ -226,6 +227,8 @@ pub struct Found {
     /// Empty when the tool has no title for it (yet).
     pub title: String,
     pub online: bool,
+    /// The folder it was opened in; `None` when the tool doesn't say.
+    pub folder: Option<PathBuf>,
 }
 
 /// Whether a tool is installed, for `imbo setup` and `imbo uninstall`.
@@ -274,7 +277,7 @@ impl PastedImage {
 
 /// A folder a new session may open in, and the tool's own directory (its
 /// account and settings) the folder was last used with.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     pub path: PathBuf,
     pub config: PathBuf,
@@ -293,6 +296,16 @@ pub struct Quiet {
     pub session_id: String,
     /// The command that joins it in a terminal.
     pub attach: String,
+}
+
+/// What a session is doing now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doing {
+    Working,
+    /// Its turn is over.
+    Idle,
+    /// The tool waits for an answer at the computer; the text says to what.
+    Waiting(String),
 }
 
 pub trait Adapter: Send + Sync {
@@ -462,6 +475,32 @@ pub trait Adapter: Send + Sync {
         ))))
     }
 
+    /// Whether `launch_quiet` works; programs' jobs open no other way.
+    fn opens_quietly(&self) -> bool {
+        false
+    }
+
+    /// Close a session `launch_quiet` opened in `folder`, whatever it is
+    /// doing; its conversation is kept.
+    fn close<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Err("this tool can't be closed".into())))
+    }
+
+    /// `None` when the tool doesn't say.
+    fn doing<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// Addresses of the model services it is set to use in `folder`,
+    /// besides its own maker's.
+    fn endpoints(&self, _folder: &Folder) -> Vec<String> {
+        vec![]
+    }
+
     fn paste(&self) -> Paste;
 
     /// Picture `[Image #n]` pasted into the session; the error is for the
@@ -497,6 +536,43 @@ pub trait Adapter: Send + Sync {
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
 }
 
+/// Whether process `pid` runs inside an agent tool: one of its parents is a
+/// tool Imbo knows, by its file or its command's name, since a computer can
+/// have several versions. A process that cut itself loose from its parents
+/// passes.
+pub fn runs_inside(pid: u32) -> Option<&'static str> {
+    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let command = |p: &Path| p.file_stem().map(|s| s.to_os_string());
+    let mut commands = vec![("claude".into(), "Claude Code"), ("codex".into(), "Codex")];
+    let mut tools: Vec<(PathBuf, &'static str)> = vec![];
+    for a in ALL {
+        if let Install::Found(p) = a.find() {
+            commands.extend(command(&p).map(|c| (c, a.name())));
+            tools.push((real(p), a.name()));
+        }
+    }
+    crate::procs::ancestors_of(pid).into_iter().find_map(|p| {
+        // A script's program is its interpreter; the script comes next.
+        let mut args = crate::procs::args(p).into_iter().map(PathBuf::from);
+        let called = args.next();
+        let script = args.next().filter(|s| s.is_absolute());
+        let by_name = [&called, &script]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| command(p))
+            .find_map(|c| commands.iter().find(|(name, _)| *name == c));
+        let ran: Vec<PathBuf> = [crate::procs::exe(p), script.clone()]
+            .into_iter()
+            .flatten()
+            .map(real)
+            .collect();
+        by_name.map(|(_, name)| *name).or_else(|| {
+            let by_file = tools.iter().find(|(t, _)| ran.contains(t));
+            by_file.map(|(_, name)| *name)
+        })
+    })
+}
+
 /// `IMBO_FAULT_INJECT=claude-code,codex` (tool IDs) makes those tools'
 /// inserts fail (for listening tools, hand-overs), `download` makes
 /// attachment downloads fail, `slow-upload` holds each upload 55 seconds,
@@ -529,7 +605,7 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
 
 /// A folder a tool trusts, by its real path, when a new session may open in
 /// it: it still exists, and it isn't the whole home directory or above it.
-fn openable(path: &str) -> Option<PathBuf> {
+pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
     let p = std::fs::canonicalize(path).ok().filter(|p| p.is_dir())?;
     let home = crate::paths::user_home();
     let home = std::fs::canonicalize(&home).unwrap_or(home);
@@ -903,7 +979,6 @@ fn allow_rule(root: &mut Map<String, Value>, rule: &str, add: bool) -> Result<()
     Ok(())
 }
 
-/// `imbo` as a hook command, with `IMBO_HOME` for a second home (tests).
 /// Put back what Imbo replaced, unless the user changed it since.
 fn put_back(text: &str, section: &str, key: &str, before: &Value) -> String {
     match before[format!("{section}.{key}")].as_str() {
@@ -1007,6 +1082,7 @@ fn joined(lines: &[&str], like: &str) -> String {
     s
 }
 
+/// `imbo` as a hook command, with `IMBO_HOME` for a second home (tests).
 fn hook_command(home: &crate::paths::Home, args: &str) -> String {
     let exe = sh_quote(&crate::paths::exe().to_string_lossy());
     if home.is_primary() {
@@ -1049,6 +1125,9 @@ pub fn read_stdin() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+
     use super::*;
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
@@ -1215,5 +1294,22 @@ mod tests {
         let mut empty = Map::new();
         allow_rule(&mut empty, RULE, false).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_tool_is_known_by_its_commands_name() {
+        let mut tool = std::process::Command::new("/bin/sh")
+            .arg0("/somewhere/else/codex")
+            .args(["-c", "sleep 5 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pid = String::new();
+        let mut out = std::io::BufReader::new(tool.stdout.take().unwrap());
+        out.read_line(&mut pid).unwrap();
+        let found = runs_inside(pid.trim().parse().unwrap());
+        tool.kill().unwrap();
+        tool.wait().unwrap();
+        assert_eq!(found, Some("Codex"));
     }
 }

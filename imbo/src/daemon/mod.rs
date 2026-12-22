@@ -4,6 +4,7 @@
 mod consult;
 mod dedupe;
 mod files;
+pub mod jobs;
 mod link;
 pub mod listen;
 mod sessions;
@@ -57,6 +58,7 @@ pub struct Daemon {
     /// One upload at a time per file (SHA-256, name): a caller that gave up
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    jobs: Mutex<jobs::Jobs>,
     pub reload: Notify,
     pub presence_dirty: Notify,
     pub shutdown: Notify,
@@ -94,9 +96,16 @@ impl Daemon {
         q.truncate(20);
     }
 
-    /// Send presence changes now (if connected).
+    /// Send presence changes now (if connected). Once this returns they are
+    /// on their way, whichever caller took them: a job's session has to be
+    /// known before the job is said to be open.
     pub fn flush_presence(&self) {
-        let changes = self.sessions.lock().unwrap().changes();
+        if self.out.lock().unwrap().is_none() {
+            return;
+        }
+        let hidden = self.jobs.lock().unwrap().not_begun();
+        let mut sessions = self.sessions.lock().unwrap();
+        let changes = sessions.changes(&hidden);
         if !changes.is_empty() {
             for c in &changes {
                 info!(tool = %c.tool, session = %c.session_id, title = %c.title, online = c.online, "presence");
@@ -339,7 +348,7 @@ pub async fn run() -> anyhow::Result<()> {
         creds: RwLock::new(home.credentials()),
         dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
         home: home.clone(),
-        sessions: Mutex::new(Sessions::default()),
+        sessions: Mutex::new(Sessions::new(home.folders_key())),
         out: Mutex::new(None),
         link: Mutex::new(LinkState::default()),
         notices: Mutex::new(VecDeque::new()),
@@ -351,6 +360,7 @@ pub async fn run() -> anyhow::Result<()> {
         uploads: Mutex::new(HashMap::new()),
         fetch_locks: Mutex::new(HashMap::new()),
         upload_locks: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(jobs::Jobs::load(&home)),
         reload: Notify::new(),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),
@@ -361,6 +371,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(monitor(daemon.clone()));
     tokio::spawn(link::run(daemon.clone()));
     tokio::spawn(check_updates(daemon.clone()));
+    tokio::spawn(jobs::watch(daemon.clone()));
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
