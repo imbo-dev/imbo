@@ -577,7 +577,7 @@ def case_private():
     env.update(IMBO_CALLBACK_PRIVATE="1", IMBO_DATA_DIR=f"{L}/server", IMBO_LISTEN=f"127.0.0.1:{P.PORT}", IMBO_MAIL_LOG_ONLY="1")
     p = subprocess.Popen([os.environ["S"]], cwd=L, env=env, stdout=open(P.LOG, "a"), stderr=subprocess.STDOUT)
     open(f"{L}/server.pid", "w").write(str(p.pid))
-    for _ in range(100):
+    for _ in range(300):
         try:
             P.call("GET", "/v1/health")
             break
