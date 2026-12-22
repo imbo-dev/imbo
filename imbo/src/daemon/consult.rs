@@ -27,7 +27,7 @@ pub fn delivered(d: &D, key: &Key, m: &MessageView) {
     let Some(place) = render::place(&m.conversation) else {
         return;
     };
-    if m.siblings.is_empty() {
+    if render::consult(m).is_none() {
         return;
     }
     let k = (key.clone(), m.conversation.id);

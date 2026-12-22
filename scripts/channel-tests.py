@@ -351,7 +351,7 @@ def topics():
     ok("speaking joins; others see it uncounted", chat("bob", t)["joined"] and chat("dave", t)["unread"] == 2, [chat("bob", t)["joined"], chat("dave", t)["unread"]])
     key = {"message": said("alice", c, "root 2"), "title": "T", "body": "b", "client_msg_id": cid()}
     x, y = (ask("POST", "/v1/topics", "alice", key) for _ in range(2))
-    ok("the same request twice opens one", x[1]["conversation"]["id"] == y[1]["conversation"]["id"] and x[1]["message_id"] == y[1]["message_id"] and (x[0], y[0]) == (201, 200), [x[0], y[0]])
+    ok("the same request twice opens one", x[1]["conversation"]["id"] == y[1]["conversation"]["id"] and x[1]["message_id"] == y[1]["message_id"] and x[1]["recipients"] == y[1]["recipients"] and (x[0], y[0]) == (201, 200), [x, y])
     lone = x[1]["conversation"]["id"]
     said("alice", lone, "more")
     ok("not in it: no unread, still readable", chat("carol", lone)["unread"] == 0 and not chat("carol", lone)["joined"] and len(ids(page("carol", lone))) == 2)
@@ -522,7 +522,7 @@ def tools():
     out = tool("b1", action="open", message=m, title="登录页", body=f"@{short('c1')} 你看样式", **{"with": [f"carol/{short('c1')}", "alice"]})
     t = int((re.search(r"\(c(\d+)\)", out) or [0, 0])[1])
     first = page("alice", t)[-1] if t else {}
-    ok("opened with a session and a person in it", f"Opened topic \"登录页\" (c{t}) from message #{m}" in out and who(t) == (["b1", "c1"], ["alice", "bob", "carol"]), out)
+    ok("opened with a session and a person in it", f"Opened topic \"登录页\" (c{t}) from message #{m}" in out and "1 receiving session(s)" in out and who(t) == (["b1", "c1"], ["alice", "bob", "carol"]), out)
     ok("said by the session, naming by number", first["from"]["agent"]["id"] == S["b1"][0] and [x.get("session") for x in first["mentions"]] == [S["c1"][0]] and reached(first["id"]) == {"c1"}, first)
     out = tool("b1", action="bring", topic=f"c{t}", **{"with": [short("b2")]})
     ok("its owner's own session, without its owner's name", who(t)[0] == ["b1", "b2", "c1"] and "Nothing was sent" in out, out)
@@ -625,6 +625,10 @@ def mentions():
     ok("from the terminal", got(m) == {"b1"} and "me · c" in out, out)
     r = subprocess.run(["python3", M, f"{L}/alice", "send", json.dumps({"to": f"c{c}", "body": "@bob from a session"}), "--session", f"claude-code:{S['a1'][2]}"], capture_output=True, text=True).stdout
     ok("from a session, through the tool", f"Sent to channel me · c (c{c})" in r and "naming bob" in r, r)
+    short = lambda x: sql("SELECT short_id FROM agents WHERE id = %s", S[x][0])[0][0]
+    r = subprocess.run(["python3", M, f"{L}/alice", "send", json.dumps({"to": f"c{c}", "body": f"@bob/{short('b1')} your turn"}), "--session", f"claude-code:{S['a1'][2]}"], capture_output=True, text=True).stdout
+    m = int(re.search(r"#(\d+)", r).group(1))
+    ok("a session written as in to: it, not its person", got(m) == {"b1"} and "naming" not in r, r)
 
 
 def unseen():

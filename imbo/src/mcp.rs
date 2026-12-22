@@ -485,13 +485,14 @@ fn message_text(m: &MessageView, files: &[LocalFile]) -> String {
             .with_timezone(&local_offset(m.created_at))
             .format("%m-%d %H:%M"),
         reply,
-        match render::reply_line(m) {
+        match render::line_above(m) {
             Some(line) => format!("{line}\n{}", m.body),
             None => m.body.clone(),
         },
         render::attachments(m, files)
     );
-    if let Some(c) = render::consult(m) {
+    let first = render::no_answer(m).map(str::to_string);
+    if let Some(c) = first.or_else(|| render::consult(m)) {
         s.push_str("\n\n");
         s.push_str(&c);
     }

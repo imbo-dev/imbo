@@ -85,7 +85,10 @@ pub fn unseen(p: &Problem, again: &str) -> Option<String> {
             "\n\n[Imbo message #{}] from {}\n{}",
             m.id,
             m.from.display(),
-            strip_control(&m.body, true)
+            match outcome_line(m) {
+                Some(line) => format!("{line}\n{}", strip_control(&m.body, true)),
+                None => strip_control(&m.body, true),
+            }
         ));
         if !m.files.is_empty() {
             let names: Vec<String> = m
@@ -115,14 +118,42 @@ fn body_within(m: &MessageView, max: usize) -> String {
     } else {
         text
     };
-    match reply_line(m) {
+    match line_above(m) {
         Some(line) => format!("{line}\n{text}"),
         None => text,
     }
 }
 
-/// The line above a reply's body that says what it answers (§9 插入内容).
-pub fn reply_line(m: &MessageView) -> Option<String> {
+/// The line above the body that says what the message answers, or which
+/// topic it is the outcome of (§9 插入内容).
+pub fn line_above(m: &MessageView) -> Option<String> {
+    outcome_line(m).or_else(|| reply_line(m))
+}
+
+fn outcome_line(m: &MessageView) -> Option<String> {
+    m.closes.as_ref().map(|t| {
+        format!(
+            "What came of the topic \"{}\" (c{}):",
+            strip_control(&t.title, false),
+            t.id
+        )
+    })
+}
+
+/// What came of a topic, naming no session: it tells the ones it goes to
+/// how the topic ended, and an answer from each would wake the others.
+fn only_tells(m: &MessageView) -> bool {
+    m.closes.is_some() && m.mentions.iter().all(|w| w.session.is_none())
+}
+
+/// Said to a session about a message it needn't answer.
+pub fn no_answer(m: &MessageView) -> Option<&'static str> {
+    only_tells(m).then_some(
+        "This tells you how that topic ended. If it asks nothing of you, don't reply, not even to say you got it.",
+    )
+}
+
+fn reply_line(m: &MessageView) -> Option<String> {
     let r = m.quote.as_ref()?;
     Some(
         match (&r.from_name, r.text.as_ref().or(r.preview.as_ref())) {
@@ -226,8 +257,9 @@ pub fn footer(m: &MessageView) -> String {
         )
     };
     // Talking it over comes before how to reply, or the agent replies first.
-    let consult = consult(m).map(|c| c + " ").unwrap_or_default();
-    let mut s = format!("---\n[Imbo message #{}] {consult}{reply} {RULES}", m.id);
+    let first = no_answer(m).map(str::to_string).or_else(|| consult(m));
+    let first = first.map(|c| c + " ").unwrap_or_default();
+    let mut s = format!("---\n[Imbo message #{}] {first}{reply} {RULES}", m.id);
     if !m.files.is_empty() {
         s.push_str(FILE_RULE);
     }
@@ -237,7 +269,7 @@ pub fn footer(m: &MessageView) -> String {
 /// ADR-052: a group message the reader's other sessions got too is talked
 /// over with them before anyone replies.
 pub fn consult(m: &MessageView) -> Option<String> {
-    if m.siblings.is_empty() {
+    if m.siblings.is_empty() || only_tells(m) {
         return None;
     }
     let names: Vec<String> = m
@@ -565,6 +597,43 @@ mod tests {
         assert!(t.contains(
             "decide on your own. To reply, use Imbo's send tool with to set to #5520183, and seen set to 7 or"
         ));
+    }
+
+    #[test]
+    fn what_came_of_a_topic() {
+        let mention = |session: Option<uuid::Uuid>, account| imbo_proto::api::Mention {
+            session,
+            account,
+            ..Default::default()
+        };
+        let mut m = msg("按 order_id 去重", true);
+        m.siblings = vec![imbo_proto::api::Sibling {
+            to: "51730462/372002".into(),
+            title: "a372b".into(),
+        }];
+        m.closes = Some(imbo_proto::api::TopicRef {
+            id: 914,
+            title: "登录页".into(),
+        });
+        let line = "\nWhat came of the topic \"登录页\" (c914):\n按 order_id 去重\n";
+        let tells = "[Imbo message #7] This tells you how that topic ended. If it asks nothing of you, don't reply, not even to say you got it. To reply, use Imbo's send tool with to set to #5520183,";
+        for t in [for_codex(&m, &[]), for_claude(&m, &[])] {
+            assert!(t.contains(line), "{t}");
+            assert!(t.contains(tells), "{t}");
+            assert!(!t.contains("Your other sessions"), "{t}");
+        }
+        m.mentions = vec![mention(None, Some(51730462))];
+        assert!(for_codex(&m, &[]).contains(tells), "only a person named");
+
+        // A session it names has something to do.
+        m.mentions = vec![mention(Some(uuid::Uuid::nil()), None)];
+        let t = for_codex(&m, &[]);
+        assert!(t.contains(line), "{t}");
+        assert!(!t.contains("This tells you"), "{t}");
+        assert!(
+            t.contains("[Imbo message #7] Your other sessions \"a372b\""),
+            "{t}"
+        );
     }
 
     #[test]
