@@ -4,7 +4,7 @@ account this computer already has, switching accounts with a session open,
 signing out from either end, and FLOW-QR in both directions; and what its
 lists and lookups carry that older clients don't get.
 
-    export IMBO_TEST_HOME=/tmp/imbo-l IMBO_TEST_PORT=18081
+    export IMBO_TEST_HOME=/tmp/imbo-l IMBO_TEST_PORT=18420
     . crates/scripts/local-env.sh
     python3 crates/scripts/desktop-login-tests.py          # about half a minute
     python3 crates/scripts/desktop-login-tests.py expiry   # codes running out, two minutes
