@@ -214,13 +214,7 @@ impl Adapter for Zcode {
     }
 
     fn find(&self) -> Install {
-        [
-            PathBuf::from("/Applications/ZCode.app"),
-            user_home().join("Applications/ZCode.app"),
-        ]
-        .into_iter()
-        .find(|p| p.is_dir())
-        .map_or(Install::Missing, Install::Found)
+        app_in(Path::new("/"), &user_home()).map_or(Install::Missing, Install::Found)
     }
 
     fn changes(&self) -> String {
@@ -312,6 +306,18 @@ impl Adapter for Zcode {
             Ok(())
         });
     }
+}
+
+/// The desktop app: on macOS in one of the two Applications folders, on
+/// Linux where its packages put it.
+fn app_in(root: &Path, home: &Path) -> Option<PathBuf> {
+    [
+        root.join("Applications/ZCode.app"),
+        home.join("Applications/ZCode.app"),
+        root.join("opt/ZCode"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
 }
 
 fn config_file() -> PathBuf {
@@ -527,6 +533,20 @@ mod tests {
         );
         assert_eq!(session_in(Path::new("/dev/ttys003")), None);
         assert!(sub_session("sess_subagent_agent_1") && !sub_session("sess_9"));
+    }
+
+    #[test]
+    fn finds_the_app_on_macos_and_linux() {
+        let root = std::env::temp_dir().join(format!("imbo-zcode-app-{}", std::process::id()));
+        let home = root.join("home/me");
+        assert_eq!(app_in(&root, &home), None);
+        for app in ["opt/ZCode", "home/me/Applications/ZCode.app"] {
+            let app = root.join(app);
+            std::fs::create_dir_all(&app).unwrap();
+            assert_eq!(app_in(&root, &home), Some(app.clone()));
+            std::fs::remove_dir(&app).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
