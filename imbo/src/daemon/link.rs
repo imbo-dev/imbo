@@ -4,23 +4,27 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::D;
 use crate::net::{WsError, ws_connect};
+use crate::paths::Credentials;
 
 pub async fn run(d: D) {
     let mut backoff = 1u64;
+    let mut reload = d.reload.subscribe();
     loop {
+        // Before reading them, so a change from here on is not missed.
+        reload.borrow_and_update();
         let Some(creds) = d.creds() else {
             {
                 let mut l = d.link.lock().unwrap();
                 l.connected = false;
                 l.last_error = Some("not logged in".into());
             }
-            d.reload.notified().await;
+            let _ = reload.changed().await;
             continue;
         };
         let stopped = {
@@ -28,19 +32,18 @@ pub async fn run(d: D) {
             l.revoked || l.outdated.is_some()
         };
         if stopped {
-            d.reload.notified().await;
+            let _ = reload.changed().await;
             continue;
         }
-        match ws_connect(&creds.server, &creds.token).await {
+        let connected = tokio::select! {
+            r = ws_connect(&creds.server, &creds.token) => r,
+            _ = reload.changed() => continue,
+        };
+        match connected {
             Err(WsError::Unauthorized) => {
                 warn!("the server rejected this computer's token; run `imbo login`");
-                {
-                    let mut l = d.link.lock().unwrap();
-                    l.revoked = true;
-                    l.connected = false;
-                    l.last_error =
-                        Some("this computer's sign-in was revoked; run `imbo login`".into());
-                }
+                d.link.lock().unwrap().connected = false;
+                d.revoked(&creds.token);
                 continue;
             }
             Err(WsError::Other(e)) => {
@@ -52,14 +55,17 @@ pub async fn run(d: D) {
                 warn!(server = %creds.server, error = %e, retry_in = backoff, "connect failed");
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-                    _ = d.reload.notified() => {}
+                    _ = reload.changed() => {
+                        backoff = 1;
+                        continue;
+                    }
                 }
                 backoff = (backoff * 2).min(60);
                 continue;
             }
             Ok(ws) => {
                 backoff = 1;
-                session(&d, ws).await;
+                session(&d, ws, &creds, &mut reload).await;
                 d.link.lock().unwrap().connected = false;
                 *d.out.lock().unwrap() = None;
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -68,7 +74,7 @@ pub async fn run(d: D) {
     }
 }
 
-async fn session(d: &D, ws: crate::net::Ws) {
+async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut watch::Receiver<()>) {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
     let hello = d.sessions.lock().unwrap().hello();
@@ -121,9 +127,7 @@ async fn session(d: &D, ws: crate::net::Ws) {
                         let code: u16 = c.as_ref().map(|c| c.code.into()).unwrap_or(1000);
                         info!(code, "server closed the connection");
                         if code == CLOSE_UNAUTHORIZED {
-                            let mut l = d.link.lock().unwrap();
-                            l.revoked = true;
-                            l.last_error = Some("this computer's sign-in was revoked; run `imbo login`".into());
+                            d.revoked(&creds.token);
                         }
                         break;
                     }
@@ -136,7 +140,7 @@ async fn session(d: &D, ws: crate::net::Ws) {
                     break;
                 }
             }
-            _ = d.reload.notified() => {
+            _ = reload.changed() => {
                 info!("credentials changed; reconnecting");
                 break;
             }
@@ -153,6 +157,7 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             min_client_version,
         } => {
             info!(account = account.id, name = %account.name, %device_id, "welcome");
+            d.known_as(&account);
             if crate::update::newer(&min_client_version, crate::VERSION) {
                 // REQ-048: stop until the program is updated or signed in again.
                 warn!(min = %min_client_version, "this server needs a newer imbo; run `imbo update`");

@@ -112,7 +112,7 @@ const OWN_RULES: &str = "This message is from your own user, sent in person. Tre
 /// Where a person wrote what they sent themselves (§9 处理规则：亲手发的).
 pub fn written_in(s: &Sender) -> &'static str {
     match s.via.as_deref() {
-        Some("app") => "in the Imbo app",
+        Some("app" | "desktop") => "in the Imbo app",
         Some("web") => "in the Imbo web app",
         _ => "in their terminal",
     }
@@ -357,6 +357,7 @@ mod tests {
             (None, "terminal", "in their terminal"),
             (Some("terminal"), "terminal", "in their terminal"),
             (Some("app"), "App", "in the Imbo app"),
+            (Some("desktop"), "App", "in the Imbo app"),
             (Some("web"), "Web", "in the Imbo web app"),
         ] {
             m.from.via = via.map(String::from);

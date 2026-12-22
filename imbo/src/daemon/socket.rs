@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use imbo_proto::api::PullResponse;
+use imbo_proto::api::{Account, PullResponse};
 use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use super::D;
 use crate::adapters::{self, Registration};
 use crate::net;
-use crate::paths::Home;
+use crate::paths::{Credentials, Home};
 
 pub fn bind(home: &Home) -> anyhow::Result<UnixListener> {
     let path = home.socket();
@@ -185,6 +185,14 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
                     .map(|c| c.server.clone())
                     .unwrap_or_else(|| d.home.config().server),
                 logged_in: creds.is_some() && !link.revoked,
+                account: creds.as_ref().map(|c| Account {
+                    id: c.account_id,
+                    name: c.name.clone(),
+                    email: Some(c.email.clone()).filter(|e| !e.is_empty()),
+                    avatar_url: None,
+                    admin: false,
+                }),
+                device_id: creds.as_ref().and_then(|c| c.device_id.parse().ok()),
                 connected: link.connected,
                 last_error: link.last_error.clone(),
                 sessions: d.sessions.lock().unwrap().list(),
@@ -196,6 +204,34 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
         }
         LocalRequest::Reload => {
             d.reload_creds();
+            LocalResponse::ok(200, Value::Null, None)
+        }
+        LocalRequest::SignIn {
+            server,
+            token,
+            device_id,
+            account_id,
+            name,
+            email,
+        } => {
+            let new = Credentials {
+                server,
+                token,
+                device_id: device_id.to_string(),
+                account_id,
+                name,
+                email,
+            };
+            match d.sign_in(new).await {
+                Ok(()) => LocalResponse::ok(200, Value::Null, None),
+                Err(e) => LocalResponse::err(Problem::new(
+                    ErrorCode::Unavailable,
+                    format!("The sign-in couldn't be saved on this computer: {e:#}"),
+                )),
+            }
+        }
+        LocalRequest::SignOut => {
+            d.sign_out().await;
             LocalResponse::ok(200, Value::Null, None)
         }
         LocalRequest::Shutdown | LocalRequest::Wait { .. } => unreachable!("handled in conn"),

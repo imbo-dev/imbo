@@ -89,6 +89,10 @@ enum Cmd {
     /// Run the background daemon (started by launchd/systemd).
     #[command(hide = true)]
     Daemon,
+    /// Keep the background daemon running, without questions (run by the
+    /// desktop App).
+    #[command(hide = true)]
+    Start,
     /// Run the MCP server for one agent session (started by the tool).
     #[command(hide = true)]
     Mcp,

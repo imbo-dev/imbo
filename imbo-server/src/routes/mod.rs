@@ -1,6 +1,6 @@
 mod admin;
 mod app;
-mod auth;
+pub(crate) mod auth;
 mod avatars;
 mod billing;
 mod contacts;
@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{dev, events, ws};
+use crate::{dev, events, qr, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -113,6 +113,7 @@ pub fn router(st: St) -> Router {
             post(billing::app_store_transaction),
         )
         .route("/v1/app/session", delete(app::logout))
+        .route("/v1/app/session/computer", post(auth::desktop_login))
         .route(
             "/v1/app/push",
             put(app::register_push).delete(app::unregister_push),
@@ -159,6 +160,11 @@ pub fn router(st: St) -> Router {
         .route("/v1/stats", get(health::stats))
         .route("/v1/web/session", post(auth::web_login))
         .route("/v1/app/session", post(auth::app_login))
+        // One side of each has no account yet; the other is checked there.
+        .route("/v1/qr", post(qr::show))
+        .route("/v1/qr/scan", post(qr::scan))
+        .route("/v1/qr/answer", post(qr::answer))
+        .route("/v1/qr/wait", post(qr::wait))
         .route("/v1/billing/waffo/webhook", post(billing::webhook))
         .route("/v1/billing/alipay/notify", post(billing::alipay_notify))
         .route(

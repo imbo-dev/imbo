@@ -37,7 +37,13 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
     // The new-version hint (REQ-046); status shows it in its own output.
     let hint = !matches!(
         cmd,
-        Cmd::Setup(_) | Cmd::Uninstall(_) | Cmd::Update | Cmd::Status | Cmd::Wait | Cmd::Dev(_)
+        Cmd::Setup(_)
+            | Cmd::Uninstall(_)
+            | Cmd::Update
+            | Cmd::Status
+            | Cmd::Wait
+            | Cmd::Start
+            | Cmd::Dev(_)
     );
     let r = match cmd {
         Cmd::Setup(a) => setup::setup(a).await,
@@ -61,6 +67,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Status => status::status().await,
         Cmd::Update => crate::update::update().await,
         Cmd::Wait => wait::wait().await,
+        Cmd::Start => setup::start().await,
         Cmd::Dev(c) => dev::run(c).await,
         Cmd::Daemon | Cmd::Mcp | Cmd::Hook { .. } => unreachable!("handled in main"),
     };

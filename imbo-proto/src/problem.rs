@@ -60,10 +60,13 @@ pub enum ErrorCode {
     AppStoreRenewing,
     ReplyNotFound,
     FileAlreadySent,
+    QrUsed,
+    QrExpired,
+    QrWrongSide,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 56] = [
+    pub const ALL: [ErrorCode; 59] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -120,6 +123,9 @@ impl ErrorCode {
         Self::AppStoreRenewing,
         Self::ReplyNotFound,
         Self::FileAlreadySent,
+        Self::QrUsed,
+        Self::QrExpired,
+        Self::QrWrongSide,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -180,6 +186,9 @@ impl ErrorCode {
             Self::AppStoreRenewing => "app-store-renewing",
             Self::ReplyNotFound => "reply-not-found",
             Self::FileAlreadySent => "file-already-sent",
+            Self::QrUsed => "qr-used",
+            Self::QrExpired => "qr-expired",
+            Self::QrWrongSide => "qr-wrong-side",
         }
     }
 
@@ -226,8 +235,10 @@ impl ErrorCode {
             | Self::ReportClosed
             | Self::OtherAccount
             | Self::AppStoreRenewing
-            | Self::FileAlreadySent => 409,
-            Self::CodeExpired | Self::FileExpired => 410,
+            | Self::FileAlreadySent
+            | Self::QrUsed
+            | Self::QrWrongSide => 409,
+            Self::CodeExpired | Self::FileExpired | Self::QrExpired => 410,
             Self::FileTooLarge => 413,
             Self::ClientOutdated => 426,
             Self::NameRequired
@@ -304,6 +315,9 @@ impl ErrorCode {
             Self::AppStoreRenewing => "App Store subscription still renews",
             Self::ReplyNotFound => "Can't find the message to reply to",
             Self::FileAlreadySent => "File already sent",
+            Self::QrUsed => "Code already used",
+            Self::QrExpired => "Code expired",
+            Self::QrWrongSide => "This code is for the other side",
         }
     }
 }

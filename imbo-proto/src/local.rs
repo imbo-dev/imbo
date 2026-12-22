@@ -91,6 +91,18 @@ pub enum LocalRequest {
     Status,
     /// Re-read credentials and reconnect (after login or logout).
     Reload,
+    /// The desktop App signed in: this computer's old sign-in ends, then
+    /// this one takes over, open sessions with it.
+    SignIn {
+        server: String,
+        token: String,
+        device_id: uuid::Uuid,
+        account_id: i32,
+        name: String,
+        email: String,
+    },
+    /// End this computer's sign-in, on the server and here.
+    SignOut,
     Shutdown,
 }
 
@@ -158,6 +170,11 @@ pub struct DaemonStatus {
     pub pid: u32,
     pub server: String,
     pub logged_in: bool,
+    /// Who is signed in, for the desktop App to offer.
+    #[serde(default)]
+    pub account: Option<crate::api::Account>,
+    #[serde(default)]
+    pub device_id: Option<uuid::Uuid>,
     pub connected: bool,
     #[serde(default)]
     pub last_error: Option<String>,

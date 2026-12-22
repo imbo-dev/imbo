@@ -19,7 +19,7 @@ use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::state::St;
 
-async fn revoke(st: &St, account_id: i32, device: Uuid) -> ApiResult<bool> {
+pub(super) async fn revoke(st: &St, account_id: i32, device: Uuid) -> ApiResult<bool> {
     let r = sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL")
         .bind(device)
         .bind(account_id)
@@ -34,7 +34,15 @@ async fn revoke(st: &St, account_id: i32, device: Uuid) -> ApiResult<bool> {
     .bind(device)
     .execute(&st.db)
     .await?;
+    // The desktop App there was signed in with it.
+    sqlx::query(
+        "UPDATE app_sessions SET revoked_at = now() WHERE device_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(device)
+    .execute(&st.db)
+    .await?;
     st.hub.close(device, CLOSE_UNAUTHORIZED, "revoked");
+    st.events.send(account_id, "agents");
     Ok(true)
 }
 

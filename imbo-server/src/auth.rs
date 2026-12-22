@@ -51,7 +51,7 @@ pub struct Actor {
 pub struct Caller {
     pub account_id: i32,
     pub name: String,
-    /// Nil for the web app, which has no device (ADR-023).
+    /// Nil for the web app and phones, which have no device (ADR-023).
     pub device_id: Uuid,
     pub actor: Option<Actor>,
     /// The web sign-in the request came with (ROLE-WebPerson).
@@ -81,10 +81,21 @@ impl Caller {
         self.web.is_some() || self.app.is_some()
     }
 
+    /// The desktop App: an App sign-in tied to the computer it runs on.
+    pub fn desktop(&self) -> bool {
+        self.app.is_some() && !self.device_id.is_nil()
+    }
+
+    pub fn phone(&self) -> bool {
+        self.app.is_some() && self.device_id.is_nil()
+    }
+
     /// Where the person is writing from (ADR-056); the way a read is
     /// recorded too (API-078).
     pub fn via(&self) -> &'static str {
-        if self.app.is_some() {
+        if self.desktop() {
+            "desktop"
+        } else if self.app.is_some() {
             "app"
         } else if self.web.is_some() {
             "web"
@@ -179,17 +190,17 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
 }
 
 async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
-    let row: Option<(Uuid, i32, String)> = sqlx::query_as(
-        "SELECT s.id, a.id, a.name FROM app_sessions s JOIN accounts a ON a.id = s.account_id
+    let row: Option<(Uuid, i32, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT s.id, a.id, a.name, s.device_id FROM app_sessions s JOIN accounts a ON a.id = s.account_id
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()",
     )
     .bind(token_hash(token))
     .fetch_optional(&st.db)
     .await?;
-    let (app, account_id, name) = row.ok_or_else(|| {
+    let (app, account_id, name, device) = row.ok_or_else(|| {
         err(
             ErrorCode::Unauthorized,
-            "You are signed out on this phone. Sign in again.",
+            "You are signed out here. Sign in again.",
         )
     })?;
     if let Err(wait) = st
@@ -215,7 +226,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
     Ok(Caller {
         account_id,
         name,
-        device_id: Uuid::nil(),
+        device_id: device.unwrap_or_default(),
         actor: None,
         web: None,
         app: Some(app),

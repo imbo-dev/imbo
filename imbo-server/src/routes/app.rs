@@ -25,12 +25,16 @@ fn app_only(c: &Caller) -> ApiResult<Uuid> {
         .ok_or_else(|| err(ErrorCode::Forbidden, "Only the Imbo App can do this."))
 }
 
-/// API-049: end this App sign-in, with its push token.
+/// API-049: end this App sign-in, with its push token. The desktop App's
+/// takes the computer's daemon with it.
 pub async fn logout(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
 ) -> ApiResult<StatusCode> {
     let app = app_only(&c)?;
+    if c.desktop() {
+        super::me::revoke(&st, c.account_id, c.device_id).await?;
+    }
     sqlx::query(
         "UPDATE app_sessions SET revoked_at = now(), push_token = NULL
          WHERE id = $1 AND revoked_at IS NULL",

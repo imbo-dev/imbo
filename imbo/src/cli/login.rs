@@ -27,7 +27,20 @@ pub async fn login(a: LoginArgs) -> anyhow::Result<()> {
     need_terminal("imbo login")?;
     cliclack::intro(ui::heading("imbo login"))?;
     let server = choose_server(&home, a.server)?;
+    let old = home.credentials();
     let creds = sign_in(&home, &server, a.email).await?;
+    // The sign-in this one replaces, or it stays listed as another computer.
+    if let Some(o) = old {
+        let _ = net::request(
+            &o.server,
+            "POST",
+            "/v1/auth/logout",
+            Some(&o.token),
+            None,
+            None,
+        )
+        .await;
+    }
     reload_daemon().await;
     cliclack::outro(format!(
         "Signed in as {} {}",

@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
     Account, AccountResponse, AppLoginRequest, AppLoginResponse, CodeRequest, CodeResponse,
-    EmailChangeRequest, VerifyRequest, VerifyResponse, WebLoginRequest, WebLoginResponse,
+    DeviceInfo, DeviceToken, EmailChangeRequest, VerifyRequest, VerifyResponse, WebLoginRequest,
+    WebLoginResponse,
 };
 use imbo_proto::text::{strip_control, valid_email, validate_name};
 use rand::Rng;
@@ -41,7 +42,7 @@ fn code_hash(salt: &[u8], code: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     // Only trust X-Forwarded-For when the peer is local (a reverse proxy on the box).
     if peer.ip().is_loopback()
         && let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
@@ -400,41 +401,130 @@ pub async fn verify(
 ) -> ApiResult<Json<VerifyResponse>> {
     let (mut tx, account, new_account) =
         sign_in(&st, &req.email, &req.code, req.name.as_ref()).await?;
-    let token = new_token();
-    let device_id = Uuid::now_v7();
-    let device_name: String = strip_control(req.device_name.trim(), false)
-        .chars()
-        .take(64)
-        .collect();
-    let platform: String = strip_control(req.platform.trim(), false)
-        .chars()
-        .take(64)
-        .collect();
-    let version: String = strip_control(req.client_version.trim(), false)
-        .chars()
-        .take(32)
-        .collect();
-    sqlx::query(
-        "INSERT INTO devices (id, account_id, name, platform, client_version, token_hash, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now())",
+    let device = add_device(
+        &mut tx,
+        account.id,
+        &DeviceInfo {
+            name: req.device_name,
+            platform: req.platform,
+            os: None,
+            client_version: req.client_version,
+        },
     )
-    .bind(device_id)
-    .bind(account.id)
-    .bind(if device_name.is_empty() { "computer".to_string() } else { device_name })
-    .bind(platform)
-    .bind(version)
-    .bind(token_hash(&token))
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     info!(account = account.id, new_account, "signed in");
     registered(&account, new_account, "terminal");
     Ok(Json(VerifyResponse {
         account,
-        device_id,
-        token,
+        device_id: device.id,
+        token: device.token,
         new_account,
     }))
+}
+
+/// A computer's sign-in for its daemon.
+async fn add_device(
+    tx: &mut Transaction<'static, Postgres>,
+    account_id: i32,
+    info: &DeviceInfo,
+) -> ApiResult<DeviceToken> {
+    let short =
+        |s: &str, max| -> String { strip_control(s.trim(), false).chars().take(max).collect() };
+    let name = short(&info.name, 64);
+    let device = DeviceToken {
+        id: Uuid::now_v7(),
+        token: new_token(),
+    };
+    sqlx::query(
+        "INSERT INTO devices (id, account_id, name, platform, client_version, token_hash, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now())",
+    )
+    .bind(device.id)
+    .bind(account_id)
+    .bind(if name.is_empty() { "computer".to_string() } else { name })
+    .bind(short(&info.platform, 64))
+    .bind(short(&info.client_version, 32))
+    .bind(token_hash(&device.token))
+    .execute(&mut **tx)
+    .await?;
+    Ok(device)
+}
+
+/// `macos` for `macos-aarch64`; `None` for what the App doesn't run on.
+fn app_platform(platform: &str) -> Option<&'static str> {
+    let os = platform.trim().split('-').next()?;
+    ["ios", "android", "macos", "windows", "linux"]
+        .into_iter()
+        .find(|p| *p == os)
+}
+
+/// An App sign-in, on a phone or, with `device`, on that computer.
+async fn add_app_session(
+    tx: &mut Transaction<'static, Postgres>,
+    account_id: i32,
+    platform: &str,
+    device: Option<Uuid>,
+) -> ApiResult<String> {
+    let token = new_app_token();
+    sqlx::query(
+        "INSERT INTO app_sessions (id, account_id, token_hash, platform, device_id, expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + make_interval(days => $6))",
+    )
+    .bind(Uuid::now_v7())
+    .bind(account_id)
+    .bind(token_hash(&token))
+    .bind(platform)
+    .bind(device)
+    .bind(APP_DAYS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(token)
+}
+
+/// FLOW-QR: sign in the side that was agreed to. The account exists, so
+/// only a ban stands in the way.
+pub(crate) async fn sign_in_by_code(
+    st: &St,
+    account_id: i32,
+    info: &DeviceInfo,
+) -> ApiResult<AppLoginResponse> {
+    let Some(platform) = app_platform(&info.platform) else {
+        return Err(err(ErrorCode::InvalidRequest, "Unknown platform."));
+    };
+    let mut tx = st.db.begin().await?;
+    let (name, email, avatar, banned): (String, String, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT name, email, avatar_id, banned_at IS NOT NULL FROM accounts WHERE id = $1 FOR SHARE",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if banned {
+        return Err(banned_error(st));
+    }
+    let device = match platform {
+        "ios" | "android" => None,
+        _ => Some(add_device(&mut tx, account_id, info).await?),
+    };
+    let token =
+        add_app_session(&mut tx, account_id, platform, device.as_ref().map(|d| d.id)).await?;
+    tx.commit().await?;
+    info!(
+        event = "qr_login",
+        account_id, platform, "signed in with a code"
+    );
+    Ok(AppLoginResponse {
+        account: Account {
+            id: account_id,
+            name,
+            email: Some(email),
+            avatar_url: crate::avatar::url_of(&st.cfg, avatar),
+            admin: false,
+        },
+        token,
+        new_account: false,
+        device,
+    })
 }
 
 fn session_cookie(value: &str, max_age: i64) -> HeaderValue {
@@ -503,34 +593,30 @@ pub async fn web_logout(
 }
 
 /// API-048: sign the App in with an email code; the token goes in the
-/// `Authorization` header and needs no `Origin` (ADR-033).
+/// `Authorization` header and needs no `Origin` (ADR-033). On a computer the
+/// daemon is signed in along with it.
 pub async fn app_login(
     State(st): State<St>,
     Body(req): Body<AppLoginRequest>,
 ) -> ApiResult<Json<AppLoginResponse>> {
-    let platform = req.platform.trim();
-    if !matches!(platform, "ios" | "android") {
+    let platform = app_platform(&req.platform);
+    let phone = matches!(platform, Some("ios" | "android"));
+    let (Some(platform), true) = (platform, phone || req.device.is_some()) else {
         return Err(err(
             ErrorCode::InvalidRequest,
-            "platform must be ios or android.",
+            "platform must be ios or android, or macos, windows or linux with the computer in device.",
         ));
-    }
+    };
     let (mut tx, account, new_account) =
         sign_in(&st, &req.email, &req.code, req.name.as_ref()).await?;
-    let token = new_app_token();
-    sqlx::query(
-        "INSERT INTO app_sessions (id, account_id, token_hash, platform, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))",
-    )
-    .bind(Uuid::now_v7())
-    .bind(account.id)
-    .bind(token_hash(&token))
-    .bind(platform)
-    .bind(APP_DAYS)
-    .execute(&mut *tx)
-    .await?;
+    let device = match &req.device {
+        Some(info) if !phone => Some(add_device(&mut tx, account.id, info).await?),
+        _ => None,
+    };
+    let token =
+        add_app_session(&mut tx, account.id, platform, device.as_ref().map(|d| d.id)).await?;
     tx.commit().await?;
-    registered(&account, new_account, "app");
+    registered(&account, new_account, if phone { "app" } else { "desktop" });
     info!(
         event = "app_login",
         account_id = account.id,
@@ -542,6 +628,52 @@ pub async fn app_login(
         account,
         token,
         new_account,
+        device,
+    }))
+}
+
+/// Sign the desktop App in on a computer whose daemon already is, asked by
+/// that daemon. The one before it on the same computer ends.
+pub async fn desktop_login(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<AppLoginResponse>> {
+    c.require_person()?;
+    let mut tx = st.db.begin().await?;
+    let (platform, email, avatar): (String, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT d.platform, a.email, a.avatar_id FROM devices d JOIN accounts a ON a.id = d.account_id
+         WHERE d.id = $1 AND d.revoked_at IS NULL FOR SHARE OF d",
+    )
+    .bind(c.device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let platform = app_platform(&platform).unwrap_or("linux");
+    sqlx::query(
+        "UPDATE app_sessions SET revoked_at = now() WHERE device_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(c.device_id)
+    .execute(&mut *tx)
+    .await?;
+    let token = add_app_session(&mut tx, c.account_id, platform, Some(c.device_id)).await?;
+    tx.commit().await?;
+    info!(
+        event = "app_login",
+        account_id = c.account_id,
+        new_account = false,
+        platform,
+        "desktop app signed in"
+    );
+    Ok(Json(AppLoginResponse {
+        account: Account {
+            id: c.account_id,
+            name: c.name,
+            email: Some(email),
+            avatar_url: crate::avatar::url_of(&st.cfg, avatar),
+            admin: false,
+        },
+        token,
+        new_account: false,
+        device: None,
     }))
 }
 
