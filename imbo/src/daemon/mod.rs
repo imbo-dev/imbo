@@ -96,10 +96,16 @@ impl Daemon {
         q.truncate(20);
     }
 
-    /// Send presence changes now (if connected).
+    /// Send presence changes now (if connected). Once this returns they are
+    /// on their way, whichever caller took them: a job's session has to be
+    /// known before the job is said to be open.
     pub fn flush_presence(&self) {
+        if self.out.lock().unwrap().is_none() {
+            return;
+        }
         let hidden = self.jobs.lock().unwrap().not_begun();
-        let changes = self.sessions.lock().unwrap().changes(&hidden);
+        let mut sessions = self.sessions.lock().unwrap();
+        let changes = sessions.changes(&hidden);
         if !changes.is_empty() {
             for c in &changes {
                 info!(tool = %c.tool, session = %c.session_id, title = %c.title, online = c.online, "presence");
