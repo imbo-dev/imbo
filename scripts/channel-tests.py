@@ -874,7 +874,46 @@ def endings():
     ok("a huddle needs no group", chat("bob", h)["id"] == h and say("bob", h, "alone")[0] == 201)
 
 
-CASES = [channels, listening, unread, rings, topics, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings]
+def deletions():
+    """Whoever keeps messages on a device hears which account is gone."""
+    sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["hal"], A["bob"], A["bob"], A["hal"])
+    g, main = group("de", "bob", "carol", "dave", "hal")
+    c = channel(g, "c")
+    silent, _ = group("de2", "gus", "hal")
+    own = do("POST", "/v1/groups", "hal", {"name": "hal's"})["group"]["id"]
+    sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, 'member')", own, A["bob"])
+    m0 = said("alice", c, "before")
+    his = [said("hal", c, "in the channel"), said("hal", str(A["bob"]), "in person")]
+    quoting = said("bob", c, "answering", quote=his[0])
+    do("DELETE", f"/v1/groups/{g}/members/me", "dave")
+    news = lambda who, q=f"?after={m0}": do("GET", f"/v1/messages{q}", who)
+    nobody = [news(w)["deleted_accounts"] for w in ("alice", "bob")]
+    live, other = Conn2(APP["bob"]), Conn2(APP["gus"])
+    live.frames(0.5), other.frames(0.5)
+    r = ask("DELETE", "/v1/account", "hal", {"confirm": "DELETE"})
+    b = news("bob")
+    gone = b["deleted_accounts"]
+    before = gone[0]["before"] if gone else 0
+    ok("asking what is new says who is gone", r[0] == 204 and nobody == [[], []] and [x["account"] for x in gone] == [A["hal"]] and before > max(his), [r, gone])
+    late = [x for x in b["messages"] if x["from"]["account_id"] == A["hal"]]
+    ok("a notice in that name comes after the mark", len(late) == 1 and late[0]["id"] > before and "was dissolved because" in late[0]["body"], late)
+    ok("a reply to what is gone shows only its number", [x["quote"] for x in b["messages"] if x["id"] == quoting] == [{"id": his[0]}], b["messages"][:3])
+    ok("everyone it said something to, also who left since", [[x["account"] for x in news(w)["deleted_accounts"]] for w in ("alice", "carol", "dave")] == [[A["hal"]]] * 3)
+    ok("nobody else", [news(w)["deleted_accounts"] for w in ("eve", "gus")] == [[], []])
+    ok("a live connection is told to look", {"type": "changed", "area": "messages"} in live.frames(0.5) and not [x for x in other.frames(0.5) if x["area"] == "messages"])
+    first = news("bob", f"?after={m0}&limit=1")
+    ok("all of it on the first page", first["more"] and first["deleted_accounts"] == gone, first)
+    ok("nothing to clear when starting", news("bob", "")["deleted_accounts"] == [])
+    for t in ("messages", "channel_events", "account_deletions"):
+        sql(f"UPDATE {t} SET created_at = created_at - interval '1 minute'")
+    a = news("carol")
+    ok("told once it is past", a["deleted_accounts"] and a["next"] >= before and not news("carol", f"?after={a['next']}")["deleted_accounts"], a["next"])
+    do("DELETE", "/v1/account", "gus", {"confirm": "DELETE"})
+    do("DELETE", "/v1/account", "dave", {"confirm": "DELETE"})
+    ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
+
+
+CASES = [channels, listening, unread, rings, topics, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings, deletions]
 
 
 def main():
@@ -882,7 +921,7 @@ def main():
     run = sys.argv[1] if len(sys.argv) > 1 else "local"
     want = sys.argv[2:]
     P.up("alice:bob,alice:carol,bob:carol", IMBO_PUSH_LOG_ONLY="1")
-    P.extra("dave,eve,fay,gus")
+    P.extra("dave,eve,fay,gus,hal")
     for line in open(f"{L}/ids.tsv"):
         if "\t" in line:
             A[line.split("\t")[0]] = int(line.split("\t")[1])
@@ -892,8 +931,8 @@ def main():
         sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["alice"], A[w], A[w], A["alice"])
         subprocess.run(["mv", f"{L}/extra/{w}", f"{L}/{w}"], check=True)
         subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "daemon", w], check=True)
-    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus"]
-    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus", "hal"]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
         APP.update(zip(people, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), people)))
     for w in ("alice", "bob", "carol", "eve"):
         for i in (1, 2):
