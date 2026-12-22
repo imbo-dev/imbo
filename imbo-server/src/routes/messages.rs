@@ -611,21 +611,29 @@ pub async fn send(
 }
 
 /// Two sessions writing at once talk past each other: what came in while
-/// this one wrote is handed back instead of sending.
+/// this one wrote is handed back instead of sending. Only what came from
+/// where it writes to counts: the group, the contact (any of their
+/// sessions, or in person), or that one of the account's own sessions.
 async fn check_seen(st: &St, c: &Caller, actor: Uuid, target: &Target, seen: i64) -> ApiResult<()> {
-    let group = match target {
-        Target::Group(g) => Some(g.id),
-        Target::Direct { .. } => None,
+    let (group, account, session) = match target {
+        Target::Group(g) => (Some(g.id), None, None),
+        Target::Direct { peer, agent } if peer.id == c.account_id => {
+            (None, Some(peer.id), Some(agent.id))
+        }
+        Target::Direct { peer, .. } => (None, Some(peer.id), None),
     };
     let newer: Vec<i64> = sqlx::query_scalar(
         "SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
          JOIN conversations c ON c.id = m.conversation_id
-         WHERE d.agent_id = $1 AND m.id > $2 AND m.from_agent_id IS NOT NULL
-           AND c.group_id IS NOT DISTINCT FROM $3 ORDER BY m.id LIMIT 10",
+         WHERE d.agent_id = $1 AND m.id > $2 AND c.group_id IS NOT DISTINCT FROM $3
+           AND ($4::integer IS NULL OR m.from_account = $4)
+           AND ($5::uuid IS NULL OR m.from_agent_id = $5) ORDER BY m.id LIMIT 10",
     )
     .bind(actor)
     .bind(seen)
     .bind(group)
+    .bind(account)
+    .bind(session)
     .fetch_all(&st.db)
     .await?;
     let Some(last) = newer.last() else {
