@@ -338,12 +338,15 @@ impl Known {
     /// Who the first message in a new topic names: the sessions brought into
     /// it and the people of its group.
     fn named(&self, body: &str, who: &Who, group: Option<i32>) -> Option<Vec<Mention>> {
-        let brought = self.people.iter().flat_map(|p| &p.sessions);
-        let brought = brought.filter(|s| who.sessions.contains(&s.id));
+        let brought = self
+            .people
+            .iter()
+            .flat_map(|p| p.sessions.iter().map(|s| (p.id, s)));
+        let brought = brought.filter(|(_, s)| who.sessions.contains(&s.id));
         let group = self.groups.iter().find(|g| Some(g.id) == group);
         names::among(
             body,
-            brought.map(|s| (s.id, s.short_id.clone(), s.title.clone())),
+            brought.map(|(owner, s)| (owner, s.id, s.short_id.clone(), s.title.clone())),
             group?.members.iter().map(|m| (m.id, m.name.clone())),
         )
     }

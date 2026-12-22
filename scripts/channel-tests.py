@@ -625,6 +625,10 @@ def mentions():
     ok("from the terminal", got(m) == {"b1"} and "me · c" in out, out)
     r = subprocess.run(["python3", M, f"{L}/alice", "send", json.dumps({"to": f"c{c}", "body": "@bob from a session"}), "--session", f"claude-code:{S['a1'][2]}"], capture_output=True, text=True).stdout
     ok("from a session, through the tool", f"Sent to channel me · c (c{c})" in r and "naming bob" in r, r)
+    short = lambda x: sql("SELECT short_id FROM agents WHERE id = %s", S[x][0])[0][0]
+    r = subprocess.run(["python3", M, f"{L}/alice", "send", json.dumps({"to": f"c{c}", "body": f"@bob/{short('b1')} your turn"}), "--session", f"claude-code:{S['a1'][2]}"], capture_output=True, text=True).stdout
+    m = int(re.search(r"#(\d+)", r).group(1))
+    ok("a session written as in to: it, not its person", got(m) == {"b1"} and "naming" not in r, r)
 
 
 def unseen():
