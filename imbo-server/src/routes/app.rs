@@ -135,6 +135,26 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .bind(me)
         .execute(&mut *tx)
         .await?;
+    // Whose devices may hold something this account said or did: everyone
+    // who can see where it did, or once could, as their read marks and the
+    // record of who came and went tell.
+    let holders: Vec<i32> = sqlx::query_scalar(
+        "WITH places AS (
+           SELECT conversation_id AS id FROM messages WHERE from_account = $1
+           UNION SELECT conversation_id FROM channel_events WHERE by_account = $1 OR $1 = ANY(accounts)
+         ), who AS (
+           SELECT unnest(imbo_readers(c)) AS id FROM conversations c JOIN places p ON p.id = c.id
+           UNION SELECT f.account_id FROM conversation_prefs f JOIN places p ON p.id = f.conversation_id
+           UNION SELECT unnest(e.accounts || e.by_account) FROM channel_events e
+           JOIN conversations c ON c.id = e.conversation_id
+           WHERE c.id IN (SELECT id FROM places)
+              OR c.in_group IN (SELECT g.in_group FROM conversations g JOIN places p ON p.id = g.id)
+         )
+         SELECT id FROM who WHERE id <> $1 AND id NOT IN (SELECT id FROM deleted_accounts)",
+    )
+    .bind(me)
+    .fetch_all(&mut *tx)
+    .await?;
     // Requests before contacts, so a request accepted meanwhile is either
     // refused or its contacts are deleted below.
     sqlx::query("DELETE FROM requests WHERE from_account = $1 OR to_account = $1")
@@ -301,6 +321,21 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .execute(&mut *tx)
         .await?;
     avatar::delete(&mut tx, &avatars).await?;
+    // Numbered after everything it said and before the notices below, which
+    // go out in its name; late, so that the number isn't old when it shows.
+    sqlx::query("DELETE FROM account_deletions WHERE account_id = $1")
+        .bind(me)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "WITH n AS MATERIALIZED (SELECT nextval('messages_id_seq') AS id)
+         INSERT INTO account_deletions (account_id, id, deleted_id)
+         SELECT w.id, n.id, $1 FROM n, unnest($2::integer[]) AS w (id)",
+    )
+    .bind(me)
+    .bind(&holders)
+    .execute(&mut *tx)
+    .await?;
 
     // RULE-008, RULE-014: inactive members get no notice (INV-014).
     let mut notices = vec![];

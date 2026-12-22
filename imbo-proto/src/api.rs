@@ -1117,6 +1117,17 @@ pub struct NewMessages {
     pub messages: Vec<MessageView>,
     pub next: MessageId,
     pub more: bool,
+    /// Every account deleted after the message asked from, on every page.
+    #[serde(default)]
+    pub deleted_accounts: Vec<DeletedAccount>,
+}
+
+/// An account that is gone with all it said: its messages numbered below
+/// `before`. A later one in its name is a notice from Imbo, and stays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeletedAccount {
+    pub account: AccountId,
+    pub before: MessageId,
 }
 
 /// A link that lets whoever has it into a group.

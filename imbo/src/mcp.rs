@@ -255,7 +255,7 @@ struct Imbo {
     push: Option<Arc<Notify>>,
 }
 
-fn schema(v: Value) -> Arc<JsonObject> {
+pub fn schema(v: Value) -> Arc<JsonObject> {
     Arc::new(v.as_object().cloned().unwrap_or_default())
 }
 
@@ -377,6 +377,7 @@ action=done hands in the result and ends the job; ask puts one question to the o
                 "required": ["action"]
             })),
         ),
+        crate::topic::tool(),
     ];
     let mut meta = rmcp::model::MetaObject::new();
     meta.0.insert("timeoutMs".into(), json!(ZCODE_TIMEOUT_MS));
@@ -409,12 +410,12 @@ pub fn tool_schemas(a: &dyn adapters::Adapter) -> Vec<Value> {
         .collect()
 }
 
-type Out = Result<(String, Option<u32>), Problem>;
+pub type Out = Result<(String, Option<u32>), Problem>;
 
 const STILL_UPLOADING: &str = "The files haven't finished uploading, so this call returns now to stay within the tool-call time limit; the upload continues in the background. \
 Call send again with exactly the same arguments: finished files aren't uploaded again, and the message goes out once all of them are up.";
 
-fn arg_str(a: &JsonObject, k: &str) -> Option<String> {
+pub fn arg_str(a: &JsonObject, k: &str) -> Option<String> {
     a.get(k)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -422,7 +423,7 @@ fn arg_str(a: &JsonObject, k: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn arg_i64(a: &JsonObject, k: &str) -> Option<i64> {
+pub fn arg_i64(a: &JsonObject, k: &str) -> Option<i64> {
     a.get(k).and_then(|v| {
         v.as_i64().or_else(|| {
             v.as_str()
@@ -431,7 +432,7 @@ fn arg_i64(a: &JsonObject, k: &str) -> Option<i64> {
     })
 }
 
-fn missing(what: &str) -> Problem {
+pub fn missing(what: &str) -> Problem {
     Problem::new(
         ErrorCode::InvalidRequest,
         format!("Missing argument {what}."),
@@ -1089,6 +1090,7 @@ impl Imbo {
                 Ok((text, unread))
             }
             "job" => self.job(a, actor).await,
+            "topics" => crate::topic::call(&self.local, actor, a).await,
             other => Err(Problem::new(
                 ErrorCode::InvalidRequest,
                 format!("There is no tool called {other}."),
@@ -1145,7 +1147,7 @@ fn str_list(a: &JsonObject) -> Option<Vec<String>> {
     (!list.is_empty()).then_some(list)
 }
 
-fn bad_reply() -> Problem {
+pub fn bad_reply() -> Problem {
     Problem::new(
         ErrorCode::Unavailable,
         "Couldn't understand the server's reply; imbo may need an update (imbo setup).",

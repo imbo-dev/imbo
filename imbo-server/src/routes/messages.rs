@@ -650,7 +650,7 @@ const UNSEEN: i64 = 20;
 /// topic or a huddle everything said does, sent to this session or not, so
 /// one that was pulled in reads what was said before it speaks up. Clients
 /// from before channels get it as text, only for the `seen` they give.
-async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> ApiResult<()> {
+pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> ApiResult<()> {
     let Some(actor) = c.actor.as_ref().map(|a| a.id) else {
         return Ok(());
     };
