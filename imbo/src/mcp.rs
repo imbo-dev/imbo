@@ -11,10 +11,13 @@ use imbo_proto::api::{
 use imbo_proto::local::{FetchResponse, LocalFile, LocalRequest};
 use imbo_proto::{ErrorCode, Problem};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
+    ContentBlock, CustomResult, GetMeta, Implementation, JsonObject, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+    ServerJsonRpcMessage, ServerResult, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 
@@ -49,9 +52,67 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::spawn(heartbeat(local.clone(), tool, r));
     }
     let server = Imbo { local };
-    let running = server.serve(rmcp::transport::stdio()).await?;
+    let running = server.serve(transport(rmcp::transport::stdio())).await?;
     running.waiting().await?;
     Ok(())
+}
+
+fn transport<R, W>(io: (R, W)) -> impl Transport<RoleServer> + 'static
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    Pings {
+        inner: io.into_transport(),
+        result_type: false,
+    }
+}
+
+/// Answers the pings of protocol 2026-07-28, which wants a `resultType` in
+/// every result. rmcp leaves it out, or refuses a ping that doesn't name the
+/// protocol again; Crush then starts `imbo mcp` over before each call.
+struct Pings<T> {
+    inner: T,
+    /// The client's requests are of that protocol.
+    result_type: bool,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for Pings<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: ServerJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+        loop {
+            let message = self.inner.receive().await?;
+            let ClientJsonRpcMessage::Request(r) = &message else {
+                return Some(message);
+            };
+            if let Some(v) = r.request.get_meta().protocol_version() {
+                self.result_type = v >= ProtocolVersion::V_2026_07_28;
+            } else if matches!(r.request, ClientRequest::InitializeRequest(_)) {
+                self.result_type = false;
+            }
+            if !self.result_type || !matches!(r.request, ClientRequest::PingRequest(_)) {
+                return Some(message);
+            }
+            let id = r.id.clone();
+            let result =
+                ServerResult::CustomResult(CustomResult::new(json!({ "resultType": "complete" })));
+            // On its own: rmcp drops this `receive` halfway when it has
+            // something else to do.
+            tokio::spawn(self.send(ServerJsonRpcMessage::response(result, id)));
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
 }
 
 /// API-LOCAL-001, repeated so a restarted daemon learns the session again.
@@ -995,4 +1056,68 @@ fn client_name(ctx: &RequestContext<RoleServer>) -> String {
         .peer_info()
         .map(|i| i.client_info.name.clone())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// What `imbo mcp` answers to each request, in order.
+    async fn answers(requests: &[Value]) -> Vec<Value> {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let server = Imbo {
+            local: Arc::new(Local::new()),
+        };
+        tokio::spawn(async move {
+            if let Ok(s) = server.serve(transport(tokio::io::split(theirs))).await {
+                let _ = s.waiting().await;
+            }
+        });
+        let (r, mut w) = tokio::io::split(ours);
+        let mut lines = BufReader::new(r).lines();
+        let mut out = vec![];
+        for q in requests {
+            w.write_all(format!("{q}\n").as_bytes()).await.unwrap();
+            let line = lines.next_line().await.unwrap().unwrap();
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    }
+
+    fn request(id: u32, method: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        } } })
+    }
+
+    #[tokio::test]
+    async fn a_ping_of_the_2026_07_28_protocol_gets_a_result_type() {
+        let a = answers(&[
+            request(1, "server/discover"),
+            request(2, "ping"),
+            request(3, "tools/list"),
+            request(4, "ping"),
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }),
+        ])
+        .await;
+        for i in [1, 3, 4] {
+            assert_eq!(a[i]["id"], i + 1);
+            assert_eq!(a[i]["result"], json!({ "resultType": "complete" }));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_ping_gets_an_empty_result() {
+        let a = answers(&[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        ])
+        .await;
+        assert_eq!(a[1], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
+    }
 }
