@@ -542,10 +542,10 @@ async fn hook_context(tool: &str, session_id: &str, limit: usize) -> Option<Stri
     res.body.get("context")?.as_str().map(str::to_string)
 }
 
-/// API-LOCAL-011 from a stop hook: no listener waits for the session, and
-/// its listeners haven't been crashing. `false` when anything fails, so the
-/// turn ends.
-async fn needs_listener(tool: &str, session_id: &str) -> bool {
+/// API-LOCAL-011 from a stop hook: whether to ask the agent for a listener
+/// before the turn ends. `again` when a stop hook already kept this turn
+/// going. `false` when anything fails, so the turn ends.
+async fn needs_listener(tool: &str, session_id: &str, again: bool) -> bool {
     let req = LocalRequest::Listening {
         tool: tool.into(),
         session_id: session_id.into(),
@@ -554,9 +554,17 @@ async fn needs_listener(tool: &str, session_id: &str) -> bool {
         return false;
     };
     match serde_json::from_value::<ListenerStatus>(res.body) {
-        Ok(st) if res.ok => !st.listening && !st.stalled,
+        Ok(st) if res.ok => ask_for_listener(&st, again),
         _ => false,
     }
+}
+
+/// No listener waits, and the session's listeners haven't been crashing. A
+/// turn is asked once, and again only when the listener it started has
+/// already handed over messages: the agent dealt with those in the same
+/// turn, and nothing listens any more.
+fn ask_for_listener(st: &ListenerStatus, again: bool) -> bool {
+    !st.listening && !st.stalled && (!again || st.handed)
 }
 
 /// What the agent writes as the description of the background `imbo wait`
@@ -770,4 +778,33 @@ pub fn read_stdin() -> Value {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     serde_json::from_str(&input).unwrap_or_else(|_| json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_asked_again_only_after_its_listener_handed_messages_over() {
+        let none = ListenerStatus::default();
+        let handed = ListenerStatus {
+            handed: true,
+            ..Default::default()
+        };
+        assert!(ask_for_listener(&none, false));
+        assert!(!ask_for_listener(&none, true));
+        assert!(ask_for_listener(&handed, true));
+        for st in [
+            ListenerStatus {
+                listening: true,
+                ..handed.clone()
+            },
+            ListenerStatus {
+                stalled: true,
+                ..handed
+            },
+        ] {
+            assert!(!ask_for_listener(&st, false) && !ask_for_listener(&st, true));
+        }
+    }
 }

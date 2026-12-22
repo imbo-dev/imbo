@@ -168,12 +168,11 @@ impl Adapter for Zcode {
             let pid = unsafe { libc::getppid() } as u32;
             super::hook_register(self.id(), &session_id, pid).await;
             match event {
-                // Asked once per turn: a second stop of the same turn ends it.
                 "Stop" => {
                     let again = ["stopHookActive", "stop_hook_active"]
                         .iter()
                         .any(|k| input[*k].as_bool() == Some(true));
-                    if again || !super::needs_listener(self.id(), &session_id).await {
+                    if !super::needs_listener(self.id(), &session_id, again).await {
                         return None;
                     }
                     Some(json!({ "decision": "block", "reason": rearm() }).to_string())

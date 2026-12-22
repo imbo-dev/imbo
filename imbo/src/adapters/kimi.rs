@@ -131,7 +131,7 @@ impl Adapter for Kimi {
                 // Kimi Code continues the turn once with what a hook that
                 // exits with 2 wrote to stderr.
                 "Stop" => {
-                    if super::needs_listener(self.id(), session_id).await {
+                    if super::needs_listener(self.id(), session_id, false).await {
                         eprint!("{}", rearm());
                         std::process::exit(2);
                     }
