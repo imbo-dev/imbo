@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::adapters::{self, Host, Paste, Registration};
 use crate::files;
@@ -80,27 +81,41 @@ pub async fn run() -> anyhow::Result<()> {
         pulled
     });
     let server = Imbo { local, push };
-    let running = server
-        .serve(transport(rmcp::transport::stdio(), rx))
-        .await?;
-    running.waiting().await?;
+    serve(server, rmcp::transport::stdio(), rx).await
+}
+
+async fn serve<R, W>(
+    server: Imbo,
+    io: (R, W),
+    extra: UnboundedReceiver<Value>,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (transport, out) = transport(io, extra);
+    server.serve(transport).await?.waiting().await?;
+    // The last answers may still be on their way out.
+    out.await?;
     Ok(())
 }
 
+/// The transport, and the task that writes its output.
 fn transport<R, W>(
     io: (R, W),
     extra: UnboundedReceiver<Value>,
-) -> impl Transport<RoleServer> + 'static
+) -> (impl Transport<RoleServer> + 'static, JoinHandle<()>)
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (sink, src) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(merge(src, io.1, extra));
-    Pings {
+    let out = tokio::spawn(merge(src, io.1, extra));
+    let pings = Pings {
         inner: (io.0, sink).into_transport(),
         result_type: false,
-    }
+    };
+    (pings, out)
 }
 
 /// rmcp's own messages and the notifications Imbo sends by itself share one
@@ -1255,7 +1270,7 @@ fn client_name(ctx: &RequestContext<RoleServer>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     /// What `imbo mcp` answers to each request, in order.
     async fn answers(requests: &[Value]) -> Vec<Value> {
@@ -1266,9 +1281,7 @@ mod tests {
         };
         tokio::spawn(async move {
             let (_, rx) = tokio::sync::mpsc::unbounded_channel();
-            if let Ok(s) = server.serve(transport(tokio::io::split(theirs), rx)).await {
-                let _ = s.waiting().await;
-            }
+            let _ = serve(server, tokio::io::split(theirs), rx).await;
         });
         let (r, mut w) = tokio::io::split(ours);
         let mut lines = BufReader::new(r).lines();
@@ -1290,9 +1303,7 @@ mod tests {
             push: Some(Arc::default()),
         };
         tokio::spawn(async move {
-            if let Ok(s) = server.serve(transport(tokio::io::split(theirs), rx)).await {
-                let _ = s.waiting().await;
-            }
+            let _ = serve(server, tokio::io::split(theirs), rx).await;
         });
         let (r, mut w) = tokio::io::split(ours);
         let mut lines = BufReader::new(r).lines();
@@ -1348,6 +1359,40 @@ mod tests {
             assert_eq!(a[i]["id"], i + 1);
             assert_eq!(a[i]["result"], json!({ "resultType": "complete" }));
         }
+    }
+
+    /// Command Code's mod asks for the tool list, closes its end and takes
+    /// what comes until the process ends.
+    #[tokio::test]
+    async fn the_process_ends_only_once_its_last_answer_is_out() {
+        let ask = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" } } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        ]
+        .map(|m| format!("{m}\n"))
+        .concat();
+        // Too small for the list, so it can't all go out before it is read.
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let server = Imbo {
+            local: Arc::new(Local::new()),
+            push: None,
+        };
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        let running = tokio::spawn(serve(server, (std::io::Cursor::new(ask), theirs), rx));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!running.is_finished());
+
+        let mut out = String::new();
+        ours.read_to_string(&mut out).await.unwrap();
+        let ids: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        assert_eq!(ids, [1, 2]);
+        running.await.unwrap().unwrap();
     }
 
     #[tokio::test]
