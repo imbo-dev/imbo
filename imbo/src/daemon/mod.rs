@@ -1,6 +1,7 @@
 //! `imbo daemon`: one per computer. Holds the device token, keeps the
 //! WebSocket to the server, tracks sessions and puts messages into them.
 
+mod asks;
 mod consult;
 mod dedupe;
 mod files;
@@ -59,6 +60,7 @@ pub struct Daemon {
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<jobs::Jobs>,
+    asks: Mutex<asks::Asks>,
     /// The credentials changed.
     pub reload: watch::Sender<()>,
     pub presence_dirty: Notify,
@@ -73,7 +75,16 @@ impl Daemon {
     }
 
     pub fn reload_creds(&self) {
-        *self.creds.write().unwrap() = self.home.credentials();
+        let device = |c: &Option<Credentials>| c.as_ref().map(|c| c.device_id.clone());
+        let moved = {
+            let mut creds = self.creds.write().unwrap();
+            let before = device(&creds);
+            *creds = self.home.credentials();
+            device(&creds) != before
+        };
+        if moved {
+            self.asks.lock().unwrap().drop_all();
+        }
         self.uploads.lock().unwrap().clear();
         {
             let mut l = self.link.lock().unwrap();
@@ -435,6 +446,7 @@ pub async fn run() -> anyhow::Result<()> {
         fetch_locks: Mutex::new(HashMap::new()),
         upload_locks: Mutex::new(HashMap::new()),
         jobs: Mutex::new(jobs::Jobs::load(&home)),
+        asks: Mutex::default(),
         reload: watch::Sender::new(()),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),

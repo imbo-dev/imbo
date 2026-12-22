@@ -1,12 +1,12 @@
 //! `imbo hook …`: what the hooks Imbo installs in the tools run.
-//! `imbo hook prompt` is Claude Code's; the others are `imbo hook <tool>
-//! <event>`.
+//! `imbo hook prompt` and `imbo hook ask` are Claude Code's; the others are
+//! `imbo hook <tool> <event>`.
 
 use crate::adapters;
 
 pub async fn hook(args: Vec<String>) -> anyhow::Result<()> {
     match args.as_slice() {
-        [event] => adapters::claude::prompt_hook(event.clone()).await,
+        [event] => adapters::claude::hook(event).await,
         [tool, event] => {
             let Some(a) = adapters::get(tool) else {
                 return Ok(());

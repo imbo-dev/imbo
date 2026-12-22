@@ -239,6 +239,56 @@ fn program_note(cfg: &Config, news: &ProgramNews, locale: Option<&str>) -> Note 
     }
 }
 
+/// A session waits for its owner's yes or no; what it wants to do is left
+/// to the App to fetch. Apps from before channels have nowhere to show it.
+pub fn session_asks(st: &St, ask: Uuid) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        let sent = async {
+            let news: Option<AskNews> = sqlx::query_as(
+                "SELECT q.account_id, q.agent_id, coalesce(a.custom_title, a.title), d.name, q.id, q.about
+                 FROM asks q JOIN agents a ON a.id = q.agent_id JOIN devices d ON d.id = q.device_id
+                 WHERE q.id = $1",
+            )
+            .bind(ask)
+            .fetch_optional(&st.db)
+            .await?;
+            let Some(news) = news else {
+                return Ok(());
+            };
+            for (app, token, locale) in phones(&st, news.0, true).await? {
+                let n = ask_note(&news, locale.as_deref());
+                send(&st, None, news.0, &[(app, token)], &n).await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        if let Err(e) = sent.await {
+            warn!(error = %e, %ask, "push");
+        }
+    });
+}
+
+type AskNews = (i32, Uuid, String, String, Uuid, String);
+
+fn ask_note((_, agent, title, computer, ask, about): &AskNews, locale: Option<&str>) -> Note {
+    let (zh, en) = match about.as_str() {
+        "command" => (
+            "想跑一条命令，等你点头。",
+            "Wants to run a command. Waiting for your OK.",
+        ),
+        "edit" => (
+            "想改文件，等你点头。",
+            "Wants to change files. Waiting for your OK.",
+        ),
+        _ => ("停下来等你点头。", "Waiting for your OK."),
+    };
+    Note {
+        title: format!("{title} · {computer}"),
+        body: if locale == Some("zh-Hans") { zh } else { en }.into(),
+        data: json!({ "agent_id": agent, "ask_id": ask }),
+    }
+}
+
 /// The sender, or the group, as the App shows it beside the notification (ADR-064).
 fn who(cfg: &Config, id: i64, name: &str, avatar: Option<Uuid>) -> Value {
     let mut v = json!({ "id": id, "name": name });
@@ -306,11 +356,14 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
 
 /// The notification as Expo gets it, less the phone: a reply action on it, the
 /// sender's picture beside it, a chat's notifications stacked together
-/// (ADR-064). A program's have no reply action and stack by program.
+/// (ADR-064). A program's have no reply action and stack by program, and
+/// what a session asks by session.
 fn expo(n: &Note) -> Value {
-    let (category, thread) = match n.data["program_id"].as_str() {
-        Some(p) => ("program", p.to_string()),
-        None => ("message", n.data["conversation_id"].to_string()),
+    let text = |k: &str| n.data[k].as_str().map(String::from);
+    let (category, thread) = match (text("program_id"), text("ask_id")) {
+        (Some(p), _) => ("program", p),
+        (_, Some(_)) => ("ask", text("agent_id").unwrap_or_default()),
+        _ => ("message", n.data["conversation_id"].to_string()),
     };
     json!({
         "title": n.title, "body": n.body, "data": n.data, "sound": "default",
@@ -565,6 +618,29 @@ mod tests {
         let n = program_note(&cfg(), &news, None);
         assert!(n.body.starts_with("No longer asks"), "{}", n.body);
         assert_eq!(n.data, json!({ "program_id": id }));
+    }
+
+    #[test]
+    fn a_session_says_it_waits_but_not_for_what() {
+        let (agent, ask) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let news = (
+            1,
+            agent,
+            "支付重构".to_string(),
+            "Studio".to_string(),
+            ask,
+            "command".to_string(),
+        );
+        let n = ask_note(&news, Some("zh-Hans"));
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str()),
+            ("支付重构 · Studio", "想跑一条命令，等你点头。")
+        );
+        assert_eq!(n.data, json!({ "agent_id": agent, "ask_id": ask }));
+        let v = expo(&n);
+        assert_eq!(v["categoryId"], json!("ask"));
+        assert_eq!(v["threadId"], json!(agent));
+        assert!(ask_note(&news, None).body.starts_with("Wants to run"));
     }
 
     #[test]

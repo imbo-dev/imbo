@@ -60,6 +60,26 @@ async fn conn(d: D, stream: UnixStream) {
             }) => {
                 return super::listen::serve(&d, tool, session_id, pid, lines, w).await;
             }
+            Ok(LocalRequest::Ask {
+                ask_id: id,
+                tool,
+                session_id,
+                name,
+                input,
+                helper,
+                transcript,
+            }) => {
+                let ask = super::asks::Asked {
+                    id,
+                    tool,
+                    session_id,
+                    name,
+                    input,
+                    helper,
+                    transcript,
+                };
+                return super::asks::serve(&d, ask, lines, w).await;
+            }
             Ok(req) => match for_the_owner(&req, peer).await {
                 Some(no) => no,
                 None => handle(&d, req).await,
@@ -77,21 +97,20 @@ async fn conn(d: D, stream: UnixStream) {
     }
 }
 
-/// Programs and their jobs are the person's alone: refused for a process
-/// started inside an agent tool, even one that hides which session it
-/// belongs to.
+/// Programs, their jobs and what a session may do are the person's alone:
+/// refused for a process started inside an agent tool, even one that hides
+/// which session it belongs to.
 async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
-    let LocalRequest::Call { path, .. } = req else {
-        return None;
-    };
-    if !is_plain(path) {
-        return Some(LocalResponse::err(Problem::new(
-            ErrorCode::InvalidRequest,
-            "path must be a plain path from /.",
-        )));
-    }
-    if !path.starts_with("/v1/programs") {
-        return None;
+    match req {
+        LocalRequest::Call { path, .. } if !is_plain(path) => {
+            return Some(LocalResponse::err(Problem::new(
+                ErrorCode::InvalidRequest,
+                "path must be a plain path from /.",
+            )));
+        }
+        LocalRequest::Call { path, .. } if path.starts_with("/v1/programs") => {}
+        LocalRequest::AnswerAsk { .. } | LocalRequest::AskAgain { .. } => {}
+        _ => return None,
     }
     let pid = u32::try_from(peer?).ok()?;
     let tool = tokio::task::spawn_blocking(move || adapters::runs_inside(pid))
@@ -203,6 +222,12 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             session_id,
             report,
         } => super::jobs::report(d, &tool, &session_id, report).await,
+        LocalRequest::AnswerAsk {
+            ask_id,
+            allow,
+            always,
+        } => super::asks::answer_here(d, ask_id, allow, always),
+        LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
         LocalRequest::FakeSession {
             tool,
             session_id,
@@ -242,6 +267,7 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
                 notices: d.notices.lock().unwrap().iter().cloned().collect(),
                 latest_version: crate::update::available(&d.home),
                 min_version: link.outdated.clone(),
+                free_folders: super::asks::free(&d.home).into_iter().collect(),
             };
             LocalResponse::ok(200, serde_json::to_value(status).unwrap_or_default(), None)
         }
@@ -277,7 +303,9 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             d.sign_out().await;
             LocalResponse::ok(200, Value::Null, None)
         }
-        LocalRequest::Shutdown | LocalRequest::Wait { .. } => unreachable!("handled in conn"),
+        LocalRequest::Shutdown | LocalRequest::Wait { .. } | LocalRequest::Ask { .. } => {
+            unreachable!("handled in conn")
+        }
     }
 }
 

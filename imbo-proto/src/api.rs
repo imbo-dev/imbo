@@ -1864,3 +1864,67 @@ pub struct JobReport {
     #[serde(default)]
     pub content: JobContent,
 }
+
+// ---- Asks (FLOW-ASK) ----
+
+/// A session stopped before running a command, changing files or doing
+/// something else its tool asks about.
+pub const ASKS: [&str; 3] = ["command", "edit", "other"];
+
+/// What it wants to do, written by its computer. The server hands it on
+/// unread.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AskContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<AskFile>,
+    /// With `other`: the tool's name and what it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Why, in the session's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Characters of `command` or `text` too many to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskFile {
+    /// From the session's folder, or from the home directory with `~`.
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskView {
+    pub id: Uuid,
+    pub agent_id: Uuid,
+    /// One of [`ASKS`].
+    pub about: String,
+    /// An [`AskContent`].
+    pub content: serde_json::Value,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<bool>,
+    /// Where it was answered: `terminal`, `desktop`, `app` or `web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Nobody answered and nobody can any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsksResponse {
+    pub asks: Vec<AskView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskResponse {
+    pub ask: AskView,
+}

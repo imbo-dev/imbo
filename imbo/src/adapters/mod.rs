@@ -19,7 +19,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{AskContent, AskFile, MessageView};
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -391,6 +391,25 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(None))
     }
 
+    /// What a session opened in `folder` wants to do, from the tool's name
+    /// for it and what it is given: one of [`imbo_proto::api::ASKS`], and
+    /// how to show it (FLOW-ASK). `None` for what only the tool's own prompt
+    /// can take an answer to.
+    fn asked(
+        &self,
+        _name: &str,
+        _input: &Value,
+        _folder: Option<&Path>,
+    ) -> Option<(&'static str, AskContent)> {
+        None
+    }
+
+    /// Whether its record says the person said no to this in the tool's own
+    /// prompt.
+    fn refused(&self, _transcript: &Path, _name: &str, _input: &Value) -> bool {
+        false
+    }
+
     /// Addresses of the model services it is set to use in `folder`,
     /// besides its own maker's.
     fn endpoints(&self, _folder: &Folder) -> Vec<String> {
@@ -498,6 +517,51 @@ pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
     let home = crate::paths::user_home();
     let home = std::fs::canonicalize(&home).unwrap_or(home);
     (!home.starts_with(&p)).then_some(p)
+}
+
+/// Characters of a command shown to the person who allows it.
+const SHOWN: usize = 8000;
+
+/// The start of `text`, and how many characters are left out.
+fn shown(text: &str) -> (String, Option<u32>) {
+    match text.char_indices().nth(SHOWN) {
+        Some((at, _)) => (
+            text[..at].into(),
+            Some(text[at..].chars().count().try_into().unwrap_or(u32::MAX)),
+        ),
+        None => (text.into(), None),
+    }
+}
+
+/// A changed file and its lines, `path` as people write it from `folder`.
+fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> AskFile {
+    // Only a file that is already there has a real path of its own.
+    let real = std::fs::canonicalize(path).or_else(|_| {
+        let (dir, name) = (path.parent(), path.file_name());
+        let dir = std::fs::canonicalize(dir.unwrap_or(path))?;
+        std::io::Result::Ok(dir.join(name.unwrap_or_default()))
+    });
+    let real = real.unwrap_or_else(|_| path.into());
+    let (removed, added) = lines_changed(before, after);
+    AskFile {
+        path: match folder.and_then(|f| real.strip_prefix(f).ok()) {
+            Some(inside) => inside.display().to_string(),
+            None => crate::paths::tilde(&real),
+        },
+        added,
+        removed,
+    }
+}
+
+/// Lines taken out of and put into `before` to make `after`, but for those
+/// both start and end with.
+fn lines_changed(before: &str, after: &str) -> (u32, u32) {
+    let (a, b): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    let end = a.iter().rev().zip(b.iter().rev());
+    let same = end.take_while(|(x, y)| x == y).count();
+    ((a.len() - same) as u32, (b.len() - same) as u32)
 }
 
 /// `argv` run without the variables that name another session, and with
@@ -852,6 +916,26 @@ pub fn read_stdin() -> Value {
 mod tests {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn only_the_lines_that_differ_count() {
+        for (before, after, counts) in [
+            ("1\n2\n3\n", "1\ntwo\n2.5\n3\n", (1, 2)),
+            ("", "a\nb\n", (0, 2)),
+            ("a\nb", "", (2, 0)),
+            ("a\na", "a\na\na", (0, 1)),
+            ("same", "same", (0, 0)),
+        ] {
+            assert_eq!(super::lines_changed(before, after), counts, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_command_is_cut_between_characters() {
+        assert_eq!(super::shown("好"), ("好".into(), None));
+        let (start, more) = super::shown(&"好".repeat(super::SHOWN + 5));
+        assert_eq!((start.chars().count(), more), (super::SHOWN, Some(5)));
+    }
 
     #[test]
     fn a_tool_is_known_by_its_commands_name() {

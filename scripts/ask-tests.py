@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""FLOW-ASK against the local server: a session's tool asks before it runs a
+command or changes files, and the answer comes from the App, the web, the
+desktop App or the terminal, or never.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/ask-tests.py <RUN-ID> [case ...]
+
+The daemon and `imbo hook ask` are the real ones; Claude Code is played by a
+process that sleeps, its session file and its transcript. Each case starts
+its own server and seed the way parity-tests.py does and writes its lines to
+docs/test-runs/<run>-asks-<case>.txt; exits 1 when any step failed. About
+two minutes in all.
+"""
+
+import importlib.util
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("parity", os.path.join(HERE, "parity-tests.py"))
+P = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(P)
+L, OUT = P.L, P.OUT
+HOME = f"{L}/alice"
+CASE = ""
+STEP = 0
+KIDS = []
+
+
+def ok(what, good, detail=""):
+    global STEP
+    STEP += 1
+    P.check(f"asks-{CASE}", STEP, what, bool(good), detail)
+
+
+def until(f, seconds=8):
+    end = time.time() + seconds
+    while time.time() < end:
+        v = f()
+        if v:
+            return v
+        time.sleep(0.1)
+    return f()
+
+
+def up(person="nobody-here", **env):
+    P.up("alice:bob,alice:carol", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_FAULT_INJECT=person, IMBO_PUSH_LOG_ONLY="1", **env)
+
+
+def daemon(person="nobody-here"):
+    """Restart alice's daemon."""
+    pid = int(open(f"{HOME}/daemon.pid").read())
+    os.kill(pid, signal.SIGTERM)
+    until(lambda: not os.path.exists(f"{HOME}/daemon.sock"))
+    subprocess.run(["sh", P.ENV, "daemon", "alice"], env={**os.environ, "IMBO_FAULT_INJECT": person})
+    until(lambda: os.path.exists(f"{HOME}/daemon.sock"))
+
+
+TALK = """
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\\n")
+open(sys.argv[3], "w").write(s.makefile().readline())
+"""
+
+
+def local(**req):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(20)
+    s.connect(f"{HOME}/daemon.sock")
+    s.sendall(json.dumps(req).encode() + b"\n")
+    return json.loads(s.makefile().readline())
+
+
+def answer_file(start, req):
+    out = f"{L}/{uuid.uuid4()}.json"
+    start([sys.executable, "-c", TALK, f"{HOME}/daemon.sock", json.dumps(req), out])
+    until(lambda: os.path.exists(out) and os.path.getsize(out))
+    return json.load(open(out))
+
+
+def desktop(**req):
+    """As the desktop App: a process of no other's, whatever runs this script."""
+    def start(argv):
+        if os.fork() == 0:
+            os.setsid()
+            if os.fork() == 0:
+                os.execv(argv[0], argv)
+            os._exit(0)
+        os.wait()
+    return answer_file(start, req)
+
+
+def inside(**req):
+    """As a command a Claude Code session runs."""
+    def start(argv):
+        subprocess.run(["/bin/bash", "-c", 'exec -a /somewhere/claude /bin/sh -c \'"$@"; true\' sh "$@"', "x", *argv])
+    return answer_file(start, req)
+
+
+class Session:
+    """A Claude Code session, as far as the daemon can see it."""
+
+    def __init__(self, title="支付重构", folder="pay"):
+        self.folder = f"{L}/work/{folder}"
+        self.config = f"{L}/cc"
+        self.id = str(uuid.uuid4())
+        os.makedirs(self.folder, exist_ok=True)
+        os.makedirs(f"{self.config}/sessions", exist_ok=True)
+        os.makedirs(f"{self.config}/projects/x", exist_ok=True)
+        self.transcript = f"{self.config}/projects/x/{self.id}.jsonl"
+        self.title = title
+        self.tool = subprocess.Popen(["sleep", "600"], cwd=self.folder)
+        KIDS.append(self.tool)
+        self.state("busy")
+        r = local(op="register", tool="claude-code", session_id=self.id, pid=self.tool.pid, config_dir=self.config,
+                  messaging_socket=None, messaging_token=None)
+        assert r["ok"], r
+
+    def state(self, status, waiting=None):
+        path = f"{self.config}/sessions/{self.tool.pid}.json"
+        open(path + ".tmp", "w").write(json.dumps({"pid": self.tool.pid, "sessionId": self.id, "name": self.title,
+                                                   "status": status, "waitingFor": waiting}))
+        os.rename(path + ".tmp", path)
+
+    def wrote(self, **line):
+        open(self.transcript, "a").write(json.dumps(line, ensure_ascii=False) + "\n")
+
+    def ask(self, name="Bash", shown=True, helper=None, **given):
+        """The tool is about to use `name`: its hook starts, and its prompt shows."""
+        given = given or {"command": "rm -rf build && make", "description": "Rebuild from scratch"}
+        call = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex[:8]}", "name": name, "input": given}
+        self.wrote(type="assistant", message={"content": [call]})
+        env = {**os.environ, "IMBO_HOME": HOME, "CLAUDE_CONFIG_DIR": self.config}
+        p = subprocess.Popen([P.IMBO, "hook", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+        KIDS.append(p)
+        p.stdin.write(json.dumps({"session_id": self.id, "transcript_path": self.transcript, "cwd": self.folder,
+                                  "hook_event_name": "PermissionRequest", "tool_name": name, "tool_input": given,
+                                  **({"agent_id": helper} if helper else {})}))
+        p.stdin.close()
+        p.call = call["id"]
+        if shown:
+            self.state("waiting", "permission prompt")
+        return p
+
+    def refuse(self, hook):
+        """No, in its own prompt."""
+        self.wrote(type="user", toolUseResult="User rejected tool use", message={"content": [
+            {"type": "tool_result", "is_error": True, "tool_use_id": hook.call, "content": "The user doesn't want to proceed"}]})
+        self.state("idle")
+        hook.terminate()
+
+
+def said(hook, wait=6):
+    """What the hook told the tool: its decision, None for nothing, "waits" while it runs."""
+    try:
+        out = hook.communicate(timeout=wait)[0] if hook.stdout and not hook.stdout.closed else ""
+    except subprocess.TimeoutExpired:
+        return "waits"
+    return json.loads(out)["hookSpecificOutput"]["decision"] if out.strip() else None
+
+
+def asks(token, agent=None):
+    s, b, _ = P.call("GET", "/v1/asks" + (f"?agent={agent}" if agent else ""), bearer=token)
+    assert s == 200, (s, b)
+    return b["asks"]
+
+
+def is_open(a):
+    return a.get("allow") is None and not a.get("ended_at")
+
+
+def card(token):
+    """The newest one still open."""
+    return until(lambda: next((a for a in asks(token) if is_open(a)), None))
+
+
+def settled(token, id):
+    return until(lambda: next((a for a in asks(token) if a["id"] == id and not is_open(a)), None)) or {}
+
+
+def answer(token, id, allow, **who):
+    s, b, _ = P.call("POST", f"/v1/asks/{id}/answer", {"allow": allow}, bearer=token, **who)
+    return s, b
+
+
+def how(a):
+    return a.get("allow"), a.get("by"), bool(a.get("ended_at"))
+
+
+# ---- cases ----
+
+def case_answers():
+    up()
+    app, web = P.app_token("alice@imbo.test"), P.web_cookie("alice@imbo.test")
+    x = Session()
+    h = x.ask()
+    c = card(app)
+    ok("卡片上有命令和理由", c and c["about"] == "command"
+       and c["content"] == {"command": "rm -rf build && make", "why": "Rebuild from scratch"}, c)
+    s, r = answer(app, c["id"], True)
+    ok("手机上点头，工具接着跑", s == 200 and r["ask"]["allow"] is True and said(h) == {"behavior": "allow"}, f"{s} {r}")
+    x.state("busy")
+    ok("记下是在手机上答的", how(settled(app, c["id"])) == (True, "app", False), settled(app, c["id"]))
+    again, _ = answer(app, c["id"], True)
+    other, r = answer(app, c["id"], False)
+    ok("同一个回答再发一遍算数，改口不行", again == 200 and other == 409 and P.typ(r) == "/errors/request-closed", f"{again} {other} {r}")
+
+    open(f"{x.folder}/a.txt", "w").write("1\n2\n3\n")
+    h = x.ask("Edit", file_path=f"{x.folder}/a.txt", old_string="1\n2\n3\n", new_string="1\ntwo\n2.5\n3\n", replace_all=False)
+    c = card(app)
+    ok("改文件的卡片有路径和行数", c["about"] == "edit" and c["content"] == {"files": [{"path": "a.txt", "added": 2, "removed": 1}]}, c)
+    s, r = answer(None, c["id"], False, cookie=web)
+    d = said(h)
+    ok("网页上不点头，工具收到一句说明", s == 200 and d and d["behavior"] == "deny" and "said no" in d["message"], f"{s} {d}")
+    x.state("busy")
+    ok("记下是在网页上答的", how(settled(app, c["id"])) == (False, "web", False), settled(app, c["id"]))
+
+    h = x.ask("mcp__shop__refund", order=7, note="全额")
+    c = card(app)
+    ok("别的工具写明名字和内容", c["about"] == "other" and c["content"] == {"text": "shop · refund\norder: 7\nnote: 全额"}
+       or c["content"] == {"text": "shop · refund\nnote: 全额\norder: 7"}, c)
+    answer(app, c["id"], True)
+    said(h)
+    x.state("busy")
+    h = x.ask(command="x" * 9000)
+    c = card(app)
+    ok("太长的命令截断并说还有多少", len(c["content"]["command"]) == 8000 and c["content"]["more"] == 1000, c["content"].get("more"))
+    answer(app, c["id"], True)
+    said(h)
+    x.state("busy")
+
+    for name in ("AskUserQuestion", "ExitPlanMode"):
+        h = x.ask(name, questions=[])
+        ok(f"{name} 不出卡片，也不拦工具", said(h) is None and not any(map(is_open, asks(app))), asks(app)[:1])
+    ok("只看一个会话的", len(asks(app, c["agent_id"])) == 4 and asks(app, uuid.uuid4()) == [], len(asks(app, c["agent_id"])))
+
+
+def case_terminal():
+    up()
+    app = P.app_token("alice@imbo.test")
+    x = Session()
+    h = x.ask()
+    c = card(app)
+    time.sleep(1)
+    x.state("busy")
+    ok("在终端说好，卡片收起来", how(settled(app, c["id"])) == (True, "terminal", False) and said(h) is None, settled(app, c["id"]))
+
+    h = x.ask(command="git push --force")
+    c = card(app)
+    time.sleep(1)
+    x.refuse(h)
+    ok("在终端说不", how(settled(app, c["id"])) == (False, "terminal", False), settled(app, c["id"]))
+    s, r = answer(app, c["id"], True)
+    ok("答过了再点没有用", s == 409, f"{s} {r}")
+
+    h = x.ask(command="make a")
+    c = card(app)
+    x.state("busy")
+    h2 = x.ask(command="make b")
+    ok("又问下一件，上一件就是在终端答过了", how(settled(app, c["id"])) == (True, "terminal", False) and said(h) is None, settled(app, c["id"]))
+    c = card(app)
+    ok("下一件还开着", c["content"]["command"] == "make b", c)
+    h2.kill()
+    ok("工具自己不等了，谁也没答", how(settled(app, c["id"])) == (None, None, True), settled(app, c["id"]))
+
+    x.ask(command="make c")
+    h = x.ask(command="make c")
+    c = card(app)
+    x.tool.kill()
+    x.tool.wait()
+    ok("窗口关了，卡片收起来，钩子也走", said(h, 12) is None and how(settled(app, c["id"])) == (None, None, True), settled(app, c["id"]))
+
+
+def case_helpers():
+    """Helpers a session started: their hooks run before any prompt is shown."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    x = Session()
+    a = x.ask(shown=False, helper="a1", command="curl one")
+    b = x.ask(shown=False, helper="a2", command="curl two")
+    until(lambda: len(asks(app)) == 2)
+    ok("没人在电脑前，两个帮手各一张卡片，钩子都等着", [is_open(c) for c in asks(app)] == [True, True] and said(a, 4) == "waits", asks(app))
+    one = next(c for c in asks(app) if c["content"]["command"] == "curl one")
+    answer(app, one["id"], True)
+    ok("答一个，另一个不受影响", said(a) == {"behavior": "allow"} and b.poll() is None, b.poll())
+    daemon("someone-here")
+    ok("人回到电脑前，还给终端里的询问", said(b, 12) is None, b.poll())
+    two = next(c for c in asks(app) if c["content"]["command"] == "curl two")
+    ok("卡片收起来", how(settled(app, two["id"])) == (None, None, True) or how(two) == (None, None, True), two)
+    c = x.ask(shown=False, helper="a3", command="curl three")
+    ok("人在电脑前，帮手直接在终端里问", said(c) is None and not any(map(is_open, asks(app))), asks(app)[:1])
+    d = x.ask(command="make")
+    ok("会话自己的照样出卡片", card(app) and said(d, 3) == "waits", asks(app)[:1])
+
+
+def case_folders():
+    up()
+    app = P.app_token("alice@imbo.test")
+    x, y = Session(), Session("别处", "elsewhere")
+    pay = os.path.realpath(x.folder)
+    h = x.ask()
+    c = card(app)
+    r = inside(op="answer_ask", ask_id=c["id"], allow=True, always=True)
+    ok("会话自己不能替人点头", not r["ok"] and r["problem"]["type"] == "/errors/forbidden" and said(h, 2) == "waits", r)
+    s, r, _ = P.call("POST", f"/v1/asks/{c['id']}/answer", {"allow": True}, bearer=P.computer_token(HOME))
+    ok("拿电脑的令牌也不行", s == 403, f"{s} {r}")
+    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
+    ok("桌面端点头，以后都不用问", r["ok"] and said(h) == {"behavior": "allow"}, r)
+    x.state("busy")
+    ok("记下是在桌面端答的", how(settled(app, c["id"])) == (True, "desktop", False), settled(app, c["id"]))
+    ok("文件夹记在本机", local(op="status")["body"]["free_folders"] == [pay], local(op="status")["body"]["free_folders"])
+    n = len(asks(app))
+    ok("这个文件夹里直接放行，不出卡片", said(x.ask()) == {"behavior": "allow"} and len(asks(app)) == n, len(asks(app)))
+    x.state("busy")
+    h = x.ask("Write", file_path=os.path.expanduser("~/imbo-ask-test-never-written"), content="1\n")
+    c = card(app)
+    ok("改文件夹外面的文件还是要问", c and c["content"]["files"][0]["path"] == "~/imbo-ask-test-never-written", c)
+    desktop(op="answer_ask", ask_id=c["id"], allow=False)
+    ok("桌面端不点头", said(h)["behavior"] == "deny", "")
+    x.state("busy")
+    h = y.ask()
+    ok("别的文件夹照问", card(app) and said(h, 2) == "waits", "")
+    answer(app, card(app)["id"], True)
+    daemon()
+    ok("后台程序重启还记得", said(x.ask()) == {"behavior": "allow"}, "")
+    r = inside(op="ask_again", folder=pay)
+    ok("改回每次都问也只有人能改", not r["ok"], r)
+    r = desktop(op="ask_again", folder=pay)
+    h = x.ask()
+    ok("改回来以后又问", r["ok"] and card(app) and said(h, 2) == "waits", r)
+    r = desktop(op="answer_ask", ask_id=str(uuid.uuid4()), allow=True)
+    ok("没有这张卡片", r["problem"]["type"] == "/errors/request-closed", r)
+
+
+def case_away():
+    """The server or the daemon restarts, or the computer is out of reach."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    x = Session()
+    h = x.ask()
+    c = card(app)
+    subprocess.run(["sh", P.ENV, "server"], check=True)
+    ok("服务器重启，卡片还在", card(app)["id"] == c["id"] and said(h, 1) == "waits", "")
+    s, _ = answer(app, c["id"], True)
+    ok("重启后答复送到", s == 200 and said(h, 10) == {"behavior": "allow"}, s)
+    ok("算答过", how(settled(app, c["id"])) == (True, "app", False), settled(app, c["id"]))
+    x.state("busy")
+
+    h = x.ask(command="make a")
+    c = card(app)
+    daemon()
+    ok("后台程序重启，还是同一张卡片", until(lambda: (card(app) or {}).get("id") == c["id"], 15), asks(app)[:1])
+    answer(app, c["id"], False)
+    ok("答复照样送到", (said(h, 10) or {}).get("behavior") == "deny", "")
+    x.state("busy")
+
+    h = x.ask(command="make b")
+    c = card(app)
+    pid = int(open(f"{HOME}/daemon.pid").read())
+    os.kill(pid, signal.SIGSTOP)
+    subprocess.run(["sh", P.ENV, "server"], check=True)
+    s, _ = answer(app, c["id"], True)
+    ok("电脑连不上时也能答", s == 200 and said(h, 1) == "waits", s)
+    os.kill(pid, signal.SIGCONT)
+    ok("电脑回来，答复送到", said(h, 15) == {"behavior": "allow"}, "")
+    x.state("busy")
+
+    h = x.ask(command="make c")
+    c = card(app)
+    time.sleep(1)
+    server = int(open(f"{L}/server.pid").read())
+    os.kill(server, signal.SIGTERM)
+    until(lambda: subprocess.run(["kill", "-0", str(server)], capture_output=True).returncode, 15)
+    x.state("busy")
+    ok("断网时在终端答，工具不受影响", said(h, 5) is None, "")
+    subprocess.Popen(["sh", P.ENV, "server"], stderr=subprocess.DEVNULL).wait()
+    ok("连上以后，手机上看到是在终端答的", until(lambda: how(settled(app, c["id"])) == (True, "terminal", False), 15), asks(app)[:1])
+
+    h = x.ask(command="make d")
+    c = card(app)
+    os.rename(f"{HOME}/credentials", f"{HOME}/credentials.off")
+    local(op="reload")
+    ok("退出登录，还给终端里的询问", said(h) is None, "")
+    ok("没登录时不拦工具", said(x.ask()) is None, "")
+
+
+def case_ring():
+    """Phones hear of it after 15 seconds, once, and only those with a place to show it."""
+    up()
+    app, old = P.app_token("alice@imbo.test"), P.app_token("alice@imbo.test")
+    import http.client
+    for token, name, api in ((app, "new", "2"), (old, "old", None)):
+        c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=10)
+        c.request("PUT", "/v1/app/push", json.dumps({"push_token": f"ExponentPushToken[ask-{name}]"}),
+                  {"content-type": "application/json", "authorization": f"Bearer {token}", **({"imbo-api": api} if api else {})})
+        assert c.getresponse().status < 300
+
+    def rung(marker):
+        return [l for l in open(P.LOG, errors="replace") if 'event="push_logged"' in l and marker in l]
+    x = Session()
+    h = x.ask()
+    c = card(app)
+    answer(app, c["id"], True)
+    said(h)
+    x.state("busy")
+    h = x.ask("Write", file_path=f"{x.folder}/n.txt", content="1\n")
+    start = time.time()
+    time.sleep(12)
+    ok("十五秒内不响", not rung("Waiting for your OK"), rung("Waiting for your OK"))
+    until(lambda: rung("Waiting for your OK"), 10)
+    time.sleep(1)
+    r = rung("Waiting for your OK")
+    ok("没人答就响一次，答过的不响，老版本 App 不响", len(r) == 1 and "change files" in r[0] and 14 < time.time() - start < 22, r)
+    ok("推送里没有文件名", r and "n.txt" not in r[0], r)
+    subprocess.run(["sh", P.ENV, "server"], check=True)
+    time.sleep(17)
+    ok("服务器重启后不再响第二次", len(rung("Waiting for your OK")) == 1, "")
+
+
+def main():
+    global CASE, STEP
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        CASE, STEP = name, 0
+        OUT.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            line = e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {line}")
+        for p in KIDS:
+            if p.poll() is None:
+                p.kill()
+        KIDS.clear()
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-asks-{name}.txt"), "w").write("\n".join(([head] if head else []) + OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()

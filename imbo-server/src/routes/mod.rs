@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{dev, events, jobs, qr, ws};
+use crate::{asks, dev, events, jobs, qr, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -193,6 +193,8 @@ pub fn router(st: St) -> Router {
         .route("/v1/programs/jobs/{id}/answer", post(jobs::owner::answer))
         .route("/v1/programs/jobs/{id}/cancel", post(jobs::owner::cancel))
         .route("/v1/jobs/{id}/report", post(jobs::computer::report))
+        .route("/v1/asks", get(asks::list))
+        .route("/v1/asks/{id}/answer", post(asks::answer))
         .route_layer(middleware::from_fn_with_state(
             st.clone(),
             crate::auth::require,

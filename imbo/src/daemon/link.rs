@@ -87,6 +87,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         spawn: super::spawn::offer(&d.home),
         programs: super::jobs::places(&d.home).into_keys().collect(),
         jobs: d.jobs.lock().unwrap().ids(),
+        asks: d.asks.lock().unwrap().ids(),
     };
     if sink
         .send(Message::Text(
@@ -106,6 +107,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     info!(sessions = n, "connected");
     d.flush_presence();
     super::jobs::connected(d);
+    super::asks::connected(d);
 
     let mut last_seen = tokio::time::Instant::now();
     let mut check = tokio::time::interval(Duration::from_secs(15));
@@ -218,6 +220,10 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             super::jobs::answer(d, job_id, n, &about, allow, &content);
         }
         ServerFrame::JobStop { job_id } => super::jobs::stop(d, job_id),
+        ServerFrame::AskAnswer { ask_id, allow } => {
+            info!(ask = %ask_id, allow, "ask answer");
+            super::asks::answered(d, ask_id, allow);
+        }
     }
     true
 }

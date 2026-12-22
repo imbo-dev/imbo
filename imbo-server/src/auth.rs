@@ -429,6 +429,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/links/{code}/join"),
     (Method::PUT, "/v1/agents/{id}/avatar"),
     (Method::GET, "/v1/accounts/find"),
+    (Method::GET, "/v1/asks"),
+    (Method::POST, "/v1/asks/{id}/answer"),
 ];
 
 /// What only the web app and the App may call.
@@ -462,6 +464,8 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::DELETE, "/v1/web/session"),
     (Method::DELETE, "/v1/account"),
     (Method::GET, "/v1/events"),
+    (Method::GET, "/v1/asks"),
+    (Method::POST, "/v1/asks/{id}/answer"),
 ];
 
 fn listed(list: &[(Method, &str)], method: &Method, path: &str) -> bool {

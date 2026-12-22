@@ -47,6 +47,9 @@ pub enum ClientFrame {
         programs: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         jobs: Vec<Uuid>,
+        /// What its sessions wait for its owner to allow.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asks: Vec<Uuid>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -100,6 +103,27 @@ pub enum ClientFrame {
     JobStuck {
         job_id: Uuid,
         content: JobContent,
+    },
+    /// A session waits for its owner's yes or no (FLOW-ASK). Sent again
+    /// after a reconnect.
+    Ask {
+        ask_id: Uuid,
+        tool: String,
+        session_id: String,
+        about: String,
+        content: serde_json::Value,
+    },
+    /// The owner's answer reached the tool.
+    AskHeard {
+        ask_id: Uuid,
+    },
+    /// It was answered on this computer, `by` `terminal` or `desktop`;
+    /// without `allow` the tool stopped waiting and nobody answered.
+    AskOver {
+        ask_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow: Option<bool>,
+        by: String,
     },
 }
 
@@ -176,5 +200,10 @@ pub enum ServerFrame {
     /// The job is over: close its session.
     JobStop {
         job_id: Uuid,
+    },
+    /// The owner's answer to an `ask`.
+    AskAnswer {
+        ask_id: Uuid,
+        allow: bool,
     },
 }
