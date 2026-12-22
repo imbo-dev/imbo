@@ -11,13 +11,19 @@ use futures::{SinkExt, StreamExt};
 use imbo_proto::api::Account;
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
 use imbo_proto::text::{clean_title, short_id};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::delivery;
 use crate::hub::Outbound;
+use crate::jobs;
 use crate::state::St;
+
+const PING: Duration = Duration::from_secs(10);
+/// Pings go unanswered this long: the computer is gone.
+const SILENT: Duration = Duration::from_secs(25);
 
 pub async fn upgrade(
     State(st): State<St>,
@@ -33,9 +39,10 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     let (conn_id, mut rx) = st.hub.register(device, account);
     info!(%device, account, "device connected");
     let (mut sink, mut stream) = socket.split();
+    let mut heard = Instant::now();
 
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(25));
+        let mut ping = tokio::time::interval(PING);
         loop {
             tokio::select! {
                 out = rx.recv() => match out {
@@ -56,8 +63,12 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         }
     });
 
-    while let Some(msg) = stream.next().await {
-        let Ok(msg) = msg else { break };
+    loop {
+        // A computer that fell asleep doesn't say goodbye.
+        let Ok(Some(Ok(msg))) = tokio::time::timeout_at(heard + SILENT, stream.next()).await else {
+            break;
+        };
+        heard = Instant::now();
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -110,6 +121,8 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             client_version,
             sessions,
             spawn,
+            programs,
+            jobs,
         } => {
             st.hub.set_spawn(caller.device_id, spawn);
             sqlx::query(
@@ -150,6 +163,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             .await?;
             st.wakes.online(&online);
             delivery::kick(st, online);
+            jobs::computer::hello(st, caller, &programs, &jobs).await?;
         }
         ClientFrame::Presence { sessions } => {
             let online = apply_presence(st, caller, &sessions).await?;
@@ -185,6 +199,24 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         } => {
             info!(%spawn_id, error = error.as_deref().unwrap_or(""), "spawned");
             crate::spawn::answer(st, caller, spawn_id, session_id, attach, error).await;
+        }
+        ClientFrame::JobOpened {
+            job_id,
+            tool,
+            session_id,
+        } => jobs::computer::opened(st, caller, job_id, &tool, &session_id).await?,
+        ClientFrame::JobEnded {
+            job_id,
+            error,
+            content,
+        } => jobs::computer::ended(st, caller, job_id, &error, content).await?,
+        ClientFrame::JobHeard { job_id, n } => {
+            jobs::computer::heard(st, caller, job_id, n).await?;
+        }
+        ClientFrame::JobStuck { job_id, content } => {
+            jobs::computer::stuck(st, caller, job_id, content.question)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.0.detail))?;
         }
     }
     Ok(())

@@ -4,6 +4,7 @@
 mod consult;
 mod dedupe;
 mod files;
+pub mod jobs;
 mod link;
 pub mod listen;
 mod sessions;
@@ -57,6 +58,7 @@ pub struct Daemon {
     /// One upload at a time per file (SHA-256, name): a caller that gave up
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    jobs: Mutex<jobs::Jobs>,
     pub reload: Notify,
     pub presence_dirty: Notify,
     pub shutdown: Notify,
@@ -351,6 +353,7 @@ pub async fn run() -> anyhow::Result<()> {
         uploads: Mutex::new(HashMap::new()),
         fetch_locks: Mutex::new(HashMap::new()),
         upload_locks: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(jobs::Jobs::load(&home)),
         reload: Notify::new(),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),
@@ -361,6 +364,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(monitor(daemon.clone()));
     tokio::spawn(link::run(daemon.clone()));
     tokio::spawn(check_updates(daemon.clone()));
+    tokio::spawn(jobs::watch(daemon.clone()));
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;

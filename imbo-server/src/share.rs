@@ -2,7 +2,7 @@
 //! RULE-019, ADR-062). The rule itself is the SQL function
 //! `imbo_session_visible` from migration 0014.
 
-use imbo_proto::api::{SHARE_ALL, SHARE_CHOSEN, SHARE_NONE};
+use imbo_proto::api::{SHARE_CHOSEN, SHARE_NONE};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -24,9 +24,6 @@ pub async fn reveal(
     let Some(share) = share else {
         return Ok(());
     };
-    if share == SHARE_ALL {
-        return Ok(());
-    }
     let seen: bool = sqlx::query_scalar(
         "SELECT imbo_session_visible(account_id, $2, id, device_id) FROM agents WHERE id = $1",
     )

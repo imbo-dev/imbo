@@ -1,0 +1,616 @@
+//! Jobs: a program the account's owner set up hands work to one of their
+//! computers, which opens a new session for each. The program holds a key
+//! that starts jobs and sees its own, and nothing else. The server works
+//! with a job's envelope (state, clock, who asks what kind of thing); what
+//! was written about it goes through unread, in [`JobContent`].
+
+pub mod calls;
+pub mod computer;
+pub mod owner;
+pub mod program;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use imbo_proto::ErrorCode;
+use imbo_proto::api::{JobContent, JobQuestion, JobSession, JobView, ProgramRef, QuestionContent};
+use imbo_proto::frames::{JobOrder, ServerFrame};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sqlx::PgConnection;
+use tokio::sync::{Notify, broadcast};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::error::{ApiResult, err};
+use crate::state::St;
+
+/// Jobs a computer works on at once unless its owner set another number.
+const AT_ONCE: i32 = 3;
+/// Sessions a computer has open for jobs, those that wait for the owner
+/// included.
+const MAX_OPEN: i64 = 10;
+/// A job that isn't started, and a question that isn't answered, for this
+/// long end the job.
+const PATIENCE: &str = "interval '24 hours'";
+/// Results that don't fit before the job fails.
+const MAX_REJECTIONS: i32 = 5;
+/// Records are kept this many days after the job is over.
+const KEEP_DAYS: i32 = 30;
+/// A computer that comes back within this long wasn't offline.
+const GONE: Duration = Duration::from_secs(5);
+/// After a restart every computer has to connect again first.
+const SETTLE: Duration = Duration::from_secs(30);
+
+pub struct Jobs {
+    changed: broadcast::Sender<Uuid>,
+    work: Notify,
+    /// Computers with open jobs that aren't connected, since when.
+    gone: Mutex<HashMap<Uuid, Instant>>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            changed: broadcast::channel(1024).0,
+            work: Notify::new(),
+            gone: Default::default(),
+        }
+    }
+}
+
+// ---- What was written ----
+
+async fn put<T: Serialize>(
+    tx: &mut PgConnection,
+    job: Uuid,
+    part: &str,
+    n: i32,
+    body: &Option<T>,
+) -> Result<(), sqlx::Error> {
+    let Some(body) = body else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO job_contents (job_id, part, n, body) VALUES ($1, $2, $3, $4)")
+        .bind(job)
+        .bind(part)
+        .bind(n)
+        .bind(serde_json::to_string(body).unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+type Parts = HashMap<(Uuid, String, i32), String>;
+
+async fn parts(st: &St, jobs: &[Uuid], which: &[&str]) -> Result<Parts, sqlx::Error> {
+    let rows: Vec<(Uuid, String, i32, String)> = sqlx::query_as(
+        "SELECT job_id, part, n, body FROM job_contents WHERE job_id = ANY($1) AND part = ANY($2)",
+    )
+    .bind(jobs)
+    .bind(which)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(job, part, n, body)| ((job, part, n), body))
+        .collect())
+}
+
+fn take<T: DeserializeOwned>(parts: &mut Parts, job: Uuid, part: &str, n: i32) -> Option<T> {
+    let body = parts.remove(&(job, part.to_string(), n))?;
+    serde_json::from_str(&body).ok()
+}
+
+// ---- Views ----
+
+/// Who a job is shown to: what the program sees leaves out the owner's
+/// side, a list leaves out the long parts.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    Program,
+    List,
+    Owner,
+}
+
+impl For {
+    fn parts(self) -> &'static [&'static str] {
+        match self {
+            For::Program => &["question", "result", "note", "reason"],
+            For::List => &["task", "question", "note", "reason"],
+            For::Owner => &[
+                "task", "input", "schema", "question", "result", "note", "reason", "answer",
+            ],
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct JobRow {
+    id: Uuid,
+    program_id: Uuid,
+    account_id: i32,
+    name: String,
+    avatar_id: Option<Uuid>,
+    access: String,
+    state: String,
+    rev: i32,
+    error: Option<String>,
+    rejections: i32,
+    offline: bool,
+    created_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    due_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+    agent_id: Option<Uuid>,
+    short_id: Option<String>,
+    title: Option<String>,
+    online: Option<bool>,
+}
+
+const JOB_SQL: &str =
+    "SELECT j.id, j.program_id, j.account_id, p.name, p.avatar_id, j.access, j.state, j.rev,
+            j.error, j.rejections, j.offline, j.created_at, j.started_at, j.due_at, j.finished_at,
+            a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.online
+     FROM jobs j JOIN programs p ON p.id = j.program_id LEFT JOIN agents a ON a.id = j.agent_id";
+
+#[derive(sqlx::FromRow)]
+struct QuestionRow {
+    job_id: Uuid,
+    n: i32,
+    about: String,
+    asked_at: DateTime<Utc>,
+    answered_at: Option<DateTime<Utc>>,
+    allow: Option<bool>,
+    via: Option<String>,
+}
+
+async fn row(st: &St, id: Uuid) -> Result<Option<JobRow>, sqlx::Error> {
+    let sql = format!("{JOB_SQL} WHERE j.id = $1");
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+}
+
+async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, sqlx::Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut parts = parts(st, &ids, whose.parts()).await?;
+    let asked: Vec<QuestionRow> = sqlx::query_as(
+        "SELECT job_id, n, about, asked_at, answered_at, allow, via FROM job_questions
+         WHERE job_id = ANY($1) ORDER BY job_id, n",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = vec![];
+    for r in rows {
+        let mut v = JobView {
+            id: r.id,
+            rev: r.rev,
+            error: r.error,
+            rejections: r.rejections,
+            computer_online: !r.offline,
+            question: None,
+            created_at: r.created_at,
+            started_at: r.started_at,
+            due_at: r.due_at,
+            finished_at: r.finished_at,
+            content: JobContent {
+                task: take(&mut parts, r.id, "task", 0),
+                input: take(&mut parts, r.id, "input", 0),
+                schema: take(&mut parts, r.id, "schema", 0),
+                question: None,
+                result: take(&mut parts, r.id, "result", 0),
+                note: take(&mut parts, r.id, "note", 0),
+                reason: take(&mut parts, r.id, "reason", 0),
+            },
+            program: None,
+            access: None,
+            session: None,
+            questions: None,
+            calls: None,
+            state: r.state,
+        };
+        let mine = || asked.iter().filter(|q| q.job_id == r.id);
+        let question = |q: &QuestionRow| JobQuestion {
+            n: q.n,
+            about: q.about.clone(),
+            asked_at: q.asked_at,
+            answered_at: q.answered_at,
+            allow: q.allow,
+            by: q.via.clone(),
+            content: None,
+        };
+        if v.state == "waiting"
+            && let Some(q) = mine().next_back()
+        {
+            v.question = Some(question(q));
+            let text = parts.get(&(r.id, "question".into(), q.n));
+            v.content.question = text.and_then(|t| serde_json::from_str(t).ok());
+        }
+        if whose != For::Program {
+            v.program = Some(ProgramRef {
+                id: r.program_id,
+                name: r.name,
+                avatar_url: crate::avatar::url_of(&st.cfg, r.avatar_id),
+            });
+            v.access = Some(r.access);
+            if let (Some(agent_id), Some(short_id), Some(title)) = (r.agent_id, r.short_id, r.title)
+            {
+                v.session = Some(JobSession {
+                    agent_id,
+                    short_id,
+                    title,
+                    online: r.online.unwrap_or_default(),
+                });
+            }
+        }
+        if whose == For::Owner {
+            let mut all: Vec<JobQuestion> = mine().map(question).collect();
+            for q in &mut all {
+                q.content = Some(QuestionContent {
+                    text: take(&mut parts, r.id, "question", q.n),
+                    answer: take(&mut parts, r.id, "answer", q.n),
+                });
+            }
+            v.questions = Some(all);
+            v.calls = Some(calls::of(st, r.id).await?);
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn no_job() -> crate::error::ApiError {
+    err(ErrorCode::NotFound, "No such job.")
+}
+
+async fn view(st: &St, r: JobRow, whose: For) -> ApiResult<JobView> {
+    views(st, vec![r], whose).await?.pop().ok_or_else(no_job)
+}
+
+// ---- Changes ----
+
+/// A job that changed, and who has to hear of it.
+#[derive(sqlx::FromRow, Clone)]
+struct Job {
+    id: Uuid,
+    account_id: i32,
+    device_id: Option<Uuid>,
+    agent_id: Option<Uuid>,
+    state: String,
+    rejections: i32,
+    calls_back: bool,
+}
+
+/// `UPDATE jobs j SET … FROM programs p WHERE p.id = j.program_id AND …`
+/// returns a [`Job`] with this.
+const RETURNING: &str = "RETURNING j.id, j.account_id, p.device_id, j.agent_id, j.state,
+    j.rejections, p.callback IS NOT NULL AS calls_back";
+
+/// One of the account's jobs, locked; `RequestClosed` once it is over.
+async fn lock(tx: &mut PgConnection, account: i32, id: Uuid) -> ApiResult<Job> {
+    let job: Job = sqlx::query_as(
+        "SELECT j.id, j.account_id, p.device_id, j.agent_id, j.state, j.rejections,
+                p.callback IS NOT NULL AS calls_back
+         FROM jobs j JOIN programs p ON p.id = j.program_id
+         WHERE j.id = $1 AND j.account_id = $2 FOR UPDATE OF j",
+    )
+    .bind(id)
+    .bind(account)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(no_job)?;
+    Ok(job)
+}
+
+impl Job {
+    fn over(&self) -> bool {
+        !matches!(self.state.as_str(), "queued" | "working" | "waiting")
+    }
+
+    fn still_open(&self) -> ApiResult<()> {
+        if self.over() {
+            return Err(err(
+                ErrorCode::RequestClosed,
+                format!("This job is already over ({}).", self.state),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// End those of `ids` that aren't over.
+async fn end(
+    tx: &mut PgConnection,
+    ids: &[Uuid],
+    state: &str,
+    error: Option<&str>,
+) -> Result<Vec<Job>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE jobs j SET state = $2, error = $3, rev = rev + 1, finished_at = now(),
+                due_at = NULL, left_s = NULL
+         FROM programs p WHERE p.id = j.program_id AND j.id = ANY($1) AND j.finished_at IS NULL
+         {RETURNING}"
+    );
+    let ended: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .bind(state)
+        .bind(error)
+        .fetch_all(&mut *tx)
+        .await?;
+    calls::add(tx, &ended, Some(&format!("job.{state}"))).await?;
+    Ok(ended)
+}
+
+/// End one, with why in words, and say so.
+async fn end_one(
+    st: &St,
+    job: Uuid,
+    state: &str,
+    error: &str,
+    reason: Option<String>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = st.db.begin().await?;
+    let ended = end(&mut tx, &[job], state, Some(error)).await?;
+    if !ended.is_empty() {
+        put(&mut tx, job, "reason", 0, &reason).await?;
+    }
+    tx.commit().await?;
+    say(st, &ended);
+    Ok(())
+}
+
+/// The program has asked its owner something: the clock stops.
+async fn ask(
+    tx: &mut PgConnection,
+    job: Uuid,
+    about: &str,
+    text: &Option<String>,
+) -> Result<Vec<Job>, sqlx::Error> {
+    let n: i32 = sqlx::query_scalar(
+        "INSERT INTO job_questions (job_id, n, about)
+         SELECT $1, coalesce(max(n), 0) + 1, $2 FROM job_questions WHERE job_id = $1 RETURNING n",
+    )
+    .bind(job)
+    .bind(about)
+    .fetch_one(&mut *tx)
+    .await?;
+    put(tx, job, "question", n, text).await?;
+    let sql = format!(
+        "UPDATE jobs j SET state = 'waiting', rev = rev + 1, due_at = now() + {PATIENCE},
+                left_s = greatest(1, ceil(extract(epoch FROM j.due_at - now())))::int
+         FROM programs p WHERE p.id = j.program_id AND j.id = $1 {RETURNING}"
+    );
+    let asked: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(job)
+        .fetch_all(&mut *tx)
+        .await?;
+    calls::add(tx, &asked, Some("job.waiting")).await?;
+    Ok(asked)
+}
+
+/// The question is settled: the clock goes on.
+async fn go_on(tx: &mut PgConnection, job: Uuid) -> Result<Vec<Job>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE jobs j SET state = 'working', rev = rev + 1,
+                due_at = now() + make_interval(secs => j.left_s), left_s = NULL
+         FROM programs p WHERE p.id = j.program_id AND j.id = $1 {RETURNING}"
+    );
+    let on: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(job)
+        .fetch_all(&mut *tx)
+        .await?;
+    calls::add(tx, &on, None).await?;
+    Ok(on)
+}
+
+/// Tell everyone who watches these jobs, once the change is committed.
+fn say(st: &St, jobs: &[Job]) {
+    let mut accounts: Vec<i32> = vec![];
+    for j in jobs {
+        info!(event = "job", job = %j.id, account_id = j.account_id, state = %j.state, "job");
+        if let Some(device) = j.device_id.filter(|_| j.over()) {
+            st.hub.send(device, ServerFrame::JobStop { job_id: j.id });
+        }
+        let _ = st.jobs.changed.send(j.id);
+        if !accounts.contains(&j.account_id) {
+            accounts.push(j.account_id);
+            st.events.send(j.account_id, "programs");
+        }
+    }
+    st.jobs.work.notify_one();
+}
+
+// ---- The worker ----
+
+pub fn spawn_worker(st: St) {
+    let begun = Instant::now();
+    {
+        let st = st.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = tokio::time::timeout(Duration::from_secs(1), st.jobs.work.notified()).await;
+                if let Err(e) = tick(&st, begun.elapsed() > SETTLE).await {
+                    warn!(error = %e, "jobs.tick");
+                }
+                if let Err(e) = calls::due(&st).await {
+                    warn!(error = %e, "jobs.calls");
+                }
+            }
+        });
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(e) = cleanup(&st).await {
+                warn!(error = %e, "jobs.cleanup");
+            }
+        }
+    });
+}
+
+async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
+    let mut tx = st.db.begin().await?;
+    let late: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, state FROM jobs WHERE finished_at IS NULL AND due_at < now()
+         FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut ended = vec![];
+    for (id, state) in late {
+        let error = match state.as_str() {
+            "queued" => "never_started",
+            "waiting" => "no_answer",
+            _ => "too_long",
+        };
+        ended.extend(end(&mut tx, &[id], "expired", Some(error)).await?);
+    }
+    tx.commit().await?;
+    say(st, &ended);
+    presence(st, settled).await?;
+    hand_out(st).await
+}
+
+/// Whether the computers with open jobs are there, for the programs that
+/// wait for them.
+async fn presence(st: &St, settled: bool) -> Result<(), sqlx::Error> {
+    let devices: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT p.device_id FROM jobs j JOIN programs p ON p.id = j.program_id
+         WHERE j.finished_at IS NULL AND p.device_id IS NOT NULL",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    let (mut here, mut gone) = (vec![], vec![]);
+    {
+        let mut since = st.jobs.gone.lock().unwrap();
+        since.retain(|d, _| devices.contains(d));
+        for d in devices {
+            if st.hub.connected(d) {
+                since.remove(&d);
+                here.push(d);
+            } else if since.entry(d).or_insert_with(Instant::now).elapsed() > GONE && settled {
+                gone.push(d);
+            }
+        }
+    }
+    for (offline, devices) in [(true, gone), (false, here)] {
+        let sql = format!(
+            "UPDATE jobs j SET offline = $1, rev = rev + 1 FROM programs p
+             WHERE p.id = j.program_id AND p.device_id = ANY($2)
+               AND j.finished_at IS NULL AND j.offline <> $1 {RETURNING}"
+        );
+        let mut tx = st.db.begin().await?;
+        let changed: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(offline)
+            .bind(&devices)
+            .fetch_all(&mut *tx)
+            .await?;
+        if changed.is_empty() {
+            continue;
+        }
+        if offline {
+            calls::add(&mut tx, &changed, Some("job.offline")).await?;
+        } else {
+            calls::drop_kind(&mut tx, &changed, "job.offline").await?;
+        }
+        tx.commit().await?;
+        say(st, &changed);
+    }
+    Ok(())
+}
+
+/// Give each connected computer the jobs it has room for, oldest first.
+async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
+    let waiting: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT j.id, p.device_id FROM jobs j JOIN programs p ON p.id = j.program_id
+         WHERE j.state = 'queued' AND j.sent_at IS NULL AND p.device_id IS NOT NULL ORDER BY j.id",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    let mut room: HashMap<Uuid, i64> = HashMap::new();
+    for (job, device) in waiting {
+        if !st.hub.connected(device) {
+            continue;
+        }
+        let left = match room.get(&device) {
+            Some(n) => *n,
+            None => {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT least(
+                       coalesce((SELECT at_once FROM job_computers WHERE device_id = $1), $2)
+                         - count(*) FILTER (WHERE j.state <> 'waiting'),
+                       $3 - count(*))
+                     FROM jobs j JOIN programs p ON p.id = j.program_id
+                     WHERE p.device_id = $1 AND j.finished_at IS NULL AND j.sent_at IS NOT NULL",
+                )
+                .bind(device)
+                .bind(AT_ONCE)
+                .bind(MAX_OPEN)
+                .fetch_one(&st.db)
+                .await?;
+                n
+            }
+        };
+        if left > 0 && order(st, job, device).await? {
+            room.insert(device, left - 1);
+        } else {
+            room.insert(device, left);
+        }
+    }
+    Ok(())
+}
+
+async fn order(st: &St, job: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
+    let sent: Option<(Uuid, String, String)> = sqlx::query_as(
+        "UPDATE jobs j SET sent_at = now() FROM programs p
+         WHERE p.id = j.program_id AND j.id = $1 AND j.state = 'queued' AND j.sent_at IS NULL
+         RETURNING p.id, p.name, j.access",
+    )
+    .bind(job)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((program_id, program, access)) = sent else {
+        return Ok(false);
+    };
+    let mut parts = parts(st, &[job], &["task", "input", "schema"]).await?;
+    let order = JobOrder {
+        job_id: job,
+        program_id,
+        program,
+        access,
+        content: JobContent {
+            task: take(&mut parts, job, "task", 0),
+            input: take(&mut parts, job, "input", 0),
+            schema: take(&mut parts, job, "schema", 0),
+            ..Default::default()
+        },
+    };
+    // Not sent when it just left: its next `hello` asks for it again.
+    Ok(st.hub.send(device, ServerFrame::Job(order)))
+}
+
+async fn cleanup(st: &St) -> Result<(), sqlx::Error> {
+    let old = sqlx::query("DELETE FROM jobs WHERE finished_at < now() - make_interval(days => $1)")
+        .bind(KEEP_DAYS)
+        .execute(&st.db)
+        .await?;
+    if old.rows_affected() > 0 {
+        info!(deleted = old.rows_affected(), "jobs.cleanup");
+    }
+    let mut tx = st.db.begin().await?;
+    let pictures: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "DELETE FROM programs p WHERE revoked_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.program_id = p.id) RETURNING avatar_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let pictures: Vec<Uuid> = pictures.into_iter().flatten().collect();
+    crate::avatar::delete(&mut tx, &pictures).await?;
+    tx.commit().await
+}

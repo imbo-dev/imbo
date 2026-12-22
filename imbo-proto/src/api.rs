@@ -346,6 +346,9 @@ pub struct Agent {
     /// The last try to open it, while it is still offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakeView>,
+    /// The job it was opened for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
 }
 
 /// How opening an offline session on its computer went (API-014).
@@ -1138,4 +1141,237 @@ pub struct StatsResponse {
     pub paid: i64,
     pub messages_today: i64,
     pub days: Vec<StatsDay>,
+}
+
+// ---- programs and their jobs ----
+
+/// A program follows the ask-first rules: it is asked about before a job
+/// sends files or data out, deletes, spends money or changes production.
+pub const ACCESS_ASK_FIRST: &str = "ask_first";
+/// A program's jobs are done the way a contact's requests are.
+pub const ACCESS_FULL: &str = "full";
+/// What a session can ask its user about; `computer` is the tool itself
+/// waiting for an answer at the computer.
+pub const ASK_ABOUT: [&str; 5] = ["send_out", "delete", "spend", "production", "other"];
+pub const ASK_COMPUTER: &str = "computer";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRef {
+    pub id: Uuid,
+    /// The program's name.
+    pub program: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramRef {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobComputer {
+    pub id: Uuid,
+    pub name: String,
+    pub online: bool,
+    /// Jobs it works on at once.
+    pub at_once: i32,
+}
+
+/// A program its owner lets hand jobs to one of their computers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramView {
+    #[serde(flatten)]
+    pub program: ProgramRef,
+    pub on: bool,
+    /// [`ACCESS_ASK_FIRST`] or [`ACCESS_FULL`].
+    pub access: String,
+    /// `None` once the computer it was set up on is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<JobComputer>,
+    pub tool: String,
+    pub folder: String,
+    pub per_day: i32,
+    /// Jobs it started in the last 24 hours.
+    pub today: i64,
+    /// Jobs that aren't over, and those among them that wait for the owner.
+    pub open: i64,
+    pub questions: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<String>,
+    /// The last characters of its key.
+    pub key_hint: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_job_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramsResponse {
+    pub programs: Vec<ProgramView>,
+    /// Most jobs in 24 hours for all of them together, and how many so far.
+    pub per_day: i32,
+    pub today: i64,
+}
+
+/// `created`, `raised`, `lowered`, `on`, `off`, `per_day` or `renamed`, from
+/// the `terminal`, the `app` or the `web`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramChange {
+    pub at: DateTime<Utc>,
+    pub what: String,
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramResponse {
+    pub program: ProgramView,
+    pub changes: Vec<ProgramChange>,
+}
+
+/// `key` and `secret` are shown this once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramCreated {
+    pub program: ProgramView,
+    pub key: String,
+    pub secret: String,
+}
+
+/// What people, programs and sessions wrote about a job. The server stores
+/// it and hands it out as it came, and does nothing by what it says.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
+    /// What the owner is being asked now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    /// A word from the session with its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Why there is no result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: Uuid,
+    /// `queued`, `working`, `waiting` (for the owner), `done`, `failed`,
+    /// `canceled` or `expired`.
+    pub state: String,
+    /// Counts up with every change.
+    pub rev: i32,
+    /// Why it ended without a result: `gave_up`, `bad_result`,
+    /// `bad_schema`, `session_closed`, `not_opened`; `by_program`,
+    /// `by_owner`, `program_off`, `key_revoked`; `too_long`,
+    /// `never_started`, `no_answer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Results sent back because they didn't fit the schema.
+    pub rejections: i32,
+    pub computer_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<JobQuestion>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// When it expires as things stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    pub content: JobContent,
+    /// For the owner only, from here on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramRef>,
+    /// The program's access when it sent the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<JobSession>,
+    /// With one job alone: everything asked, and what was sent to the
+    /// program's address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<JobQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<JobCall>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSession {
+    pub agent_id: Uuid,
+    pub short_id: String,
+    pub title: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobQuestion {
+    pub n: i32,
+    /// One of [`ASK_ABOUT`], or [`ASK_COMPUTER`].
+    pub about: String,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<bool>,
+    /// Where it was answered: `terminal`, `app` or `web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Only in `questions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<QuestionContent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuestionContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobCall {
+    /// `job.waiting`, `job.offline` or how it ended, like `job.done`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// `trying`, `delivered`, `given_up`, or `overtaken` by a later one.
+    pub state: String,
+    pub attempts: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobResponse {
+    pub job: JobView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobsResponse {
+    pub jobs: Vec<JobView>,
+    /// There are older ones; ask again with `before` set to the last one.
+    pub more: bool,
+}
+
+/// What a session says about its job, checked by the computer first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobReport {
+    /// `done`, `fail`, `ask`, or `misfit` for a result that doesn't fit.
+    pub action: String,
+    /// With `ask`: one of [`ASK_ABOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default)]
+    pub content: JobContent,
 }

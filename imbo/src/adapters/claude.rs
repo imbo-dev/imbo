@@ -19,8 +19,8 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, Registration,
-    clean_argv, env, hook_command, on_path, run, server_env,
+    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Registration, clean_argv, env, hook_command, on_path, run, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -350,6 +350,67 @@ impl Adapter for Claude {
         })
     }
 
+    fn opens_quietly(&self) -> bool {
+        true
+    }
+
+    fn close<'a>(
+        &'a self,
+        folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let claude =
+                claude_bin().ok_or("Claude Code isn't installed where Imbo can find it.")?;
+            let mut cmd = std::process::Command::new(claude);
+            // It is known by the start of its ID.
+            cmd.args(["stop", session_id.get(..8).unwrap_or(session_id)])
+                .stdin(std::process::Stdio::null());
+            in_dir(&mut cmd, &folder.config);
+            let mut cmd = tokio::process::Command::from(cmd);
+            let out =
+                tokio::time::timeout(Duration::from_secs(20), cmd.kill_on_drop(true).output())
+                    .await
+                    .map_err(|_| "claude stop didn't finish within 20 seconds".to_string())?
+                    .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        })
+    }
+
+    /// From the session's own file, and for what it waits for, the file of
+    /// the background service. Neither format is in Claude Code's public
+    /// docs (risk in DESIGN §28).
+    fn doing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+        let at = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| (s.pid, s.dir.clone()));
+        Box::pin(std::future::ready(
+            at.and_then(|(pid, dir)| doing(pid, &dir)),
+        ))
+    }
+
+    fn endpoints(&self, folder: &Folder) -> Vec<String> {
+        const BASE: &str = "ANTHROPIC_BASE_URL";
+        let mine = folder.path.join(".claude");
+        [
+            folder.config.join("settings.json"),
+            mine.join("settings.json"),
+            mine.join("settings.local.json"),
+        ]
+        .iter()
+        .filter_map(|p| serde_json::from_slice::<Value>(&std::fs::read(p).ok()?).ok())
+        .filter_map(|v| v["env"][BASE].as_str().map(String::from))
+        .chain(env(BASE))
+        .collect()
+    }
+
     fn paste(&self) -> Paste {
         Paste::Numbered(
             " Images the user pasted in this session ([Image #N]): put the numbers in images to send them as attachments.",
@@ -442,6 +503,27 @@ struct SessionFile {
     pid: Option<u32>,
     session_id: Option<String>,
     name: Option<String>,
+    /// `busy`, `idle` or `waiting`.
+    status: Option<String>,
+    waiting_for: Option<String>,
+    /// The background service's name for the session.
+    job_id: Option<String>,
+}
+
+fn doing(pid: u32, dir: &Path) -> Option<Doing> {
+    let f = read(&dir.join("sessions").join(format!("{pid}.json")))?;
+    Some(match f.status.as_deref()? {
+        "idle" => Doing::Idle,
+        "waiting" => {
+            let needs = f.job_id.and_then(|id| {
+                let state = std::fs::read(dir.join("jobs").join(id).join("state.json")).ok()?;
+                let v: Value = serde_json::from_slice(&state).ok()?;
+                v["needs"].as_str().map(String::from)
+            });
+            Doing::Waiting(needs.or(f.waiting_for).unwrap_or_default())
+        }
+        _ => Doing::Working,
+    })
 }
 
 fn sessions_dir() -> PathBuf {

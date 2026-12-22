@@ -52,6 +52,11 @@ pub struct Config {
     pub report_email: Option<String>,
     /// The store reviewers' address and its fixed code (API-001).
     pub review: Option<Review>,
+    /// Most jobs an account's programs start in 24 hours, all together.
+    pub jobs_per_day: i32,
+    /// Job results may go to addresses inside a private network, for local
+    /// tests; only with IMBO_DEV=1.
+    pub callback_private: bool,
 }
 
 /// Alipay, which sells the time packs (ADR-063).
@@ -445,6 +450,8 @@ fn billing_start_from_env() -> anyhow::Result<Option<DateTime<Utc>>> {
     Ok(day.and_hms_opt(0, 0, 0).map(|t| t.and_utc()))
 }
 
+const JOBS_PER_DAY: i32 = 50;
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -530,6 +537,15 @@ impl Config {
                 .unwrap_or_default(),
             report_email: var("IMBO_REPORT_EMAIL"),
             review: review_from_env()?,
+            jobs_per_day: match var("IMBO_JOBS_PER_DAY") {
+                Some(n) => n
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=100_000).contains(n))
+                    .context("IMBO_JOBS_PER_DAY must be 1 to 100000")?,
+                None => JOBS_PER_DAY,
+            },
+            callback_private: dev && flag("IMBO_CALLBACK_PRIVATE"),
         })
     }
 

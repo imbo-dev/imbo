@@ -21,6 +21,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use imbo_proto::api::MessageView;
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::local::Local;
@@ -176,7 +177,7 @@ impl PastedImage {
 
 /// A folder a new session may open in, and the tool's own directory (its
 /// account and settings) the folder was last used with.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     pub path: PathBuf,
     pub config: PathBuf,
@@ -195,6 +196,16 @@ pub struct Quiet {
     pub session_id: String,
     /// The command that joins it in a terminal.
     pub attach: String,
+}
+
+/// What a session is doing now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doing {
+    Working,
+    /// Its turn is over.
+    Idle,
+    /// The tool waits for an answer at the computer; the text says to what.
+    Waiting(String),
 }
 
 pub trait Adapter: Send + Sync {
@@ -358,6 +369,32 @@ pub trait Adapter: Send + Sync {
         ))))
     }
 
+    /// Whether `launch_quiet` works; programs' jobs open no other way.
+    fn opens_quietly(&self) -> bool {
+        false
+    }
+
+    /// Close a session `launch_quiet` opened in `folder`, whatever it is
+    /// doing; its conversation is kept.
+    fn close<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Err("this tool can't be closed".into())))
+    }
+
+    /// `None` when the tool doesn't say.
+    fn doing<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// Addresses of the model services it is set to use in `folder`,
+    /// besides its own maker's.
+    fn endpoints(&self, _folder: &Folder) -> Vec<String> {
+        vec![]
+    }
+
     fn paste(&self) -> Paste;
 
     /// Picture `[Image #n]` pasted into the session; the error is for the
@@ -383,6 +420,32 @@ pub trait Adapter: Send + Sync {
 
     /// Undo `connect`; `bin` is `None` when the tool isn't installed any more.
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
+}
+
+/// Whether process `pid` runs inside an agent tool: one of its parents is a
+/// tool Imbo knows. A process that cut itself loose from its parents passes.
+pub fn runs_inside(pid: u32) -> Option<&'static str> {
+    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let tools: Vec<(PathBuf, &'static str)> = ALL
+        .iter()
+        .filter_map(|a| match a.find() {
+            Install::Found(p) => Some((real(p), a.name())),
+            _ => None,
+        })
+        .collect();
+    crate::procs::ancestors_of(pid).into_iter().find_map(|p| {
+        // A script's program is its interpreter; the script comes next.
+        let script = crate::procs::args(p).into_iter().nth(1).map(PathBuf::from);
+        let ran: Vec<PathBuf> = [crate::procs::exe(p), script.filter(|s| s.is_absolute())]
+            .into_iter()
+            .flatten()
+            .map(real)
+            .collect();
+        tools
+            .iter()
+            .find(|(t, _)| ran.contains(t))
+            .map(|(_, name)| *name)
+    })
 }
 
 /// `IMBO_FAULT_INJECT=claude-code,codex` (tool IDs) makes those tools'
