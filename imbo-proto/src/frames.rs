@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::{Account, MessageId, MessageView, RequestId, SpawnTool};
+use crate::api::{
+    Account, JobContent, MessageId, MessageView, QuestionContent, RequestId, SpawnTool,
+};
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
@@ -34,6 +36,11 @@ pub enum ClientFrame {
         /// empty while that is off (FLOW-SPAWN).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spawn: Vec<SpawnTool>,
+        /// Programs set up on this computer, and the jobs it has open.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        programs: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        jobs: Vec<Uuid>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -65,6 +72,40 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Answer to `job`: this session was opened for it and has it.
+    JobOpened {
+        job_id: Uuid,
+        tool: String,
+        session_id: String,
+    },
+    /// The job can't go on: `session_closed`, `not_opened` or `bad_schema`.
+    JobEnded {
+        job_id: Uuid,
+        error: String,
+        content: JobContent,
+    },
+    /// The owner's answer to question `n` reached the session.
+    JobHeard {
+        job_id: Uuid,
+        n: i32,
+    },
+    /// The tool waits for an answer at this computer, with what its screen
+    /// says in `question`; without one it no longer does.
+    JobStuck {
+        job_id: Uuid,
+        content: JobContent,
+    },
+}
+
+/// A job to do, each part as the program sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobOrder {
+    pub job_id: Uuid,
+    pub program_id: Uuid,
+    /// The program's name.
+    pub program: String,
+    pub access: String,
+    pub content: JobContent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,5 +156,19 @@ pub enum ServerFrame {
         folder: String,
         /// Where the owner asked from: `app` or `web`.
         by: String,
+    },
+    /// Open a session for this job.
+    Job(JobOrder),
+    /// The owner's answer to question `n` of a job.
+    JobAnswer {
+        job_id: Uuid,
+        n: i32,
+        about: String,
+        allow: bool,
+        content: QuestionContent,
+    },
+    /// The job is over: close its session.
+    JobStop {
+        job_id: Uuid,
     },
 }

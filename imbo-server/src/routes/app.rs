@@ -242,6 +242,12 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     .bind(me)
     .execute(&mut *tx)
     .await?;
+    let programs: Vec<Option<Uuid>> =
+        sqlx::query_scalar("DELETE FROM programs WHERE account_id = $1 RETURNING avatar_id")
+            .bind(me)
+            .fetch_all(&mut *tx)
+            .await?;
+    avatars.extend(programs.into_iter().flatten());
     sqlx::query("DELETE FROM agents WHERE account_id = $1")
         .bind(me)
         .execute(&mut *tx)

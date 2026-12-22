@@ -1,7 +1,7 @@
 mod admin;
 mod app;
 mod auth;
-mod avatars;
+pub(crate) mod avatars;
 mod billing;
 mod contacts;
 mod conversations;
@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{dev, events, ws};
+use crate::{dev, events, jobs, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -129,6 +129,30 @@ pub fn router(st: St) -> Router {
         .route("/v1/blocks", post(safety::block).get(safety::list))
         .route("/v1/blocks/{account_id}", delete(safety::unblock))
         .route("/v1/reports", post(safety::report))
+        .route(
+            "/v1/programs",
+            get(jobs::owner::list).post(jobs::owner::create),
+        )
+        .route("/v1/programs/off", post(jobs::owner::all_off))
+        .route(
+            "/v1/programs/{id}",
+            get(jobs::owner::get)
+                .patch(jobs::owner::update)
+                .delete(jobs::owner::revoke),
+        )
+        .route(
+            "/v1/programs/{id}/avatar",
+            put(jobs::owner::set_avatar).delete(jobs::owner::delete_avatar),
+        )
+        .route(
+            "/v1/programs/computers/{id}",
+            put(jobs::owner::set_computer),
+        )
+        .route("/v1/programs/jobs", get(jobs::owner::jobs))
+        .route("/v1/programs/jobs/{id}", get(jobs::owner::job))
+        .route("/v1/programs/jobs/{id}/answer", post(jobs::owner::answer))
+        .route("/v1/programs/jobs/{id}/cancel", post(jobs::owner::cancel))
+        .route("/v1/jobs/{id}/report", post(jobs::computer::report))
         .route_layer(middleware::from_fn_with_state(
             st.clone(),
             crate::auth::require,
@@ -165,7 +189,11 @@ pub fn router(st: St) -> Router {
             "/v1/billing/apple/notifications",
             post(billing::app_store_notification),
         )
-        .route("/v1/avatars/{file}", get(avatars::get));
+        .route("/v1/avatars/{file}", get(avatars::get))
+        // A program's own key, checked there.
+        .route("/v1/jobs", post(jobs::program::start))
+        .route("/v1/jobs/{id}", get(jobs::program::get))
+        .route("/v1/jobs/{id}/cancel", post(jobs::program::cancel));
     if st.cfg.dev {
         public = public
             .route("/v1/dev/seed", post(dev::seed))

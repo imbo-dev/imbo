@@ -48,7 +48,7 @@ fn too_many_pixels() -> crate::error::ApiError {
 static DECODING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 /// Read the picture in the request body and turn it into the stored JPEG.
-async fn picture(headers: &HeaderMap, body: RawBody) -> ApiResult<Vec<u8>> {
+pub(crate) async fn picture(headers: &HeaderMap, body: RawBody) -> ApiResult<Vec<u8>> {
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -92,7 +92,7 @@ async fn picture(headers: &HeaderMap, body: RawBody) -> ApiResult<Vec<u8>> {
 }
 
 /// 20 changes a day per account, personal and group together (DESIGN §15).
-fn count_change(st: &St, account: i32) -> ApiResult<()> {
+pub(crate) fn count_change(st: &St, account: i32) -> ApiResult<()> {
     st.limiter
         .hit(
             &format!("avatar:{account}"),

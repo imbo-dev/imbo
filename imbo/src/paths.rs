@@ -83,6 +83,10 @@ impl Home {
     pub fn config_path(&self) -> PathBuf {
         self.dir.join("config.toml")
     }
+    /// The programs set up on this computer.
+    pub fn programs_path(&self) -> PathBuf {
+        self.dir.join("programs.json")
+    }
     pub fn logs(&self) -> PathBuf {
         self.dir.join("logs")
     }

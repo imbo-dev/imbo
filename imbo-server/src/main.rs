@@ -10,6 +10,7 @@ mod dev;
 mod error;
 mod events;
 mod hub;
+mod jobs;
 mod limits;
 mod mail;
 mod media;
@@ -154,6 +155,7 @@ async fn serve() -> anyhow::Result<()> {
     delivery::spawn_tasks(state.clone());
     safety::spawn_ban_listener(state.clone());
     events::spawn_listener(state.clone());
+    jobs::spawn_worker(state.clone());
     let app = routes::router(state.clone());
 
     let listen: SocketAddr = cfg.listen.parse().context("IMBO_LISTEN")?;

@@ -6,6 +6,7 @@ mod cli;
 mod daemon;
 mod files;
 mod hc;
+mod job;
 mod local;
 mod mcp;
 mod net;
@@ -81,6 +82,11 @@ enum Cmd {
     Spawn {
         #[command(subcommand)]
         cmd: Option<cli::spawn::SpawnCmd>,
+    },
+    /// Programs that may hand jobs to this computer, and their jobs.
+    Program {
+        #[command(subcommand)]
+        cmd: Option<cli::program::ProgramCmd>,
     },
     /// Daemon, connection and sessions on this computer.
     Status,

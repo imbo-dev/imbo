@@ -108,13 +108,7 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
             .fetch_all(&st.db)
             .await?;
     for r in recipients {
-        let phones: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, push_token, locale FROM app_sessions
-             WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()",
-        )
-        .bind(r.account_id)
-        .fetch_all(&st.db)
-        .await?;
+        let phones = phones(st, r.account_id).await?;
         // Only a mention adds words of our own, in each App's language.
         let mut by_locale: Vec<(Option<String>, Vec<(Uuid, String)>)> = vec![];
         for (app, token, locale) in phones {
@@ -127,7 +121,7 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
         for (locale, phones) in by_locale {
             send(
                 st,
-                id,
+                Some(id),
                 r.account_id,
                 &phones,
                 &note(&st.cfg, &r, &files, locale.as_deref()),
@@ -136,6 +130,103 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
         }
     }
     Ok(())
+}
+
+/// The phones an account is signed in on, each with its App's language.
+async fn phones(st: &St, account: i32) -> Result<Vec<(Uuid, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, push_token, locale FROM app_sessions
+         WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(account)
+    .fetch_all(&st.db)
+    .await
+}
+
+/// A job waits for its owner; what it asks is left to the App to fetch.
+pub fn job_asks(st: &St, job: Uuid) {
+    about_program(
+        st,
+        "SELECT p.account_id, p.id, p.name, p.avatar_id, j.id, q.about
+         FROM jobs j JOIN programs p ON p.id = j.program_id JOIN job_questions q ON q.job_id = j.id
+         WHERE j.id = $1 AND q.answered_at IS NULL ORDER BY q.n DESC LIMIT 1",
+        job,
+    );
+}
+
+/// A program was set to work without asking first, in a terminal.
+pub fn program_raised(st: &St, program: Uuid) {
+    about_program(
+        st,
+        "SELECT account_id, id, name, avatar_id, NULL::uuid, 'raised' FROM programs WHERE id = $1",
+        program,
+    );
+}
+
+type ProgramNews = (i32, Uuid, String, Option<Uuid>, Option<Uuid>, String);
+
+fn about_program(st: &St, sql: &'static str, id: Uuid) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        let sent = async {
+            let news: Option<ProgramNews> =
+                sqlx::query_as(sql).bind(id).fetch_optional(&st.db).await?;
+            let Some(news) = news else {
+                return Ok(());
+            };
+            for (app, token, locale) in phones(&st, news.0).await? {
+                let n = program_note(&st.cfg, &news, locale.as_deref());
+                send(&st, None, news.0, &[(app, token)], &n).await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        if let Err(e) = sent.await {
+            warn!(error = %e, %id, "push");
+        }
+    });
+}
+
+fn program_note(cfg: &Config, news: &ProgramNews, locale: Option<&str>) -> Note {
+    let (_, program, name, avatar, job, what) = news;
+    let (zh, en) = match what.as_str() {
+        "send_out" => (
+            "想往外发文件或数据，等你点头。",
+            "Wants to send files or data out. Waiting for your OK.",
+        ),
+        "delete" => (
+            "想删东西，等你点头。",
+            "Wants to delete something. Waiting for your OK.",
+        ),
+        "spend" => (
+            "想花钱，等你点头。",
+            "Wants to spend money. Waiting for your OK.",
+        ),
+        "production" => (
+            "想动线上环境，等你点头。",
+            "Wants to change production. Waiting for your OK.",
+        ),
+        "computer" => (
+            "卡在电脑上了，要你去电脑前处理。",
+            "Needs you at the computer.",
+        ),
+        "raised" => (
+            "现在做事不再先问你。这是在电脑的终端里改的，不是你改的就马上调回去。",
+            "No longer asks you first. This was set in a terminal; if it wasn't you, set it back now.",
+        ),
+        _ => ("有个问题等你回答。", "Has a question for you."),
+    };
+    let mut data = json!({ "program_id": program });
+    if let Some(job) = job {
+        data["job_id"] = json!(job);
+    }
+    if let Some(url) = crate::avatar::url_of(cfg, *avatar) {
+        data["avatar_url"] = json!(url);
+    }
+    Note {
+        title: name.clone(),
+        body: if locale == Some("zh-Hans") { zh } else { en }.into(),
+        data,
+    }
 }
 
 /// The sender, or the group, as the App shows it beside the notification (ADR-064).
@@ -197,18 +288,22 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
 }
 
 /// The notification as Expo gets it, less the phone: a reply action on it, the
-/// sender's picture beside it, a chat's notifications stacked together (ADR-064).
+/// sender's picture beside it, a chat's notifications stacked together
+/// (ADR-064). A program's have no reply action and stack by program.
 fn expo(n: &Note) -> Value {
+    let (category, thread) = match n.data["program_id"].as_str() {
+        Some(p) => ("program", p.to_string()),
+        None => ("message", n.data["conversation_id"].to_string()),
+    };
     json!({
         "title": n.title, "body": n.body, "data": n.data, "sound": "default",
-        "categoryId": "message", "mutableContent": true,
-        "threadId": n.data["conversation_id"].to_string(),
+        "categoryId": category, "mutableContent": true, "threadId": thread,
     })
 }
 
 async fn send(
     st: &St,
-    message: i64,
+    message: Option<i64>,
     account: i32,
     phones: &[(Uuid, String)],
     n: &Note,
@@ -421,6 +516,33 @@ mod tests {
         assert_eq!(v["mutableContent"], json!(true));
         assert_eq!(v["threadId"], json!("7"));
         assert_eq!(v["data"], n.data);
+    }
+
+    #[test]
+    fn a_program_says_what_it_wants_but_not_its_words() {
+        let id = Uuid::nil();
+        let mut news = (
+            1,
+            id,
+            "报错监控".to_string(),
+            None,
+            Some(id),
+            "delete".into(),
+        );
+        let n = program_note(&cfg(), &news, Some("zh-Hans"));
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str()),
+            ("报错监控", "想删东西，等你点头。")
+        );
+        assert_eq!(n.data, json!({ "program_id": id, "job_id": id }));
+        let v = expo(&n);
+        assert_eq!(v["categoryId"], json!("program"));
+        assert_eq!(v["threadId"], json!(id));
+        news.4 = None;
+        news.5 = "raised".into();
+        let n = program_note(&cfg(), &news, None);
+        assert!(n.body.starts_with("No longer asks"), "{}", n.body);
+        assert_eq!(n.data, json!({ "program_id": id }));
     }
 
     #[test]

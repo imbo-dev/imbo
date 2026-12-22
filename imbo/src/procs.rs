@@ -144,8 +144,11 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 /// This process's parent, grandparent and so on, nearest first, up to but
 /// not including launchd/init.
 pub fn ancestors() -> Vec<u32> {
+    ancestors_of(std::process::id())
+}
+
+pub fn ancestors_of(mut pid: u32) -> Vec<u32> {
     let mut out = vec![];
-    let mut pid = std::process::id();
     while let Some(p) = parent(pid) {
         if p <= 1 || out.len() >= 64 {
             break;
