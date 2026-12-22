@@ -33,6 +33,7 @@ pub struct AppState {
     pub spawns: crate::spawn::Spawns,
     /// Codes on screen that sign the other side in (FLOW-QR).
     pub codes: crate::qr::Codes,
+    pub jobs: crate::jobs::Jobs,
 }
 
 pub type St = Arc<AppState>;
@@ -54,6 +55,7 @@ impl AppState {
             wakes: Default::default(),
             spawns: Default::default(),
             codes: Default::default(),
+            jobs: Default::default(),
         })
     }
 

@@ -84,14 +84,14 @@ impl Adapter for Mcode {
 
     fn register(&self, r: Registration) -> Option<Found> {
         remember(self.id(), r.pid, &r.session_id);
-        Some(found(&r.session_id, running(&leases(), r.pid)))
+        Some(found(&r.session_id, r.pid, running(&leases(), r.pid)))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
         let (pid, _) = remembered_all(self.id())
             .into_iter()
             .find(|(_, s)| s == session_id)?;
-        Some(found(session_id, running(&leases(), pid)))
+        Some(found(session_id, pid, running(&leases(), pid)))
     }
 
     fn poll_every(&self) -> Duration {
@@ -105,13 +105,14 @@ impl Adapter for Mcode {
         let list = remembered_all(self.id())
             .into_iter()
             .filter(|(pid, _)| running(&leases, *pid))
-            .map(|(_, id)| Found {
+            .map(|(pid, id)| Found {
                 title: db
                     .as_ref()
                     .and_then(|db| title(db, &id))
                     .unwrap_or_default(),
                 session_id: id,
                 online: true,
+                folder: crate::procs::cwd(pid),
             })
             .collect();
         Box::pin(std::future::ready(Ok(list)))
@@ -254,12 +255,13 @@ fn permission_file() -> PathBuf {
     data_dir().join("permission.json")
 }
 
-fn found(session_id: &str, online: bool) -> Found {
+fn found(session_id: &str, pid: u32, online: bool) -> Found {
     let db = open_ro(&data_dir().join("v2/sqlite/runtime-state.sqlite"));
     Found {
         session_id: session_id.into(),
         title: db.and_then(|db| title(&db, session_id)).unwrap_or_default(),
         online,
+        folder: crate::procs::cwd(pid),
     }
 }
 

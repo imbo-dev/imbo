@@ -81,8 +81,11 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     let n = hello.len();
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
+        api: Some(imbo_proto::API_CHANNELS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
+        programs: super::jobs::places(&d.home).into_keys().collect(),
+        jobs: d.jobs.lock().unwrap().ids(),
     };
     if sink
         .send(Message::Text(
@@ -101,6 +104,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     }
     info!(sessions = n, "connected");
     d.flush_presence();
+    super::jobs::connected(d);
 
     let mut last_seen = tokio::time::Instant::now();
     let mut check = tokio::time::interval(Duration::from_secs(15));
@@ -198,6 +202,21 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(%spawn_id, %tool, %folder, %by, "spawn");
             super::spawn::begin(d.clone(), spawn_id, tool, folder, by);
         }
+        ServerFrame::Job(order) => {
+            info!(job = %order.job_id, program = %order.program, access = %order.access, "job");
+            super::jobs::begin(d.clone(), order);
+        }
+        ServerFrame::JobAnswer {
+            job_id,
+            n,
+            about,
+            allow,
+            content,
+        } => {
+            info!(job = %job_id, n, allow, "job answer");
+            super::jobs::answer(d, job_id, n, &about, allow, &content);
+        }
+        ServerFrame::JobStop { job_id } => super::jobs::stop(d, job_id),
     }
     true
 }

@@ -41,6 +41,7 @@ pub async fn serve(d: D, listener: UnixListener) {
 }
 
 async fn conn(d: D, stream: UnixStream) {
+    let peer = stream.peer_cred().ok().and_then(|c| c.pid());
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -59,7 +60,10 @@ async fn conn(d: D, stream: UnixStream) {
             }) => {
                 return super::listen::serve(&d, tool, session_id, pid, lines, w).await;
             }
-            Ok(req) => handle(&d, req).await,
+            Ok(req) => match for_the_owner(&req, peer).await {
+                Some(no) => no,
+                None => handle(&d, req).await,
+            },
             Err(e) => LocalResponse::err(Problem::new(
                 ErrorCode::InvalidRequest,
                 format!("bad request: {e}"),
@@ -71,6 +75,26 @@ async fn conn(d: D, stream: UnixStream) {
             return;
         }
     }
+}
+
+/// Changing a program, or answering it, is the person's: refused for a
+/// process started inside an agent tool, even one that hides which session
+/// it belongs to.
+async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
+    let LocalRequest::Call { method, path, .. } = req else {
+        return None;
+    };
+    if method == "GET" || !path.starts_with("/v1/programs") {
+        return None;
+    }
+    let pid = u32::try_from(peer?).ok()?;
+    let tool = tokio::task::spawn_blocking(move || adapters::runs_inside(pid))
+        .await
+        .ok()??;
+    Some(LocalResponse::err(Problem::new(
+        ErrorCode::Forbidden,
+        format!("Only you can do this, from a terminal of your own; this one runs inside {tool}."),
+    )))
 }
 
 async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
@@ -131,11 +155,11 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             if r.ok && !sent.is_empty() {
                 super::files::forget(d, &sent);
             }
-            let group = r.body["conversation"]["group"]["id"].as_i64();
-            if let (true, true, Some(a), Some(g)) = (send, r.ok, &actor, group)
+            let conversation = r.body["conversation"]["id"].as_i64();
+            if let (true, true, Some(a), Some(c)) = (send, r.ok, &actor, conversation)
                 && let Some((tool, sid)) = a.split_once(':')
             {
-                super::consult::spoke(&(tool.into(), sid.into()), g as i32);
+                super::consult::spoke(&(tool.into(), sid.into()), c);
             }
             r
         }
@@ -161,16 +185,22 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             d.flush_presence();
             LocalResponse::ok(200, Value::Null, None)
         }
+        LocalRequest::Report {
+            tool,
+            session_id,
+            report,
+        } => super::jobs::report(d, &tool, &session_id, report).await,
         LocalRequest::FakeSession {
             tool,
             session_id,
             title,
+            folder,
             remove,
         } => {
             d.sessions
                 .lock()
                 .unwrap()
-                .set_fake(&tool, &session_id, &title, remove);
+                .set_fake(&tool, &session_id, &title, folder, remove);
             d.flush_presence();
             LocalResponse::ok(200, Value::Null, None)
         }

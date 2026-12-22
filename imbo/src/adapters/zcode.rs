@@ -49,6 +49,7 @@ impl Zcode {
                 .and_then(|db| title(&db, session_id))
                 .unwrap_or_default(),
             online: true,
+            folder: None,
         }
     }
 }
@@ -137,6 +138,7 @@ impl Adapter for Zcode {
                     .unwrap_or_default(),
                 session_id: id,
                 online: true,
+                folder: None,
             })
             .collect();
         Box::pin(std::future::ready(Ok(list)))

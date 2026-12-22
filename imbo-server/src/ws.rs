@@ -8,16 +8,24 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::Account;
+use imbo_proto::api::{Account, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
-use imbo_proto::text::{clean_title, short_id};
+use imbo_proto::text::{clean_title, short_id, strip_control};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::delivery;
 use crate::hub::Outbound;
+use crate::jobs;
 use crate::state::St;
+
+/// A folder name on macOS and Linux is at most 255 bytes.
+const MAX_PROJECT_CHARS: usize = 255;
+const PING: Duration = Duration::from_secs(10);
+/// Pings go unanswered this long: the computer is gone.
+const SILENT: Duration = Duration::from_secs(25);
 
 pub async fn upgrade(
     State(st): State<St>,
@@ -33,9 +41,10 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     let (conn_id, mut rx) = st.hub.register(device, account);
     info!(%device, account, "device connected");
     let (mut sink, mut stream) = socket.split();
+    let mut heard = Instant::now();
 
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(25));
+        let mut ping = tokio::time::interval(PING);
         loop {
             tokio::select! {
                 out = rx.recv() => match out {
@@ -56,8 +65,12 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         }
     });
 
-    while let Some(msg) = stream.next().await {
-        let Ok(msg) = msg else { break };
+    loop {
+        // A computer that fell asleep doesn't say goodbye.
+        let Ok(Some(Ok(msg))) = tokio::time::timeout_at(heard + SILENT, stream.next()).await else {
+            break;
+        };
+        heard = Instant::now();
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -109,15 +122,19 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
     match frame {
         ClientFrame::Hello {
             client_version,
+            api,
             sessions,
             spawn,
+            programs,
+            jobs,
         } => {
             st.hub.set_spawn(caller.device_id, spawn);
             sqlx::query(
-                "UPDATE devices SET client_version = $2, last_seen_at = now() WHERE id = $1",
+                "UPDATE devices SET client_version = $2, api = $3, last_seen_at = now() WHERE id = $1",
             )
             .bind(caller.device_id)
             .bind(&client_version)
+            .bind(api)
             .execute(&st.db)
             .await?;
             let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id = $1")
@@ -151,6 +168,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             .await?;
             st.wakes.online(&online);
             delivery::kick(st, online);
+            jobs::computer::hello(st, caller, &programs, &jobs).await?;
             // A computer without open sessions is news too.
             st.events.send(caller.account_id, "agents");
         }
@@ -189,8 +207,39 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             info!(%spawn_id, error = error.as_deref().unwrap_or(""), "spawned");
             crate::spawn::answer(st, caller, spawn_id, session_id, attach, error).await;
         }
+        ClientFrame::JobOpened {
+            job_id,
+            tool,
+            session_id,
+        } => jobs::computer::opened(st, caller, job_id, &tool, &session_id).await?,
+        ClientFrame::JobEnded {
+            job_id,
+            error,
+            content,
+        } => jobs::computer::ended(st, caller, job_id, &error, content).await?,
+        ClientFrame::JobHeard { job_id, n } => {
+            jobs::computer::heard(st, caller, job_id, n).await?;
+        }
+        ClientFrame::JobStuck { job_id, content } => {
+            jobs::computer::stuck(st, caller, job_id, content.question)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.0.detail))?;
+        }
     }
     Ok(())
+}
+
+/// A project as reported, unless something other than this Imbo made it up.
+fn clean_project(p: &Project) -> Option<Project> {
+    let name: String = strip_control(&p.name, false)
+        .trim()
+        .chars()
+        .take(MAX_PROJECT_CHARS)
+        .collect();
+    (!name.is_empty() && !p.key.is_empty() && p.key.len() <= 64).then(|| Project {
+        key: p.key.clone(),
+        name,
+    })
 }
 
 /// Upsert reported sessions; returns the ids of sessions now online.
@@ -214,9 +263,10 @@ async fn apply_presence(
             continue;
         }
         let title = clean_title(&item.title, &item.session_id);
+        let project = item.project.as_ref().and_then(clean_project);
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+            "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
              ON CONFLICT (account_id, tool, session_id) DO UPDATE SET
                device_id = CASE WHEN EXCLUDED.online OR agents.device_id = EXCLUDED.device_id
                                 THEN EXCLUDED.device_id ELSE agents.device_id END,
@@ -224,6 +274,8 @@ async fn apply_presence(
                online = CASE WHEN EXCLUDED.online THEN true
                              WHEN agents.device_id = EXCLUDED.device_id THEN false
                              ELSE agents.online END,
+               project_key = coalesce(EXCLUDED.project_key, agents.project_key),
+               project_name = coalesce(EXCLUDED.project_name, agents.project_name),
                last_online_at = now()
              RETURNING id",
         )
@@ -235,6 +287,8 @@ async fn apply_presence(
         .bind(short_id(&item.session_id))
         .bind(&title)
         .bind(item.online)
+        .bind(project.as_ref().map(|p| &p.key))
+        .bind(project.as_ref().map(|p| &p.name))
         .fetch_one(&st.db)
         .await?;
         if item.online {

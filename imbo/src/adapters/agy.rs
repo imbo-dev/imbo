@@ -105,12 +105,12 @@ impl Adapter for Agy {
 
     fn register(&self, r: Registration) -> Option<Found> {
         super::remember(TOOL, r.pid, &r.session_id);
-        Some(found(&r.session_id, crate::procs::alive(r.pid)))
+        Some(found(&r.session_id, r.pid, crate::procs::alive(r.pid)))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
         let pid = process_of(session_id)?;
-        Some(found(session_id, crate::procs::alive(pid)))
+        Some(found(session_id, pid, crate::procs::alive(pid)))
     }
 
     fn poll_every(&self) -> Duration {
@@ -142,7 +142,10 @@ impl Adapter for Agy {
             .await
             .map_err(|e| e.to_string())?;
             forget_links(&open);
-            Ok(open.into_iter().map(|(_, id)| found(&id, true)).collect())
+            Ok(open
+                .into_iter()
+                .map(|(pid, id)| found(&id, pid, true))
+                .collect())
         })
     }
 
@@ -463,11 +466,12 @@ fn process_of(session_id: &str) -> Option<u32> {
         .map(|(pid, _)| pid)
 }
 
-fn found(session_id: &str, online: bool) -> Found {
+fn found(session_id: &str, pid: u32, online: bool) -> Found {
     Found {
         session_id: session_id.into(),
         title: title(&data_dir(), session_id).unwrap_or_default(),
         online,
+        folder: crate::procs::cwd(pid),
     }
 }
 

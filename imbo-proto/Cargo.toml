@@ -6,8 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Checking a job's result against its JSON Schema, for the program that runs
+# on the computer; the server never looks at either.
+fit = ["dep:jsonschema"]
+
 [dependencies]
 chrono.workspace = true
+jsonschema = { version = "0.67", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

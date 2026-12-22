@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
 use imbo_proto::MAX_TITLE_CHARS;
 use imbo_proto::api::{
-    Account, AccountResponse, Agent, AgentResponse, AgentsResponse, Device, DeviceRef,
-    DevicesResponse, MeResponse, RenameRequest,
+    Account, AccountResponse, Agent, AgentResponse, AgentsResponse, AvatarBody, Device, DeviceRef,
+    DevicesResponse, JobRef, MeResponse, RenameRequest,
 };
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
 use imbo_proto::text::{strip_control, validate_name};
@@ -18,6 +18,7 @@ use super::Body;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::state::St;
+use crate::views;
 
 pub(super) async fn revoke(st: &St, account_id: i32, device: Uuid) -> ApiResult<bool> {
     let r = sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL")
@@ -169,33 +170,43 @@ pub async fn list_agents(
     Ok(Json(AgentsResponse { agents }))
 }
 
+#[derive(sqlx::FromRow)]
+struct AgentRow {
+    id: Uuid,
+    short_id: String,
+    session_id: String,
+    title: String,
+    tool_title: String,
+    tool: String,
+    avatar: Option<i16>,
+    project_key: Option<String>,
+    project_name: Option<String>,
+    online: bool,
+    device_id: Option<Uuid>,
+    device_name: Option<String>,
+    last_online_at: Option<DateTime<Utc>>,
+    unread: i64,
+    client_version: Option<String>,
+    last_message_at: Option<DateTime<Utc>>,
+    job: Option<Uuid>,
+    program: Option<String>,
+}
+
 /// API-014's rows: my 200 most recent sessions seen in the last 7 days, online ones first, or just `only`. One account
 /// had 4,240, and the App froze drawing them. Each comes with when it last sent or got a message, within 7 days: the
 /// web app and the App put the session talked to last on top.
 async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>> {
-    let rows: Vec<(
-        Uuid,
-        String,
-        String,
-        String,
-        String,
-        String,
-        bool,
-        Option<Uuid>,
-        Option<String>,
-        Option<DateTime<Utc>>,
-        i64,
-        Option<String>,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
-        "SELECT ag.id, ag.short_id, ag.session_id, coalesce(ag.custom_title, ag.title), ag.title, ag.tool, ag.online, ag.device_id, d.name, ag.last_online_at,
+    let rows: Vec<AgentRow> = sqlx::query_as(
+        "SELECT ag.id, ag.short_id, ag.session_id, coalesce(ag.custom_title, ag.title) AS title, ag.title AS tool_title,
+                ag.tool, ag.avatar, ag.project_key, ag.project_name, ag.online, ag.device_id, d.name AS device_name, ag.last_online_at,
                 (SELECT count(*) FROM deliveries dl JOIN messages m ON m.id = dl.message_id
                  JOIN agents t ON t.id = dl.agent_id
                  WHERE m.from_agent_id = ag.id AND t.account_id = $1 AND t.tool = 'terminal'
                    AND dl.state IN ('pending', 'pushed')) AS unread,
                 d.client_version,
                 greatest(sent.at, (SELECT m.created_at FROM messages m
-                                   WHERE m.id = got.id AND m.created_at > now() - interval '7 days'))
+                                   WHERE m.id = got.id AND m.created_at > now() - interval '7 days')) AS last_message_at,
+                job.id AS job, job.program
          FROM (SELECT * FROM agents
                WHERE account_id = $1 AND tool <> 'terminal' AND (online OR last_online_at > now() - interval '7 days')
                  AND ($2::uuid IS NULL OR id = $2)
@@ -211,6 +222,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                             CROSS JOIN LATERAL (SELECT dl.message_id AS id FROM deliveries dl
                                                 WHERE dl.agent_id = ag.id AND dl.state = st.state
                                                 ORDER BY dl.message_id DESC LIMIT 1) newest) got ON true
+         LEFT JOIN LATERAL (SELECT j.id, p.name AS program FROM jobs j JOIN programs p ON p.id = j.program_id
+                            WHERE j.agent_id = ag.id LIMIT 1) job ON true
          ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST",
     )
     .bind(me)
@@ -219,41 +232,31 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
     .await?;
     Ok(rows
         .into_iter()
-        .map(
-            |(
-                id,
-                short_id,
-                session_id,
-                title,
-                tool_title,
-                tool,
-                online,
-                device_id,
-                device_name,
-                last_online_at,
-                unread,
-                client_version,
-                last_message_at,
-            )| Agent {
-                wakeable: !online
-                    && tool == imbo_proto::TOOL_CLAUDE
-                    && device_id.is_some_and(|d| st.hub.connected(d))
-                    && crate::wake::supports(client_version.as_deref()),
-                wake: if online { None } else { st.wakes.view(id) },
-                id,
-                short_id,
-                session_id,
-                title,
-                tool_title: Some(tool_title),
-                tool,
-                online,
-                device_id,
-                device_name,
-                last_online_at,
-                unread,
-                last_message_at,
-            },
-        )
+        .map(|r| Agent {
+            wakeable: !r.online
+                && r.tool == imbo_proto::TOOL_CLAUDE
+                && r.device_id.is_some_and(|d| st.hub.connected(d))
+                && crate::wake::supports(r.client_version.as_deref()),
+            wake: if r.online { None } else { st.wakes.view(r.id) },
+            id: r.id,
+            short_id: r.short_id,
+            session_id: r.session_id,
+            title: r.title,
+            tool_title: Some(r.tool_title),
+            tool: r.tool,
+            avatar: views::picture(r.avatar),
+            project: views::project(r.project_key, r.project_name),
+            online: r.online,
+            device_id: r.device_id,
+            device_name: r.device_name,
+            last_online_at: r.last_online_at,
+            unread: r.unread,
+            last_message_at: r.last_message_at,
+            job: r
+                .job
+                .zip(r.program)
+                .map(|(id, program)| JobRef { id, program }),
+        })
         .collect())
 }
 
@@ -288,6 +291,39 @@ pub async fn rename_agent(
         .bind(id)
         .bind(c.account_id)
         .bind((!title.is_empty()).then_some(title))
+        .execute(&st.db)
+        .await?;
+    let agent = agents_of(&st, c.account_id, Some(id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(not_found)?;
+    Ok(Json(AgentResponse { agent }))
+}
+
+/// The picture one of my sessions goes by, one of those that come with the
+/// apps.
+pub async fn set_avatar(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Body(req): Body<AvatarBody>,
+) -> ApiResult<Json<AgentResponse>> {
+    let not_found = || err(ErrorCode::NotFound, "No such session.");
+    let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
+    let picture = views::parse_picture(&req.avatar).ok_or_else(|| {
+        err(
+            ErrorCode::InvalidRequest,
+            "avatar must be one of a001 to a160.",
+        )
+    })?;
+    if agents_of(&st, c.account_id, Some(id)).await?.is_empty() {
+        return Err(not_found());
+    }
+    sqlx::query("UPDATE agents SET avatar = $3 WHERE id = $1 AND account_id = $2")
+        .bind(id)
+        .bind(c.account_id)
+        .bind(picture)
         .execute(&st.db)
         .await?;
     let agent = agents_of(&st, c.account_id, Some(id))

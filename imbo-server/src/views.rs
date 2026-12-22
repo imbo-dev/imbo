@@ -4,11 +4,31 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
-    AccountRef, AgentRef, ConversationRef, Cover, FileView, GroupRef, MessageView, Receipt,
-    Receipts, ReplyRef, Sender, Sibling,
+    AccountRef, AgentRef, ChatEvent, ConversationRef, Cover, FileView, GroupRef, Mention,
+    MessageView, Project, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard, TopicRef,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::avatar;
+use crate::state::St;
+
+/// A session's picture as the apps name it.
+pub fn picture(n: Option<i16>) -> Option<String> {
+    n.map(|n| format!("a{n:03}"))
+}
+
+/// The number of a picture named so.
+pub fn parse_picture(name: &str) -> Option<i16> {
+    let n = name.strip_prefix('a').filter(|n| n.len() == 3)?;
+    n.parse().ok().filter(|n| (1..=160).contains(n))
+}
+
+/// The project folder a session was opened in, when its computer told.
+pub fn project(key: Option<String>, name: Option<String>) -> Option<Project> {
+    let (key, name) = key.zip(name)?;
+    Some(Project { key, name })
+}
 
 #[derive(sqlx::FromRow)]
 struct MessageRow {
@@ -19,6 +39,11 @@ struct MessageRow {
     kind: String,
     group_id: Option<i32>,
     group_name: Option<String>,
+    room_name: Option<String>,
+    channel_id: Option<i64>,
+    room_title: Option<String>,
+    closes: Option<i64>,
+    closes_title: Option<String>,
     from_account: i32,
     from_name: String,
     from_agent_id: Option<Uuid>,
@@ -26,12 +51,14 @@ struct MessageRow {
     agent_short_id: Option<String>,
     agent_title: Option<String>,
     agent_tool: Option<String>,
+    agent_avatar: Option<i16>,
     account_lo: Option<i32>,
     account_hi: Option<i32>,
     to_agent_id: Option<Uuid>,
     to_short_id: Option<String>,
     to_title: Option<String>,
     to_tool: Option<String>,
+    to_avatar: Option<i16>,
     quote: Option<i64>,
     quote_text: Option<String>,
 }
@@ -51,25 +78,31 @@ struct FileRow {
 }
 
 /// Message views by id, in id order. `viewer` decides which side of a direct
-/// conversation is the "peer".
+/// conversation is the "peer". `channels` is whether they are for a client
+/// that knows channels; the others see a group's main channel as the group,
+/// and never get here with a message of another channel.
 pub async fn messages(
-    db: &PgPool,
+    st: &St,
     ids: &[i64],
     viewer: i32,
+    channels: bool,
 ) -> Result<Vec<MessageView>, sqlx::Error> {
+    let db = &st.db;
     if ids.is_empty() {
         return Ok(vec![]);
     }
     let rows: Vec<MessageRow> = sqlx::query_as(
-        "SELECT m.id, m.body, m.created_at, m.conversation_id, c.kind, c.group_id, g.name AS group_name,
+        "SELECT m.id, m.body, m.created_at, m.conversation_id, c.kind, c.in_group AS group_id, g.name AS group_name,
+                c.name AS room_name, c.channel_id, c.title AS room_title, m.closes, t.title AS closes_title,
                 m.from_account, fa.name AS from_name, m.from_agent_id, m.from_via,
-                ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool,
+                ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
                 c.account_lo, c.account_hi,
-                m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool,
+                m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool, ta.avatar AS to_avatar,
                 m.quote, m.quote_text
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN chat_groups g ON g.id = c.group_id
+         LEFT JOIN chat_groups g ON g.id = c.in_group
+         LEFT JOIN conversations t ON t.id = m.closes
          JOIN accounts fa ON fa.id = m.from_account
          LEFT JOIN agents ag ON ag.id = m.from_agent_id
          LEFT JOIN agents ta ON ta.id = m.to_agent_id
@@ -143,7 +176,7 @@ pub async fn messages(
              JOIN accounts a ON a.id = m.from_account
              JOIN conversations c ON c.id = m.conversation_id
              WHERE m.id = ANY($1)
-               AND (c.group_id IS NULL OR m.from_account NOT IN
+               AND (c.kind = 'direct' OR m.from_account NOT IN
                     (SELECT blocked_id FROM blocks WHERE account_id = $2))",
         )
         .bind(&originals)
@@ -153,6 +186,12 @@ pub async fn messages(
         .into_iter()
         .map(|(id, name, body, file)| (id, (name, preview(&body, file))))
         .collect()
+    };
+
+    let (mut mentions, mut topics) = if channels {
+        (mentions_of(db, ids).await?, topics_of(st, ids).await?)
+    } else {
+        Default::default()
     };
 
     Ok(rows
@@ -169,6 +208,7 @@ pub async fn messages(
                     short_id,
                     title,
                     tool,
+                    avatar: picture(r.agent_avatar),
                 }),
                 _ => None,
             };
@@ -186,7 +226,10 @@ pub async fn messages(
                 }
                 _ => None,
             };
+            let main = r.kind == "group";
             let reply_to = match (&group, &agent) {
+                (Some(g), _) if main => format!("#{}", g.id),
+                _ if r.kind != "direct" => format!("c{}", r.conversation_id),
                 (Some(g), _) => format!("#{}", g.id),
                 (None, Some(a)) => format!("{}/{}", r.from_account, a.short_id),
                 (None, None) => r.from_account.to_string(),
@@ -197,10 +240,20 @@ pub async fn messages(
                     short_id,
                     title,
                     tool,
+                    avatar: picture(r.to_avatar),
                 }),
                 _ => None,
             };
             MessageView {
+                mentions: mentions.remove(&r.id).unwrap_or_default(),
+                topic: topics.remove(&r.id),
+                closes: r
+                    .closes
+                    .zip(r.closes_title)
+                    .filter(|_| channels)
+                    .map(|(id, title)| TopicRef { id, title }),
+                event: None,
+                enc: None,
                 from_me: r.from_account == viewer && r.from_agent_id.is_none(),
                 state: None,
                 siblings: vec![],
@@ -214,10 +267,13 @@ pub async fn messages(
                     via: r.from_via,
                 },
                 conversation: ConversationRef {
-                    kind: r.kind,
+                    kind: kind_for(&r.kind, channels).into(),
                     id: r.conversation_id,
                     group,
                     peer,
+                    name: r.room_name.filter(|_| channels),
+                    channel: r.channel_id,
+                    title: r.room_title,
                 },
                 body: r.body,
                 created_at: r.created_at,
@@ -237,6 +293,263 @@ pub async fn messages(
                         preview: None,
                         text: None,
                     },
+                }),
+            }
+        })
+        .collect())
+}
+
+/// A conversation's kind as a client is told it: the main channel is a
+/// channel to those that know them, and the group itself to the others.
+pub fn kind_for(kind: &str, channels: bool) -> &str {
+    match kind {
+        "group" if channels => "channel",
+        k => k,
+    }
+}
+
+/// Who each of the messages names, sessions first.
+async fn mentions_of(db: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Vec<Mention>>, sqlx::Error> {
+    let rows: Vec<(i64, Option<Uuid>, i32, String)> = sqlx::query_as(
+        "SELECT mm.message_id, mm.agent_id, mm.account_id, coalesce(a.custom_title, a.title, ac.name)
+         FROM message_mentions mm JOIN accounts ac ON ac.id = mm.account_id
+         LEFT JOIN agents a ON a.id = mm.agent_id
+         WHERE mm.message_id = ANY($1) ORDER BY mm.message_id, mm.agent_id NULLS LAST, mm.account_id",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    let mut out: HashMap<i64, Vec<Mention>> = HashMap::new();
+    for (message, session, account, name) in rows {
+        out.entry(message).or_default().push(Mention {
+            account: session.is_none().then_some(account),
+            session,
+            name: Some(name),
+            ..Default::default()
+        });
+    }
+    Ok(out)
+}
+
+/// The topics opened from these messages.
+async fn topics_of(st: &St, ids: &[i64]) -> Result<HashMap<i64, TopicCard>, sqlx::Error> {
+    type Row = (i64, i64, String, bool, i64, Option<DateTime<Utc>>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.root_id, t.id, t.title, t.closed_at IS NOT NULL,
+                (SELECT count(*) FROM messages m WHERE m.conversation_id = t.id),
+                (SELECT created_at FROM messages m WHERE m.id = t.last_id)
+         FROM conversations t WHERE t.root_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?;
+    let topics: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    let mut who = first_in(st, &topics).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(root, id, title, closed, messages, last_at)| {
+            let card = TopicCard {
+                id,
+                title,
+                state: if closed { "closed" } else { "open" }.into(),
+                messages,
+                last_at,
+                who: who.remove(&id).unwrap_or_default(),
+            };
+            (root, card)
+        })
+        .collect())
+}
+
+/// The first three people and sessions to come into each topic.
+async fn first_in(st: &St, topics: &[i64]) -> Result<HashMap<i64, Vec<Mention>>, sqlx::Error> {
+    if topics.is_empty() {
+        return Ok(HashMap::new());
+    }
+    type Row = (
+        i64,
+        Option<Uuid>,
+        Option<i32>,
+        String,
+        Option<i16>,
+        Option<Uuid>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.id, w.agent_id, w.account_id, w.name, w.avatar, w.avatar_id
+         FROM unnest($1::bigint[]) AS t (id)
+         CROSS JOIN LATERAL (
+           SELECT NULL::uuid AS agent_id, p.account_id, a.name, NULL::smallint AS avatar, a.avatar_id, p.joined_at
+           FROM channel_people p JOIN accounts a ON a.id = p.account_id WHERE p.conversation_id = t.id
+           UNION ALL
+           SELECT s.agent_id, NULL, coalesce(a.custom_title, a.title), a.avatar, NULL, s.joined_at
+           FROM channel_sessions s JOIN agents a ON a.id = s.agent_id WHERE s.conversation_id = t.id
+           ORDER BY joined_at LIMIT 3) w
+         ORDER BY t.id, w.joined_at",
+    )
+    .bind(topics)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out: HashMap<i64, Vec<Mention>> = HashMap::new();
+    for (topic, session, account, name, avatar, avatar_id) in rows {
+        out.entry(topic).or_default().push(Mention {
+            session,
+            account,
+            name: Some(name),
+            avatar: picture(avatar),
+            avatar_url: avatar::url_of(&st.cfg, avatar_id),
+        });
+    }
+    Ok(out)
+}
+
+#[derive(sqlx::FromRow)]
+struct EventRow {
+    id: i64,
+    kind: String,
+    created_at: DateTime<Utc>,
+    by_account: i32,
+    by_name: String,
+    by_agent: Option<Uuid>,
+    by_short_id: Option<String>,
+    by_title: Option<String>,
+    by_tool: Option<String>,
+    by_avatar: Option<i16>,
+    accounts: Vec<i32>,
+    agents: Vec<Uuid>,
+    conversation_id: i64,
+    conversation_kind: String,
+    group_id: Option<i32>,
+    group_name: Option<String>,
+    room_name: Option<String>,
+    channel_id: Option<i64>,
+    room_title: Option<String>,
+}
+
+/// What happened in conversations, by number, shaped like messages so the
+/// two can be listed together.
+pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows: Vec<EventRow> = sqlx::query_as(
+        "SELECT e.id, e.kind, e.created_at, e.by_account, a.name AS by_name, e.by_agent,
+                ag.short_id AS by_short_id, coalesce(ag.custom_title, ag.title) AS by_title, ag.tool AS by_tool,
+                ag.avatar AS by_avatar, e.accounts, e.agents,
+                c.id AS conversation_id, c.kind AS conversation_kind, c.in_group AS group_id, g.name AS group_name,
+                c.name AS room_name, c.channel_id, c.title AS room_title
+         FROM channel_events e JOIN conversations c ON c.id = e.conversation_id
+         JOIN accounts a ON a.id = e.by_account
+         LEFT JOIN agents ag ON ag.id = e.by_agent
+         LEFT JOIN chat_groups g ON g.id = c.in_group
+         WHERE e.id = ANY($1) ORDER BY e.id",
+    )
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?;
+    let accounts: Vec<i32> = rows
+        .iter()
+        .flat_map(|r| r.accounts.iter().copied())
+        .collect();
+    let people: HashMap<i32, String> =
+        sqlx::query_as::<_, (i32, String)>("SELECT id, name FROM accounts WHERE id = ANY($1)")
+            .bind(&accounts)
+            .fetch_all(&st.db)
+            .await?
+            .into_iter()
+            .collect();
+    let agents: Vec<Uuid> = rows.iter().flat_map(|r| r.agents.iter().copied()).collect();
+    let sessions = agent_refs(&st.db, &agents).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let agent = match (r.by_agent, r.by_short_id, r.by_title, r.by_tool) {
+                (Some(id), Some(short_id), Some(title), Some(tool)) => Some(AgentRef {
+                    id,
+                    short_id,
+                    title,
+                    tool,
+                    avatar: picture(r.by_avatar),
+                }),
+                _ => None,
+            };
+            let by = match &agent {
+                Some(a) => Mention {
+                    session: Some(a.id),
+                    name: Some(a.title.clone()),
+                    ..Default::default()
+                },
+                None => Mention {
+                    account: Some(r.by_account),
+                    name: Some(r.by_name.clone()),
+                    ..Default::default()
+                },
+            };
+            let main = r.conversation_kind == "group";
+            MessageView {
+                id: r.id,
+                reply_to: match r.group_id {
+                    Some(g) if main => format!("#{g}"),
+                    _ => format!("c{}", r.conversation_id),
+                },
+                conversation: ConversationRef {
+                    kind: kind_for(&r.conversation_kind, true).into(),
+                    id: r.conversation_id,
+                    group: r
+                        .group_id
+                        .zip(r.group_name)
+                        .map(|(id, name)| GroupRef { id, name }),
+                    peer: None,
+                    name: r.room_name,
+                    channel: r.channel_id,
+                    title: r.room_title,
+                },
+                from_me: r.by_account == viewer && r.by_agent.is_none(),
+                from: Sender {
+                    account_id: r.by_account,
+                    name: r.by_name,
+                    agent,
+                    via: None,
+                },
+                body: String::new(),
+                created_at: r.created_at,
+                files: vec![],
+                to: None,
+                state: None,
+                siblings: vec![],
+                quote: None,
+                likes: vec![],
+                receipts: None,
+                mentions: vec![],
+                topic: None,
+                closes: None,
+                enc: None,
+                event: Some(ChatEvent {
+                    // Nobody moved the old groups over.
+                    by: (r.kind != "migrated").then_some(by),
+                    kind: r.kind,
+                    accounts: r
+                        .accounts
+                        .iter()
+                        .filter_map(|id| {
+                            people.get(id).map(|name| Mention {
+                                account: Some(*id),
+                                name: Some(name.clone()),
+                                ..Default::default()
+                            })
+                        })
+                        .collect(),
+                    sessions: r
+                        .agents
+                        .iter()
+                        .filter_map(|id| {
+                            sessions.iter().find(|s| s.id == *id).map(|s| Mention {
+                                session: Some(s.id),
+                                name: Some(s.title.clone()),
+                                avatar: s.avatar.clone(),
+                                ..Default::default()
+                            })
+                        })
+                        .collect(),
                 }),
             }
         })
@@ -279,7 +592,7 @@ pub async fn receivers(
          JOIN agents a ON a.id = d.agent_id
          JOIN messages m ON m.id = d.message_id
          JOIN conversations cv ON cv.id = m.conversation_id
-         WHERE d.message_id = ANY($1) AND d.account_id = $2 AND cv.group_id IS NOT NULL
+         WHERE d.message_id = ANY($1) AND d.account_id = $2 AND cv.kind <> 'direct'
            AND d.state <> 'canceled' AND a.tool <> 'terminal'
          ORDER BY d.message_id, a.short_id",
     )
@@ -306,7 +619,7 @@ pub async fn with_siblings(
 ) -> Result<(), sqlx::Error> {
     let ids: Vec<i64> = messages
         .iter()
-        .filter(|m| m.conversation.group.is_some())
+        .filter(|m| m.conversation.kind != "direct")
         .map(|m| m.id)
         .collect();
     let got = receivers(db, &ids, viewer).await?;
@@ -329,19 +642,20 @@ pub fn siblings_of(got: &[(i64, Uuid, Sibling)], message: i64, reader: Uuid) -> 
 }
 
 pub async fn agent_refs(db: &PgPool, ids: &[Uuid]) -> Result<Vec<AgentRef>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT id, short_id, coalesce(custom_title, title) AS title, tool FROM agents WHERE id = ANY($1) ORDER BY title",
+    let rows: Vec<(Uuid, String, String, String, Option<i16>)> = sqlx::query_as(
+        "SELECT id, short_id, coalesce(custom_title, title) AS title, tool, avatar FROM agents WHERE id = ANY($1) ORDER BY title",
     )
     .bind(ids)
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, short_id, title, tool)| AgentRef {
+        .map(|(id, short_id, title, tool, avatar)| AgentRef {
             id,
             short_id,
             title,
             tool,
+            avatar: picture(avatar),
         })
         .collect())
 }
@@ -375,14 +689,14 @@ pub async fn likes(
 /// The deliveries of message `m` that its read mark counts for account `$2`
 /// (RULE-041): of what their side sent, every place it went to but their own
 /// inbox; of what others sent, their own sessions. Canceled ones never count,
-/// and nothing counts in a group they have left or from someone they block,
+/// and nothing counts in a channel they can't see or from someone they block,
 /// whose messages API-031 no longer lists for them (INV-041).
 const COUNTED: &str = "d.state <> 'canceled' AND CASE WHEN m.from_account = $2
      THEN NOT (d.account_id = $2 AND a.tool = 'terminal')
      ELSE d.account_id = $2 AND a.tool <> 'terminal' END
      AND EXISTS (SELECT 1 FROM conversations cv WHERE cv.id = m.conversation_id AND (
-       cv.group_id IS NULL
-       OR (EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = cv.group_id AND gm.account_id = $2)
+       cv.kind = 'direct'
+       OR (imbo_reads(cv, $2)
            AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))))";
 
 /// Fill `receipts` for `viewer` (API-031, API-036). A message with nothing
@@ -419,31 +733,34 @@ pub async fn with_receipts(
 /// then by title.
 pub async fn receipts(db: &PgPool, id: i64, viewer: i32) -> Result<Vec<Receipt>, sqlx::Error> {
     let sql = format!(
-        "SELECT a.id, a.short_id, coalesce(a.custom_title, a.title), a.tool, ac.id, ac.name,
+        "SELECT a.id, a.short_id, coalesce(a.custom_title, a.title), a.tool, a.avatar, ac.id, ac.name,
                 d.state = 'delivered'
          FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN agents a ON a.id = d.agent_id
          JOIN accounts ac ON ac.id = d.account_id
          WHERE d.message_id = $1 AND {COUNTED}
          ORDER BY ac.id, 3, a.short_id"
     );
-    let rows: Vec<(Uuid, String, String, String, i32, String, bool)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(id)
-            .bind(viewer)
-            .fetch_all(db)
-            .await?;
+    type Row = (Uuid, String, String, String, Option<i16>, i32, String, bool);
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(viewer)
+        .fetch_all(db)
+        .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, short_id, title, tool, account, name, read)| Receipt {
-            agent: AgentRef {
-                id,
-                short_id,
-                title,
-                tool,
+        .map(
+            |(id, short_id, title, tool, avatar, account, name, read)| Receipt {
+                agent: AgentRef {
+                    id,
+                    short_id,
+                    title,
+                    tool,
+                    avatar: picture(avatar),
+                },
+                account: AccountRef { id: account, name },
+                read,
             },
-            account: AccountRef { id: account, name },
-            read,
-        })
+        )
         .collect())
 }
 

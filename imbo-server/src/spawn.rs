@@ -302,6 +302,7 @@ mod tests {
                 actor: None,
                 web: None,
                 app: Some(Uuid::nil()),
+                channels: false,
             },
             device: Uuid::nil(),
             tool: imbo_proto::TOOL_CLAUDE.into(),

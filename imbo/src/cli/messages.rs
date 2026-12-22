@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{Reported, api_as, report, tool_name};
 use crate::files::{self, human_size};
 use crate::local::{Local, env_actor};
-use crate::{render, ui};
+use crate::{names, render, ui};
 
 /// One file's progress: a spinner on a terminal, a result line otherwise.
 struct Step(Option<cliclack::ProgressBar>);
@@ -78,6 +78,7 @@ pub async fn send(
     body: String,
     paths: Vec<PathBuf>,
     reply: Option<i64>,
+    seen: Option<i64>,
 ) -> anyhow::Result<()> {
     let n = body.chars().count();
     if (paths.is_empty() && body.trim().is_empty()) || n > MAX_BODY_CHARS {
@@ -104,14 +105,21 @@ pub async fn send(
     if let Some(id) = reply {
         req["quote"] = json!(id);
     }
+    if let Some(id) = seen {
+        req["seen"] = json!(id);
+    }
+    let actor = env_actor().map_err(|p| report(&p))?;
+    if let Some(who) = names::mentions(&Local::new(), actor.as_deref(), &to, &body).await {
+        req["mentions"] = json!(who);
+    }
     let r: SendResponse = api_as("POST", "/v1/messages", Some(req)).await?;
     let with = match uploaded.len() {
         0 => String::new(),
         1 => " with 1 file".into(),
         n => format!(" with {n} files"),
     };
-    match &r.conversation.group {
-        Some(g) => {
+    match render::place(&r.conversation) {
+        Some(place) => {
             let mut to = sessions(r.recipients);
             if !r.mentioned.is_empty() {
                 let names: Vec<&str> = r.mentioned.iter().map(|m| m.name.as_str()).collect();
@@ -120,8 +128,11 @@ pub async fn send(
             ui::ok_line(&format!(
                 "Sent #{}{with} to {} {}  {}",
                 r.message_id,
-                ui::heading(&g.name),
-                ui::dim(format!("#{}", g.id)),
+                ui::heading(place),
+                ui::dim(match (&r.conversation.group, &r.conversation.name) {
+                    (Some(g), None) if r.conversation.title.is_none() => format!("#{}", g.id),
+                    _ => format!("c{}", r.conversation.id),
+                }),
                 ui::dim(to)
             ))
         }
