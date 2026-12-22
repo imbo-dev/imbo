@@ -5,6 +5,7 @@
 pub mod agy;
 pub mod claude;
 pub mod cmdcode;
+pub mod codewhale;
 pub mod codex;
 pub mod copilot;
 pub mod cursor;
@@ -36,7 +37,7 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, and tools started from a Claude Code or Codex shell inherit theirs
 /// (ADR-018).
-static ALL: [&dyn Adapter; 15] = [
+static ALL: [&dyn Adapter; 16] = [
     &zcode::ZCODE,
     &cursor::CURSOR,
     &mcode::MCODE,
@@ -46,6 +47,7 @@ static ALL: [&dyn Adapter; 15] = [
     &qwen::QWEN,
     &copilot::COPILOT,
     &cmdcode::CMDCODE,
+    &codewhale::CODEWHALE,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
