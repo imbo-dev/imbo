@@ -259,6 +259,10 @@ impl Adapter for Dsh {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["dsh", "/@deepseek-ai/dsh/"]
+    }
+
     fn changes(&self) -> String {
         format!("DeepSeek Harness  {}  plugin imbo", tilde(&patch_file()))
     }

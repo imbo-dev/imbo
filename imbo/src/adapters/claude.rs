@@ -428,6 +428,10 @@ impl Adapter for Claude {
         on_path("claude")
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["claude", "/@anthropic-ai/claude-code/", "/claude/versions/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Claude Code  {}  plugin imbo; {CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it",

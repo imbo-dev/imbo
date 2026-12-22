@@ -219,6 +219,11 @@ impl Adapter for Zcode {
         app_in(Path::new("/"), &user_home()).map_or(Install::Missing, Install::Found)
     }
 
+    /// ZCode runs its agent with the app's own program.
+    fn processes(&self) -> &'static [&'static str] {
+        &["zcode", "ZCode", "/ZCode.app/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "ZCode  {}  mcp.servers.imbo; Stop and UserPromptSubmit hooks, hooks.enabled on; Imbo's tools in permission.allowedTools",

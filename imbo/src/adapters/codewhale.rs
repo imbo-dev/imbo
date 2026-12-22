@@ -161,6 +161,10 @@ impl Adapter for Codewhale {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["codewhale", "codew"]
+    }
+
     fn consent(&self) -> Option<String> {
         (!control_socket_on()).then(|| {
             "Turn on Codewhale's control socket? Messages come in through it. While it is on, every program running as you on this computer can put messages into your Codewhale sessions".into()

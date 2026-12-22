@@ -167,6 +167,11 @@ impl Adapter for Kimi {
         on_path("kimi")
     }
 
+    /// It calls itself `kimi-code`.
+    fn processes(&self) -> &'static [&'static str] {
+        &["kimi", "kimi-code", "/@moonshot-ai/kimi-code/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Kimi Code  {}  mcpServers.imbo; {}  session start, stop, prompt and session end hooks",

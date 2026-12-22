@@ -150,6 +150,10 @@ impl Adapter for Copilot {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["copilot", "/@github/copilot/"]
+    }
+
     fn consent(&self) -> Option<String> {
         (!experimental(&settings())).then(|| {
             "Turn on GitHub Copilot CLI's experimental mode? Imbo runs in it as an extension. It also turns on what else GitHub is still trying out, such as cloud sessions, on-device models, MCP Apps and password prompts".into()

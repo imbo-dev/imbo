@@ -139,10 +139,10 @@ impl Adapter for Cline {
         }
     }
 
-    /// The program behind the `cline` script. The hub runs without the
-    /// script.
+    /// `.cline` is the program behind the `cline` script; the hub runs
+    /// without the script.
     fn processes(&self) -> &'static [&'static str] {
-        &[".cline"]
+        &["cline", ".cline"]
     }
 
     fn changes(&self) -> String {

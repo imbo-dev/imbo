@@ -358,6 +358,10 @@ impl Adapter for Codex {
         on_path("codex")
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["codex", "/@openai/codex/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Codex  {}  [mcp_servers.imbo] with {}",
