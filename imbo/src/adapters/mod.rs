@@ -4,6 +4,7 @@
 
 pub mod agy;
 pub mod claude;
+pub mod cline;
 pub mod cmdcode;
 pub mod codebuddy;
 pub mod codewhale;
@@ -39,7 +40,7 @@ use crate::paths::Home;
 /// leave the same marks: ZCode sets Claude Code's session variable for its
 /// hooks, Grok Build sets the Cursor CLI's for its commands, and tools
 /// started from a Claude Code or Codex shell inherit theirs (ADR-018).
-static ALL: [&dyn Adapter; 18] = [
+static ALL: [&dyn Adapter; 19] = [
     &zcode::ZCODE,
     &grok::GROK,
     &cursor::CURSOR,
@@ -52,6 +53,7 @@ static ALL: [&dyn Adapter; 18] = [
     &cmdcode::CMDCODE,
     &codewhale::CODEWHALE,
     &codebuddy::CODEBUDDY,
+    &cline::CLINE,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,

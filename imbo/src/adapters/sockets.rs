@@ -18,6 +18,8 @@ use crate::render;
 pub struct Sockets {
     /// Tool ID.
     tool: &'static str,
+    /// Sessions of this tool share a process.
+    shared: bool,
     /// Sessions the daemon knows of, by session ID.
     sessions: Mutex<BTreeMap<String, Session>>,
 }
@@ -29,12 +31,24 @@ struct Session {
     /// The extension's socket and its token; `None` when the session can
     /// send but takes no messages.
     inbox: Option<(String, String)>,
+    /// The inbox didn't answer when it was last asked.
+    silent: bool,
 }
 
 impl Sockets {
     pub const fn new(tool: &'static str) -> Self {
         Self {
             tool,
+            shared: false,
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// For a tool that runs all its sessions in one process.
+    pub const fn shared(tool: &'static str) -> Self {
+        Self {
+            tool,
+            shared: true,
             sessions: Mutex::new(BTreeMap::new()),
         }
     }
@@ -49,16 +63,22 @@ impl Sockets {
             .ok_or_else(|| format!("{} has no such session open", self.tool))
     }
 
-    /// A process of these tools has one session open at a time: `/new` and
-    /// `/resume` register the session that replaced the old one.
+    /// Unless its sessions share a process, one has a single session open at
+    /// a time: `/new` and `/resume` register the session that replaced the
+    /// old one.
     pub fn register(&self, r: Registration) -> Option<Found> {
         let mut map = self.sessions.lock().unwrap();
-        map.retain(|id, s| s.pid != r.pid || *id == r.session_id);
+        map.retain(|id, s| self.shared || s.pid != r.pid || *id == r.session_id);
+        let inbox = r.messaging_socket.zip(r.messaging_token);
+        let silent = map
+            .get(&r.session_id)
+            .is_some_and(|s| s.silent && s.inbox == inbox);
         map.insert(
             r.session_id.clone(),
             Session {
                 pid: r.pid,
-                inbox: r.messaging_socket.zip(r.messaging_token),
+                inbox,
+                silent,
             },
         );
         drop(map);
@@ -66,10 +86,11 @@ impl Sockets {
     }
 
     pub fn adopt(&self, session_id: &str) -> Option<Found> {
+        let s = self.get(session_id)?;
         Some(Found {
             session_id: session_id.into(),
             title: String::new(),
-            online: crate::procs::alive(self.get(session_id)?.pid),
+            online: !s.silent && crate::procs::alive(s.pid),
         })
     }
 
@@ -87,7 +108,11 @@ impl Sockets {
                 None => String::new(),
                 Some((socket, token)) => {
                     let req = json!({ "token": token, "op": "info" });
-                    match socket_call(&socket, &req, Duration::from_secs(1)).await {
+                    let answer = socket_call(&socket, &req, Duration::from_secs(1)).await;
+                    if let Some(s) = self.sessions.lock().unwrap().get_mut(&session_id) {
+                        s.silent = answer.is_err();
+                    }
+                    match answer {
                         Ok(v) => v["title"].as_str().unwrap_or_default().to_string(),
                         Err(_) => continue,
                     }
@@ -190,6 +215,15 @@ mod tests {
         assert_eq!(s.ready("b"), Ok(()));
     }
 
+    #[test]
+    fn sessions_that_share_a_process_stay_side_by_side() {
+        let s = Sockets::shared("cline");
+        let me = std::process::id();
+        s.register(opened("a", me, true));
+        s.register(opened("b", me, true));
+        assert_eq!((s.ready("a"), s.ready("b")), (Ok(()), Ok(())));
+    }
+
     #[tokio::test]
     async fn a_session_without_an_inbox_is_online_but_takes_no_messages() {
         let s = Sockets::new("pi");
@@ -203,7 +237,13 @@ mod tests {
     #[tokio::test]
     async fn a_session_whose_inbox_is_gone_is_closed() {
         let s = Sockets::new("pi");
-        s.register(opened("a", std::process::id(), true));
+        let me = std::process::id();
+        s.register(opened("a", me, true));
         assert!(s.discover().await.is_empty());
+        // Its MCP server still reports it every now and then.
+        assert!(!s.register(opened("a", me, true)).unwrap().online);
+        let mut again = opened("a", me, true);
+        again.messaging_socket = Some("/elsewhere/in.sock".into());
+        assert!(s.register(again).unwrap().online);
     }
 }

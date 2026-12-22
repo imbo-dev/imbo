@@ -35,6 +35,7 @@ pub const TOOL_COPILOT: &str = "copilot-cli";
 pub const TOOL_CMDCODE: &str = "command-code";
 pub const TOOL_CODEWHALE: &str = "codewhale";
 pub const TOOL_CODEBUDDY: &str = "codebuddy";
+pub const TOOL_CLINE: &str = "cline";
 pub const TOOL_HERMES: &str = "hermes";
 pub const TOOL_DSH: &str = "deepseek-harness";
 pub const TOOL_AGY: &str = "antigravity";
