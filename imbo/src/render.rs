@@ -71,9 +71,11 @@ pub fn destination(c: &ConversationRef) -> Option<String> {
 /// has read, before the number.
 pub fn unseen(p: &Problem, again: &str) -> Option<String> {
     let messages: Vec<MessageView> = serde_json::from_value(p.extra.get("unseen")?.clone()).ok()?;
-    let last = messages.last()?.id;
+    let last = messages.last()?;
+    let there = destination(&last.conversation).unwrap_or_else(|| "there".into());
+    let last = last.id;
     let mut s = format!(
-        "Not sent: you haven't read these messages from there yet. Read them, then decide whether you still need to send anything; if so, send again with {again}{last}."
+        "Not sent: you haven't read these messages from {there} yet. Read them, then decide whether you still need to send anything; if so, send again with {again}{last}."
     );
     if let Some(more @ 1..) = p.extra.get("more").and_then(|m| m.as_i64()) {
         s.push_str(&format!(" {more} older one(s) aren't shown."));
@@ -448,6 +450,10 @@ mod tests {
             .insert("unseen".into(), serde_json::json!([msg("wait", true)]));
         p.extra.insert("more".into(), 2.into());
         let t = unseen(&p, "seen=").unwrap();
+        assert!(
+            t.contains("these messages from group kando-dev (#5520183) yet. Read"),
+            "{t}"
+        );
         assert!(t.contains("send again with seen=7. 2 older one(s)"), "{t}");
         assert!(
             t.ends_with("[Imbo message #7] from alice · Kando 主 Agent\nwait"),

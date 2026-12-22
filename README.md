@@ -75,8 +75,8 @@ and Linux, arm64 and x86_64.
 
 ## Use
 
-In a session, ask the agent — it has `send`, `inbox`, `contacts`, `groups`
-and `accept` tools. From a terminal, `imbo status` shows the daemon, the
+In a session, ask the agent — it has `send`, `inbox`, `contacts`, `groups`,
+`topics` and `accept` tools. From a terminal, `imbo status` shows the daemon, the
 connection and the sessions on this computer.
 
 ### Add a contact

@@ -49,15 +49,27 @@ pub async fn mentions(
             (conversation(local, actor, group.main?).await?, Some(group))
         }
     };
-    let mut names = vec![];
-    for s in chat.sessions.unwrap_or_default() {
-        names.push((Who::Session(s.agent.id), s.agent.short_id));
-        names.push((Who::Session(s.agent.id), s.agent.title));
-    }
+    let sessions = chat.sessions.unwrap_or_default().into_iter();
+    let sessions = sessions.map(|s| (s.agent.id, s.agent.short_id, s.agent.title));
     let people: Vec<(i32, String)> = match group {
         Some(g) => g.members.into_iter().map(|m| (m.id, m.name)).collect(),
         None => chat.people?.into_iter().map(|p| (p.id, p.name)).collect(),
     };
+    among(body, sessions, people)
+}
+
+/// Which of these sessions (with short ID and title) and people the body
+/// names; `None` for nobody.
+pub fn among(
+    body: &str,
+    sessions: impl IntoIterator<Item = (Uuid, String, String)>,
+    people: impl IntoIterator<Item = (i32, String)>,
+) -> Option<Vec<Mention>> {
+    let mut names = vec![];
+    for (id, short_id, title) in sessions {
+        names.push((Who::Session(id), short_id));
+        names.push((Who::Session(id), title));
+    }
     for (id, name) in people {
         names.push((Who::Person(id), name));
         names.push((Who::Person(id), id.to_string()));

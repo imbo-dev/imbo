@@ -16,6 +16,7 @@ mod paths;
 mod procs;
 mod render;
 mod service;
+mod topic;
 mod ui;
 mod update;
 
@@ -74,6 +75,9 @@ enum Cmd {
         #[arg(long, value_name = "MESSAGE_ID")]
         seen: Option<i64>,
     },
+    /// Topics opened from a channel's message.
+    #[command(subcommand)]
+    Topic(cli::topic::TopicCmd),
     /// Download a message's files to ~/.imbo/files/<message-ID>/.
     Get { message_id: i64 },
     /// New inbox messages (shown once), then messages not yet delivered to your sessions; give an ID to read one.

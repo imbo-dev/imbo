@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::Body;
 use super::groups::{not_manager, owned_sessions, require_member, role_locked};
 use super::messages::{
-    self, Draft, Target, draft, existing_result, finish, join_topic, outdated_sessions,
+    self, Draft, Target, check_seen, draft, existing_result, finish, join_topic, outdated_sessions,
     used_before, write,
 };
 use crate::auth::Caller;
@@ -865,6 +865,8 @@ pub struct OpenIn {
     mentions: Option<Vec<Mention>>,
     files: Option<Vec<Uuid>>,
     client_msg_id: Option<String>,
+    /// As in a send, of the topic.
+    seen: Option<i64>,
     enc: Option<serde_json::Value>,
 }
 
@@ -912,6 +914,25 @@ async fn done_before(
     Ok(Some((StatusCode::OK, Json(opened))))
 }
 
+async fn topic_of(db: impl sqlx::PgExecutor<'_>, root: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM conversations WHERE root_id = $1")
+        .bind(root)
+        .fetch_optional(db)
+        .await
+}
+
+/// A session reads what was said in a topic before it speaks there or says
+/// what came of it, as it does before a send.
+async fn read_first(st: &St, c: &Caller, id: i64, seen: Option<i64>) -> ApiResult<()> {
+    match rooms::find(&st.db, id, c.account_id).await? {
+        Some(room) if room.topic() => {
+            room.check_open()?;
+            check_seen(st, c, &Target::Room(room), seen).await
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Opens a topic from a message of a channel and says the first thing in
 /// it; when the message has one already, just says it there.
 pub async fn open_topic(
@@ -946,14 +967,14 @@ pub async fn open_topic(
             format!("No message {root} in a channel of yours."),
         ));
     };
+    if let Some(id) = topic_of(&st.db, root).await? {
+        read_first(&st, &c, id, req.seen).await?;
+    }
     let mut tx = st.db.begin().await?;
     lock_people(&mut tx, me, &req.accounts, &req.sessions).await?;
     let parent = locked(&mut tx, &c, channel).await?;
     parent.check_open()?;
-    let there: Option<i64> = sqlx::query_scalar("SELECT id FROM conversations WHERE root_id = $1")
-        .bind(root)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let there = topic_of(&mut *tx, root).await?;
     let id =
         match there {
             Some(id) => id,
@@ -1110,6 +1131,8 @@ pub struct CloseIn {
     mentions: Option<Vec<Mention>>,
     files: Option<Vec<Uuid>>,
     client_msg_id: Option<String>,
+    /// As in a send, of the topic.
+    seen: Option<i64>,
     enc: Option<serde_json::Value>,
 }
 
@@ -1148,6 +1171,7 @@ pub async fn close(
         return closed(done.message_id).await;
     }
     crate::billing::require_active(&st, c.account_id, "topics").await?;
+    read_first(&st, &c, id, req.seen).await?;
     let mut tx = st.db.begin().await?;
     let room = my_topic(&mut tx, &c, &raw, false).await?;
     room.check_open()?;
