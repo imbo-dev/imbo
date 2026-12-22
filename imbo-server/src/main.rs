@@ -17,6 +17,7 @@ mod media;
 mod notify;
 mod pay;
 mod push;
+mod qr;
 mod rooms;
 mod routes;
 mod safety;

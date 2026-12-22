@@ -31,10 +31,10 @@ fn waffo(st: &St) -> ApiResult<&Waffo> {
         .ok_or_else(|| err(ErrorCode::NotFound, "This server does not take payments."))
 }
 
-/// Alipay and the app that sells to this caller (API-032): the web app, or the
-/// Android App. The iPhone App keeps to the App Store (ADR-063).
+/// Alipay and the app that sells to this caller (API-032): the web app, which
+/// the desktop App pays through too, or the Android App. The iPhone App keeps to the App Store (ADR-063).
 async fn alipay<'a>(st: &'a St, c: &Caller) -> ApiResult<(&'a Alipay, &'a str)> {
-    let iphone = match c.app {
+    let iphone = match c.app.filter(|_| c.phone()) {
         Some(id) => {
             sqlx::query_scalar::<_, String>("SELECT platform FROM app_sessions WHERE id = $1")
                 .bind(id)
@@ -48,7 +48,7 @@ async fn alipay<'a>(st: &'a St, c: &Caller) -> ApiResult<(&'a Alipay, &'a str)> 
         .alipay
         .as_ref()
         .filter(|_| st.cfg.billing_on() && !iphone)
-        .and_then(|a| Some((a, a.seller(c.app.is_some())?)))
+        .and_then(|a| Some((a, a.seller(c.phone())?)))
         .ok_or_else(|| {
             err(
                 ErrorCode::NotFound,
@@ -119,7 +119,7 @@ pub async fn alipay_pack(
             "plan must be monthly or yearly.",
         ));
     }
-    let app = c.app.is_some();
+    let app = c.phone();
     let ch = alipay::Adapter { alipay, app };
     let signed = pay::begin(&st, &ch, c.account_id, &req.plan, ("alipay", 30)).await?;
     Ok(Json(if app {
@@ -217,7 +217,7 @@ pub async fn app_store_transaction(
     Extension(c): Extension<Caller>,
     Body(req): Body<AppStoreTransactionRequest>,
 ) -> ApiResult<Json<AppStoreTransactionResponse>> {
-    if c.app.is_none() {
+    if !c.phone() {
         return Err(err(ErrorCode::Forbidden, "Only the Imbo App can do this."));
     }
     let apple = app_store(&st)?;

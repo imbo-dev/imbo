@@ -113,6 +113,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         for (message_id, agent) in back {
             delivery::requeued(message_id, agent, "disconnected");
         }
+        st.events.send(account, "agents");
     }
     info!(%device, "device disconnected");
 }
@@ -168,6 +169,8 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             st.wakes.online(&online);
             delivery::kick(st, online);
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
+            // A computer without open sessions is news too.
+            st.events.send(caller.account_id, "agents");
         }
         ClientFrame::Presence { sessions } => {
             let online = apply_presence(st, caller, &sessions).await?;

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use imbo_proto::frames::{ClientFrame, Delivery, Notice};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -59,7 +59,8 @@ pub struct Daemon {
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<jobs::Jobs>,
-    pub reload: Notify,
+    /// The credentials changed.
+    pub reload: watch::Sender<()>,
     pub presence_dirty: Notify,
     pub shutdown: Notify,
 }
@@ -79,7 +80,80 @@ impl Daemon {
             l.revoked = false;
             l.outdated = None;
         }
-        self.reload.notify_waiters();
+        self.reload.send_replace(());
+    }
+
+    /// Keep the name and email shown on this computer as the server has them.
+    fn known_as(&self, a: &imbo_proto::api::Account) {
+        let mut creds = self.creds.write().unwrap();
+        if let Some(c) = creds.as_mut().filter(|c| c.account_id == a.id) {
+            let email = a.email.clone().unwrap_or_else(|| c.email.clone());
+            if (&c.name, &c.email) != (&a.name, &email) {
+                (c.name, c.email) = (a.name.clone(), email);
+                let _ = self.home.save_credentials(c);
+            }
+        }
+    }
+
+    /// End this computer's sign-in on the server. `false` when the server
+    /// couldn't be told; here it ends either way.
+    async fn end_sign_in(&self, c: &Credentials) -> bool {
+        let r = crate::net::request(
+            &c.server,
+            "POST",
+            "/v1/auth/logout",
+            Some(&c.token),
+            None,
+            None,
+        )
+        .await;
+        match r {
+            Err(p) if !p.is(imbo_proto::ErrorCode::Unauthorized) => {
+                warn!(account = c.account_id, error = %p.detail, "couldn't sign out on the server");
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// The desktop App signed in as `new`: the old sign-in ends first.
+    pub async fn sign_in(&self, new: Credentials) -> anyhow::Result<()> {
+        if let Some(old) = self.creds().filter(|o| o.device_id != new.device_id) {
+            self.end_sign_in(&old).await;
+            if old.account_id != new.account_id {
+                self.notices.lock().unwrap().clear();
+            }
+        }
+        let config = self.home.config();
+        if config.server != new.server {
+            self.home.save_config(&crate::paths::Config {
+                server: new.server.clone(),
+                ..config
+            })?;
+        }
+        self.home.save_credentials(&new)?;
+        info!(account = new.account_id, "signed in");
+        self.reload_creds();
+        Ok(())
+    }
+
+    pub async fn sign_out(&self) {
+        if let Some(c) = self.creds() {
+            self.end_sign_in(&c).await;
+            self.home.clear_credentials();
+            self.notices.lock().unwrap().clear();
+            info!(account = c.account_id, "signed out");
+            self.reload_creds();
+        }
+    }
+
+    /// The server refused `token`; not news once another one is in use.
+    pub fn revoked(&self, token: &str) {
+        let mut l = self.link.lock().unwrap();
+        if self.creds().is_some_and(|c| c.token == token) {
+            l.revoked = true;
+            l.last_error = Some("this computer's sign-in was revoked; run `imbo login`".into());
+        }
     }
 
     pub fn send_frame(&self, f: ClientFrame) -> bool {
@@ -361,7 +435,7 @@ pub async fn run() -> anyhow::Result<()> {
         fetch_locks: Mutex::new(HashMap::new()),
         upload_locks: Mutex::new(HashMap::new()),
         jobs: Mutex::new(jobs::Jobs::load(&home)),
-        reload: Notify::new(),
+        reload: watch::Sender::new(()),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),
     });

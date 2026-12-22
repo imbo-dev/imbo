@@ -445,7 +445,7 @@ def case_away():
 
 def case_access():
     """Who raises and lowers, and what a raise reaches."""
-    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_PUSH_LOG_ONLY="1")
     pc = Computer(home())
     pid, key, _ = add(pc)
     app, web = P.app_token("dave@imbo.test"), P.web_cookie("dave@imbo.test")
@@ -486,10 +486,20 @@ def case_access():
     again = pc.got("job", lost)
     ok("发出去没送到的，降档后重发时按低的来", first and again and (first["access"], again["access"]) == ("full", "ask_first"),
        f"{(first or {}).get('access')} 变 {(again or {}).get('access')}")
-    req("PATCH", path, pc.token, {"access": "full"})
-    time.sleep(0.5)
+    req("PUT", "/v1/app/push", app, {"push_token": "ExponentPushToken[jobs-access]"})
+    mac = {"platform": "macos", "device": {"name": "Mac", "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+    s, mac, _ = P.sign_in("dave@imbo.test", "/v1/app/session", mac, False)
+    told = lambda: sum("push_logged" in l and "This was set on a computer" in l for l in open(P.LOG, errors="replace"))
+    rows = []
+    for by, token in (("app", app), ("terminal", pc.token), ("desktop", mac["token"])):
+        had = told()
+        req("PATCH", path, token, {"access": "full"})
+        time.sleep(1)
+        rows.append((by, req("GET", path, app)[1]["changes"][0]["by"], told() - had))
+        req("PATCH", path, app, {"access": "ask_first"})
+    ok("从终端、桌面端升档，手机上都提醒；自己在 App 里升的不用",
+       rows == [("app", "app", 0), ("terminal", "terminal", 1), ("desktop", "desktop", 1)], str(rows))
     log = open(P.LOG, errors="replace").read()
-    ok("从终端升档时记作 terminal", req("GET", path, app)[1]["changes"][0]["by"] == "terminal", "terminal")
     ok("日志里没有任务、结果和钥匙", key not in log and "Do it." not in log, "server.log")
 
 
