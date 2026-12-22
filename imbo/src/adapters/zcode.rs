@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, open_ro, our_hook, server_env,
+    env, hook_command, object, open_ro, server_env, set_hook,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 
@@ -170,12 +170,11 @@ impl Adapter for Zcode {
             let pid = unsafe { libc::getppid() } as u32;
             super::hook_register(self.id(), &session_id, pid).await;
             match event {
-                // Asked once per turn: a second stop of the same turn ends it.
                 "Stop" => {
                     let again = ["stopHookActive", "stop_hook_active"]
                         .iter()
                         .any(|k| input[*k].as_bool() == Some(true));
-                    if again || !super::needs_listener(self.id(), &session_id).await {
+                    if !super::needs_listener(self.id(), &session_id, again).await {
                         return None;
                     }
                     Some(json!({ "decision": "block", "reason": rearm() }).to_string())
@@ -217,13 +216,7 @@ impl Adapter for Zcode {
     }
 
     fn find(&self) -> Install {
-        [
-            PathBuf::from("/Applications/ZCode.app"),
-            user_home().join("Applications/ZCode.app"),
-        ]
-        .into_iter()
-        .find(|p| p.is_dir())
-        .map_or(Install::Missing, Install::Found)
+        app_in(Path::new("/"), &user_home()).map_or(Install::Missing, Install::Found)
     }
 
     fn changes(&self) -> String {
@@ -263,7 +256,7 @@ impl Adapter for Zcode {
             let events = object(hooks, "events")?;
             for event in EVENTS {
                 let command = hook_command(home, &format!("hook zcode {event}"));
-                set_hook(events, event, home, Some(&command))?;
+                set_hook(events, event, home, self.id(), Some(&command))?;
             }
             let allowed = object(root, "permission")?
                 .entry("allowedTools")
@@ -300,7 +293,7 @@ impl Adapter for Zcode {
                 && let Some(Value::Object(events)) = hooks.get_mut("events")
             {
                 for event in EVENTS {
-                    set_hook(events, event, home, None)?;
+                    set_hook(events, event, home, self.id(), None)?;
                 }
                 drop_empty(hooks, "events");
             }
@@ -315,6 +308,18 @@ impl Adapter for Zcode {
             Ok(())
         });
     }
+}
+
+/// The desktop app: on macOS in one of the two Applications folders, on
+/// Linux where its packages put it.
+fn app_in(root: &Path, home: &Path) -> Option<PathBuf> {
+    [
+        root.join("Applications/ZCode.app"),
+        home.join("Applications/ZCode.app"),
+        root.join("opt/ZCode"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
 }
 
 fn config_file() -> PathBuf {
@@ -337,37 +342,6 @@ fn allowed_names() -> Vec<Value> {
         .into_iter()
         .map(|t| json!(format!("mcp__imbo__{t}")))
         .collect()
-}
-
-/// Put Imbo's hook for `event` in `events`, replacing the one an earlier
-/// setup wrote; `None` only takes it out.
-fn set_hook(
-    events: &mut Map<String, Value>,
-    event: &str,
-    home: &Home,
-    command: Option<&str>,
-) -> Result<(), String> {
-    let groups = events
-        .entry(event)
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| format!("`hooks.events.{event}` isn't a list"))?;
-    for g in groups.iter_mut() {
-        if let Some(Value::Array(hooks)) = g.get_mut("hooks") {
-            hooks.retain(|h| {
-                !h["command"]
-                    .as_str()
-                    .is_some_and(|c| our_hook(c, home, imbo_proto::TOOL_ZCODE))
-            });
-        }
-    }
-    groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
-    if let Some(command) = command {
-        groups
-            .push(json!({ "hooks": [ { "type": "command", "command": command, "timeout": 15 } ] }));
-    }
-    drop_empty(events, event);
-    Ok(())
 }
 
 /// The stop hook's request when no listener waits (API-LOCAL-011).
@@ -533,31 +507,17 @@ mod tests {
     }
 
     #[test]
-    fn hooks_are_replaced_and_taken_out_leaving_others() {
-        let home = Home {
-            dir: user_home().join(".imbo"),
-        };
-        let mut events = json!({
-            "Stop": [
-                { "hooks": [ { "type": "command", "command": "/old/imbo hook zcode Stop" } ] },
-                { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] }
-            ]
-        });
-        let events = events.as_object_mut().unwrap();
-        set_hook(events, "Stop", &home, Some("/new/imbo hook zcode Stop")).unwrap();
-        let commands: Vec<_> = events["Stop"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
-            .collect();
-        assert_eq!(commands, ["my-stop.sh", "/new/imbo hook zcode Stop"]);
-        set_hook(events, "Stop", &home, None).unwrap();
-        set_hook(events, "UserPromptSubmit", &home, None).unwrap();
-        assert_eq!(
-            Value::Object(events.clone()),
-            json!({ "Stop": [ { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] } ] })
-        );
+    fn finds_the_app_on_macos_and_linux() {
+        let root = std::env::temp_dir().join(format!("imbo-zcode-app-{}", std::process::id()));
+        let home = root.join("home/me");
+        assert_eq!(app_in(&root, &home), None);
+        for app in ["opt/ZCode", "home/me/Applications/ZCode.app"] {
+            let app = root.join(app);
+            std::fs::create_dir_all(&app).unwrap();
+            assert_eq!(app_in(&root, &home), Some(app.clone()));
+            std::fs::remove_dir(&app).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

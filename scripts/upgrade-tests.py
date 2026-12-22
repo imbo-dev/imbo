@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
-"""Migrations 0022 to 0025 on a database that 0.2.36 filled: every account is
+"""Migrations 0022 to 0026 on a database that 0.2.36 filled: every account is
 asked for everything it can read before and after, by the released server, by
 this one as a client from before, and by this one as a client that knows
 channels. Then the released server is put back on the same database, and the
@@ -326,7 +326,7 @@ def main():
     with db() as c:
         done = [r[0] for r in c.execute("SELECT version FROM _sqlx_migrations WHERE success ORDER BY 1")]
         most = {t: c.execute(f"SELECT max(id) FROM {t}").fetchone()[0] for t in ("conversations", "messages")}
-    check("the four migrations run in one go", done[-4:] == [22, 23, 24, 25], f"started in {took:.1f} s")
+    check("the five migrations run in one go", done[-5:] == [22, 23, 24, 25, 26], f"started in {took:.1f} s")
     new_rows = kept()
     bad = {t: (old_rows[t], new_rows[t]) for t in TABLES if old_rows[t] != new_rows[t] and t != "conversation_prefs"}
     check("every row from before is there and unchanged", not bad, bad or size)

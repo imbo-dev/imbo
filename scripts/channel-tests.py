@@ -497,6 +497,77 @@ def session_view():
     ok("its owner gets both", sees({"conversation": chat("bob", t)}) == ["last", "outcome"])
 
 
+def tools():
+    """A session's own topics tool and `imbo topic`, through its daemon."""
+    g, main = group("to", "bob", "carol")
+    c = channel(g, "c", "b1", "c1")
+    short = lambda x: sql("SELECT short_id FROM agents WHERE id = %s", S[x][0])[0][0]
+
+    def tool(who, **args):
+        run = subprocess.run(["python3", M, f"{L}/{S[who][1]}", "topics", json.dumps(args), "--session", f"claude-code:{S[who][2]}"], capture_output=True, text=True)
+        return run.stdout + run.stderr
+
+    def shell(who, *args, inside=True):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")} | {"IMBO_HOME": f"{L}/{S[who][1] if inside else who}"}
+        if inside:
+            env |= {"CLAUDE_CODE_SESSION_ID": S[who][2], "CLAUDECODE": "1"}
+        run = subprocess.run([os.environ["I"], "topic", *args], capture_output=True, text=True, env=env)
+        return run.returncode, run.stdout + run.stderr
+
+    # By number: a session loses its made-up title once its tools have run.
+    mine = {v[0]: k for k, v in S.items()}
+    who = lambda t: (sorted(mine[x["id"]] for x in chat("alice", t)["sessions"]), sorted(x["name"] for x in chat("alice", t)["people"]))
+    reached = lambda m: {mine[str(i)] for i, in sql("SELECT agent_id FROM deliveries WHERE message_id = %s", m)}
+    m = said("alice", c, "登录页谁来看")
+    out = tool("b1", action="open", message=m, title="登录页", body=f"@{short('c1')} 你看样式", **{"with": [f"carol/{short('c1')}", "alice"]})
+    t = int((re.search(r"\(c(\d+)\)", out) or [0, 0])[1])
+    first = page("alice", t)[-1] if t else {}
+    ok("opened with a session and a person in it", f"Opened topic \"登录页\" (c{t}) from message #{m}" in out and who(t) == (["b1", "c1"], ["alice", "bob", "carol"]), out)
+    ok("said by the session, naming by number", first["from"]["agent"]["id"] == S["b1"][0] and [x.get("session") for x in first["mentions"]] == [S["c1"][0]] and reached(first["id"]) == {"c1"}, first)
+    out = tool("b1", action="bring", topic=f"c{t}", **{"with": [short("b2")]})
+    ok("its owner's own session, without its owner's name", who(t)[0] == ["b1", "b2", "c1"] and "Nothing was sent" in out, out)
+
+    out = tool("b2", action="open", message=m, title="again", body="me too")
+    n = said("carol", t, "样式好了", actor="c1", seen=first["id"])
+    ok("opening one that is there: first it reads", "Not sent" in out and f"topic to · 登录页 (c{t})" in out and "你看样式" in out, out)
+    out = tool("b2", action="open", message=m, title="again", body="me too", seen=n)
+    ok("then says it there", f"already had a topic, \"登录页\" (c{t})" in out and page("alice", t)[-1]["body"] == "me too" and chat("alice", t)["title"] == "登录页", out)
+    n = page("alice", t)[-1]["id"]
+
+    out = tool("c1", action="close", topic=f"c{t}", body="done", seen=first["id"])
+    ok("closing with something unread: shown, still open", "Not sent" in out and "me too" in out and chat("alice", t)["state"] == "open", out)
+    out = tool("c1", action="close", topic=f"c{t}", body=f"改完了 @{short('b1')}", seen=n)
+    last = page("alice", c)[-1]
+    ok("closed, what came of it in the channel, to who it names", f"Closed topic \"登录页\" (c{t})" in out and last["closes"]["id"] == t and reached(last["id"]) == {"b1"} and chat("alice", t)["closed"]["body"].startswith("改完了"), [out, last])
+    out = tool("b1", action="close", topic=f"c{t}", body="again")
+    ok("closed twice: told so", "closed" in out and "error" in out.lower() and len([x for x in page("alice", c) if x.get("closes")]) == 1, out)
+    out = tool("b1", action="reopen", topic=str(t))
+    ok("open again", "is open again" in out and chat("alice", t)["state"] == "open", out)
+
+    before = sql("SELECT count(*) FROM conversations WHERE kind = 'topic'")[0][0]
+    m2 = said("alice", c, "another")
+    d = said("alice", str(A["bob"]), "in person")
+    r = {"no message": tool("b1", action="open", title="T", body="b"), "in a direct chat": tool("b1", action="open", message=d, title="T", body="b"),
+         "nobody": tool("b1", action="open", message=m2, title="T", body="b", **{"with": ["nobody"]}),
+         "no such session": tool("b1", action="open", message=m2, title="T", body="b", **{"with": ["carol/zzz"]}),
+         "not in the group": tool("b1", action="open", message=m2, title="T", body="b", **{"with": ["dave"]})}
+    want = {"no message": "Missing argument message", "in a direct chat": "in a channel of yours", "nobody": "There is no nobody", "no such session": "(carol · c", "not in the group": "dave"}
+    ok("what can't be opened isn't, and says why", all(want[k] in v for k, v in r.items()) and sql("SELECT count(*) FROM conversations WHERE kind = 'topic'")[0][0] == before, r)
+
+    s, out = shell("b1", "open", f"#{m2}", "命令行", "来看", "这个", "--with", f"carol/{short('c1')},{short('b2')}")
+    t2 = int((re.search(r"Opened \S+ c(\d+)", out) or [0, 0])[1])
+    assert t2, out
+    ok("the command does the same", s == 0 and who(t2) == (["b1", "b2", "c1"], ["bob", "carol"]) and page("alice", t2)[-1]["body"] == "来看 这个", out)
+    s, out = shell("alice", "bring", f"c{t2}", "alice", inside=False)
+    ok("in a terminal of one's own too", s == 0 and "alice" in who(t2)[1], out)
+    s, out = shell("alice", "close", f"c{t2}", "好了", inside=False)
+    s2, out2 = shell("alice", "close", f"c{t2}", "好了", inside=False)
+    s3, out3 = shell("alice", "reopen", f"c{t2}", inside=False)
+    ok("closed, not twice, and reopened", (s, s2, s3) == (0, 1, 0) and chat("bob", t2)["state"] == "open", [out, out2, out3])
+    for t in ("b1", "b2", "c1"):
+        session(S[t][1], S[t][2].removeprefix(SID), t)
+
+
 def temps():
     g, main = group("te", "bob")
     s, r = temp("alice", "发版", "对一下", accounts=[A["eve"]], sessions=[S["b1"][0]])
@@ -803,7 +874,46 @@ def endings():
     ok("a huddle needs no group", chat("bob", h)["id"] == h and say("bob", h, "alone")[0] == 201)
 
 
-CASES = [channels, listening, unread, rings, topics, resends, session_view, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings]
+def deletions():
+    """Whoever keeps messages on a device hears which account is gone."""
+    sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["hal"], A["bob"], A["bob"], A["hal"])
+    g, main = group("de", "bob", "carol", "dave", "hal")
+    c = channel(g, "c")
+    silent, _ = group("de2", "gus", "hal")
+    own = do("POST", "/v1/groups", "hal", {"name": "hal's"})["group"]["id"]
+    sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, 'member')", own, A["bob"])
+    m0 = said("alice", c, "before")
+    his = [said("hal", c, "in the channel"), said("hal", str(A["bob"]), "in person")]
+    quoting = said("bob", c, "answering", quote=his[0])
+    do("DELETE", f"/v1/groups/{g}/members/me", "dave")
+    news = lambda who, q=f"?after={m0}": do("GET", f"/v1/messages{q}", who)
+    nobody = [news(w)["deleted_accounts"] for w in ("alice", "bob")]
+    live, other = Conn2(APP["bob"]), Conn2(APP["gus"])
+    live.frames(0.5), other.frames(0.5)
+    r = ask("DELETE", "/v1/account", "hal", {"confirm": "DELETE"})
+    b = news("bob")
+    gone = b["deleted_accounts"]
+    before = gone[0]["before"] if gone else 0
+    ok("asking what is new says who is gone", r[0] == 204 and nobody == [[], []] and [x["account"] for x in gone] == [A["hal"]] and before > max(his), [r, gone])
+    late = [x for x in b["messages"] if x["from"]["account_id"] == A["hal"]]
+    ok("a notice in that name comes after the mark", len(late) == 1 and late[0]["id"] > before and "was dissolved because" in late[0]["body"], late)
+    ok("a reply to what is gone shows only its number", [x["quote"] for x in b["messages"] if x["id"] == quoting] == [{"id": his[0]}], b["messages"][:3])
+    ok("everyone it said something to, also who left since", [[x["account"] for x in news(w)["deleted_accounts"]] for w in ("alice", "carol", "dave")] == [[A["hal"]]] * 3)
+    ok("nobody else", [news(w)["deleted_accounts"] for w in ("eve", "gus")] == [[], []])
+    ok("a live connection is told to look", {"type": "changed", "area": "messages"} in live.frames(0.5) and not [x for x in other.frames(0.5) if x["area"] == "messages"])
+    first = news("bob", f"?after={m0}&limit=1")
+    ok("all of it on the first page", first["more"] and first["deleted_accounts"] == gone, first)
+    ok("nothing to clear when starting", news("bob", "")["deleted_accounts"] == [])
+    for t in ("messages", "channel_events", "account_deletions"):
+        sql(f"UPDATE {t} SET created_at = created_at - interval '1 minute'")
+    a = news("carol")
+    ok("told once it is past", a["deleted_accounts"] and a["next"] >= before and not news("carol", f"?after={a['next']}")["deleted_accounts"], a["next"])
+    do("DELETE", "/v1/account", "gus", {"confirm": "DELETE"})
+    do("DELETE", "/v1/account", "dave", {"confirm": "DELETE"})
+    ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
+
+
+CASES = [channels, listening, unread, rings, topics, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings, deletions]
 
 
 def main():
@@ -811,7 +921,7 @@ def main():
     run = sys.argv[1] if len(sys.argv) > 1 else "local"
     want = sys.argv[2:]
     P.up("alice:bob,alice:carol,bob:carol", IMBO_PUSH_LOG_ONLY="1")
-    P.extra("dave,eve,fay,gus")
+    P.extra("dave,eve,fay,gus,hal")
     for line in open(f"{L}/ids.tsv"):
         if "\t" in line:
             A[line.split("\t")[0]] = int(line.split("\t")[1])
@@ -821,8 +931,8 @@ def main():
         sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["alice"], A[w], A[w], A["alice"])
         subprocess.run(["mv", f"{L}/extra/{w}", f"{L}/{w}"], check=True)
         subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "daemon", w], check=True)
-    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus"]
-    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus", "hal"]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
         APP.update(zip(people, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), people)))
     for w in ("alice", "bob", "carol", "eve"):
         for i in (1, 2):

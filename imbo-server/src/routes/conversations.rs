@@ -10,8 +10,8 @@ use axum::{Extension, Json};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
     ChatResponse, ChatsResponse, ConversationItem, ConversationLikes, ConversationPrefs,
-    ConversationsResponse, FileView, LastMessage, MessageLikes, MessageView, MessagesPage,
-    NewMessages, Profile, ReadResponse,
+    ConversationsResponse, DeletedAccount, FileView, LastMessage, MessageLikes, MessageView,
+    MessagesPage, NewMessages, Profile, ReadResponse,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -465,18 +465,32 @@ pub async fn new_messages(
             let sql = format!(
                 "SELECT greatest(
                    (SELECT id FROM messages WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
-                   (SELECT id FROM channel_events WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1), 0)"
+                   (SELECT id FROM channel_events WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
+                   (SELECT id FROM account_deletions WHERE account_id = $1 AND created_at < {SETTLED} ORDER BY id DESC LIMIT 1), 0)"
             );
             sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(c.account_id)
                 .fetch_one(&st.db)
                 .await?
         }
     };
     let messages = shown(&st, &c, &found).await?;
+    // Read last: whatever `next` is past is in it.
+    let deleted: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT deleted_id, id FROM account_deletions WHERE account_id = $1 AND id > $2 ORDER BY id",
+    )
+    .bind(c.account_id)
+    .bind(q.after)
+    .fetch_all(&st.db)
+    .await?;
+    let deleted = deleted.into_iter();
     Ok(Json(NewMessages {
         messages,
         next,
         more,
+        deleted_accounts: deleted
+            .map(|(account, before)| DeletedAccount { account, before })
+            .collect(),
     }))
 }
 

@@ -47,6 +47,17 @@ pub async fn status() -> anyhow::Result<()> {
             ui::dim("run `imbo update`")
         );
     }
+    if let Some(name) = crate::adapters::grok::took_over() {
+        println!(
+            "{} {}  {}",
+            ui::s(ui::warn(), "!"),
+            ui::s(
+                ui::warn(),
+                format!("`{name}` is Grok Build now, not the Cursor CLI")
+            ),
+            ui::dim("run `imbo setup` to connect it again")
+        );
+    }
     match home.credentials().filter(|_| st.logged_in) {
         Some(c) => println!(
             "{} Signed in as {} {}",

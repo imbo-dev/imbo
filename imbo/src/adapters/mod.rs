@@ -4,14 +4,23 @@
 
 pub mod agy;
 pub mod claude;
+pub mod cline;
+pub mod cmdcode;
+pub mod codebuddy;
+pub mod codewhale;
 pub mod codex;
+pub mod copilot;
 pub mod cursor;
 pub mod dsh;
+pub mod grok;
 pub mod hermes;
 pub mod kimi;
 pub mod mcode;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
+pub mod qwen;
+mod sockets;
 pub mod zcode;
 
 use std::path::{Path, PathBuf};
@@ -30,14 +39,22 @@ use crate::paths::Home;
 /// Every tool Imbo works with. Without `IMBO_HOST` a session is recognised
 /// by the first adapter that claims it, so the order matters when two tools
 /// leave the same marks: ZCode sets Claude Code's session variable for its
-/// hooks, and tools started from a Claude Code or Codex shell inherit theirs
-/// (ADR-018).
-static ALL: [&dyn Adapter; 11] = [
+/// hooks, Grok Build sets the Cursor CLI's for its commands, and tools
+/// started from a Claude Code or Codex shell inherit theirs (ADR-018).
+static ALL: [&dyn Adapter; 19] = [
     &zcode::ZCODE,
+    &grok::GROK,
     &cursor::CURSOR,
     &mcode::MCODE,
     &kimi::KIMI,
+    &omp::OMP,
     &pi::PI,
+    &qwen::QWEN,
+    &copilot::COPILOT,
+    &cmdcode::CMDCODE,
+    &codewhale::CODEWHALE,
+    &codebuddy::CODEBUDDY,
+    &cline::CLINE,
     &hermes::HERMES,
     &dsh::DSH,
     &agy::AGY,
@@ -83,9 +100,16 @@ pub fn host(client: &str) -> Host {
         .copied()
         .find(|a| a.mcp_client().is_some_and(|c| client.starts_with(c)));
     if let Some(a) = env("IMBO_HOST").and_then(|h| get(&h)) {
-        return match by_name {
-            Some(b) if b.id() != a.id() => Host::Imported,
-            _ => Host::Tool(a),
+        // Grok Build calls itself Cursor, and besides its own config loads
+        // what Imbo wrote for other tools.
+        let imported = match by_name {
+            Some(b) if b.id() != a.id() => !a.owns_mcp(client),
+            _ => a.id() != imbo_proto::TOOL_GROK && grok::above(),
+        };
+        return if imported {
+            Host::Imported
+        } else {
+            Host::Tool(a)
         };
     }
     if by_name.is_some_and(|b| b.id() == imbo_proto::TOOL_CURSOR) {
@@ -97,19 +121,93 @@ pub fn host(client: &str) -> Host {
     }
 }
 
+/// How a tool Imbo doesn't work with shows that its agent runs a command.
+enum Mark {
+    /// It sets this variable for the command.
+    Env(&'static str),
+    /// It sets none; a process above the command is this program.
+    Program(&'static str),
+}
+
+/// The marks and what to call the tool; the first one found counts.
+const MARKS: [(Mark, &str); 5] = [
+    (Mark::Env("VIBE_SESSION"), "Mistral Vibe"),
+    (Mark::Env("LETTA_AGENT_ID"), "Letta"),
+    (Mark::Program("cn"), "Continue"),
+    (Mark::Env("AI_AGENT"), "an AI tool"),
+    (Mark::Env("AGENT"), "an AI tool"),
+];
+
+/// Why a terminal command can't act as anyone (RULE-005).
+#[derive(Debug, PartialEq)]
+pub enum Unsure {
+    /// Inside this tool's session, but not which one.
+    Session(&'static str),
+    /// Run by the agent of a tool Imbo doesn't work with; `mark` gave it
+    /// away.
+    Tool { name: &'static str, mark: String },
+}
+
 /// The session behind a terminal command as `<tool>:<session>`, from its
-/// environment (ADR-008). `Err(tool name)` when the command runs inside a
-/// tool's session that can't be told apart (RULE-005).
-pub fn terminal_actor() -> Result<Option<String>, &'static str> {
+/// environment (ADR-008); `None` when a person runs it.
+pub fn terminal_actor() -> Result<Option<String>, Unsure> {
     for a in ALL {
         if let Some(s) = a.session(&[]) {
             return Ok(Some(format!("{}:{s}", a.id())));
         }
         if a.marked() {
-            return Err(a.name());
+            return Err(Unsure::Session(a.name()));
         }
     }
-    Ok(None)
+    match other_agent(env, |program| {
+        crate::procs::ancestors()
+            .into_iter()
+            .any(|pid| runs(&crate::procs::args(pid), program))
+    }) {
+        Some(tool) => Err(tool),
+        None => Ok(None),
+    }
+}
+
+/// The agent of a tool without an adapter that runs this command, by
+/// `MARKS`; `None` when a person does.
+fn other_agent(
+    env: impl Fn(&str) -> Option<String>,
+    above: impl Fn(&str) -> bool,
+) -> Option<Unsure> {
+    MARKS.iter().find_map(|(mark, name)| {
+        let mark = match mark {
+            Mark::Env(var) => {
+                let value = env(var)?;
+                if ["", "0", "false"].contains(&value.to_lowercase().as_str()) {
+                    return None;
+                }
+                format!("{var}={value}")
+            }
+            Mark::Program(program) => {
+                if !above(program) {
+                    return None;
+                }
+                format!("started by {program}")
+            }
+        };
+        Some(Unsure::Tool { name, mark })
+    })
+}
+
+/// Whether a process started with `args` is `program`, on its own or as a
+/// script.
+fn runs(args: &[String], program: &str) -> bool {
+    let name = |a: &String| a.rsplit('/').next().unwrap_or_default().to_string();
+    let Some(first) = args.first().map(name) else {
+        return false;
+    };
+    first == program
+        || (["node", "bun"].contains(&first.as_str())
+            && args[1..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|a| name(a) == program))
 }
 
 /// What a tool process tells the daemon about its session (API-LOCAL-001).
@@ -306,6 +404,12 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// Messages reach the session over the MCP connection itself, so
+    /// `imbo mcp` waits for them and pushes them there (see `mcp::push`).
+    fn channel_push(&self) -> bool {
+        false
+    }
+
     /// When a second listener registers for a session, it replaces the one
     /// waiting; otherwise the second one ends at once (API-LOCAL-010).
     fn keep_newest(&self) -> bool {
@@ -425,6 +529,20 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
+    /// What its processes are called, for those the command's own name and
+    /// file don't show ([`runs_inside`]).
+    fn processes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// A setting of the tool that Imbo needs and that changes more than
+    /// Imbo, as the question `imbo setup` asks before it connects the tool;
+    /// without a yes the tool is skipped. `None` when there is none, or it
+    /// is on already.
+    fn consent(&self) -> Option<String> {
+        None
+    }
+
     /// One line on what connecting changes, shown before it's done
     /// (ADR-013).
     fn changes(&self) -> String;
@@ -452,8 +570,14 @@ pub fn runs_inside(pid: u32) -> Option<&'static str> {
     let command = |p: &Path| p.file_stem().map(|s| s.to_os_string());
     let mut commands = vec![("claude".into(), "Claude Code"), ("codex".into(), "Codex")];
     let mut tools: Vec<(PathBuf, &'static str)> = vec![];
-    for a in ALL {
-        if let Install::Found(p) = a.find() {
+    // Many tools are asked for their version, which takes some a second.
+    let found: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = ALL.iter().map(|a| (a, s.spawn(|| a.find()))).collect();
+        asked.into_iter().map(|(a, t)| (a, t.join())).collect()
+    });
+    for (a, install) in found {
+        commands.extend(a.processes().iter().map(|n| ((*n).into(), a.name())));
+        if let Ok(Install::Found(p)) = install {
             commands.extend(command(&p).map(|c| (c, a.name())));
             tools.push((real(p), a.name()));
         }
@@ -682,10 +806,10 @@ async fn hook_context(tool: &str, session_id: &str, limit: usize) -> Option<Stri
     res.body.get("context")?.as_str().map(str::to_string)
 }
 
-/// API-LOCAL-011 from a stop hook: no listener waits for the session, and
-/// its listeners haven't been crashing. `false` when anything fails, so the
-/// turn ends.
-async fn needs_listener(tool: &str, session_id: &str) -> bool {
+/// API-LOCAL-011 from a stop hook: whether to ask the agent for a listener
+/// before the turn ends. `again` when a stop hook already kept this turn
+/// going. `false` when anything fails, so the turn ends.
+async fn needs_listener(tool: &str, session_id: &str, again: bool) -> bool {
     let req = LocalRequest::Listening {
         tool: tool.into(),
         session_id: session_id.into(),
@@ -694,9 +818,17 @@ async fn needs_listener(tool: &str, session_id: &str) -> bool {
         return false;
     };
     match serde_json::from_value::<ListenerStatus>(res.body) {
-        Ok(st) if res.ok => !st.listening && !st.stalled,
+        Ok(st) if res.ok => ask_for_listener(&st, again),
         _ => false,
     }
+}
+
+/// No listener waits, and the session's listeners haven't been crashing. A
+/// turn is asked once, and again only when the listener it started has
+/// already handed over messages: the agent dealt with those in the same
+/// turn, and nothing listens any more.
+fn ask_for_listener(st: &ListenerStatus, again: bool) -> bool {
+    !st.listening && !st.stalled && (!again || st.handed)
 }
 
 /// What the agent writes as the description of the background `imbo wait`
@@ -871,6 +1003,161 @@ fn drop_empty(parent: &mut Map<String, Value>, key: &str) {
     }
 }
 
+/// Put Imbo's hook for `event` in `events`, replacing the one an earlier
+/// setup wrote; `None` only takes it out.
+fn set_hook(
+    events: &mut Map<String, Value>,
+    event: &str,
+    home: &Home,
+    tool: &str,
+    command: Option<&str>,
+) -> Result<(), String> {
+    let groups = events
+        .entry(event)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("the `{event}` hooks aren't a list"))?;
+    for g in groups.iter_mut() {
+        if let Some(Value::Array(hooks)) = g.get_mut("hooks") {
+            hooks.retain(|h| {
+                !h["command"]
+                    .as_str()
+                    .is_some_and(|c| our_hook(c, home, tool))
+            });
+        }
+    }
+    groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+    if let Some(command) = command {
+        groups
+            .push(json!({ "hooks": [ { "type": "command", "command": command, "timeout": 15 } ] }));
+    }
+    drop_empty(events, event);
+    Ok(())
+}
+
+/// Add `rule` to `permissions.allow` of a tool's settings, once, or take it
+/// out.
+fn allow_rule(root: &mut Map<String, Value>, rule: &str, add: bool) -> Result<(), String> {
+    if !add && !root.contains_key("permissions") {
+        return Ok(());
+    }
+    let rules = object(root, "permissions")?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("`permissions.allow` isn't a list")?;
+    let has = rules.iter().any(|r| r == rule);
+    if add && !has {
+        rules.push(json!(rule));
+    } else if !add {
+        rules.retain(|r| r != rule);
+    }
+    Ok(())
+}
+
+/// Put back what Imbo replaced, unless the user changed it since.
+fn put_back(text: &str, section: &str, key: &str, before: &Value) -> String {
+    match before[format!("{section}.{key}")].as_str() {
+        Some(was) => set_key(text, section, key, was).0,
+        None => drop_key(text, section, key),
+    }
+}
+
+/// Lines of `[section]`, as the range after its header.
+fn table(lines: &[&str], section: &str) -> Option<(usize, usize)> {
+    let head = lines
+        .iter()
+        .position(|l| l.trim() == format!("[{section}]"))?;
+    let end = lines[head + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map_or(lines.len(), |i| head + 1 + i);
+    Some((head, end))
+}
+
+/// The lines `key` takes in `lines[range]`, a list that runs over several
+/// lines included.
+fn key_lines(lines: &[&str], range: (usize, usize), key: &str) -> Option<(usize, usize)> {
+    let at = (range.0 + 1..range.1).find(|i| {
+        lines[*i]
+            .trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })?;
+    let value = lines[at].split_once('=').map_or("", |(_, v)| v).trim();
+    if !value.starts_with('[') || value.contains(']') {
+        return Some((at, at + 1));
+    }
+    let close = (at + 1..range.1)
+        .find(|i| lines[*i].contains(']'))
+        .unwrap_or(at);
+    Some((at, close + 1))
+}
+
+/// Set `key` in a TOML `[section]` to `value`, writing the table or the key
+/// when it isn't there yet; the second value is what was there before. For
+/// tools whose own `config set` can't reach a nested key.
+fn set_key(config: &str, section: &str, key: &str, value: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = config.lines().collect();
+    let line = format!("{key} = {value}");
+    let Some(range) = table(&lines, section) else {
+        let mut text = config.trim_end().to_string();
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("[{section}]\n{line}\n"));
+        return (text, None);
+    };
+    let Some((from, to)) = key_lines(&lines, range, key) else {
+        let mut out = lines[..=range.0].to_vec();
+        out.push(&line);
+        out.extend(&lines[range.0 + 1..]);
+        return (joined(&out, config), None);
+    };
+    let was = lines[from..to]
+        .iter()
+        .map(|l| l.split_once('=').map_or(*l, |(_, v)| v))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    let mut out = lines[..from].to_vec();
+    out.push(&line);
+    out.extend(&lines[to..]);
+    (joined(&out, config), Some(was))
+}
+
+/// Take `key` out of `[section]`, and the table with it once it is empty.
+fn drop_key(config: &str, section: &str, key: &str) -> String {
+    let lines: Vec<&str> = config.lines().collect();
+    let Some(range) = table(&lines, section) else {
+        return config.to_string();
+    };
+    let Some((from, to)) = key_lines(&lines, range, key) else {
+        return config.to_string();
+    };
+    let alone =
+        (range.0 + 1..range.1).all(|i| (from..to).contains(&i) || lines[i].trim().is_empty());
+    let (from, to) = if alone {
+        // The table header was written with a blank line before it; take that back too.
+        let head = range.0 - usize::from(range.0 > 0 && lines[range.0 - 1].trim().is_empty());
+        (head, range.1)
+    } else {
+        (from, to)
+    };
+    let mut out = lines[..from].to_vec();
+    out.extend(&lines[to..]);
+    joined(&out, config)
+}
+
+fn joined(lines: &[&str], like: &str) -> String {
+    let mut s = lines.join("\n");
+    if like.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
 /// `imbo` as a hook command, with `IMBO_HOME` for a second home (tests).
 fn hook_command(home: &crate::paths::Home, args: &str) -> String {
     let exe = sh_quote(&crate::paths::exe().to_string_lossy());
@@ -917,6 +1204,10 @@ mod tests {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
 
+    use super::*;
+
+    const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
+
     #[test]
     fn only_the_lines_that_differ_count() {
         for (before, after, counts) in [
@@ -931,6 +1222,96 @@ mod tests {
     }
 
     #[test]
+    fn a_toml_key_is_replaced_and_put_back() {
+        let (text, was) = set_key(TOML, "control_socket", "enabled", "true");
+        assert_eq!(was.as_deref(), Some("false"));
+        assert!(text.contains("[control_socket]\nenabled = true\n"));
+        assert!(text.contains("trust_level = \"trusted\""));
+        let back = put_back(
+            &text,
+            "control_socket",
+            "enabled",
+            &json!({ "control_socket.enabled": was }),
+        );
+        assert_eq!(back, TOML);
+    }
+
+    #[test]
+    fn a_toml_table_goes_away_with_the_key_imbo_added() {
+        let plain = "provider = \"deepseek\"\n";
+        let (text, was) = set_key(plain, "control_socket", "enabled", "true");
+        assert_eq!(was, None);
+        assert_eq!(
+            text,
+            "provider = \"deepseek\"\n\n[control_socket]\nenabled = true\n"
+        );
+        assert_eq!(drop_key(&text, "control_socket", "enabled"), plain);
+    }
+
+    fn agent(var: &str, value: &str) -> Option<Unsure> {
+        other_agent(|k| (k == var).then(|| value.to_string()), |_| false)
+    }
+
+    fn found(name: &'static str, mark: &str) -> Option<Unsure> {
+        Some(Unsure::Tool {
+            name,
+            mark: mark.into(),
+        })
+    }
+
+    #[test]
+    fn mistral_vibe_is_not_the_person() {
+        assert_eq!(
+            agent("VIBE_SESSION", "1"),
+            found("Mistral Vibe", "VIBE_SESSION=1")
+        );
+    }
+
+    #[test]
+    fn letta_is_not_the_person() {
+        assert_eq!(
+            agent("LETTA_AGENT_ID", "agent-local-0"),
+            found("Letta", "LETTA_AGENT_ID=agent-local-0")
+        );
+    }
+
+    #[test]
+    fn continue_is_not_the_person() {
+        let args = |l: &[&str]| l.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let tool = |l: &[&str]| other_agent(|_| None, |p| runs(&args(l), p));
+        let cn = found("Continue", "started by cn");
+        assert_eq!(tool(&["node", "/home/me/.npm-global/bin/cn", "--auto"]), cn);
+        assert_eq!(tool(&["node", "--no-warnings", "/opt/bin/cn"]), cn);
+        assert_eq!(tool(&["/usr/local/bin/cn"]), cn);
+        assert_eq!(tool(&["vim", "cn"]), None);
+        assert_eq!(tool(&["node", "server.js", "cn"]), None);
+        assert_eq!(tool(&[]), None);
+    }
+
+    #[test]
+    fn ai_agent_is_not_the_person() {
+        assert_eq!(
+            agent("AI_AGENT", "crush"),
+            found("an AI tool", "AI_AGENT=crush")
+        );
+    }
+
+    #[test]
+    fn agent_is_not_the_person() {
+        assert_eq!(agent("AGENT", "goose"), found("an AI tool", "AGENT=goose"));
+        assert_eq!(agent("AGENT", "1"), found("an AI tool", "AGENT=1"));
+    }
+
+    #[test]
+    fn without_marks_the_person_acts() {
+        assert_eq!(other_agent(|_| None, |_| false), None);
+        for off in ["", "0", "false", "False"] {
+            assert_eq!(agent("AGENT", off), None);
+            assert_eq!(agent("AI_AGENT", off), None);
+        }
+    }
+
+    #[test]
     fn a_long_command_is_cut_between_characters() {
         assert_eq!(super::shown("好"), ("好".into(), None));
         let (start, more) = super::shown(&"好".repeat(super::SHOWN + 5));
@@ -938,19 +1319,99 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_known_by_its_commands_name() {
-        let mut tool = std::process::Command::new("/bin/sh")
-            .arg0("/somewhere/else/codex")
-            .args(["-c", "sleep 5 & echo $!; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pid = String::new();
-        let mut out = std::io::BufReader::new(tool.stdout.take().unwrap());
-        out.read_line(&mut pid).unwrap();
-        let found = super::runs_inside(pid.trim().parse().unwrap());
-        tool.kill().unwrap();
-        tool.wait().unwrap();
-        assert_eq!(found, Some("Codex"));
+    fn a_turn_is_asked_again_only_after_its_listener_handed_messages_over() {
+        let none = ListenerStatus::default();
+        let handed = ListenerStatus {
+            handed: true,
+            ..Default::default()
+        };
+        assert!(ask_for_listener(&none, false));
+        assert!(!ask_for_listener(&none, true));
+        assert!(ask_for_listener(&handed, true));
+        for st in [
+            ListenerStatus {
+                listening: true,
+                ..handed.clone()
+            },
+            ListenerStatus {
+                stalled: true,
+                ..handed
+            },
+        ] {
+            assert!(!ask_for_listener(&st, false) && !ask_for_listener(&st, true));
+        }
+    }
+
+    #[test]
+    fn hooks_are_replaced_and_taken_out_leaving_others() {
+        let home = Home {
+            dir: crate::paths::user_home().join(".imbo"),
+        };
+        let mut events = json!({
+            "Stop": [
+                { "hooks": [ { "type": "command", "command": "/old/imbo hook zcode Stop" } ] },
+                { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] }
+            ]
+        });
+        let events = events.as_object_mut().unwrap();
+        set_hook(
+            events,
+            "Stop",
+            &home,
+            "zcode",
+            Some("/new/imbo hook zcode Stop"),
+        )
+        .unwrap();
+        let commands: Vec<_> = events["Stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands, ["my-stop.sh", "/new/imbo hook zcode Stop"]);
+        set_hook(events, "Stop", &home, "zcode", None).unwrap();
+        set_hook(events, "UserPromptSubmit", &home, "zcode", None).unwrap();
+        assert_eq!(
+            Value::Object(events.clone()),
+            json!({ "Stop": [ { "hooks": [ { "type": "command", "command": "my-stop.sh" } ] } ] })
+        );
+    }
+
+    #[test]
+    fn allow_rule_is_added_once_and_removed() {
+        const RULE: &str = "Mcp(imbo:*)";
+        let mut v = json!({ "permissions": { "allow": ["Shell(ls)"], "deny": [] }, "model": "x" });
+        let root = v.as_object_mut().unwrap();
+        allow_rule(root, RULE, true).unwrap();
+        allow_rule(root, RULE, true).unwrap();
+        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)", RULE]));
+        allow_rule(root, RULE, false).unwrap();
+        assert_eq!(root["permissions"]["allow"], json!(["Shell(ls)"]));
+        let mut empty = Map::new();
+        allow_rule(&mut empty, RULE, false).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_tool_is_known_by_what_its_process_is_called() {
+        for (called, tool) in [
+            ("/somewhere/else/codex", "Codex"),
+            ("command-code", "Command Code"),
+            ("/somewhere/else/cline/bin/.cline", "Cline CLI"),
+        ] {
+            let mut run = std::process::Command::new("/bin/sh")
+                .arg0(called)
+                .args(["-c", "sleep 5 & echo $!; wait"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pid = String::new();
+            let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
+            out.read_line(&mut pid).unwrap();
+            let found = runs_inside(pid.trim().parse().unwrap());
+            run.kill().unwrap();
+            run.wait().unwrap();
+            assert_eq!(found, Some(tool));
+        }
     }
 }

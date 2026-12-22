@@ -162,11 +162,9 @@ impl Adapter for Mcode {
                         "hookEventName": "UserPromptSubmit", "additionalContext": ctx } });
                     Some(out.to_string())
                 }
-                // Asked once per turn: a second stop of the same turn ends it.
                 "Stop" => {
-                    if input["stop_hook_active"].as_bool() == Some(true)
-                        || !super::needs_listener(self.id(), session_id).await
-                    {
+                    let again = input["stop_hook_active"].as_bool() == Some(true);
+                    if !super::needs_listener(self.id(), session_id, again).await {
                         return None;
                     }
                     Some(json!({ "decision": "block", "reason": rearm() }).to_string())

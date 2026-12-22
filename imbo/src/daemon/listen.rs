@@ -3,7 +3,7 @@
 //! print a notice, and confirm. The tool then starts a turn, and the agent
 //! takes the messages with Imbo's inbox tool: that pull is the delivery.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +47,9 @@ static LISTENERS: LazyLock<Mutex<HashMap<Key, Listener>>> = LazyLock::new(Defaul
 /// How each session's last 3 listeners ended: `true` for a short life with
 /// nothing handed over.
 static ENDS: LazyLock<Mutex<HashMap<Key, VecDeque<bool>>>> = LazyLock::new(Default::default);
+/// Sessions whose listener has handed over messages since `status` last
+/// answered for them.
+static HANDED: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
 /// Notices given per session and message.
 static NOTICES: LazyLock<Mutex<HashMap<Key, HashMap<MessageId, u8>>>> =
     LazyLock::new(Default::default);
@@ -76,6 +79,7 @@ pub fn sessions(tool: &str) -> Vec<String> {
 
 /// API-LOCAL-011.
 pub fn status(tool: &str, session_id: &str) -> ListenerStatus {
+    let handed = HANDED.lock().unwrap().remove(&key(tool, session_id));
     let ends = ENDS.lock().unwrap();
     let stalled = ends
         .get(&key(tool, session_id))
@@ -83,6 +87,7 @@ pub fn status(tool: &str, session_id: &str) -> ListenerStatus {
     ListenerStatus {
         listening: waiting(tool, session_id),
         stalled,
+        handed,
     }
 }
 
@@ -216,6 +221,7 @@ pub async fn serve(
             && confirmed(&mut lines).await
         {
             noticed(&key, &waiting.iter().map(|m| m.id).collect::<Vec<_>>());
+            HANDED.lock().unwrap().insert(key);
         }
         return;
     }
@@ -273,6 +279,9 @@ pub async fn serve(
             Some(Event::Hand(text, done)) => {
                 let ok = reply(&mut w, &WaitReply { text: Some(text), already: false }).await
                     && confirmed(&mut lines).await;
+                if ok {
+                    HANDED.lock().unwrap().insert(key.clone());
+                }
                 let _ = done.send(ok);
                 record(&key, false);
                 if !ok {
