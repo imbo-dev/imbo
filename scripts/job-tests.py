@@ -169,7 +169,7 @@ def until(key, id, test, wait=8):
         j = job(key, id)
         if test(j) or time.time() > end:
             return j
-        time.sleep(0.4)  # 120 requests a minute for one key
+        time.sleep(0.2)
 
 
 def begin(pc, key, **more):
@@ -513,7 +513,7 @@ def case_keys():
     ok("别的账号看不到、停不了", (s, s2) == (404, 404), f"{s} {s2}")
     listed = json.dumps(req("GET", "/v1/programs", P.app_token("dave@imbo.test"))[1])
     ok("钥匙只在新建时给一次", key not in listed and "whsec_" not in listed and key[-4:] in listed, "列表里只有末四位")
-    s = [req("GET", f"/v1/jobs/{id}", key)[0] for _ in range(125)]
+    s = [req("GET", f"/v1/jobs/{id}", key)[0] for _ in range(610)]
     ok("查得太勤会被拦", 429 in s and s[0] == 200, f"第 {s.index(429) + 1 if 429 in s else '-'} 次")
 
 

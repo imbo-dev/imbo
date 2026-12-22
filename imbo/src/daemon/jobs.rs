@@ -37,10 +37,18 @@ pub fn places(home: &Home) -> BTreeMap<Uuid, Place> {
         .unwrap_or_default()
 }
 
-pub fn save_places(home: &Home, places: &BTreeMap<Uuid, Place>) -> anyhow::Result<()> {
+/// One command at a time, so that none loses what another just wrote.
+pub fn change_places(
+    home: &Home,
+    f: impl FnOnce(&mut BTreeMap<Uuid, Place>),
+) -> anyhow::Result<()> {
+    let lock = std::fs::File::create(home.programs_path().with_extension("lock"))?;
+    lock.lock()?;
+    let mut all = places(home);
+    f(&mut all);
     write_private(
         &home.programs_path(),
-        &serde_json::to_vec_pretty(places).unwrap_or_default(),
+        &serde_json::to_vec_pretty(&all).unwrap_or_default(),
     )
 }
 
@@ -88,6 +96,10 @@ struct Held {
     /// The session has said its last word; all it does now is end its turn.
     #[serde(default)]
     handed_in: bool,
+    /// The session is only here to be closed: the job is over, or didn't
+    /// begin. On disk, so that a daemon that restarts still closes it.
+    #[serde(default)]
+    closing: bool,
     #[serde(skip)]
     seen: Seen,
 }
@@ -142,7 +154,8 @@ impl Jobs {
 
     /// Every job the server may count on being here.
     pub fn ids(&self) -> Vec<Uuid> {
-        let all = self.held.keys().chain(self.opening.keys());
+        let open = self.held.iter().filter(|(_, h)| !h.closing);
+        let all = open.map(|(id, _)| id).chain(self.opening.keys());
         all.chain(self.refused.keys()).copied().collect()
     }
 
@@ -163,9 +176,9 @@ impl Jobs {
         self.held.get_mut(&id).map(|h| f(&mut h.seen))
     }
 
-    fn forget(&mut self, id: Uuid) -> Option<Held> {
+    fn forget(&mut self, id: Uuid) {
         let _ = std::fs::remove_file(dir(&self.home).join(format!("{id}.json")));
-        self.held.remove(&id)
+        self.held.remove(&id);
     }
 
     fn of_session(&self, tool: &str, session: &str) -> Option<(Uuid, Held)> {
@@ -197,36 +210,30 @@ pub fn begin(d: D, order: JobOrder) {
     }
     tokio::spawn(async move {
         let opened = open(&d, &order).await;
-        let stopped = {
+        let begun = {
             let mut jobs = d.jobs.lock().unwrap();
             let stopped = jobs.opening.remove(&id) == Some(true);
             match &opened {
-                Ok(h) if !stopped => {
-                    jobs.held.insert(id, h.clone());
-                    jobs.change(id, |_| ());
-                }
+                Ok(()) if !stopped => jobs.change(id, |h| h.closing = false),
                 Err(why) if !stopped => {
                     jobs.refused.insert(id, why.clone());
                 }
                 _ => {}
             }
-            stopped
+            jobs.held.get(&id).filter(|h| !h.closing).cloned()
         };
-        match opened {
-            Ok(h) if stopped => close(&h).await,
-            Ok(h) => {
-                info!(job = %id, session = %h.session, "job opened");
-                // The server looks the session up by this presence.
-                d.flush_presence();
-                d.send_frame(opened_frame(id, &h));
-            }
-            Err((error, reason)) => {
-                warn!(job = %id, error, reason, "job not opened");
-                if !stopped {
-                    d.send_frame(ended_frame(id, error, reason));
-                }
-            }
+        if let Some(h) = begun {
+            info!(job = %id, session = %h.session, "job opened");
+            // The server looks the session up by this presence.
+            d.flush_presence();
+            d.send_frame(opened_frame(id, &h));
+            return;
         }
+        if let Err((error, reason)) = opened {
+            warn!(job = %id, error, reason, "job not opened");
+            d.send_frame(ended_frame(id, error, reason));
+        }
+        close(d, id).await;
     });
 }
 
@@ -249,8 +256,9 @@ fn ended_frame(job_id: Uuid, error: String, reason: String) -> ClientFrame {
     }
 }
 
-/// A new session that has the job; the error is the job's, with a reason.
-async fn open(d: &D, o: &JobOrder) -> Result<Held, (String, String)> {
+/// A new session that has the job, kept as one to close until the job has
+/// begun; the error is the job's, with a reason.
+async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     let no = |why: String| ("not_opened".to_string(), why);
     if let Some(s) = &o.content.schema {
         fit::schema(s).map_err(|e| ("bad_schema".to_string(), e))?;
@@ -269,40 +277,59 @@ async fn open(d: &D, o: &JobOrder) -> Result<Held, (String, String)> {
         return Err(no(format!("{} {ON_A_PLAN}", a.name())));
     }
     let q = a.launch_quiet(&folder).await.map_err(no)?;
-    let mut held = Held {
-        tool: place.tool,
-        folder,
-        session: q.session_id,
-        schema: o.content.schema.clone(),
-        owed: None,
-        asked: false,
-        answers: vec![],
-        heard: vec![],
-        handed_in: false,
-        seen: Seen::default(),
-    };
-    let Some(session) = spawn::online(d, a, &held.session).await else {
-        close(&held).await;
-        return Err(no(
-            "It opened but didn't connect to Imbo within 45 seconds.".into(),
-        ));
-    };
-    held.session = session;
-    if let Err(e) = a.note(&held.session, &job::first(o, &tool_name(a))).await {
-        close(&held).await;
-        return Err(no(format!("It opened but didn't take the job: {e}")));
+    {
+        let held = Held {
+            tool: place.tool,
+            folder,
+            session: q.session_id.clone(),
+            schema: o.content.schema.clone(),
+            owed: None,
+            asked: false,
+            answers: vec![],
+            heard: vec![],
+            handed_in: false,
+            closing: true,
+            seen: Seen::default(),
+        };
+        let mut jobs = d.jobs.lock().unwrap();
+        jobs.held.insert(o.job_id, held);
+        jobs.change(o.job_id, |_| ());
     }
-    Ok(held)
+    let session = spawn::online(d, a, &q.session_id)
+        .await
+        .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds.".into()))?;
+    let id = session.clone();
+    d.jobs.lock().unwrap().change(o.job_id, |h| h.session = id);
+    a.note(&session, &job::first(o, &tool_name(a)))
+        .await
+        .map_err(|e| no(format!("It opened but didn't take the job: {e}")))
 }
 
-async fn close(h: &Held) {
-    let Some(a) = adapters::get(&h.tool) else {
+/// Close a job's session, if it has one. One that has handed the job in
+/// gets to end its turn first.
+async fn close(d: D, id: Uuid) {
+    let held = d.jobs.lock().unwrap().held.get(&id).cloned();
+    let Some((h, a)) = held.and_then(|h| adapters::get(&h.tool).map(|a| (h, a))) else {
         return;
     };
-    match a.close(&h.folder, &h.session).await {
-        Ok(()) => info!(session = %h.session, "job session closed"),
-        Err(e) => warn!(session = %h.session, error = %e, "job session not closed"),
+    let until = Instant::now() + Duration::from_secs(20);
+    while h.handed_in && Instant::now() < until {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if a.doing(&h.session).await != Some(Doing::Working) {
+            break;
+        }
     }
+    for _ in 0..3 {
+        match a.close(&h.folder, &h.session).await {
+            Ok(()) => {
+                info!(session = %h.session, "job session closed");
+                break;
+            }
+            Err(e) => warn!(session = %h.session, error = %e, "job session not closed"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    d.jobs.lock().unwrap().forget(id);
 }
 
 // ---- The server's side ----
@@ -311,7 +338,7 @@ async fn close(h: &Held) {
 /// and answers what is already over with `job_stop`.
 pub fn connected(d: &D) {
     let jobs = d.jobs.lock().unwrap();
-    for (id, h) in &jobs.held {
+    for (id, h) in jobs.held.iter().filter(|(_, h)| !h.closing) {
         d.send_frame(opened_frame(*id, h));
         if let Some(Owed::Ended { error, reason }) = &h.owed {
             d.send_frame(ended_frame(*id, error.clone(), reason.clone()));
@@ -324,7 +351,7 @@ pub fn connected(d: &D) {
 
 pub fn answer(d: &D, id: Uuid, n: i32, about: &str, allow: bool, c: &QuestionContent) {
     let mut jobs = d.jobs.lock().unwrap();
-    let Some(h) = jobs.held.get(&id) else {
+    let Some(h) = jobs.held.get(&id).filter(|h| !h.closing) else {
         return;
     };
     if h.heard.contains(&n) {
@@ -338,36 +365,22 @@ pub fn answer(d: &D, id: Uuid, n: i32, about: &str, allow: bool, c: &QuestionCon
     }
 }
 
-/// The job is over. A session that has handed it in gets to end its turn.
+/// The job is over.
 pub fn stop(d: &D, id: Uuid) {
-    let held = {
+    {
         let mut jobs = d.jobs.lock().unwrap();
+        jobs.refused.remove(&id);
         if let Some(stopped) = jobs.opening.get_mut(&id) {
             *stopped = true;
+            return;
         }
-        jobs.refused.remove(&id);
-        jobs.forget(id)
-    };
-    let Some(h) = held else {
-        return;
-    };
-    info!(job = %id, session = %h.session, handed_in = h.handed_in, "job over");
-    tokio::spawn(async move {
-        if h.handed_in {
-            let until = Instant::now() + Duration::from_secs(20);
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let doing = match adapters::get(&h.tool) {
-                    Some(a) => a.doing(&h.session).await,
-                    None => None,
-                };
-                if doing != Some(Doing::Working) || Instant::now() > until {
-                    break;
-                }
-            }
+        if jobs.held.get(&id).is_none_or(|h| h.closing) {
+            return;
         }
-        close(&h).await;
-    });
+        jobs.change(id, |h| h.closing = true);
+    }
+    info!(job = %id, "job over");
+    tokio::spawn(close(d.clone(), id));
 }
 
 // ---- Watching ----
@@ -385,13 +398,22 @@ const ASK_EVERY: u32 = 3;
 const REMIND_AFTER: [u32; 2] = [10, 100];
 
 pub async fn watch(d: D) {
+    let left: Vec<Uuid> = {
+        let jobs = d.jobs.lock().unwrap();
+        let closing = jobs.held.iter().filter(|(_, h)| h.closing);
+        closing.map(|(id, _)| *id).collect()
+    };
+    for id in left {
+        tokio::spawn(close(d.clone(), id));
+    }
     let mut looks: u32 = 0;
     loop {
         tokio::time::sleep(LOOK).await;
         looks = looks.wrapping_add(1);
         let held: Vec<(Uuid, Held)> = {
             let jobs = d.jobs.lock().unwrap();
-            jobs.held.iter().map(|(id, h)| (*id, h.clone())).collect()
+            let open = jobs.held.iter().filter(|(_, h)| !h.closing);
+            open.map(|(id, h)| (*id, h.clone())).collect()
         };
         for (id, h) in held {
             look(&d, id, h, looks).await;
@@ -548,7 +570,7 @@ const OVER: &str =
 pub async fn report(d: &D, tool: &str, session: &str, mut r: JobReport) -> LocalResponse {
     let no = |code, detail: &str| LocalResponse::err(Problem::new(code, detail));
     let held = d.jobs.lock().unwrap().of_session(tool, session);
-    let Some((id, h)) = held.filter(|(_, h)| !h.handed_in) else {
+    let Some((id, h)) = held.filter(|(_, h)| !h.handed_in && !h.closing) else {
         return no(ErrorCode::NotFound, OVER);
     };
     match r.action.as_str() {
@@ -671,6 +693,34 @@ mod tests {
         assert_eq!(fit(json!("{\"n\": 1}")), Ok(json!({ "n": 1 })));
         assert!(fit(json!("{\"m\": 1}")).unwrap_err()[0].contains("object"));
         assert_eq!(fitted(None, json!("{}")), Ok(json!("{}")));
+    }
+
+    #[test]
+    fn programs_added_at_once_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("imbo-places-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = Home { dir: dir.clone() };
+        std::thread::scope(|s| {
+            for _ in 0..20 {
+                s.spawn(|| {
+                    let place = Place {
+                        name: "x".into(),
+                        tool: "claude-code".into(),
+                        folder: Folder {
+                            path: "/x".into(),
+                            config: "/y".into(),
+                        },
+                    };
+                    change_places(&home, |all| {
+                        all.insert(Uuid::now_v7(), place);
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let kept = places(&home).len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, 20);
     }
 
     #[test]

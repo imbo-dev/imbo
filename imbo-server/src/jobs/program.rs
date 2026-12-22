@@ -56,7 +56,7 @@ async fn program(st: &St, headers: &HeaderMap) -> ApiResult<Program> {
     .ok_or_else(bad)?;
     if let Err(wait) = st
         .limiter
-        .hit(&format!("program:{id}"), 120, Duration::from_secs(60))
+        .hit(&format!("program:{id}"), 600, Duration::from_secs(60))
     {
         return Err(rate_limited(
             "program",

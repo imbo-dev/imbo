@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{Reported, api, api_as, pad, tool_name};
 use crate::adapters::{self, Adapter, Folder};
-use crate::daemon::jobs::{ON_A_PLAN, Place, on_a_plan, places, save_places};
+use crate::daemon::jobs::{ON_A_PLAN, Place, change_places, on_a_plan};
 use crate::local::env_actor;
 use crate::paths::{Home, tilde};
 use crate::ui;
@@ -260,14 +260,15 @@ async fn add(
     )
     .await?;
     let p = made.program;
-    let mut known = places(&home);
     let place = Place {
         name: p.program.name.clone(),
         tool: a.id().into(),
         folder: folder.clone(),
     };
-    known.insert(p.program.id, place);
-    if let Err(e) = save_places(&home, &known) {
+    let kept = change_places(&home, |all| {
+        all.insert(p.program.id, place);
+    });
+    if let Err(e) = kept {
         // A key without a place to work can't do anything; don't leave one.
         let _ = api("DELETE", &format!("/v1/programs/{}", p.program.id), None).await;
         return Err(e);
@@ -389,11 +390,9 @@ async fn remove(program: &str, yes: bool) -> anyhow::Result<()> {
         }
     }
     api("DELETE", &format!("/v1/programs/{}", p.program.id), None).await?;
-    let home = Home::resolve();
-    let mut known = places(&home);
-    if known.remove(&p.program.id).is_some() {
-        save_places(&home, &known)?;
-    }
+    change_places(&Home::resolve(), |all| {
+        all.remove(&p.program.id);
+    })?;
     ui::ok_line(&format!(
         "The key of {} no longer works, and its jobs have ended.",
         ui::heading(name)
