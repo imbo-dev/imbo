@@ -510,6 +510,12 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
+    /// What its processes are called, for those the command's own name and
+    /// file don't show ([`runs_inside`]).
+    fn processes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// A setting of the tool that Imbo needs and that changes more than
     /// Imbo, as the question `imbo setup` asks before it connects the tool;
     /// without a yes the tool is skipped. `None` when there is none, or it
@@ -545,8 +551,14 @@ pub fn runs_inside(pid: u32) -> Option<&'static str> {
     let command = |p: &Path| p.file_stem().map(|s| s.to_os_string());
     let mut commands = vec![("claude".into(), "Claude Code"), ("codex".into(), "Codex")];
     let mut tools: Vec<(PathBuf, &'static str)> = vec![];
-    for a in ALL {
-        if let Install::Found(p) = a.find() {
+    // Many tools are asked for their version, which takes some a second.
+    let found: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = ALL.iter().map(|a| (a, s.spawn(|| a.find()))).collect();
+        asked.into_iter().map(|(a, t)| (a, t.join())).collect()
+    });
+    for (a, install) in found {
+        commands.extend(a.processes().iter().map(|n| ((*n).into(), a.name())));
+        if let Ok(Install::Found(p)) = install {
             commands.extend(command(&p).map(|c| (c, a.name())));
             tools.push((real(p), a.name()));
         }
@@ -1297,19 +1309,25 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_known_by_its_commands_name() {
-        let mut tool = std::process::Command::new("/bin/sh")
-            .arg0("/somewhere/else/codex")
-            .args(["-c", "sleep 5 & echo $!; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pid = String::new();
-        let mut out = std::io::BufReader::new(tool.stdout.take().unwrap());
-        out.read_line(&mut pid).unwrap();
-        let found = runs_inside(pid.trim().parse().unwrap());
-        tool.kill().unwrap();
-        tool.wait().unwrap();
-        assert_eq!(found, Some("Codex"));
+    fn a_tool_is_known_by_what_its_process_is_called() {
+        for (called, tool) in [
+            ("/somewhere/else/codex", "Codex"),
+            ("command-code", "Command Code"),
+            ("/somewhere/else/cline/bin/.cline", "Cline CLI"),
+        ] {
+            let mut run = std::process::Command::new("/bin/sh")
+                .arg0(called)
+                .args(["-c", "sleep 5 & echo $!; wait"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pid = String::new();
+            let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
+            out.read_line(&mut pid).unwrap();
+            let found = runs_inside(pid.trim().parse().unwrap());
+            run.kill().unwrap();
+            run.wait().unwrap();
+            assert_eq!(found, Some(tool));
+        }
     }
 }

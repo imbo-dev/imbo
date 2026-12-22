@@ -139,6 +139,12 @@ impl Adapter for Cline {
         }
     }
 
+    /// The program behind the `cline` script. The hub runs without the
+    /// script.
+    fn processes(&self) -> &'static [&'static str] {
+        &[".cline"]
+    }
+
     fn changes(&self) -> String {
         format!("Cline CLI  {}  plugin imbo", tilde(&plugin_file()))
     }

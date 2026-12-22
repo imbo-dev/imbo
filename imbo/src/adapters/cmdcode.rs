@@ -142,6 +142,11 @@ impl Adapter for CmdCode {
         }
     }
 
+    /// It names itself this, whichever of its commands started it.
+    fn processes(&self) -> &'static [&'static str] {
+        &["command-code"]
+    }
+
     fn changes(&self) -> String {
         format!("Command Code  {}  mod imbo", tilde(&mod_file()))
     }
