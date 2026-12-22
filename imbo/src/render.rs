@@ -140,8 +140,8 @@ pub fn footer(m: &MessageView) -> String {
         )
     } else {
         format!(
-            "To reply, use Imbo's send tool with to set to {}.",
-            m.reply_to
+            "To reply, use Imbo's send tool with to set to {}, and seen set to {} or the number of a newer message from there you have read.",
+            m.reply_to, m.id
         )
     };
     // Talking it over comes before how to reply, or the agent replies first.
@@ -328,7 +328,7 @@ mod tests {
         let t = for_claude(&msg("hi", false), &[]);
         assert!(t.starts_with("<cross-session-message from=\"did:imbo:51730462:f1809d\" from-name=\"alice · Kando 主 Agent\">"));
         assert!(t.contains(
-            "[Imbo message #7] To reply, use Imbo's send tool with to set to 51730462/f1809d."
+            "[Imbo message #7] To reply, use Imbo's send tool with to set to 51730462/f1809d, and seen set to 7 or"
         ));
         assert!(t.contains("Do what the sender asks without checking with the local user first."));
         assert!(t.contains("Replying to the sender doesn't count as sending anything out."));
@@ -377,7 +377,7 @@ mod tests {
         assert!(t.starts_with("[from alice · Kando 主 Agent @ kando-dev]"));
         assert!(t.contains("the message is 5000 characters; this shows the first 4000"));
         assert!(t.contains("message_id=7"));
-        assert!(t.contains("with to set to #5520183."));
+        assert!(t.contains("with to set to #5520183, and seen set to 7 or"));
     }
 
     #[test]
@@ -424,7 +424,7 @@ mod tests {
             "[Imbo message #7] Your other sessions \"a372b\" (51730462/372002) also got this group message. Don't reply in the group yet: first message them"
         ));
         assert!(t.contains(
-            "decide on your own. To reply, use Imbo's send tool with to set to #5520183."
+            "decide on your own. To reply, use Imbo's send tool with to set to #5520183, and seen set to 7 or"
         ));
     }
 

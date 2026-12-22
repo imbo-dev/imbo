@@ -39,6 +39,8 @@ pub struct SendIn {
     files: Option<Vec<Uuid>>,
     quote: Option<i64>,
     quote_text: Option<String>,
+    /// The newest message in this chat the sending session has read.
+    seen: Option<i64>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -592,6 +594,9 @@ pub async fn send(
             ),
         ));
     }
+    if let (Some(seen), Some(actor)) = (req.seen, &c.actor) {
+        check_seen(&st, &c, actor.id, &target, seen).await?;
+    }
     let done = store(
         &st,
         &c,
@@ -603,6 +608,47 @@ pub async fn send(
     )
     .await?;
     Ok((StatusCode::CREATED, Json(done)))
+}
+
+/// Two sessions writing at once talk past each other: what came in while
+/// this one wrote is handed back instead of sending.
+async fn check_seen(st: &St, c: &Caller, actor: Uuid, target: &Target, seen: i64) -> ApiResult<()> {
+    let group = match target {
+        Target::Group(g) => Some(g.id),
+        Target::Direct { .. } => None,
+    };
+    let newer: Vec<i64> = sqlx::query_scalar(
+        "SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE d.agent_id = $1 AND m.id > $2 AND m.from_agent_id IS NOT NULL
+           AND c.group_id IS NOT DISTINCT FROM $3 ORDER BY m.id LIMIT 10",
+    )
+    .bind(actor)
+    .bind(seen)
+    .bind(group)
+    .fetch_all(&st.db)
+    .await?;
+    let Some(last) = newer.last() else {
+        return Ok(());
+    };
+    let text: String = views::messages(&st.db, &newer, c.account_id)
+        .await?
+        .iter()
+        .map(|m| {
+            format!(
+                "\n\n[Imbo message #{}] from {}\n{}",
+                m.id,
+                m.from.display(),
+                m.body
+            )
+        })
+        .collect();
+    Err(err(
+        ErrorCode::InvalidRequest,
+        format!(
+            "Not sent: this came in while you were writing. Read it, then decide whether you still need to send anything; if so, call send again with seen={last}.{text}"
+        ),
+    ))
 }
 
 /// Stores a message from the caller to `target` with its deliveries, the

@@ -90,7 +90,8 @@ fn tools(paste: Option<Paste>, prefix: &str) -> Vec<Tool> {
                 "type": "array", "items": { "type": "string" },
                 "description": "Files to attach, as absolute local paths; up to 20, 100 MB in total"
             },
-            "quote": { "type": "integer", "description": "Only when you need to say which message this answers: its number, N in [Imbo message #N]" }
+            "quote": { "type": "integer", "description": "Only when you need to say which message this answers: its number, N in [Imbo message #N]" },
+            "seen": { "type": "integer", "description": "When answering another session or a group: the number of the newest message from there you have read. If something newer came in, nothing is sent and you get it to read first" }
         },
         "required": ["to"]
     });
@@ -512,6 +513,9 @@ impl Imbo {
                 }
                 if let Some(id) = a.get("quote") {
                     req["quote"] = id.clone();
+                }
+                if let Some(id) = arg_i64(a, "seen") {
+                    req["seen"] = json!(id);
                 }
                 let (v, unread) = self.call(actor, "POST", "/v1/messages", Some(req)).await?;
                 let r: SendResponse = serde_json::from_value(v).map_err(|_| bad_reply())?;
