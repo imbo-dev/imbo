@@ -8,7 +8,8 @@ API-LOCAL-008, ADR-069), against the local server.
 
 alice's daemon runs with IMBO_FAULT_INJECT=file-wait, the fault point of
 docs/TEST.md §3: looking at a file to send never finishes, as it doesn't
-while macOS waits for someone to allow access to that folder. The case
+while macOS waits for someone to allow access to that folder; elsewhere
+nobody is asked, and the message only says how long it waited. The case
 starts its own server and seed the way parity-tests.py does, writes its
 lines to docs/test-runs/<run>-tc-NNN.txt (with RUN_HEADER, if set, on the
 first line) and exits 1 when any step failed. Standard library only.
@@ -78,7 +79,8 @@ def tc650():
     OUT.append(f"前置:alice 常驻程序带 IMBO_FAULT_INJECT=file-wait(起来了={up});待发文件 {n1}")
 
     code, out, took = timed("alice", "send", str(B), "T650-1", "--file", n1)
-    waiting = "Cannot read the file" in out and "macOS" in out and n1 in out
+    why = "macOS is probably asking" if sys.platform == "darwin" else "it didn't open in 10 seconds"
+    waiting = "Cannot read the file" in out and why in out and n1 in out
     check(650, 1, "打不开的文件只让这次发送失败",
           code == 1 and waiting and 10 <= took <= 20, f"退出码 {code},{took} 秒,输出 {out!r}")
 
