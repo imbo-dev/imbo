@@ -21,7 +21,7 @@ use super::Body;
 use super::messages::ReadIn;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
-use crate::rooms::{self, Which};
+use crate::rooms::{self, WAITING, Which};
 use crate::state::St;
 use crate::{avatar, safety, views};
 
@@ -88,8 +88,9 @@ pub async fn list(
         return Ok(Json(ChatsResponse { conversations }).into_response());
     }
     // `pending` stops counting what never reached my inbox at 999, so a chat
-    // nobody opens costs no more to list than one that is read.
-    let rows: Vec<ConvRow> = sqlx::query_as(
+    // nobody opens costs no more to list than one that is read. A count and
+    // not NOT EXISTS there: the planner would join the whole of deliveries.
+    let sql = format!(
         "WITH mine AS (
            SELECT cv.id, cv.kind, cv.group_id,
                   CASE WHEN cv.account_lo = $1 THEN cv.account_hi ELSE cv.account_lo END AS peer_id
@@ -97,21 +98,18 @@ pub async fn list(
            WHERE (cv.kind = 'direct' AND $1 IN (cv.account_lo, cv.account_hi)
                   AND cv.account_lo <> cv.account_hi)
               OR cv.group_id IN (SELECT group_id FROM group_members WHERE account_id = $1)
-         )
+         ), waiting AS ({WAITING})
          SELECT mine.id, mine.kind, mine.group_id, g.name AS group_name, g.avatar_id AS group_avatar,
                 mine.peer_id, p.name AS peer_name,
                 (SELECT max(m.id) FROM messages m WHERE m.conversation_id = mine.id
                    AND (mine.kind = 'direct' OR m.from_account NOT IN
                         (SELECT blocked_id FROM blocks WHERE account_id = $1))) AS last_id,
-                (SELECT count(*) FROM deliveries d JOIN messages m ON m.id = d.message_id
-                 JOIN agents t ON t.id = d.agent_id
-                 WHERE m.conversation_id = mine.id AND d.account_id = $1 AND t.tool = 'terminal'
-                   AND d.state IN ('pending', 'pushed'))
-                + (SELECT count(*) FROM (SELECT 1 FROM messages m
+                coalesce(w.n, 0) + (SELECT count(*) FROM (SELECT 1 FROM messages m
                    WHERE m.conversation_id = mine.id AND m.id > coalesce(cp.read_up_to, 0)
                      AND m.from_account <> $1
-                     AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
-                                     WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal')
+                     AND (SELECT count(*) FROM deliveries d
+                          WHERE d.message_id = m.id AND d.agent_id = ANY (ARRAY(
+                            SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))) = 0
                      AND (mine.kind = 'direct'
                           OR (m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $1)
                               AND m.created_at >= (SELECT joined_at FROM group_members
@@ -123,13 +121,15 @@ pub async fn list(
                   OR EXISTS (SELECT 1 FROM group_prefs gp
                              WHERE gp.account_id = $1 AND gp.group_id = mine.group_id AND gp.muted) AS muted
          FROM mine
+         LEFT JOIN waiting w ON w.id = mine.id
          LEFT JOIN chat_groups g ON g.id = mine.group_id
          LEFT JOIN accounts p ON p.id = mine.peer_id
-         LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = mine.id",
-    )
-    .bind(c.account_id)
-    .fetch_all(&st.db)
-    .await?;
+         LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = mine.id"
+    );
+    let rows: Vec<ConvRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.account_id)
+        .fetch_all(&st.db)
+        .await?;
     let mut rows: Vec<ConvRow> = rows
         .into_iter()
         .filter(|r| r.kind == "group" || r.last_id.is_some())
@@ -410,35 +410,52 @@ pub async fn new_messages(
     }
     let mut found: Vec<(i64, bool)> = match q.after {
         None => vec![],
+        // One page is among the `$3` conversations whose first new line is
+        // the oldest, and no newer than the last of those lines: the others
+        // have at least that many lines before their own.
         Some(after) => {
             sqlx::query_as(
                 "WITH mine AS MATERIALIZED (
-                   SELECT c.id, c.kind, c.last_id FROM conversations c
-                   WHERE ($4 OR c.kind IN ('direct', 'group')) AND (
-                     c.account_lo = $1 OR c.account_hi = $1
-                     OR c.in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
-                     OR c.id IN (SELECT conversation_id FROM channel_people WHERE account_id = $1 AND group_id IS NULL)))
-                 SELECT id, event FROM (
-                   SELECT m.id, false AS event FROM mine
+                   SELECT id, kind, last_id FROM conversations
+                   WHERE ($4 OR kind = 'group') AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
+                   UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_lo = $1
+                   UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
+                   UNION ALL SELECT c.id, c.kind, c.last_id FROM channel_people p JOIN conversations c ON c.id = p.conversation_id
+                   WHERE $4 AND p.account_id = $1 AND p.group_id IS NULL
+                 ), firsts AS MATERIALIZED (
+                   SELECT c.id, c.kind, false AS event, f.id AS first FROM mine c
                    CROSS JOIN LATERAL (
-                     SELECT m.id FROM messages m
-                     WHERE m.conversation_id = mine.id AND m.id > $2
-                       AND (mine.kind = 'direct' OR m.from_account NOT IN
-                            (SELECT blocked_id FROM blocks WHERE account_id = $1))
-                     ORDER BY m.id LIMIT $3) m
-                   WHERE mine.last_id > $2
+                     SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.id > $2
+                       AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                     ORDER BY m.id LIMIT 1) f
+                   WHERE c.last_id > $2
                    UNION ALL
-                   SELECT e.id, true FROM mine
+                   SELECT c.id, c.kind, true, f.id FROM mine c
                    CROSS JOIN LATERAL (
-                     SELECT e.id FROM channel_events e WHERE e.conversation_id = mine.id AND e.id > $2
-                     ORDER BY e.id LIMIT $3) e
-                   WHERE $4 AND mine.kind <> 'direct') new
-                 ORDER BY id LIMIT $3",
+                     SELECT e.id FROM channel_events e WHERE e.conversation_id = c.id AND e.id > $2
+                     ORDER BY e.id LIMIT 1) f
+                   WHERE $4 AND c.kind <> 'direct'
+                   ORDER BY first LIMIT $3
+                 ), upto AS (
+                   SELECT CASE WHEN count(*) = $3 THEN max(first) ELSE 9223372036854775807 END AS id FROM firsts
+                 )
+                 SELECT l.id, c.event FROM firsts c
+                 CROSS JOIN LATERAL (
+                   (SELECT m.id FROM messages m
+                    WHERE NOT c.event AND m.conversation_id = c.id AND m.id >= c.first AND m.id <= (SELECT id FROM upto)
+                      AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                    ORDER BY m.id LIMIT $3)
+                   UNION ALL
+                   (SELECT e.id FROM channel_events e
+                    WHERE c.event AND e.conversation_id = c.id AND e.id >= c.first AND e.id <= (SELECT id FROM upto)
+                    ORDER BY e.id LIMIT $3)) l
+                 ORDER BY l.id LIMIT $3",
             )
             .bind(c.account_id)
             .bind(after)
             .bind(limit + 1)
             .bind(c.channels)
+            .bind(rooms::blocked(&st.db, c.account_id).await?)
             .fetch_all(&st.db)
             .await?
         }

@@ -427,7 +427,7 @@ def temps():
     ok("whoever is in it brings in their own", ask("POST", f"/v1/conversations/{h}/pull", "eve", {"sessions": [S["e1"][0]]})[0] == 200 and got(said("alice", h, "all")) == {"b1", "e1"})
     ok("unread for the others", chat("eve", h)["unread"] == 2, chat("eve", h)["unread"])
     r = ask("POST", f"/v1/temps/{h}/channel", "alice", {"group": g, "name": "发版"})
-    ok("no channel while someone isn't in the group", code(r) == (409, "not-in-group") and r[1]["accounts"] == [{"id": A["eve"], "name": "eve"}], r)
+    ok("no channel while someone isn't in the group", code(r) == (409, "not-in-group") and r[1]["accounts"] == [A["eve"]], r)
     ok("left: gone from the list, its sessions with them", ask("DELETE", f"/v1/conversations/{h}/people/me", "eve")[0] == 204 and h not in [c["id"] for c in do("GET", "/v1/conversations", "eve")["conversations"]]
        and ask("GET", f"/v1/conversations/{h}", "eve")[0] == 404 and got(said("alice", h, "less")) == {"b1"})
     sql("INSERT INTO group_members (group_id, account_id) VALUES (%s, %s)", g, A["carol"])

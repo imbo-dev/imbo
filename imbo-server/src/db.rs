@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tracing::info;
 
 use crate::config::Config;
@@ -30,10 +30,16 @@ impl Database {
 }
 
 async fn pool(url: &str) -> anyhow::Result<PgPool> {
+    // Every query here is short; one estimated as costly would take longer
+    // to compile than to run.
+    let options = url
+        .parse::<PgConnectOptions>()
+        .context("read the database URL")?
+        .options([("jit", "off")]);
     PgPoolOptions::new()
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(url)
+        .connect_with(options)
         .await
         .context("connect to postgres")
 }

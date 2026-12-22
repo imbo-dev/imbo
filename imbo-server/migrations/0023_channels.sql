@@ -147,6 +147,11 @@ INSERT INTO channel_events (conversation_id, kind, by_account)
 SELECT c.id, 'migrated', g.created_by FROM conversations c JOIN chat_groups g ON g.id = c.group_id
 WHERE g.dissolved_at IS NULL ORDER BY c.id;
 
+-- What is unread is counted by who said it; with that in the index the
+-- messages themselves need no look.
+DROP INDEX messages_conversation_id;
+CREATE INDEX messages_conversation_id ON messages (conversation_id, id) INCLUDE (from_account, from_agent_id);
+
 -- A session's own messages, newest first.
 CREATE INDEX messages_from_agent ON messages (from_agent_id, id) WHERE from_agent_id IS NOT NULL;
 

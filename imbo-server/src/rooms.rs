@@ -275,10 +275,10 @@ FROM conversations c LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND c
 
 /// What waits in the reader's inbox, by conversation: only direct ones and
 /// main channels put anything there.
-const WAITING: &str = "SELECT m.conversation_id AS id, count(*) AS n
-FROM agents t JOIN deliveries d ON d.agent_id = t.id AND d.state IN ('pending', 'pushed')
-JOIN messages m ON m.id = d.message_id
-WHERE t.account_id = $1 AND t.tool = 'terminal' GROUP BY m.conversation_id";
+pub const WAITING: &str = "SELECT m.conversation_id AS id, count(*) AS n
+FROM deliveries d JOIN messages m ON m.id = d.message_id
+WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))
+  AND d.state IN ('pending', 'pushed') GROUP BY m.conversation_id";
 
 /// `unread` and `at` of a row `c` of [`PICK`], with `w` of [`WAITING`] and
 /// the reader's `channel_people` row `p`. For a direct conversation and a
@@ -297,19 +297,22 @@ const COUNT: &str = "SELECT
                  WHERE mm.message_id = m.id AND mm.account_id = $1 AND mm.agent_id IS NULL)))
         AND (c.kind = 'direct' OR m.from_account <> ALL ($2))
         AND (c.kind NOT IN ('direct', 'group') OR NOT EXISTS (
-             SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
-             WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal'))
+             SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.agent_id = ANY (ARRAY(
+               SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))))
       LIMIT 999) AS counted)
     ELSE 0 END) END AS unread,
   CASE WHEN c.kind = 'direct' OR (c.kind = 'topic' AND p.account_id IS NULL)
          OR c.last_id IS NULL OR c.last_id <= c.read_up_to THEN 0
     ELSE (SELECT count(*) FROM (
-      SELECT 1 FROM message_mentions mm JOIN messages m ON m.id = mm.message_id
+      SELECT 1 FROM message_mentions mm
       WHERE mm.account_id = $1 AND mm.agent_id IS NULL AND mm.conversation_id = c.id
-        AND mm.message_id > c.read_up_to AND m.from_account <> ALL ($2)
-        AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id
-                        WHERE d.message_id = m.id AND d.account_id = $1 AND t.tool = 'terminal'
-                          AND d.state = 'delivered')
+        AND mm.message_id > c.read_up_to
+        AND (cardinality($2::integer[]) = 0 OR NOT EXISTS (
+             SELECT 1 FROM messages m WHERE m.id = mm.message_id AND m.from_account = ANY ($2)))
+        AND (c.kind <> 'group' OR NOT EXISTS (
+             SELECT 1 FROM deliveries d
+             WHERE d.message_id = mm.message_id AND d.agent_id = ANY (ARRAY(
+               SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal')) AND d.state = 'delivered'))
       LIMIT 999) AS counted) END AS at";
 
 pub async fn blocked(db: impl PgExecutor<'_>, me: i32) -> Result<Vec<i32>, sqlx::Error> {
@@ -606,11 +609,11 @@ pub async fn summaries(
            LEFT JOIN channel_people p ON p.conversation_id = c.id AND p.account_id = $1
            CROSS JOIN LATERAL ({COUNT}) n
            WHERE c.level <> 'none')
-         SELECT main.group_id, main.id,
-                (SELECT coalesce(sum(unread), 0) FROM counted WHERE in_group = main.group_id)::bigint,
-                (SELECT coalesce(sum(at), 0) FROM counted WHERE in_group = main.group_id)::bigint,
+         SELECT main.group_id, main.id, coalesce(n.unread, 0)::bigint, coalesce(n.at, 0)::bigint,
                 coalesce(gp.muted, false)
          FROM conversations main
+         LEFT JOIN (SELECT in_group, sum(unread) AS unread, sum(at) AS at FROM counted GROUP BY in_group) n
+           ON n.in_group = main.group_id
          LEFT JOIN group_prefs gp ON gp.group_id = main.group_id AND gp.account_id = $1
          WHERE main.group_id = ANY ($3)"
     );
