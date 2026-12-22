@@ -746,7 +746,8 @@ async fn pull_in(
            OR EXISTS (SELECT 1 FROM conversation_sessions s
                       JOIN conversations cv ON cv.id = s.conversation_id AND cv.kind IN ('group', 'channel')
                       JOIN group_members gm ON gm.group_id = cv.in_group AND gm.account_id = $2
-                      WHERE s.agent_id = a.id AND ($3::integer IS NULL OR cv.in_group = $3)))",
+                      WHERE s.agent_id = a.id AND ($3::integer IS NULL OR cv.in_group = $3)))
+         ORDER BY array_position($1, a.id)",
     )
     .bind(sessions)
     .bind(me)
@@ -760,21 +761,20 @@ async fn pull_in(
         ));
     }
     check_current(tx, sessions).await?;
-    let mut people: Vec<i32> = accounts
-        .iter()
-        .copied()
-        .chain(found.iter().map(|f| f.1))
-        .filter(|a| *a != me)
-        .collect();
-    people.sort_unstable();
-    people.dedup();
+    // In the order given, the sessions' owners after the accounts.
+    let mut people: Vec<i32> = vec![];
+    for a in accounts.iter().copied().chain(found.iter().map(|f| f.1)) {
+        if a != me && !people.contains(&a) {
+            people.push(a);
+        }
+    }
     let names: Vec<(i32, String, bool)> = sqlx::query_as(
         "SELECT a.id, a.name, CASE WHEN $3::integer IS NOT NULL
              THEN EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = $3 AND m.account_id = a.id)
              ELSE EXISTS (SELECT 1 FROM contacts k WHERE k.account_id = $2 AND k.peer_id = a.id)
                OR EXISTS (SELECT 1 FROM group_members m JOIN group_members n ON n.group_id = m.group_id
                           WHERE m.account_id = $2 AND n.account_id = a.id) END
-         FROM accounts a WHERE a.id = ANY($1) ORDER BY a.id",
+         FROM accounts a WHERE a.id = ANY($1) ORDER BY array_position($1, a.id)",
     )
     .bind(&people)
     .bind(me)

@@ -1176,8 +1176,9 @@ async fn to_room(
 }
 
 /// Puts people and sessions in a topic: it counts unread for the people
-/// from here on, and the sessions get what is said in it. Returns who
-/// wasn't in it yet.
+/// from here on, and the sessions get what is said in it. They are listed
+/// in the order given, so each joins a microsecond after the one before.
+/// Returns who wasn't in it yet.
 pub async fn join_topic(
     tx: &mut sqlx::PgConnection,
     room: &Room,
@@ -1186,8 +1187,9 @@ pub async fn join_topic(
     by: i32,
 ) -> Result<(Vec<i32>, Vec<Uuid>), sqlx::Error> {
     let came: Vec<i32> = sqlx::query_scalar(
-        "INSERT INTO channel_people (conversation_id, account_id, group_id)
-         SELECT $1, w.id, $2 FROM unnest($3::integer[]) WITH ORDINALITY AS w (id, n) ORDER BY w.n
+        "INSERT INTO channel_people (conversation_id, account_id, group_id, joined_at)
+         SELECT $1, w.id, $2, clock_timestamp() + w.n * interval '1 microsecond'
+         FROM unnest($3::integer[]) WITH ORDINALITY AS w (id, n) ORDER BY w.n
          ON CONFLICT DO NOTHING RETURNING account_id",
     )
     .bind(room.id)
@@ -1206,8 +1208,8 @@ pub async fn join_topic(
     .execute(&mut *tx)
     .await?;
     let woken: Vec<Uuid> = sqlx::query_scalar(
-        "INSERT INTO channel_sessions (conversation_id, agent_id, account_id, group_id, added_by)
-         SELECT $1, a.id, a.account_id, $2, $4
+        "INSERT INTO channel_sessions (conversation_id, agent_id, account_id, group_id, added_by, joined_at)
+         SELECT $1, a.id, a.account_id, $2, $4, clock_timestamp() + w.n * interval '1 microsecond'
          FROM unnest($3::uuid[]) WITH ORDINALITY AS w (id, n) JOIN agents a ON a.id = w.id ORDER BY w.n
          ON CONFLICT DO NOTHING RETURNING agent_id",
     )

@@ -240,10 +240,12 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .bind(me)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE conversations SET title = '' WHERE opened_by = $1")
-        .bind(me)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE conversations SET title = '' WHERE opened_by = $1 AND kind IN ('topic', 'temp')",
+    )
+    .bind(me)
+    .execute(&mut *tx)
+    .await?;
     // Direct conversations nothing is left in, his own included.
     sqlx::query(
         "DELETE FROM conversations c

@@ -296,7 +296,7 @@ mod tests {
         // Told again once it is known, and kept when a call doesn't say.
         let mut s = Sessions::new("k1".into());
         s.apply("codex", vec![found("a", "Alpha")]);
-        assert_eq!(s.changes()[0].project, None);
+        assert_eq!(s.changes(&[])[0].project, None);
         s.apply(
             "codex",
             vec![Found {
@@ -304,9 +304,9 @@ mod tests {
                 ..found("a", "Alpha")
             }],
         );
-        assert_eq!(s.changes()[0].project, Some(here));
+        assert_eq!(s.changes(&[])[0].project, Some(here));
         s.apply("codex", vec![found("a", "Alpha")]);
-        assert!(s.changes().is_empty());
+        assert!(s.changes(&[]).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
