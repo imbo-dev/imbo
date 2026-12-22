@@ -72,7 +72,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Wait => wait::wait().await,
         Cmd::Start => setup::start().await,
         Cmd::Dev(c) => dev::run(c).await,
-        Cmd::Daemon | Cmd::Mcp | Cmd::Hook { .. } => unreachable!("handled in main"),
+        Cmd::Daemon | Cmd::Mcp | Cmd::Fit | Cmd::Hook { .. } => unreachable!("handled in main"),
     };
     if hint {
         crate::update::hint();

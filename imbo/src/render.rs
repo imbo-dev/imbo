@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use imbo_proto::INJECT_TRUNCATE_CHARS;
 use imbo_proto::Problem;
-use imbo_proto::api::{ConversationRef, MessageView, Sender};
+use imbo_proto::api::{ConversationRef, GroupRef, MessageView, SendResponse, Sender};
 use imbo_proto::local::LocalFile;
 use imbo_proto::text::{strip_control, truncate_chars};
 
@@ -32,13 +32,35 @@ pub fn place(c: &ConversationRef) -> Option<String> {
     }
 }
 
+/// The group, when the conversation is the one that stands for all of it.
+pub fn whole_group(c: &ConversationRef) -> Option<&GroupRef> {
+    c.group
+        .as_ref()
+        .filter(|_| c.name.is_none() && c.title.is_none())
+}
+
+/// Who a sent message names, after how many sessions got it.
+pub fn named(r: &SendResponse) -> String {
+    if r.mentioned.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = r.mentioned.iter().map(|m| m.name.as_str()).collect();
+    let how = match whole_group(&r.conversation) {
+        Some(_) => "and to the inbox of",
+        None => "naming",
+    };
+    format!(", {how} {}", names.join(", "))
+}
+
 /// The place, what it is, and how to write it in `to`: "group kando-dev
 /// (#5520183)", "topic kando-dev · 登录页 (c914)".
 pub fn destination(c: &ConversationRef) -> Option<String> {
-    let what = match (c.kind.as_str(), &c.group, &c.name) {
-        ("topic", ..) => "topic",
-        ("temp", ..) => "huddle",
-        (_, Some(g), None) => return Some(format!("group {} (#{})", g.name, g.id)),
+    if let Some(g) = whole_group(c) {
+        return Some(format!("group {} (#{})", g.name, g.id));
+    }
+    let what = match c.kind.as_str() {
+        "topic" => "topic",
+        "temp" => "huddle",
         _ => "channel",
     };
     Some(format!("{what} {} (c{})", place(c)?, c.id))

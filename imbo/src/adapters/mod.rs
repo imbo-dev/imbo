@@ -425,28 +425,39 @@ pub trait Adapter: Send + Sync {
 }
 
 /// Whether process `pid` runs inside an agent tool: one of its parents is a
-/// tool Imbo knows. A process that cut itself loose from its parents passes.
+/// tool Imbo knows, by its file or its command's name, since a computer can
+/// have several versions. A process that cut itself loose from its parents
+/// passes.
 pub fn runs_inside(pid: u32) -> Option<&'static str> {
     let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
-    let tools: Vec<(PathBuf, &'static str)> = ALL
-        .iter()
-        .filter_map(|a| match a.find() {
-            Install::Found(p) => Some((real(p), a.name())),
-            _ => None,
-        })
-        .collect();
+    let command = |p: &Path| p.file_stem().map(|s| s.to_os_string());
+    let mut commands = vec![("claude".into(), "Claude Code"), ("codex".into(), "Codex")];
+    let mut tools: Vec<(PathBuf, &'static str)> = vec![];
+    for a in ALL {
+        if let Install::Found(p) = a.find() {
+            commands.extend(command(&p).map(|c| (c, a.name())));
+            tools.push((real(p), a.name()));
+        }
+    }
     crate::procs::ancestors_of(pid).into_iter().find_map(|p| {
         // A script's program is its interpreter; the script comes next.
-        let script = crate::procs::args(p).into_iter().nth(1).map(PathBuf::from);
-        let ran: Vec<PathBuf> = [crate::procs::exe(p), script.filter(|s| s.is_absolute())]
+        let mut args = crate::procs::args(p).into_iter().map(PathBuf::from);
+        let called = args.next();
+        let script = args.next().filter(|s| s.is_absolute());
+        let by_name = [&called, &script]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| command(p))
+            .find_map(|c| commands.iter().find(|(name, _)| *name == c));
+        let ran: Vec<PathBuf> = [crate::procs::exe(p), script.clone()]
             .into_iter()
             .flatten()
             .map(real)
             .collect();
-        tools
-            .iter()
-            .find(|(t, _)| ran.contains(t))
-            .map(|(_, name)| *name)
+        by_name.map(|(_, name)| *name).or_else(|| {
+            let by_file = tools.iter().find(|(t, _)| ran.contains(t));
+            by_file.map(|(_, name)| *name)
+        })
     })
 }
 
@@ -835,4 +846,27 @@ pub fn read_stdin() -> Value {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     serde_json::from_str(&input).unwrap_or_else(|_| json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn a_tool_is_known_by_its_commands_name() {
+        let mut tool = std::process::Command::new("/bin/sh")
+            .arg0("/somewhere/else/codex")
+            .args(["-c", "sleep 5 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pid = String::new();
+        let mut out = std::io::BufReader::new(tool.stdout.take().unwrap());
+        out.read_line(&mut pid).unwrap();
+        let found = super::runs_inside(pid.trim().parse().unwrap());
+        tool.kill().unwrap();
+        tool.wait().unwrap();
+        assert_eq!(found, Some("Codex"));
+    }
 }

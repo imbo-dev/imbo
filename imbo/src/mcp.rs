@@ -590,19 +590,12 @@ impl Imbo {
                     format!(" with {} file(s)", ids.len())
                 };
                 let text = match render::destination(&r.conversation) {
-                    Some(there) => {
-                        let inboxes = if r.mentioned.is_empty() {
-                            String::new()
-                        } else {
-                            let names: Vec<&str> =
-                                r.mentioned.iter().map(|m| m.name.as_str()).collect();
-                            format!(", and to the inbox of {}", names.join(", "))
-                        };
-                        format!(
-                            "Sent to {there}: message #{}{with}, {} receiving session(s){inboxes}.",
-                            r.message_id, r.recipients
-                        )
-                    }
+                    Some(there) => format!(
+                        "Sent to {there}: message #{}{with}, {} receiving session(s){}.",
+                        r.message_id,
+                        r.recipients,
+                        render::named(&r)
+                    ),
                     None => {
                         let mut peer = r
                             .conversation

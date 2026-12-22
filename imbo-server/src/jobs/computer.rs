@@ -33,6 +33,17 @@ pub async fn hello(
 ) -> Result<(), sqlx::Error> {
     // A new sign-in is a new device; what was set up here moves along.
     sqlx::query(
+        "INSERT INTO job_computers (device_id, at_once)
+         SELECT $1, c.at_once FROM programs p JOIN job_computers c ON c.device_id = p.device_id
+         WHERE p.id = ANY($2) AND p.account_id = $3 AND p.device_id <> $1 LIMIT 1
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(c.device_id)
+    .bind(programs)
+    .bind(c.account_id)
+    .execute(&st.db)
+    .await?;
+    sqlx::query(
         "UPDATE programs SET device_id = $1
          WHERE id = ANY($2) AND account_id = $3 AND device_id IS DISTINCT FROM $1",
     )
@@ -41,9 +52,12 @@ pub async fn hello(
     .bind(c.account_id)
     .execute(&st.db)
     .await?;
-    // Orders that never arrived go out again.
+    // Orders that never arrived go out again; a program lowered meanwhile
+    // lowers them too.
     sqlx::query(
-        "UPDATE jobs j SET sent_at = NULL FROM programs p
+        "UPDATE jobs j SET sent_at = NULL,
+                access = CASE p.access WHEN 'ask_first' THEN p.access ELSE j.access END
+         FROM programs p
          WHERE p.id = j.program_id AND p.device_id = $1 AND j.state = 'queued'
            AND j.sent_at IS NOT NULL AND j.id <> ALL($2)",
     )
@@ -51,6 +65,7 @@ pub async fn hello(
     .bind(jobs)
     .execute(&st.db)
     .await?;
+    st.hub.set_takes_jobs(c.device_id);
     let mut tx = st.db.begin().await?;
     let lost: Vec<Uuid> = sqlx::query_scalar(
         "SELECT j.id FROM jobs j JOIN programs p ON p.id = j.program_id
@@ -132,6 +147,20 @@ pub async fn opened(
         .bind(session)
         .fetch_all(&mut *tx)
         .await?;
+    let agent = begun.first().and_then(|j| j.agent_id);
+    if let Some(agent) = agent {
+        sqlx::query("INSERT INTO job_sessions (agent_id) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(agent)
+            .execute(&mut *tx)
+            .await?;
+        // Contacts may have been told of it when it came online.
+        sqlx::query(
+            "SELECT imbo_notify(array(SELECT account_id FROM contacts WHERE peer_id = $1), 'contacts')",
+        )
+        .bind(c.account_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     // In the lists it goes by the program's name.
     sqlx::query(
         "UPDATE agents a SET custom_title = p.name FROM jobs j JOIN programs p ON p.id = j.program_id

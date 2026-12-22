@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use imbo_proto::api::{JobContent, JobReport, JobResponse, QuestionContent};
 use imbo_proto::frames::{ClientFrame, JobOrder};
 use imbo_proto::local::LocalResponse;
-use imbo_proto::{ErrorCode, Problem, fit};
+use imbo_proto::{ErrorCode, Problem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{D, socket, spawn};
 use crate::adapters::{self, Adapter, Doing, Folder};
+use crate::fit;
 use crate::job;
 use crate::paths::{Home, write_private};
 
@@ -100,6 +101,9 @@ struct Held {
     /// begin. On disk, so that a daemon that restarts still closes it.
     #[serde(default)]
     closing: bool,
+    /// The session had the job.
+    #[serde(default)]
+    begun: bool,
     #[serde(skip)]
     seen: Seen,
 }
@@ -159,6 +163,18 @@ impl Jobs {
         all.chain(self.refused.keys()).copied().collect()
     }
 
+    /// Sessions opened for a job that they don't have yet, or never got: the
+    /// server doesn't hear of them, or the owner's contacts would see them.
+    pub fn not_begun(&self) -> Vec<super::Key> {
+        let new = self.held.values().filter(|h| !h.begun);
+        new.map(|h| (h.tool.clone(), h.session.clone())).collect()
+    }
+
+    /// Whether the job goes on here.
+    fn goes_on(&self, id: Uuid) -> bool {
+        self.held.get(&id).is_some_and(|h| !h.closing)
+    }
+
     /// Change a held job, on disk too.
     fn change(&mut self, id: Uuid, f: impl FnOnce(&mut Held)) {
         let Some(h) = self.held.get_mut(&id) else {
@@ -209,12 +225,26 @@ pub fn begin(d: D, order: JobOrder) {
         jobs.opening.insert(id, false);
     }
     tokio::spawn(async move {
+        // One from before a restart may still be closing.
+        while d.jobs.lock().unwrap().held.contains_key(&id) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        {
+            let mut jobs = d.jobs.lock().unwrap();
+            if jobs.opening.get(&id) == Some(&true) {
+                jobs.opening.remove(&id);
+                return;
+            }
+        }
         let opened = open(&d, &order).await;
         let begun = {
             let mut jobs = d.jobs.lock().unwrap();
             let stopped = jobs.opening.remove(&id) == Some(true);
             match &opened {
-                Ok(()) if !stopped => jobs.change(id, |h| h.closing = false),
+                Ok(()) if !stopped => jobs.change(id, |h| {
+                    h.closing = false;
+                    h.begun = true;
+                }),
                 Err(why) if !stopped => {
                     jobs.refused.insert(id, why.clone());
                 }
@@ -261,7 +291,9 @@ fn ended_frame(job_id: Uuid, error: String, reason: String) -> ClientFrame {
 async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     let no = |why: String| ("not_opened".to_string(), why);
     if let Some(s) = &o.content.schema {
-        fit::schema(s).map_err(|e| ("bad_schema".to_string(), e))?;
+        fit::schema(s)
+            .await
+            .map_err(|e| ("bad_schema".to_string(), e))?;
     }
     let place = places(&d.home)
         .remove(&o.program_id)
@@ -289,6 +321,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
             heard: vec![],
             handed_in: false,
             closing: true,
+            begun: false,
             seen: Seen::default(),
         };
         let mut jobs = d.jobs.lock().unwrap();
@@ -298,11 +331,22 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     let session = spawn::online(d, a, &q.session_id)
         .await
         .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds.".into()))?;
-    let id = session.clone();
-    d.jobs.lock().unwrap().change(o.job_id, |h| h.session = id);
+    {
+        let id = session.clone();
+        let mut jobs = d.jobs.lock().unwrap();
+        jobs.change(o.job_id, |h| h.session = id);
+        if jobs.opening.get(&o.job_id) == Some(&true) {
+            return Ok(());
+        }
+    }
     a.note(&session, &job::first(o, &tool_name(a)))
         .await
         .map_err(|e| no(format!("It opened but didn't take the job: {e}")))
+}
+
+fn is_online(d: &D, key: &super::Key) -> bool {
+    let sessions = d.sessions.lock().unwrap();
+    sessions.get(key).is_some_and(|e| e.online)
 }
 
 /// Close a job's session, if it has one. One that has handed the job in
@@ -329,6 +373,12 @@ async fn close(d: D, id: Uuid) {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+    // One the server never heard of stays unheard of until it is gone.
+    let until = Instant::now() + Duration::from_secs(15);
+    let key = (h.tool, h.session);
+    while !h.begun && is_online(&d, &key) && Instant::now() < until {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     d.jobs.lock().unwrap().forget(id);
 }
 
@@ -337,8 +387,10 @@ async fn close(d: D, id: Uuid) {
 /// The server is there again: it may have missed what happened meanwhile,
 /// and answers what is already over with `job_stop`.
 pub fn connected(d: &D) {
-    let jobs = d.jobs.lock().unwrap();
-    for (id, h) in jobs.held.iter().filter(|(_, h)| !h.closing) {
+    let mut jobs = d.jobs.lock().unwrap();
+    for (id, h) in jobs.held.iter_mut().filter(|(_, h)| !h.closing) {
+        // Whether the tool waits at the computer is told again too.
+        h.seen.told = None;
         d.send_frame(opened_frame(*id, h));
         if let Some(Owed::Ended { error, reason }) = &h.owed {
             d.send_frame(ended_frame(*id, error.clone(), reason.clone()));
@@ -374,7 +426,7 @@ pub fn stop(d: &D, id: Uuid) {
             *stopped = true;
             return;
         }
-        if jobs.held.get(&id).is_none_or(|h| h.closing) {
+        if !jobs.goes_on(id) {
             return;
         }
         jobs.change(id, |h| h.closing = true);
@@ -387,8 +439,15 @@ pub fn stop(d: &D, id: Uuid) {
 
 /// A look at each open job this often.
 const LOOK: Duration = Duration::from_secs(1);
-/// Looks a session may be missing before it counts as closed.
-const MISSING: u32 = 3;
+/// Looks a session may be missing before it counts as closed. Codex is asked
+/// for its sessions every 5 seconds, and once may fail.
+fn missing(tool: &str) -> u32 {
+    if tool == imbo_proto::TOOL_CLAUDE {
+        3
+    } else {
+        15
+    }
+}
 /// Sessions connect to a new daemon again within this time.
 const SETTLE: Duration = Duration::from_secs(60);
 /// What the tool is doing is asked every so many looks.
@@ -410,6 +469,14 @@ pub async fn watch(d: D) {
     loop {
         tokio::time::sleep(LOOK).await;
         looks = looks.wrapping_add(1);
+        // Signed out: nobody can cancel them or get what they hand in.
+        if d.creds().is_none() || d.link.lock().unwrap().revoked {
+            let open = d.jobs.lock().unwrap().ids();
+            for id in open {
+                stop(&d, id);
+            }
+            continue;
+        }
         let held: Vec<(Uuid, Held)> = {
             let jobs = d.jobs.lock().unwrap();
             let open = jobs.held.iter().filter(|(_, h)| !h.closing);
@@ -438,26 +505,21 @@ async fn look(d: &D, id: Uuid, h: Held, looks: u32) {
         return;
     }
     let key = (h.tool.clone(), h.session.clone());
-    let online = d
-        .sessions
-        .lock()
-        .unwrap()
-        .get(&key)
-        .is_some_and(|e| e.online);
+    let online = is_online(d, &key);
     let closed = {
         let mut jobs = d.jobs.lock().unwrap();
         let settled = jobs.since.elapsed() > SETTLE;
         jobs.see(id, |s| {
             s.online |= online;
             s.missing = if online { 0 } else { s.missing + 1 };
-            s.missing >= MISSING && (s.online || settled)
+            s.missing >= missing(&h.tool) && (s.online || settled)
         })
         .unwrap_or_default()
     };
     if !h.answers.is_empty() {
         if online || closed {
             d.jobs.lock().unwrap().see(id, |s| s.busy = true);
-            tokio::spawn(hear(d.clone(), id, key, h.answers));
+            tokio::spawn(hear(d.clone(), id, h));
         }
         return;
     }
@@ -465,7 +527,7 @@ async fn look(d: &D, id: Uuid, h: Held, looks: u32) {
         // Claude Code puts idle sessions to sleep; one that waits for the
         // owner is opened again when their answer comes.
         if !(h.asked && h.tool == imbo_proto::TOOL_CLAUDE) {
-            lost(d, id, "");
+            over(d, id, "session_closed", "");
         }
         return;
     }
@@ -475,27 +537,36 @@ async fn look(d: &D, id: Uuid, h: Held, looks: u32) {
     }
 }
 
-/// The session is gone, and the job with it.
-fn lost(d: &D, id: Uuid, reason: &str) {
-    let error = "session_closed".to_string();
-    let reason = reason.to_string();
+/// The job can't go on.
+fn over(d: &D, id: Uuid, error: &str, reason: &str) {
+    let (error, reason) = (error.to_string(), reason.to_string());
     d.jobs.lock().unwrap().change(id, |h| {
         h.owed = Some(Owed::Ended {
             error: error.clone(),
             reason: reason.clone(),
         });
     });
-    warn!(job = %id, reason, "job session closed");
+    warn!(job = %id, error, reason, "job can't go on");
     d.send_frame(ended_frame(id, error, reason));
 }
 
 /// Put the owner's answers into the session, opened again if need be.
-async fn hear(d: D, id: Uuid, key: super::Key, answers: Vec<(i32, String)>) {
+async fn hear(d: D, id: Uuid, h: Held) {
+    let key = (h.tool, h.session);
+    let (folder, answers) = (h.folder, h.answers);
     let a = adapters::get(&key.0);
     if let Err(e) = d.open(&key).await {
-        lost(&d, id, &e);
+        over(&d, id, "session_closed", &e);
     } else if let Some(a) = a {
         for (n, text) in answers {
+            // Ended while the session was opened again: closing it may have
+            // come too early.
+            if !d.jobs.lock().unwrap().goes_on(id) {
+                if let Err(e) = a.close(&folder, &key.1).await {
+                    warn!(job = %id, error = %e, "job session not closed");
+                }
+                break;
+            }
             if let Err(e) = a.note(&key.1, &text).await {
                 warn!(job = %id, n, error = %e, "the answer didn't go in; trying again");
                 break;
@@ -583,9 +654,21 @@ pub async fn report(d: &D, tool: &str, session: &str, mut r: JobReport) -> Local
         }
         "done" => {
             let result = r.content.result.take().unwrap_or(Value::Null);
-            match fitted(h.schema.as_ref(), result) {
-                Ok(v) => r.content.result = Some(v),
-                Err(wrong) => return misfit(d, id, tool, session, wrong).await,
+            let checked = match &h.schema {
+                Some(s) => fit::result(s, result).await,
+                None => Ok(Ok(result)),
+            };
+            match checked {
+                Ok(Ok(v)) => r.content.result = Some(v),
+                Ok(Err(wrong)) => return misfit(d, id, tool, session, wrong).await,
+                Err(why) => {
+                    d.jobs.lock().unwrap().change(id, |h| h.handed_in = true);
+                    over(d, id, "bad_schema", &why);
+                    let why = format!(
+                        "The result can't be checked against <result-schema> ({why}), so the job is over. End your turn."
+                    );
+                    return no(ErrorCode::RequestClosed, &why);
+                }
             }
         }
         "fail" => {}
@@ -599,23 +682,6 @@ pub async fn report(d: &D, tool: &str, session: &str, mut r: JobReport) -> Local
     // Before the server knows, or its `job_stop` finds the session at work.
     d.jobs.lock().unwrap().change(id, |h| h.handed_in = true);
     hand_over(d, id, tool, session, r).await
-}
-
-/// The result as it is, or as the JSON a string holds, whichever fits.
-fn fitted(schema: Option<&Value>, result: Value) -> Result<Value, Vec<String>> {
-    // One that isn't valid never gets this far.
-    let Some(schema) = schema.and_then(|s| fit::schema(s).ok()) else {
-        return Ok(result);
-    };
-    let wrong = fit::misfits(&schema, &result);
-    if wrong.is_empty() {
-        return Ok(result);
-    }
-    result
-        .as_str()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .filter(|v| fit::misfits(&schema, v).is_empty())
-        .ok_or(wrong)
 }
 
 async fn tell(d: &D, id: Uuid, tool: &str, session: &str, r: &JobReport) -> LocalResponse {
@@ -684,16 +750,6 @@ async fn misfit(d: &D, id: Uuid, tool: &str, session: &str, wrong: Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_result_written_as_a_string_is_read() {
-        let schema = json!({ "type": "object", "required": ["n"] });
-        let fit = |v| fitted(Some(&schema), v);
-        assert_eq!(fit(json!({ "n": 1 })), Ok(json!({ "n": 1 })));
-        assert_eq!(fit(json!("{\"n\": 1}")), Ok(json!({ "n": 1 })));
-        assert!(fit(json!("{\"m\": 1}")).unwrap_err()[0].contains("object"));
-        assert_eq!(fitted(None, json!("{}")), Ok(json!("{}")));
-    }
 
     #[test]
     fn programs_added_at_once_are_all_kept() {

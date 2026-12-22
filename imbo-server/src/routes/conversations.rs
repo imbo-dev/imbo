@@ -258,7 +258,7 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
                    UNION
                    (SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
                     WHERE d.agent_id = $1 AND d.message_id < $2 AND d.message_id > $3 AND {SEEN}
-                    ORDER BY d.message_id {order} LIMIT $4)) some
+                    ORDER BY d.message_id {order} LIMIT $4)) AS shown
                  ORDER BY id {order} LIMIT $4"
             );
             sqlx::query_as(sqlx::AssertSqlSafe(sql))

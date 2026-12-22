@@ -65,7 +65,7 @@ LANGUAGE sql STABLE AS $$
                     OR EXISTS (SELECT 1 FROM contact_projects p JOIN agents a ON a.id = agent
                                WHERE p.account_id = owner AND p.peer_id = viewer
                                  AND p.device_id = device AND p.project_key = a.project_key))
-                   AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.agent_id = agent))));
+                   AND NOT EXISTS (SELECT 1 FROM job_sessions j WHERE j.agent_id = agent))));
 $$;
 
 -- A session as in 0014, and the channels it gets messages in.
