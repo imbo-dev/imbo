@@ -21,7 +21,8 @@ use uuid::Uuid;
 use super::Body;
 use super::groups::{not_manager, owned_sessions, require_member, role_locked};
 use super::messages::{
-    self, Draft, Target, draft, existing_result, finish, join_topic, outdated_sessions, write,
+    self, Draft, Target, draft, existing_result, finish, join_topic, outdated_sessions,
+    used_before, write,
 };
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
@@ -133,7 +134,7 @@ async fn check_current(tx: &mut PgConnection, sessions: &[Uuid]) -> ApiResult<()
 }
 
 async fn chat(st: &St, c: &Caller, id: i64) -> ApiResult<Json<ChatResponse>> {
-    let conversation = rooms::chat(st, c.account_id, id).await?;
+    let conversation = rooms::chat(st, c, id).await?;
     Ok(Json(ChatResponse { conversation }))
 }
 
@@ -886,17 +887,25 @@ impl OpenIn {
     }
 }
 
-/// What the same request did the first time it was sent.
+/// What the same request did the first time it was sent: opened a topic from
+/// `root`, or without one a huddle.
 async fn done_before(
     st: &St,
     c: &Caller,
     client_msg_id: &str,
+    root: Option<i64>,
 ) -> ApiResult<Option<(StatusCode, Json<OpenedResponse>)>> {
     let Some(done) = existing_result(st, c, client_msg_id).await? else {
         return Ok(None);
     };
+    let conversation = rooms::chat(st, c, done.conversation.id).await?;
+    let kind = if root.is_some() { "topic" } else { "temp" };
+    // The message it was opened from may be gone since.
+    if conversation.kind != kind || (conversation.root.is_some() && conversation.root != root) {
+        return Err(used_before());
+    }
     let opened = OpenedResponse {
-        conversation: rooms::chat(st, c.account_id, done.conversation.id).await?,
+        conversation,
         message_id: done.message_id,
         created: false,
     };
@@ -911,16 +920,16 @@ pub async fn open_topic(
     Body(mut req): Body<OpenIn>,
 ) -> ApiResult<(StatusCode, Json<OpenedResponse>)> {
     let draft = req.draft()?;
-    if let Some(done) = done_before(&st, &c, &draft.client_msg_id).await? {
-        return Ok(done);
-    }
-    crate::billing::require_active(&st, c.account_id, "topics").await?;
     let Some(root) = req.message else {
         return Err(err(
             ErrorCode::InvalidRequest,
             "message is required: a topic is opened from one.",
         ));
     };
+    if let Some(done) = done_before(&st, &c, &draft.client_msg_id, Some(root)).await? {
+        return Ok(done);
+    }
+    crate::billing::require_active(&st, c.account_id, "topics").await?;
     let me = c.account_id;
     let channel: Option<i64> = sqlx::query_scalar(
         "SELECT cv.id FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
@@ -970,7 +979,7 @@ pub async fn open_temp(
     Body(mut req): Body<OpenIn>,
 ) -> ApiResult<(StatusCode, Json<OpenedResponse>)> {
     let draft = req.draft()?;
-    if let Some(done) = done_before(&st, &c, &draft.client_msg_id).await? {
+    if let Some(done) = done_before(&st, &c, &draft.client_msg_id, None).await? {
         return Ok(done);
     }
     crate::billing::require_active(&st, c.account_id, "temps").await?;
@@ -1019,14 +1028,14 @@ async fn say_first(
     }
     let Some(written) = write(&mut tx, st, c, &Target::Room(room), &draft).await? else {
         drop(tx);
-        return done_before(st, c, &draft.client_msg_id)
+        return done_before(st, c, &draft.client_msg_id, req.message)
             .await?
             .ok_or_else(|| err(ErrorCode::Unavailable, "Retry."));
     };
     tx.commit().await?;
     let sent = finish(st, c, written).await?;
     let opened = OpenedResponse {
-        conversation: rooms::chat(st, c.account_id, id).await?,
+        conversation: rooms::chat(st, c, id).await?,
         message_id: sent.message_id,
         created,
     };
@@ -1119,7 +1128,17 @@ pub async fn close(
         ..draft(req.body, req.client_msg_id, req.files)?
     };
     let closed = async |message_id| -> ApiResult<Json<ClosedResponse>> {
-        let conversation = rooms::chat(&st, c.account_id, id).await?;
+        let conversation = rooms::chat(&st, &c, id).await?;
+        let its: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1 AND closes = $2)",
+        )
+        .bind(message_id)
+        .bind(id)
+        .fetch_one(&st.db)
+        .await?;
+        if !its {
+            return Err(used_before());
+        }
         Ok(Json(ClosedResponse {
             conversation,
             message_id,
