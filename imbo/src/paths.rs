@@ -148,12 +148,17 @@ pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub server: String,
+    /// The account whose owner may open new sessions here from the App or
+    /// the web; signing in to another account turns it off (FLOW-SPAWN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_for: Option<i32>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             server: DEFAULT_SERVER.into(),
+            spawn_for: None,
         }
     }
 }

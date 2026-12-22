@@ -109,7 +109,9 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         ClientFrame::Hello {
             client_version,
             sessions,
+            spawn,
         } => {
+            st.hub.set_spawn(caller.device_id, spawn);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, last_seen_at = now() WHERE id = $1",
             )
@@ -174,6 +176,15 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             info!(%agent_id, error = error.as_deref().unwrap_or(""), "woken");
             st.wakes.answer(caller.account_id, agent_id, error);
             st.events.send(caller.account_id, "agents");
+        }
+        ClientFrame::Spawned {
+            spawn_id,
+            session_id,
+            attach,
+            error,
+        } => {
+            info!(%spawn_id, error = error.as_deref().unwrap_or(""), "spawned");
+            crate::spawn::answer(st, caller, spawn_id, session_id, attach, error).await;
         }
     }
     Ok(())

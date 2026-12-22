@@ -174,6 +174,29 @@ impl PastedImage {
     }
 }
 
+/// A folder a new session may open in, and the tool's own directory (its
+/// account and settings) the folder was last used with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub path: PathBuf,
+    pub config: PathBuf,
+}
+
+/// The command that opens a new session in a terminal (FLOW-SPAWN).
+pub struct Launch {
+    pub argv: Vec<String>,
+    /// The session's ID, for tools that take one from outside; otherwise
+    /// `launched` looks for it.
+    pub session_id: Option<String>,
+}
+
+/// A session a tool opened without a terminal of ours.
+pub struct Quiet {
+    pub session_id: String,
+    /// The command that joins it in a terminal.
+    pub attach: String,
+}
+
 pub trait Adapter: Send + Sync {
     /// Tool ID, the part before `:` in an actor.
     fn id(&self) -> &'static str;
@@ -307,6 +330,34 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(Err("this tool takes no notes".into())))
     }
 
+    /// Folders the person already lets this tool work in, the latest used
+    /// first; a new session opens in no other (FLOW-SPAWN). Empty for tools
+    /// Imbo can't open yet.
+    fn folders(&self) -> Vec<Folder> {
+        vec![]
+    }
+
+    /// How to open a new session in a terminal, with the tool's own
+    /// permission mode.
+    fn launch(&self, _folder: &Folder) -> Option<Launch> {
+        None
+    }
+
+    /// The session `launch` opened in `folder` at `since` (milliseconds
+    /// since 1970), once it shows up.
+    fn launched<'a>(&'a self, _folder: &'a Folder, _since: u64) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// Open a new session without a terminal, on computers with no Herdr
+    /// Core.
+    fn launch_quiet<'a>(&'a self, _folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+        Box::pin(std::future::ready(Err(format!(
+            "Opening {} needs Herdr Core on this computer.",
+            self.name()
+        ))))
+    }
+
     fn paste(&self) -> Paste;
 
     /// Picture `[Image #n]` pasted into the session; the error is for the
@@ -362,6 +413,27 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// A folder a tool trusts, by its real path, when a new session may open in
+/// it: it still exists, and it isn't the whole home directory or above it.
+fn openable(path: &str) -> Option<PathBuf> {
+    let p = std::fs::canonicalize(path).ok().filter(|p| p.is_dir())?;
+    let home = crate::paths::user_home();
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    (!home.starts_with(&p)).then_some(p)
+}
+
+/// `argv` run without the variables that name another session, and with
+/// `set` added. Herdr Core can only add variables, so `env` takes them out.
+fn clean_argv(set: &[(&str, &Path)], unset: &[&str], argv: &[&str]) -> Vec<String> {
+    let mut out = vec!["/usr/bin/env".to_string()];
+    for k in ALL.iter().flat_map(|a| a.env_session().iter()).chain(unset) {
+        out.extend(["-u".into(), k.to_string()]);
+    }
+    out.extend(set.iter().map(|(k, v)| format!("{k}={}", v.display())));
+    out.extend(argv.iter().map(|a| a.to_string()));
+    out
 }
 
 /// A non-empty environment variable.

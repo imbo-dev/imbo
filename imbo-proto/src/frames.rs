@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::{Account, MessageId, MessageView, RequestId};
+use crate::api::{Account, MessageId, MessageView, RequestId, SpawnTool};
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
@@ -30,6 +30,10 @@ pub enum ClientFrame {
     Hello {
         client_version: String,
         sessions: Vec<PresenceItem>,
+        /// What this computer lets its owner open from the App or the web;
+        /// empty while that is off (FLOW-SPAWN).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spawn: Vec<SpawnTool>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -47,6 +51,17 @@ pub enum ClientFrame {
     /// Answer to `wake`: the session came online, or `error` says why not.
     Woken {
         agent_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Answer to `spawn`: the new session is online, or `error` says why not.
+    Spawned {
+        spawn_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        /// The command that joins the session in a terminal on this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -92,5 +107,13 @@ pub enum ServerFrame {
         agent_id: Uuid,
         tool: String,
         session_id: String,
+    },
+    /// Open a new session of `tool` in `folder` (FLOW-SPAWN).
+    Spawn {
+        spawn_id: Uuid,
+        tool: String,
+        folder: String,
+        /// Where the owner asked from: `app` or `web`.
+        by: String,
     },
 }

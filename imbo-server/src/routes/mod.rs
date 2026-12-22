@@ -9,7 +9,7 @@ mod files;
 mod groups;
 mod health;
 mod me;
-mod messages;
+pub mod messages;
 mod safety;
 
 use axum::Router;
@@ -32,6 +32,8 @@ pub fn router(st: St) -> Router {
         .route("/v1/me/email", post(auth::change_email))
         .route("/v1/devices", get(me::list_devices))
         .route("/v1/devices/{id}", delete(me::revoke_device))
+        .route("/v1/devices/{id}/sessions", post(crate::spawn::open))
+        .route("/v1/spawns/{id}", get(crate::spawn::get))
         .route("/v1/contacts/requests", post(contacts::request_contact))
         .route("/v1/contacts", get(contacts::list_contacts))
         .route(

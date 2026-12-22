@@ -1119,6 +1119,29 @@ pub async fn send_to_agent(
     Ok((StatusCode::CREATED, Json(MessageResponse { message })))
 }
 
+/// The first message to a session FLOW-SPAWN just opened, stored the way
+/// API-043 stores the ones after it.
+pub async fn send_first(
+    st: &St,
+    c: &Caller,
+    agent: Uuid,
+    body: &str,
+    client_msg_id: &str,
+) -> ApiResult<i64> {
+    if let Some(done) = existing_result(st, c.account_id, client_msg_id).await? {
+        return Ok(done.message_id);
+    }
+    let target = Target::Direct {
+        peer: AccountRef {
+            id: c.account_id,
+            name: c.name.clone(),
+        },
+        agent: my_session(st, c.account_id, &agent.to_string()).await?,
+    };
+    let sent = store(st, c, &target, body, client_msg_id, &[], None).await?;
+    Ok(sent.message_id)
+}
+
 #[derive(Deserialize)]
 pub struct ReadIn {
     pub(super) up_to: Option<i64>,

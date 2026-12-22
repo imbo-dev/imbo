@@ -19,6 +19,7 @@ mod push;
 mod routes;
 mod safety;
 mod share;
+mod spawn;
 mod state;
 mod views;
 mod wake;

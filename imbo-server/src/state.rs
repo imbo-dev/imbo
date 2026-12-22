@@ -29,6 +29,8 @@ pub struct AppState {
     pub stats: Mutex<Option<(Instant, i64)>>,
     /// Closed sessions being opened on their computers (FLOW-WAKE).
     pub wakes: crate::wake::Wakes,
+    /// New sessions being opened on their computers (FLOW-SPAWN).
+    pub spawns: crate::spawn::Spawns,
 }
 
 pub type St = Arc<AppState>;
@@ -48,6 +50,7 @@ impl AppState {
             push_locks: Mutex::new(HashMap::new()),
             stats: Mutex::new(None),
             wakes: Default::default(),
+            spawns: Default::default(),
         })
     }
 

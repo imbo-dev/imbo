@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, run,
+    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, Registration,
+    clean_argv, env, on_path, run,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -216,6 +217,70 @@ impl Adapter for Codex {
         })
     }
 
+    fn folders(&self) -> Vec<Folder> {
+        let mut out: Vec<Folder> = vec![];
+        for config in self.homes() {
+            for path in trusted_in(&config) {
+                if !out.iter().any(|f| f.path == path) {
+                    out.push(Folder {
+                        path,
+                        config: config.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn launch(&self, folder: &Folder) -> Option<Launch> {
+        let codex = crate::paths::which("codex")?;
+        Some(Launch {
+            argv: clean_argv(
+                &[("CODEX_HOME", &folder.config)],
+                &[],
+                &[&codex.to_string_lossy()],
+            ),
+            session_id: None,
+        })
+    }
+
+    /// Codex names its threads itself, so the new one is the first begun in
+    /// the folder since the launch.
+    fn launched<'a>(&'a self, folder: &'a Folder, since: u64) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let threads = loaded_threads(&folder.config).await.ok()??;
+            first_since(threads, &real(&folder.path), since)
+        })
+    }
+
+    /// A thread begun in the app-server itself.
+    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+        Box::pin(async move {
+            let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
+            let started = tokio::process::Command::new(codex)
+                .args(["app-server", "daemon", "start"])
+                .env("CODEX_HOME", &folder.config)
+                .stdin(std::process::Stdio::null())
+                .output();
+            tokio::time::timeout(Duration::from_secs(20), started)
+                .await
+                .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
+                .map_err(|e| format!("Codex's server didn't start: {e}"))?;
+            let mut rpc = Rpc::connect(&folder.config).await?;
+            let r = rpc
+                .call("thread/start", json!({ "cwd": folder.path }))
+                .await?;
+            rpc.close().await;
+            let id = r["thread"]["id"]
+                .as_str()
+                .ok_or("Codex opened it but didn't say which session it is.")?;
+            Ok(Quiet {
+                session_id: id.into(),
+                attach: format!("codex resume {id}"),
+            })
+        })
+    }
+
     fn paste(&self) -> Paste {
         Paste::Path(
             " Images the user pasted in this session: the image tag <image … path=…> has the path; put it in files to send it as an attachment.",
@@ -348,6 +413,20 @@ fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
         std::fs::write(&config, with_keys).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Folders marked trusted in the `config.toml` of `home`, the last added
+/// first.
+fn trusted_in(home: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+    let v: toml::Table = toml::from_str(&text).unwrap_or_default();
+    v.get("projects")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter(|(_, p)| p.get("trust_level").and_then(toml::Value::as_str) == Some("trusted"))
+        .filter_map(|(path, _)| super::openable(path))
+        .collect()
 }
 
 /// Keys `codex mcp add` has no flags for: uploads can outlast Codex's default
@@ -504,6 +583,27 @@ impl Rpc {
 struct Thread {
     pub id: String,
     pub title: String,
+    /// The folder it was begun in.
+    pub cwd: PathBuf,
+}
+
+/// The first of `threads` begun in `folder` at `since` or later, by the time
+/// in its ID (a UUIDv7): `createdAt` of a thread nobody has written in yet is
+/// the time it is read.
+fn first_since(threads: Vec<Thread>, folder: &Path, since: u64) -> Option<String> {
+    let begun = |t: &Thread| {
+        let (s, ns) = uuid::Uuid::parse_str(&t.id)
+            .ok()?
+            .get_timestamp()?
+            .to_unix();
+        Some(s * 1000 + u64::from(ns) / 1_000_000)
+    };
+    threads
+        .into_iter()
+        .filter_map(|t| Some((begun(&t)?, t)))
+        .filter(|(at, t)| *at >= since && real(&t.cwd) == folder)
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, t)| t.id)
 }
 
 /// Titles Codex writes to `session_index.jsonl` (last entry per thread wins).
@@ -554,7 +654,11 @@ async fn loaded_threads(home: &Path) -> Result<Option<Vec<Thread>>, String> {
                     .map(|s| s.chars().take(60).collect())
             })
             .unwrap_or_default();
-        out.push(Thread { id, title });
+        out.push(Thread {
+            id,
+            title,
+            cwd: PathBuf::from(t["cwd"].as_str().unwrap_or_default()),
+        });
     }
     rpc.close().await;
     Ok(Some(out))
@@ -658,6 +762,27 @@ mod tests {
         );
         assert_eq!(add_keys(&after), after);
         assert_eq!(add_keys("model = \"x\"\n"), "model = \"x\"\n");
+    }
+
+    #[test]
+    fn a_new_thread_is_told_from_older_ones_in_the_folder() {
+        let thread = |id: &str, cwd: &str| Thread {
+            id: id.into(),
+            title: String::new(),
+            cwd: cwd.into(),
+        };
+        let threads = vec![
+            thread("01a29e33-879e-7010-8164-1bbee8d41f33", "/w/demo"),
+            thread("01a29e39-36df-76b1-bca1-cdc1373075d8", "/w/demo"),
+            thread("01a29e39-36d0-76b1-bca1-cdc1373075d8", "/w/other"),
+        ];
+        let since = 0x01a2_9e39_3483;
+        let folder = Path::new("/w/demo");
+        assert_eq!(
+            first_since(threads.clone(), folder, since).as_deref(),
+            Some("01a29e39-36df-76b1-bca1-cdc1373075d8")
+        );
+        assert_eq!(first_since(threads, folder, since + 60_000), None);
     }
 
     fn reg(session_id: &str, home: Option<&Path>) -> Registration {

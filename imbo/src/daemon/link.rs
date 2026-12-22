@@ -76,6 +76,7 @@ async fn session(d: &D, ws: crate::net::Ws) {
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
         sessions: hello,
+        spawn: super::spawn::offer(&d.home),
     };
     if sink
         .send(Message::Text(
@@ -182,6 +183,15 @@ fn handle(d: &D, f: ServerFrame) -> bool {
         } => {
             info!(%agent_id, %tool, session = %session_id, "wake");
             d.wake(agent_id, tool, session_id);
+        }
+        ServerFrame::Spawn {
+            spawn_id,
+            tool,
+            folder,
+            by,
+        } => {
+            info!(%spawn_id, %tool, %folder, %by, "spawn");
+            super::spawn::begin(d.clone(), spawn_id, tool, folder, by);
         }
     }
     true

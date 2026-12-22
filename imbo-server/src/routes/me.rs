@@ -125,6 +125,11 @@ pub async fn list_devices(
         .into_iter()
         .map(|(id, name, platform, created_at, last_seen_at)| Device {
             current: id == c.device_id,
+            spawn: if c.web_person() {
+                st.hub.spawn(id)
+            } else {
+                vec![]
+            },
             id,
             name,
             platform,

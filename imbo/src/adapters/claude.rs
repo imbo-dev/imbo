@@ -19,8 +19,8 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, hook_command,
-    on_path, run, server_env,
+    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, Registration,
+    clean_argv, env, hook_command, on_path, run, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -300,6 +300,50 @@ impl Adapter for Claude {
                 "<cross-session-message from=\"did:imbo:imbo\" from-name=\"Imbo\">\n{text}\n</cross-session-message>"
             );
             inject(&sock, &tok, &text).await
+        })
+    }
+
+    fn folders(&self) -> Vec<Folder> {
+        trusted_folders()
+    }
+
+    fn launch(&self, folder: &Folder) -> Option<Launch> {
+        let claude = claude_bin()?.to_string_lossy().into_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut argv = vec![claude.as_str(), "--session-id", &id];
+        let plugin = env("IMBO_WAKE_PLUGIN_DIR");
+        if let Some(p) = &plugin {
+            argv.extend(["--plugin-dir", p]);
+        }
+        let argv = if folder.config == default_dir() {
+            clean_argv(&[], &["CLAUDE_CONFIG_DIR"], &argv)
+        } else {
+            clean_argv(&[("CLAUDE_CONFIG_DIR", &folder.config)], &[], &argv)
+        };
+        Some(Launch {
+            argv,
+            session_id: Some(id),
+        })
+    }
+
+    /// `claude --bg` picks the session's ID itself and prints its start.
+    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+        Box::pin(async move {
+            let f = folder.clone();
+            let text = tokio::task::spawn_blocking(move || {
+                background(&f.config, &f.path, &[], &uuid::Uuid::new_v4().to_string())
+            })
+            .await
+            .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
+            let short = text
+                .lines()
+                .find_map(|l| l.strip_prefix("backgrounded · "))
+                .and_then(|l| l.split_whitespace().next())
+                .ok_or("Claude Code opened it but didn't say which session it is.")?;
+            Ok(Quiet {
+                session_id: short.into(),
+                attach: format!("claude attach {short}"),
+            })
         })
     }
 
@@ -585,23 +629,88 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     if open_in(&dir, session_id) {
         return Err("It's open in a window that isn't connected to Imbo.".into());
     }
+    let mut args = vec!["--resume", session_id];
+    if let Some(m) = &mode {
+        args.extend(["--permission-mode", m]);
+    }
+    background(&dir, Path::new(&cwd), &args, session_id).map(|_| ())
+}
+
+/// Folders Claude Code's trust question was answered yes for, in every
+/// config directory sessions registered from, each with the directory whose
+/// record of it changed last. The format of `.claude.json` is not in Claude
+/// Code's public docs (risk in DESIGN §28).
+fn trusted_folders() -> Vec<Folder> {
+    let known = std::fs::read_to_string(dirs_file()).unwrap_or_default();
+    let mut found: BTreeMap<PathBuf, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in search_dirs("", &known, default_dir(), config_dir())
+        .into_iter()
+        .filter(|d| seen.insert(d.clone()))
+    {
+        for path in trusted_in(&dir) {
+            let used = std::fs::metadata(dir.join("projects").join(project_dir(&path)))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let newest = found.get(&path).is_none_or(|(at, _)| used > *at);
+            if newest {
+                found.insert(path, (used, dir.clone()));
+            }
+        }
+    }
+    let mut list: Vec<_> = found.into_iter().collect();
+    list.sort_by_key(|(_, (used, _))| std::cmp::Reverse(*used));
+    list.into_iter()
+        .map(|(path, (_, config))| Folder { path, config })
+        .collect()
+}
+
+fn trusted_in(dir: &Path) -> Vec<PathBuf> {
+    let file = if dir == default_dir() {
+        user_home().join(".claude.json")
+    } else {
+        dir.join(".claude.json")
+    };
+    let v: Value = std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    v["projects"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, p)| p["hasTrustDialogAccepted"] == true)
+        .filter_map(|(path, _)| super::openable(path))
+        .collect()
+}
+
+/// The folder under `projects` Claude Code keeps a folder's sessions in.
+fn project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Run `claude --bg` with `args` in `cwd` and return what it printed, once it
+/// has handed the session to Claude Code's background service. `label` names
+/// its output file.
+fn background(dir: &Path, cwd: &Path, args: &[&str], label: &str) -> Result<String, String> {
     let claude = claude_bin().ok_or("Claude Code isn't installed where Imbo can find it.")?;
     let log = crate::paths::Home::resolve()
         .state()
-        .join(format!("wake-{session_id}.log"));
+        .join(format!("wake-{label}.log"));
     let out = std::fs::File::create(&log).map_err(|e| format!("Imbo couldn't open it: {e}"))?;
     let err = out
         .try_clone()
         .map_err(|e| format!("Imbo couldn't open it: {e}"))?;
     let mut cmd = std::process::Command::new(claude);
-    cmd.args(["--bg", "--resume", session_id])
-        .current_dir(&cwd)
+    cmd.arg("--bg")
+        .args(args)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err);
-    if let Some(m) = &mode {
-        cmd.args(["--permission-mode", m]);
-    }
     // Test sessions load the plugin from a folder rather than the installed one.
     if let Some(p) = env("IMBO_WAKE_PLUGIN_DIR") {
         cmd.arg("--plugin-dir").arg(p);
@@ -609,7 +718,7 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     if dir == default_dir() {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     } else {
-        cmd.env("CLAUDE_CONFIG_DIR", &dir);
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
     for k in [
         "CLAUDE_CODE_SESSION_ID",
@@ -640,18 +749,18 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     info!(
-        session = session_id,
-        cwd,
-        mode = mode.as_deref().unwrap_or(""),
+        cwd = %cwd.display(),
+        ?args,
         ok = status.success(),
-        "claude --bg --resume"
+        "claude --bg"
     );
     if status.success() {
-        return Ok(());
+        return Ok(text);
     }
     if text.to_lowercase().contains("not trusted") {
         return Err(format!(
-            "Claude Code doesn't trust the folder {cwd} yet; open Claude Code there once."
+            "Claude Code doesn't trust the folder {} yet; open Claude Code there once.",
+            cwd.display()
         ));
     }
     let first = text

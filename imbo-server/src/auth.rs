@@ -300,6 +300,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PATCH, "/v1/me"),
     (Method::GET, "/v1/devices"),
     (Method::DELETE, "/v1/devices/{id}"),
+    (Method::POST, "/v1/devices/{id}/sessions"),
+    (Method::GET, "/v1/spawns/{id}"),
     (Method::POST, "/v1/contacts/requests"),
     (Method::GET, "/v1/requests"),
     (Method::POST, "/v1/requests/{id}/accept"),
@@ -369,6 +371,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
 const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
+    (Method::POST, "/v1/devices/{id}/sessions"),
+    (Method::GET, "/v1/spawns/{id}"),
     (Method::PUT, "/v1/me/avatar"),
     (Method::DELETE, "/v1/me/avatar"),
     (Method::PUT, "/v1/files/{id}/cover"),

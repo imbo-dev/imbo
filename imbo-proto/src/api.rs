@@ -130,6 +130,43 @@ pub struct Device {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub current: bool,
+    /// Tools I can open new sessions of on this computer now; empty while
+    /// it is offline or doesn't allow it (FLOW-SPAWN).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawn: Vec<SpawnTool>,
+}
+
+/// A tool a computer can open new sessions of, and the folders it may open
+/// them in, the latest used first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpawnTool {
+    pub tool: String,
+    pub name: String,
+    pub folders: Vec<String>,
+}
+
+/// How opening a new session went.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpawnView {
+    pub id: Uuid,
+    /// `starting`, `started` or `failed`.
+    pub state: String,
+    /// Why it failed, for the person to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<Uuid>,
+    /// The first message, once it is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    /// The command that joins the session in a terminal on its computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnResponse {
+    pub spawn: SpawnView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

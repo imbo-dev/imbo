@@ -56,7 +56,10 @@ pub fn choose_server(home: &Home, flag: Option<String>) -> anyhow::Result<String
     match flag {
         Some(s) => {
             let s = s.trim().trim_end_matches('/').to_string();
-            home.save_config(&Config { server: s.clone() })?;
+            home.save_config(&Config {
+                server: s.clone(),
+                ..home.config()
+            })?;
             Ok(s)
         }
         None => Ok(home.config().server),

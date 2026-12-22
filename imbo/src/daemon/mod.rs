@@ -8,6 +8,7 @@ mod link;
 pub mod listen;
 mod sessions;
 mod socket;
+pub mod spawn;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;

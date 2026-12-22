@@ -9,6 +9,7 @@ pub mod hook;
 pub mod login;
 mod messages;
 pub mod setup;
+pub mod spawn;
 mod status;
 mod wait;
 
@@ -56,6 +57,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         } => messages::send(to, body.join(" "), files, reply).await,
         Cmd::Get { message_id } => messages::get(message_id).await,
         Cmd::Inbox { message_id, all } => messages::inbox(message_id, all).await,
+        Cmd::Spawn { cmd } => spawn::run(cmd).await,
         Cmd::Status => status::status().await,
         Cmd::Update => crate::update::update().await,
         Cmd::Wait => wait::wait().await,

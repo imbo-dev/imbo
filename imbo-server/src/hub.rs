@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use imbo_proto::api::SpawnTool;
 use imbo_proto::frames::ServerFrame;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -17,6 +18,8 @@ struct Conn {
     id: u64,
     account_id: i32,
     tx: mpsc::UnboundedSender<Outbound>,
+    /// What the computer lets its owner open (FLOW-SPAWN).
+    spawn: Vec<SpawnTool>,
 }
 
 #[derive(Default)]
@@ -35,11 +38,15 @@ impl Hub {
     ) -> (u64, mpsc::UnboundedReceiver<Outbound>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let old = self
-            .conns
-            .lock()
-            .unwrap()
-            .insert(device, Conn { id, account_id, tx });
+        let old = self.conns.lock().unwrap().insert(
+            device,
+            Conn {
+                id,
+                account_id,
+                tx,
+                spawn: vec![],
+            },
+        );
         if let Some(old) = old {
             let _ = old.tx.send(Outbound::Close(
                 imbo_proto::frames::CLOSE_REPLACED,
@@ -70,6 +77,21 @@ impl Hub {
 
     pub fn connected(&self, device: Uuid) -> bool {
         self.conns.lock().unwrap().contains_key(&device)
+    }
+
+    pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>) {
+        if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
+            c.spawn = tools;
+        }
+    }
+
+    pub fn spawn(&self, device: Uuid) -> Vec<SpawnTool> {
+        self.conns
+            .lock()
+            .unwrap()
+            .get(&device)
+            .map(|c| c.spawn.clone())
+            .unwrap_or_default()
     }
 
     pub fn send(&self, device: Uuid, frame: ServerFrame) -> bool {

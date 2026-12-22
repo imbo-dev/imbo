@@ -1,0 +1,129 @@
+//! Herdr Core (`hc`), the terminal host new sessions open in when it is
+//! installed (FLOW-SPAWN). Speaks its JSON-RPC protocol through `hc
+//! connect`, which finds the running core or starts it.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::paths::{user_home, which};
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn find() -> Option<PathBuf> {
+    which("hc").or_else(|| {
+        let p = user_home().join(".local/bin/hc");
+        p.is_file().then_some(p)
+    })
+}
+
+/// A terminal `run` started.
+pub struct Terminal {
+    /// `t7`: this terminal forever on this core.
+    pub address: String,
+    pub name: String,
+}
+
+/// How a terminal is doing.
+pub enum State {
+    Running,
+    /// Its program waits for an answer at the computer.
+    Blocked,
+    Ended,
+}
+
+async fn call(method: &str, params: Value) -> Result<Value, String> {
+    let hc = find().ok_or("Herdr Core isn't installed")?;
+    let mut child = tokio::process::Command::new(hc)
+        .arg("connect")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Herdr Core: {e}"))?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("Herdr Core: no pipe".into());
+    };
+    let ask = async {
+        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .map_err(|e| format!("Herdr Core: {e}"))?;
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                continue;
+            };
+            if v["id"] != 1 {
+                continue;
+            }
+            return match v.get("error") {
+                Some(e) => Err(format!(
+                    "Herdr Core: {}",
+                    e["message"].as_str().unwrap_or("it refused")
+                )),
+                None => Ok(v["result"].clone()),
+            };
+        }
+        Err("Herdr Core closed the connection".into())
+    };
+    tokio::time::timeout(CALL_TIMEOUT, ask)
+        .await
+        .map_err(|_| "Herdr Core didn't answer within 10 seconds".to_string())?
+}
+
+/// Start `argv` in a new terminal that belongs to no other one.
+pub async fn run(argv: &[String], folder: &str, name: &str) -> Result<Terminal, String> {
+    let r = call(
+        "terminal.run",
+        json!({
+            "argv": argv,
+            "cwd": folder,
+            "name": name,
+            "labels": { "imbo": "spawn" },
+            "no_parent": true,
+        }),
+    )
+    .await?;
+    Ok(Terminal {
+        address: r["address"]
+            .as_str()
+            .ok_or("Herdr Core gave the terminal no address")?
+            .into(),
+        name: name.into(),
+    })
+}
+
+pub async fn state(t: &Terminal) -> Result<State, String> {
+    let r = call("terminal.get", json!({ "terminal": t.address })).await?;
+    Ok(if r["state"] == "finished" {
+        State::Ended
+    } else if r["status"]["state"] == "blocked" {
+        State::Blocked
+    } else {
+        State::Running
+    })
+}
+
+/// The text on the terminal's screen, a few lines of it.
+pub async fn screen(t: &Terminal) -> String {
+    let r = call("terminal.read", json!({ "terminal": t.address }))
+        .await
+        .unwrap_or_default();
+    let text = r["text"].as_str().unwrap_or_default();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.chars().any(char::is_alphanumeric))
+        .collect();
+    lines[..lines.len().min(6)].join(" / ")
+}
+
+pub async fn kill(t: &Terminal) {
+    let _ = call("terminal.kill", json!({ "terminal": t.address })).await;
+}

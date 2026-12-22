@@ -5,6 +5,7 @@ mod adapters;
 mod cli;
 mod daemon;
 mod files;
+mod hc;
 mod local;
 mod mcp;
 mod net;
@@ -75,6 +76,11 @@ enum Cmd {
         /// Include delivered messages.
         #[arg(long)]
         all: bool,
+    },
+    /// Let yourself open new sessions on this computer from the App or the web: on, off, or how it stands.
+    Spawn {
+        #[command(subcommand)]
+        cmd: Option<cli::spawn::SpawnCmd>,
     },
     /// Daemon, connection and sessions on this computer.
     Status,
