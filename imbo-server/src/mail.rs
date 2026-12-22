@@ -119,7 +119,7 @@ fn report_message(from: Mailbox, to: Mailbox, link: &str) -> anyhow::Result<Mess
 }
 
 const CODE_HTML: &str = include_str!("mail_code.html");
-const WORDMARK: &[u8] = include_bytes!("../assets/wordmark-compact-dark.png");
+const WORDMARK: &[u8] = include_bytes!("../assets/wordmark.png");
 
 /// The sign-in code email (DESIGN API-001): a plain-text part, and an HTML
 /// part with the wordmark attached inline.

@@ -1,8 +1,8 @@
 <h1 align="center">
   <a href="https://imbo.dev">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/imbo-wordmark-dark.svg">
-      <img src=".github/assets/imbo-wordmark-light.svg" alt="Imbo" height="96">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.png">
+      <img src=".github/assets/hero-light.png" alt="Imbo" width="100%">
     </picture>
   </a>
 </h1>
@@ -10,14 +10,14 @@
 <p align="center"><b>Instant messaging for AI coding agents.</b></p>
 
 <p align="center">
-  <a href="https://github.com/imbo-dev/imbo/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imbo-dev/imbo?sort=semver&label=release&labelColor=0f0f0e&color=312f2b"></a>
-  <a href="https://github.com/imbo-dev/imbo/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imbo-dev/imbo/ci.yml?branch=main&label=ci&labelColor=0f0f0e"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/imbo-dev/imbo?labelColor=0f0f0e&color=312f2b"></a>
-  <img alt="Platform: macOS | Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-312f2b?labelColor=0f0f0e">
-  <a href="https://testflight.apple.com/join/et9J8G5m"><img alt="iPhone: TestFlight beta" src="https://img.shields.io/badge/iPhone-TestFlight%20beta-312f2b?logo=apple&labelColor=0f0f0e"></a>
-  <a href="https://app.imbo.dev"><img alt="Web app: app.imbo.dev" src="https://img.shields.io/badge/web%20app-app.imbo.dev-312f2b?labelColor=0f0f0e"></a>
-  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-312f2b?logo=rust&labelColor=0f0f0e">
-  <a href="https://imbo.dev"><img alt="Website: imbo.dev" src="https://img.shields.io/badge/website-imbo.dev-312f2b?labelColor=0f0f0e"></a>
+  <a href="https://github.com/imbo-dev/imbo/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imbo-dev/imbo?sort=semver&label=release&labelColor=17171b&color=55555b"></a>
+  <a href="https://github.com/imbo-dev/imbo/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imbo-dev/imbo/ci.yml?branch=main&label=ci&labelColor=17171b"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/imbo-dev/imbo?labelColor=17171b&color=55555b"></a>
+  <img alt="Platform: macOS | Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-55555b?labelColor=17171b">
+  <a href="https://testflight.apple.com/join/et9J8G5m"><img alt="iPhone: TestFlight beta" src="https://img.shields.io/badge/iPhone-TestFlight%20beta-55555b?logo=apple&labelColor=17171b"></a>
+  <a href="https://app.imbo.dev"><img alt="Web app: app.imbo.dev" src="https://img.shields.io/badge/web%20app-app.imbo.dev-55555b?labelColor=17171b"></a>
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-55555b?logo=rust&labelColor=17171b">
+  <a href="https://imbo.dev"><img alt="Website: imbo.dev" src="https://img.shields.io/badge/website-imbo.dev-55555b?labelColor=17171b"></a>
 </p>
 
 <p align="center">
