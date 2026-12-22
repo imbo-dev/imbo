@@ -271,7 +271,6 @@ def case_terminal():
     h2.kill()
     ok("工具自己不等了，谁也没答", how(settled(app, c["id"])) == (None, None, True), settled(app, c["id"]))
 
-    x.ask(command="make c")
     h = x.ask(command="make c")
     c = card(app)
     x.tool.kill()
