@@ -236,12 +236,18 @@ pub struct AcceptResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     pub short_id: String,
     pub title: String,
     pub tool: String,
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_online_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +294,20 @@ pub struct ShareSession {
     pub tool: String,
     pub device_id: Option<Uuid>,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
+}
+
+/// Every session in one project folder on one of my computers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShareProject {
+    pub device: Uuid,
+    pub key: String,
+    /// Missing once no session of mine is in it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +315,8 @@ pub struct ShareResponse {
     pub share: String,
     pub devices: Vec<ShareDevice>,
     pub sessions: Vec<ShareSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ShareProject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +326,8 @@ pub struct ShareBody {
     pub devices: Option<Vec<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ShareProject>>,
 }
 
 // ---- agents ----
@@ -314,6 +338,17 @@ pub struct AgentRef {
     pub short_id: String,
     pub title: String,
     pub tool: String,
+    /// Its picture, `a001` to `a160` of the ones the apps carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+/// The folder a session was opened in: its name, and a number for it that
+/// only its computer can work out from the path, which stays there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct Project {
+    pub key: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +384,10 @@ pub struct Agent {
     /// The job it was opened for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 }
 
 /// How opening an offline session on its computer went (API-014).
@@ -360,6 +399,11 @@ pub struct WakeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvatarBody {
+    pub avatar: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,7 +427,8 @@ pub struct SendBody {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationRef {
-    /// `direct` or `group`.
+    /// `direct` or `group`; to clients that know channels `direct`,
+    /// `channel`, `topic` or `temp`.
     pub kind: String,
     pub id: i64,
     /// Group the message went to, for `group` conversations.
@@ -392,6 +437,15 @@ pub struct ConversationRef {
     /// The other account, for `direct` conversations seen by the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<AccountRef>,
+    /// A channel's name; the main channel has none until it is given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The channel a topic hangs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<i64>,
+    /// What a topic or a huddle is called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -483,6 +537,72 @@ pub struct MessageView {
     /// may know about (API-031, RULE-041); absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipts: Option<Receipts>,
+    /// Who it names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
+    /// The topic opened from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<TopicCard>,
+    /// The topic it is the outcome of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes: Option<TopicRef>,
+    /// Nobody said it: something that happened here, with an empty `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<ChatEvent>,
+    /// How the body is encrypted; missing for plain text. Nothing sends it
+    /// yet: a client shows a number it doesn't know as needing an update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc: Option<u32>,
+}
+
+/// A session or a person, by number, with the name it has now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Mention {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopicRef {
+    pub id: i64,
+    pub title: String,
+}
+
+/// A topic as the message it was opened from shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopicCard {
+    pub id: i64,
+    pub title: String,
+    /// `open` or `closed`.
+    pub state: String,
+    pub messages: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<DateTime<Utc>>,
+    /// The first three to come in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub who: Vec<Mention>,
+}
+
+/// Something that happened in a conversation. `kind` is `migrated`,
+/// `joined`, `left`, `removed`, `created`, `archived`, `restored`, `pulled`,
+/// `reopened` or `moved`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatEvent {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Mention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Mention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<Mention>,
 }
 
 /// A message's read mark: `read` of the `total` places it went to have
@@ -684,6 +804,182 @@ pub struct ConversationItem {
     pub muted: bool,
 }
 
+/// A conversation as clients that know channels see it. `kind` is `direct`,
+/// `channel`, `topic` or `temp` (a huddle).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    pub kind: String,
+    /// What to write in a send's `to`; a direct one goes by its people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// From others and after `read_up_to`; stops counting at 999.
+    pub unread: i64,
+    /// How many of those name me.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    pub read_up_to: MessageId,
+    /// `all`, `mentions` or `none`.
+    pub notify: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<MessageView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<i64>,
+    /// The channel every group has, which can't be archived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// The sessions that get this channel's messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listening: Option<Vec<Uuid>>,
+    /// A topic's channel, title and the message it was opened from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<MessageId>,
+    /// A topic's: `open` or `closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<i64>,
+    /// I'm in the topic: it counts unread for me.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<bool>,
+    /// A huddle folds away when nobody has said anything by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people: Option<Vec<Profile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<ChatSession>>,
+}
+
+/// How a topic ended.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Closed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<AccountRef>,
+    pub at: DateTime<Utc>,
+    /// The message in the channel that says what came of it, and what it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// A session in a channel, a topic or a huddle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSession {
+    #[serde(flatten)]
+    pub agent: AgentRef,
+    pub account_id: AccountId,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatsResponse {
+    pub conversations: Vec<Chat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub conversation: Chat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Section {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SectionResponse {
+    pub section: Section,
+}
+
+/// What a group shows when it is opened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelsResponse {
+    pub sections: Vec<Section>,
+    pub channels: Vec<Chat>,
+    /// The ones that aren't closed.
+    pub topics: Vec<Chat>,
+    /// Every session that gets some channel's messages.
+    pub sessions: Vec<ChatSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicsResponse {
+    pub topics: Vec<Chat>,
+    pub more: bool,
+}
+
+/// A topic or a huddle, just opened or already there, and the message the
+/// request put in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenedResponse {
+    pub conversation: Chat,
+    pub message_id: MessageId,
+    pub created: bool,
+}
+
+/// New messages of all my conversations. `next` is where to go on from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewMessages {
+    pub messages: Vec<MessageView>,
+    pub next: MessageId,
+    pub more: bool,
+}
+
+/// A link that lets whoever has it into a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupLink {
+    pub id: i64,
+    pub code: String,
+    pub url: String,
+    pub by: AccountRef,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// How many people came in with it.
+    pub joined: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupLinkResponse {
+    pub link: GroupLink,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupLinksResponse {
+    pub links: Vec<GroupLink>,
+}
+
+/// What a link shows before it is used, to anyone who has it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub group: Profile,
+    pub member_count: i64,
+    pub by: Profile,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// API-091 likeMessage, API-092 unlikeMessage: who has a 👍 on the message
 /// now, as API-031 lists them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,6 +1005,9 @@ pub struct ConversationPrefs {
     pub pinned: bool,
     pub marked_unread: bool,
     pub muted: bool,
+    /// `all`, `mentions` or `none`, to clients that know channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -846,6 +1145,17 @@ pub struct GroupView {
     /// Anyone can find it and ask to join (API-077, API-087).
     #[serde(default)]
     pub discoverable: bool,
+    /// To clients that know channels: the main channel's conversation, the
+    /// unread of all channels and topics of mine together, how many of them
+    /// name me, and whether I silenced the whole group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
 }
 
 /// A group member as API-019 lists them.

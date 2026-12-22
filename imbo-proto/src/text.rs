@@ -92,6 +92,8 @@ pub fn valid_email(s: &str) -> bool {
 pub enum Address {
     /// `#1234567`
     Group(i32),
+    /// `c912`: a channel, a topic or a huddle, by its number.
+    Conversation(i64),
     /// `who/session` — contact name or account ID, then title or short ID.
     Direct { who: String, session: String },
     /// No slash: a group name, or a contact without a session.
@@ -108,6 +110,13 @@ pub fn parse_address(to: &str) -> Option<Address> {
         && rest.chars().all(|c| c.is_ascii_digit())
     {
         return rest.parse().ok().map(Address::Group);
+    }
+    if let Some(rest) = to.strip_prefix('c')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && let Ok(id) = rest.parse()
+    {
+        return Some(Address::Conversation(id));
     }
     if let Some((who, session)) = to.split_once('/') {
         let (who, session) = (who.trim(), session.trim());
