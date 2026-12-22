@@ -56,10 +56,35 @@ struct ConvRow {
     muted: bool,
 }
 
-pub async fn list(State(st): State<St>, Extension(c): Extension<Caller>) -> ApiResult<Response> {
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// Only the direct one with this account, which the 200 latest may lack.
+    with: Option<i32>,
+}
+
+pub async fn list(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Response> {
     c.require_person()?;
     if c.channels {
-        let conversations = rooms::chats(&st, c.account_id, Which::Mine).await?;
+        let which = match q.with {
+            None => Some(Which::Mine),
+            Some(peer) => sqlx::query_scalar(
+                "SELECT id FROM conversations
+                 WHERE kind = 'direct' AND account_lo = least($1, $2) AND account_hi = greatest($1, $2)",
+            )
+            .bind(c.account_id)
+            .bind(peer)
+            .fetch_optional(&st.db)
+            .await?
+            .map(Which::One),
+        };
+        let conversations = match which {
+            Some(which) => rooms::chats(&st, c.account_id, which).await?,
+            None => vec![],
+        };
         return Ok(Json(ChatsResponse { conversations }).into_response());
     }
     // `pending` stops counting what never reached my inbox at 999, so a chat

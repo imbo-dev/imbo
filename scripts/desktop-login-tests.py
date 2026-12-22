@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The desktop App's sign-in, against the local server: by email code, with the
 account this computer already has, switching accounts with a session open,
-signing out from either end, and FLOW-QR in both directions.
+signing out from either end, and FLOW-QR in both directions; and what its
+lists and lookups carry that older clients don't get.
 
     export IMBO_TEST_HOME=/tmp/imbo-l IMBO_TEST_PORT=18081
     . crates/scripts/local-env.sh
@@ -35,8 +36,10 @@ MAC = {"name": "Studio", "platform": "macos-aarch64", "os": "macOS 27.2", "clien
 PHONE = {"name": "iPhone 18", "platform": "ios", "os": "iOS 27", "client_version": "2.0.0"}
 
 
-def call(method, path, body=None, token=None, ip=None, timeout=40):
+def call(method, path, body=None, token=None, ip=None, timeout=40, api=None):
     h = {"content-type": "application/json"}
+    if api:
+        h["imbo-api"] = str(api)
     if token:
         h["authorization"] = f"Bearer {token}"
     if ip:
@@ -399,6 +402,61 @@ def qr_phone(mac, ph):
     check("and stays so when the computer signs out", call("DELETE", "/v1/app/session", token=mac["token"])[0] == 204 and alive(si["token"]) == 200)
 
 
+def lists():
+    print("-- what the desktop's lists carry")
+    a, b = desktop("ana@example.com", "Ana"), desktop("ben@example.com", "Ben")
+    x, y = a["account"]["id"], b["account"]["id"]
+    get = lambda path, who=a, api=2: call("GET", path, token=who["token"], api=api)
+    hand_over("desk", a)
+    connected("desk", x)
+    d = until(lambda: next((d for d in get("/v1/devices")[1]["devices"] if d.get("online")), None))
+    check("a connected computer: online, its system", d and d["os"] == "macOS 27.2", d)
+    d = get("/v1/devices", b)[1]["devices"][0]
+    check("one whose daemon isn't there: offline", d["online"] is False, d)
+    d = get("/v1/devices", api=None)[1]["devices"][0]
+    check("older clients get neither", "online" not in d and "os" not in d, d)
+
+    find = lambda q, who=a: get(f"/v1/accounts/find?q={q}", who)
+    r = find("BEN%40example.com")
+    check("found by email, any case", r[0] == 200 and r[1]["account"]["id"] == y and (r[1]["contact"], r[1]["asked"]) == (False, False), r)
+    check("no email in the answer", not r[1]["account"].get("email"), r)
+    check("found by ID", find(y)[1]["account"]["name"] == "Ben")
+    check("nobody", [find(q)[1].get("account") for q in ("nobody%40example.com", 1, "Ben")] == [None] * 3)
+    check("not oneself", (find(x)[1] or {}).get("type") == "/errors/cannot-add-self", find(x))
+
+    call("POST", "/v1/contacts/requests", {"account_id": y, "note": "hi"}, a["token"])
+    check("then it says asked", find(y)[1]["asked"])
+    g = call("POST", "/v1/groups", {"name": "Lists"}, a["token"], api=2)[1]["group"]["id"]
+    asked = get("/v1/requests", b)[1]["requests"]
+    call("POST", f"/v1/requests/{asked[0]['id']}/accept", {}, b["token"])
+    r = find(y)[1]
+    check("and contact once accepted", r["contact"] and not r["asked"], r)
+    call("POST", f"/v1/groups/{g}/invites", {"account_id": y}, a["token"])
+    r = get("/v1/requests", b)[1]["requests"][0]
+    check("an invite says how many are in", r["member_count"] == 1, r)
+    r = get("/v1/requests", b, None)[1]["requests"][0]
+    check("not to older clients", "member_count" not in r, r)
+    r = [get("/v1/contacts", a, v)[1]["contacts"][0] for v in (2, None)]
+    check("contacts carry what they may see of mine, to newer clients", "share" in r[0] and "share" not in r[1], r)
+
+    r = lambda q: get(f"/v1/conversations?with={q}")[1]["conversations"]
+    check("no chat with them yet", r(y) == [], r(y))
+    call("POST", "/v1/messages", {"to": str(y), "body": "hi", "client_msg_id": "lists-0"}, a["token"], api=2)
+    c = r(y)
+    check("the chat with one person", len(c) == 1 and c[0]["peer"]["id"] == y and c[0]["last"]["body"] == "hi", c)
+    check("nor anyone else's", r(1) == [] and get(f"/v1/conversations?with={x}")[1]["conversations"] == [], r(x))
+
+    sid = "99999999-aaaa-bbbb-cccc-000000000009"
+    daemon("desk", op="fake_session", tool="claude-code", session_id=sid, title="pay")
+    s = until(lambda: agent(a["token"], sid))
+    m = call("POST", f"/v1/agents/{s['id']}/messages", {"body": "hello", "client_msg_id": "lists-1"}, a["token"])[1]["message"]["id"]
+    call("PUT", f"/v1/messages/{m}/like", None, a["token"])
+    mine = lambda v: next(x for x in get("/v1/agents", a, v)[1]["agents"] if x["id"] == s["id"])
+    check("a session carries its newest message, to newer clients", mine(2)["last"]["body"] == "hello" and "last" not in mine(None), mine(2))
+    r = get(f"/v1/agents/{s['id']}/messages")[1]["messages"][0]
+    check("its page carries likes", [l["id"] for l in r["likes"]] == [x], r)
+
+
 def restart(ph):
     print("-- the server restarts")
     q = show("computer")
@@ -442,6 +500,7 @@ def main():
     terminal()
     mac = qr_computer(old)
     qr_phone(mac, old)
+    lists()
     restart(old)
 
 

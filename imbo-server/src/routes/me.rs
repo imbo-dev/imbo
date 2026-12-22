@@ -144,7 +144,7 @@ pub async fn list_devices(
             |(id, name, platform, created_at, last_seen_at, os)| Device {
                 current: id == c.device_id,
                 online: c.channels.then(|| st.hub.connected(id)),
-                os,
+                os: os.filter(|_| c.channels),
                 spawn: if c.web_person() {
                     st.hub.spawn(id)
                 } else {
