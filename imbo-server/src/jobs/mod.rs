@@ -118,10 +118,11 @@ enum For {
 impl For {
     fn parts(self) -> &'static [&'static str] {
         match self {
-            For::Program => &["question", "result", "note", "reason"],
-            For::List => &["task", "question", "note", "reason"],
+            For::Program => &["question", "command", "result", "note", "reason"],
+            For::List => &["task", "question", "command", "note", "reason"],
             For::Owner => &[
-                "task", "input", "schema", "question", "result", "note", "reason", "answer",
+                "task", "input", "schema", "question", "command", "result", "note", "reason",
+                "answer",
             ],
         }
     }
@@ -203,6 +204,7 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
                 input: take(&mut parts, r.id, "input", 0),
                 schema: take(&mut parts, r.id, "schema", 0),
                 question: None,
+                command: None,
                 result: take(&mut parts, r.id, "result", 0),
                 note: take(&mut parts, r.id, "note", 0),
                 reason: take(&mut parts, r.id, "reason", 0),
@@ -228,8 +230,12 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             && let Some(q) = mine().next_back()
         {
             v.question = Some(question(q));
-            let text = parts.get(&(r.id, "question".into(), q.n));
-            v.content.question = text.and_then(|t| serde_json::from_str(t).ok());
+            let part = |name: &str| {
+                let text = parts.get(&(r.id, name.into(), q.n));
+                text.and_then(|t| serde_json::from_str(t).ok())
+            };
+            v.content.question = part("question");
+            v.content.command = part("command");
         }
         if whose != For::Program {
             v.program = Some(ProgramRef {
@@ -253,6 +259,7 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             for q in &mut all {
                 q.content = Some(QuestionContent {
                     text: take(&mut parts, r.id, "question", q.n),
+                    command: take(&mut parts, r.id, "command", q.n),
                     answer: take(&mut parts, r.id, "answer", q.n),
                 });
             }
@@ -370,6 +377,7 @@ async fn ask(
     job: Uuid,
     about: &str,
     text: &Option<String>,
+    command: &Option<String>,
 ) -> Result<Vec<Job>, sqlx::Error> {
     let n: i32 = sqlx::query_scalar(
         "INSERT INTO job_questions (job_id, n, about)
@@ -380,6 +388,7 @@ async fn ask(
     .fetch_one(&mut *tx)
     .await?;
     put(tx, job, "question", n, text).await?;
+    put(tx, job, "command", n, command).await?;
     let sql = format!(
         "UPDATE jobs j SET state = 'waiting', rev = rev + 1, due_at = now() + {PATIENCE},
                 left_s = greatest(1, ceil(extract(epoch FROM j.due_at - now())))::int

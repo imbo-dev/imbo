@@ -1531,6 +1531,9 @@ pub struct ProgramsResponse {
 pub struct ProgramChange {
     pub at: DateTime<Utc>,
     pub what: String,
+    /// The new number or name, for `per_day` and `renamed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub by: String,
 }
 
@@ -1561,6 +1564,9 @@ pub struct JobContent {
     /// What the owner is being asked now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// The one command the question comes down to, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     /// A word from the session with its result.
@@ -1645,6 +1651,8 @@ pub struct JobQuestion {
 pub struct QuestionContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
 }

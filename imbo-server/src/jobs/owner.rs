@@ -150,15 +150,15 @@ pub async fn get(
 ) -> ApiResult<Json<ProgramResponse>> {
     c.require_person()?;
     let program = program(&st, c.account_id, id).await?;
-    let rows: Vec<(DateTime<Utc>, String, String)> = sqlx::query_as(
-        "SELECT at, what, via FROM program_changes WHERE program_id = $1 ORDER BY id DESC LIMIT 100",
+    let rows: Vec<(DateTime<Utc>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT at, what, value, via FROM program_changes WHERE program_id = $1 ORDER BY id DESC LIMIT 100",
     )
     .bind(id)
     .fetch_all(&st.db)
     .await?;
     let changes = rows
         .into_iter()
-        .map(|(at, what, by)| ProgramChange { at, what, by })
+        .map(|(at, what, to, by)| ProgramChange { at, what, to, by })
         .collect();
     Ok(Json(ProgramResponse { program, changes }))
 }
@@ -167,14 +167,18 @@ async fn changed(
     tx: &mut PgConnection,
     program: Uuid,
     what: &str,
+    value: Option<&str>,
     via: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO program_changes (program_id, what, via) VALUES ($1, $2, $3)")
-        .bind(program)
-        .bind(what)
-        .bind(via)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO program_changes (program_id, what, value, via) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(program)
+    .bind(what)
+    .bind(value)
+    .bind(via)
+    .execute(&mut *tx)
+    .await?;
     info!(event = "program", %program, what, via, "program");
     Ok(())
 }
@@ -307,7 +311,7 @@ pub async fn create(
     .bind(&secret[..])
     .execute(&mut *tx)
     .await?;
-    changed(&mut tx, id, "created", c.via()).await?;
+    changed(&mut tx, id, "created", None, c.via()).await?;
     tx.commit().await?;
     st.events.send(c.account_id, "programs");
     Ok((
@@ -365,10 +369,10 @@ pub async fn update(
         let new = free_name(&mut tx, c.account_id, id, &new).await?;
         sqlx::query("UPDATE programs SET name = $2 WHERE id = $1")
             .bind(id)
-            .bind(new)
+            .bind(&new)
             .execute(&mut *tx)
             .await?;
-        changed(&mut tx, id, "renamed", via).await?;
+        changed(&mut tx, id, "renamed", Some(&new), via).await?;
     }
     if let Some(n) = per_day {
         sqlx::query("UPDATE programs SET per_day = $2 WHERE id = $1")
@@ -376,7 +380,7 @@ pub async fn update(
             .bind(n)
             .execute(&mut *tx)
             .await?;
-        changed(&mut tx, id, "per_day", via).await?;
+        changed(&mut tx, id, "per_day", Some(&n.to_string()), via).await?;
     }
     if let Some(new) = req.access.filter(|a| *a != access) {
         raised = new == ACCESS_FULL;
@@ -385,7 +389,14 @@ pub async fn update(
             .bind(&new)
             .execute(&mut *tx)
             .await?;
-        changed(&mut tx, id, if raised { "raised" } else { "lowered" }, via).await?;
+        changed(
+            &mut tx,
+            id,
+            if raised { "raised" } else { "lowered" },
+            None,
+            via,
+        )
+        .await?;
         if !raised {
             sqlx::query(
                 "UPDATE jobs SET access = $2, rev = rev + 1
@@ -403,7 +414,7 @@ pub async fn update(
             .bind(new)
             .execute(&mut *tx)
             .await?;
-        changed(&mut tx, id, if new { "on" } else { "off" }, via).await?;
+        changed(&mut tx, id, if new { "on" } else { "off" }, None, via).await?;
         if !new {
             ended = end_all(&mut tx, &[id], "program_off").await?;
         }
@@ -450,7 +461,7 @@ pub async fn all_off(
     .fetch_all(&mut *tx)
     .await?;
     for id in &off {
-        changed(&mut tx, *id, "off", c.via()).await?;
+        changed(&mut tx, *id, "off", None, c.via()).await?;
     }
     let ended = end_all(&mut tx, &off, "program_off").await?;
     tx.commit().await?;
@@ -703,8 +714,8 @@ pub async fn answer(
                 about,
                 allow: req.allow,
                 content: QuestionContent {
-                    text: None,
                     answer: words,
+                    ..Default::default()
                 },
             },
         );

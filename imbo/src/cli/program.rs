@@ -458,6 +458,9 @@ async fn jobs() -> anyhow::Result<()> {
         );
         if let Some(q) = &j.content.question {
             println!("          {q}");
+            if let Some(c) = &j.content.command {
+                println!("          $ {c}");
+            }
             if j.question.as_ref().is_some_and(|q| q.about != ASK_COMPUTER) {
                 let hint = format!("imbo program answer {} yes|no", short(j.id));
                 println!("          {}", ui::dim(hint));
@@ -498,8 +501,9 @@ fn show(j: &JobView) -> anyhow::Result<()> {
         part(
             &format!("Question {} ({})", q.n, q.about.replace('_', " ")),
             Some(format!(
-                "{}\n→ {answer}  {}",
+                "{}\n{}→ {answer}  {}",
                 c.text.unwrap_or_default(),
+                c.command.map_or(String::new(), |c| format!("$ {c}\n")),
                 c.answer.unwrap_or_default()
             )),
         );

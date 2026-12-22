@@ -89,8 +89,8 @@ pub async fn hello(
     .await?;
     for (job_id, n, about, allow, answer) in unheard {
         let content = QuestionContent {
-            text: None,
             answer: answer.and_then(|a| serde_json::from_str(&a).ok()),
+            ..Default::default()
         };
         st.hub.send(
             c.device_id,
@@ -203,7 +203,7 @@ pub async fn stuck(st: &St, c: &Caller, id: Uuid, question: Option<String>) -> A
     let mut tx = st.db.begin().await?;
     let job = lock(&mut tx, c.account_id, id).await?;
     let changed = match (job.state.as_str(), question) {
-        ("working", Some(text)) => ask(&mut tx, id, ASK_COMPUTER, &cut(Some(text))).await?,
+        ("working", Some(text)) => ask(&mut tx, id, ASK_COMPUTER, &cut(Some(text)), &None).await?,
         ("waiting", None) => {
             let done = sqlx::query(
                 "UPDATE job_questions SET answered_at = now(), heard_at = now(), via = 'terminal'
@@ -281,7 +281,8 @@ pub async fn report(
             {
                 return Err(bad("content.question must have the question."));
             }
-            ask(&mut tx, id, about, &cut(req.content.question)).await?
+            let c = req.content;
+            ask(&mut tx, id, about, &cut(c.question), &cut(c.command)).await?
         }
         _ => return Err(bad("action must be done, fail, ask or misfit.")),
     };
