@@ -112,6 +112,22 @@ def on():
                                        ("PUT", f"/v1/contacts/{w.bob}/share", w.token2, {"share": "all"}))]
     ok("带着会话的身份直接调接口，也不行", [s for s, _, _ in r] == [403] * 3 and w.share() == "none" and w.groups() == {"give": "alice", "end": "alice"}, [(s, P.typ(b)) for s, b, _ in r])
 
+    mail = lambda: sum("mail-log-only" in l for l in open(P.LOG, errors="replace"))
+    was = mail()
+    qr = ("POST", "/v1/qr"), {"for": "phone", "device": O.MAC}
+    most = {"换邮箱要码": (("POST", "/v1/me/email/code"), {"email": "new@imbo.test"}), "换邮箱": (("POST", "/v1/me/email"), {"email": "new@imbo.test", "code": "123456"}),
+            "删号": (("DELETE", "/v1/account"), None), "点头": (("POST", f"/v1/asks/{uuid.uuid4()}/answer"), {"allow": True}), "批手机登录": qr}
+    tried = lambda token, what: {k: (lambda r: (r[0], P.typ(r[1])))(req(*a, token, b)) for k, (a, b) in what.items()}
+    s, b, _ = req("POST", "/v1/app/session/computer", w.token)
+    app = b["token"]
+    r = tried(app, most | {"让别处退出": (("DELETE", f"/v1/devices/{w.there}"), None), "解散群": (("DELETE", f"/v1/groups/{w.gone}"), None)})
+    ok("终端换出来的 App 登录不算本人：换邮箱、删号、点头、批手机登录、让别处退出都被拒", s == 200 and set(r.values()) == {(403, "/errors/owner-unconfirmed")}, r)
+    s, b, _ = req("POST", "/v1/app/session/computer", app)
+    ok("拿它再换一个也换不到", s in (401, 403) and "token" not in (b or {}), [s, P.typ(b)])
+    r = tried(w.token, most)
+    ok("终端自己的登录，这几样也做不了", {v[0] for v in r.values()} <= {401, 403}, r)
+    ok("账号还是原来的：没有发出过码，手机的登录还在，那台电脑没掉", mail() == was and req("GET", "/v1/me", w.app)[1]["account"]["email"] == "alice@imbo.test" and w.there in w.computers() and "end" in w.groups(), mail() - was)
+
     rc, out = P.imbo("alice", "send", f"{P.ids()['alice']}/{w.session['short_id']}", "终端里说的")
     m = (w.pc.got("deliver") or {}).get("message") or {}
     ok("终端发给另一台电脑上的会话：是本人的话", rc == 0 and m.get("body") == "终端里说的" and m.get("from_me") and "unconfirmed" not in m["from"], [out, m.get("from")])
