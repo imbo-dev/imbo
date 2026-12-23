@@ -178,8 +178,14 @@ def setup():
         got = until(lambda: computers("dave")[0].get("tools") == [])
         ok("and none when none is left", r[0] == 0 and got and "devices" in heard(live), (r, computers("dave")))
     finally:
+        before = files(home)
         r = run("uninstall", "--yes")
     ok("uninstalled: the computer is gone", r[0] == 0 and computers("dave") == [] and "devices" in heard(live), (r, computers("dave")))
+    ok("and no files of tools that were never there", not files(home) - before, files(home) - before)
+
+
+def files(folder):
+    return {os.path.join(at, f) for at, _, fs in os.walk(folder) for f in fs}
 
 
 def notes():

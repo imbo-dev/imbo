@@ -68,8 +68,10 @@ pub fn is_trial(v: &str) -> bool {
 fn curl(args: &[&str], retries: u32) -> anyhow::Result<Vec<u8>> {
     let mut tried = 0;
     loop {
+        // Given up only when it stalls: the package takes minutes on a slow line.
         let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "30"])
+            .args(["-fsSL", "--connect-timeout", "30"])
+            .args(["--speed-limit", "1000", "--speed-time", "30"])
             .args(args)
             .stdin(Stdio::null())
             .output()
