@@ -10,7 +10,7 @@ A desktop App is played by its live connection, a phone by its push token;
 what a phone gets is read from the server's log (IMBO_PUSH_LOG_ONLY). Each
 case starts its own server and seed the way parity-tests.py does and writes
 its lines to docs/test-runs/<run>-quiet-<case>.txt; exits 1 when any step
-failed. About two minutes in all, half a minute of it waiting for a
+failed. About three minutes in all, half a minute of it waiting for a
 connection that doesn't come back.
 """
 
@@ -166,21 +166,28 @@ def case_switches():
     do("POST", f"/v1/groups/{g['id']}/invites", WEB["alice"], {"account_id": A["bob"]})
     asked = do("GET", "/v1/requests?direction=incoming", WEB["bob"])["requests"]
     do("POST", f"/v1/requests/{asked[0]['id']}/accept", WEB["bob"])
+    c = do("POST", f"/v1/groups/{g['id']}/channels", WEB["alice"], {"name": "c"})["conversation"]["id"]
     news = {
-        "reply": lambda t: replies("alice", mine, A["alice"], t),
-        "direct": lambda t: say("bob", A["alice"], t),
-        "mention": lambda t: say("bob", f"#{g['id']}", f"@alice {t}"),
+        "reply": (2, lambda t: replies("alice", mine, A["alice"], t)),
+        "direct": (2, lambda t: say("bob", A["alice"], t)),
+        # Channels don't reach an App from before them.
+        "mention": (1, lambda t: say("bob", f"c{c}", f"@alice {t}")),
     }
-    for name, tell in news.items():
+    for name, (phones, tell) in news.items():
         tell(f"on-{name}")
         on = got(f"on-{name}")
         alerts(phone.token, **{name: False})
         tell(f"off-{name}")
         off = got(f"off-{name}")
-        ok(f"{name} 开着推，关了不推", len(on) == 2 and not off, [len(on), len(off)])
+        ok(f"{name} 开着推，关了不推", len(on) == phones and not off, [len(on), len(off)])
+    r = got("on-direct")
+    without = [set(x) for x in r if "badge" not in x]
+    ok("图标上的数字只给 2.0 的手机，1.x 收到的和以前一样", len(r) == 2 and without == [
+        {"title", "body", "data", "categoryId", "mutableContent", "threadId", "sound", "account"}], r)
     say("bob", f"#{g['id']}", "said to all")
-    n = len(got("said to all"))
-    ok("每条都响的频道，关了「点到我」照推", n == 2, n)
+    say("bob", f"#{g['id']}", "@alice named to all")
+    n = [len(got("said to all")), len(got("named to all"))]
+    ok("每条都响的频道，关了「点到我」，点没点到我都照推", n == [2, 2], n)
 
 
 def case_requests():
@@ -203,6 +210,11 @@ def case_requests():
     do("POST", f"/v1/groups/{h}/join-requests", WEB["dave"], {})
     r = got("想进")
     ok("有人想进我管的群", len(r) == 1 and r[0]["body"] == "想进「open」" and (r[0]["data"]["request"], r[0]["data"]["group_id"]) == ("join", h), r)
+    do("POST", "/v1/blocks", WEB["alice"], {"account_id": do("GET", "/v1/me", WEB["dave"])["account"]["id"]})
+    b = do("POST", "/v1/groups", WEB["alice"], {"name": "blocked"})["group"]["id"]
+    do("PATCH", f"/v1/groups/{b}", WEB["alice"], {"discoverable": True})
+    do("POST", f"/v1/groups/{b}/join-requests", WEB["dave"], {"note": "let me in"})
+    ok("我拉黑的人想进我管的群，不推", not got("想进「blocked」"))
     alerts(phone.token, request=False)
     do("POST", "/v1/groups", WEB["bob"], {"name": "again"})
     k = do("POST", "/v1/groups", WEB["bob"], {"name": "third"})["group"]["id"]
@@ -244,15 +256,26 @@ def case_here():
     ok("已经看过的不补", (len(a), len(b)) == (1, 0), [len(a), len(b)])
 
     other = Desktop("alice", "Studio")
-    mac.says(True)
-    other.says(True)
-    mac.says(False, idle_s=60)
+    mac.says(True, idle_s=0)
+    other.says(True, idle_s=100)
+    say("bob", A["alice"], "h-typing")
+    time.sleep(12)
+    mac.says(False, idle_s=0)
     say("bob", A["alice"], "h-two")
     ok("两台电脑，有一台在用就算在用", not got("h-two"))
+    other.says(False, idle_s=113)
+    a, b = got("h-two"), got("h-typing")
+    ok("两台都走了：从最后动过的那台算起，在那以前来的不补", (len(a), len(b)) == (1, 0), [len(a), len(b)])
+    other.says(True, idle_s=0)
+    say("bob", A["alice"], "h-shown")
+    time.sleep(12)
+    other.says(True, idle_s=0)
+    say("bob", A["alice"], "h-lid")
     other.sock.close()
     t = time.time()
-    n = len(got("h-two", 45))
+    n = len(got("h-lid", 45))
     ok("断了线，等半分钟没回来才算走了，补推", n == 1 and time.time() - t > 24, [n, round(time.time() - t)])
+    ok("断线以前，还在打字时来的不补", not got("h-shown"))
 
     mac.says(True)
     alerts(phone.token, here_first=False)
@@ -300,6 +323,69 @@ def case_jobs():
     do("PATCH", f"/v1/programs/{pid}", mac.token, {"access": "full"})
     r = got("No longer asks you first")
     ok("有程序被改成不用再问，关了开关、人在电脑前、夜里也响", len(r) == 1 and r[0]["sound"] == "default", r)
+    ok("这一条也带着图标上的数字", r and r[0].get("badge") == 1, r)
+
+
+def case_once():
+    """What was put off rings once on each phone, however often it was asked
+    and whatever became of its card."""
+    up()
+    pc = J.Computer(J.home())
+    _, key, _ = J.add(pc)
+    phone, _ = Phone("dave", "new"), Phone("dave", "old", api=None)
+    mac = Desktop("dave")
+    there, run = "Needs you at the computer", "Wants to run a command"
+    # How many phones heard it of this job, or of this card.
+    rung = lambda marker, id: sum(id in x["data"].values() for x in got(marker))
+
+    def asks(job, actor, about):
+        pc.report(job, actor, "ask", about, question="?")
+        time.sleep(0.5)
+
+    def yes(job, n):
+        do("POST", f"/v1/programs/jobs/{job}/answer", phone.token, {"n": n, "allow": True})
+        J.until(key, job, lambda j: j["state"] == "working")
+
+    def stuck(job, card=None):
+        pc.send({"type": "job_stuck", "job_id": job, "content": {"question": "Claude Code: approve Bash: make"}, **({"ask_id": card} if card else {})})
+        time.sleep(0.5)
+
+    a, actor = J.begin(pc, key)
+    mac.says(True)
+    asks(a, actor, "delete")
+    yes(a, 1)
+    asks(a, actor, "spend")
+    early = rung("Wants to spend", a)
+    mac.says(False, idle_s=0)
+    n = [early, rung("Wants to delete", a), rung("Wants to spend", a)]
+    ok("一个活问了两回，走了以后每部手机只响一次", n == [0, 0, 2], n)
+
+    yes(a, 2)
+    mac.says(True)
+    asks(a, actor, "production")
+    yes(a, 3)
+    jobs = {a: actor, **dict(J.begin(pc, key) for _ in range(2))}
+    cards = {job: str(uuid.uuid4()) for job in jobs}
+    for job, who in jobs.items():
+        pc.send({"type": "ask", "ask_id": cards[job], "tool": "claude-code", "session_id": who.split(":")[1], "about": "command",
+                 "content": {"command": "make"}, "partial": False})
+        stuck(job, cards[job])
+    time.sleep(16)
+    _, b, c = jobs
+    pc.send({"type": "ask_over", "ask_id": cards[b]})
+    stuck(b)
+    pc.send({"type": "ask_over", "ask_id": cards[c]})
+    time.sleep(0.5)
+    early = len(got(there) + got(run))
+    mac.says(False, idle_s=0)
+    n = [early, rung(there, a), rung(run, cards[a])]
+    ok("卡片还开着：2.0 的手机响卡片，1.x 响活，各一次", n == [0, 1, 1], n)
+    n = [rung(there, b), rung(run, cards[b])]
+    ok("卡片撤了、活还卡在电脑上：走了以后两部手机都响活，各一次", n == [2, 0], n)
+    n = [rung(there, c), rung(run, cards[c])]
+    stuck(c)
+    n += [rung(there, c)]
+    ok("卡片刚撤人就走了：电脑说活还卡着，2.0 的手机这时才响", n == [1, 0, 2], n)
 
 
 def case_night():
@@ -318,12 +404,12 @@ def case_night():
         req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", **tz}, api=2)
         say("bob", A["alice"], f"n-{name}")
         r = got(f"n-{name}")
-        ok(f"{name}夜里照响", len(r) == 1 and r[0]["sound"] == "default", r)
+        ok(f"{name}夜里照响", [x.get("sound") for x in r] == ["default"] * 2, r)
     req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", "tz": zone(2)}, api=2)
     alerts(day.token, quiet_night=False)
     say("bob", A["alice"], "n-off")
     r = got("n-off")
-    ok("关了「夜里不响」就照响", len(r) == 1 and r[0]["sound"] == "default", r)
+    ok("关了「夜里不响」就照响", [x.get("sound") for x in r] == ["default"] * 2, r)
     for hour, still in ((22, False), (23, True), (7, True), (8, False)):
         req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", "tz": zone(hour)}, api=2)
         alerts(day.token, quiet_night=True)

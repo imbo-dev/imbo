@@ -48,6 +48,19 @@ struct Phone {
     locale: Option<String>,
     /// It is night there, and theirs are quiet.
     night: bool,
+    /// Its App knows channels. One that doesn't never takes a number off its
+    /// icon again.
+    channels: bool,
+}
+
+/// Phones that get the same.
+struct Alike {
+    locale: Option<String>,
+    /// As in [`Note`].
+    quiet: bool,
+    /// With the number on the App's icon.
+    badge: bool,
+    phones: Vec<(Uuid, String)>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -73,6 +86,8 @@ struct Recipient {
     group_avatar: Option<Uuid>,
     /// A group message whose `@` named this person (RULE-015).
     mention: bool,
+    /// How much of the conversation rings for them: `all` or `mentions`.
+    level: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -101,9 +116,9 @@ impl Note {
 impl Recipient {
     fn kind(&self) -> Kind {
         match self.kind.as_str() {
-            _ if self.mention => Kind::Mention,
             "direct" if self.from_account == self.account_id => Kind::Reply,
             "direct" => Kind::Direct,
+            _ if self.level == "mentions" => Kind::Mention,
             _ => Kind::Room,
         }
     }
@@ -123,7 +138,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
-                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention
+                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level
          FROM messages m
          JOIN conversations cv ON cv.id = m.conversation_id
          CROSS JOIN LATERAL (
@@ -200,26 +215,38 @@ async fn tell(
         Thing::Message(id) => Some(id),
         _ => None,
     };
+    ring(st, message, (account, phones), kind, write).await
+}
+
+async fn ring(
+    st: &St,
+    message: Option<i64>,
+    (account, phones): (i32, Vec<Phone>),
+    kind: Kind,
+    write: impl Fn(Option<&str>) -> Note,
+) -> Result<(), sqlx::Error> {
     let badge = badge(st, account).await?;
-    for (locale, quiet, phones) in alike(phones, kind) {
-        let mut n = write(locale.as_deref());
-        (n.quiet, n.badge) = (quiet, Some(badge));
-        send(st, message, account, &phones, &n).await?;
+    for a in alike(phones, kind) {
+        let mut n = write(a.locale.as_deref());
+        (n.quiet, n.badge) = (a.quiet, a.badge.then_some(badge));
+        send(st, message, account, &a.phones, &n).await?;
     }
     Ok(())
 }
 
-/// The phones that get the same: in one language, and as loud.
-fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<(Option<String>, bool, Vec<(Uuid, String)>)> {
-    let mut out: Vec<(Option<String>, bool, Vec<(Uuid, String)>)> = vec![];
+fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
+    let mut out: Vec<Alike> = vec![];
     for p in phones {
         let quiet = p.night && kind != Kind::Ask;
-        match out
-            .iter_mut()
-            .find(|(l, q, _)| *l == p.locale && *q == quiet)
-        {
-            Some((.., v)) => v.push((p.id, p.push_token)),
-            None => out.push((p.locale, quiet, vec![(p.id, p.push_token)])),
+        let same = |a: &&mut Alike| (&a.locale, a.quiet, a.badge) == (&p.locale, quiet, p.channels);
+        match out.iter_mut().find(same) {
+            Some(a) => a.phones.push((p.id, p.push_token)),
+            None => out.push(Alike {
+                locale: p.locale,
+                quiet,
+                badge: p.channels,
+                phones: vec![(p.id, p.push_token)],
+            }),
         }
     }
     out
@@ -275,7 +302,8 @@ async fn phones(st: &St, account: i32, channels: Option<bool>) -> Result<Vec<Pho
     sqlx::query_as(
         "SELECT s.id, s.push_token, s.locale,
                 coalesce(a.quiet_night, true)
-                  AND coalesce(extract(hour FROM now() AT TIME ZONE s.tz) NOT BETWEEN 8 AND 22, false) AS night
+                  AND coalesce(extract(hour FROM now() AT TIME ZONE s.tz) NOT BETWEEN 8 AND 22, false) AS night,
+                coalesce(s.api >= $3, false) AS channels
          FROM app_sessions s LEFT JOIN alerts a ON a.account_id = s.account_id
          WHERE s.account_id = $1 AND s.push_token IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at > now()
            AND ($2 IS NULL OR coalesce(s.api >= $3, false) = $2)",
@@ -310,6 +338,16 @@ async fn job(st: &St, id: Uuid, channels: Option<bool>) -> Result<(), sqlx::Erro
     let Some(news) = news else {
         return Ok(());
     };
+    // Put off twice, it may be for all phones while what it waits for now is
+    // on a card, which rings by itself on the ones that can show it.
+    let on_card: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM job_questions
+           WHERE job_id = $1 AND answered_at IS NULL AND ask_id IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    let channels = channels.or(on_card.then_some(false));
     let to = (news.0, phones(st, news.0, channels).await?);
     let write = |locale: Option<&str>| program_note(&st.cfg, &news, locale);
     tell(st, to, Kind::Ask, Thing::Job(id, channels), write).await
@@ -327,11 +365,9 @@ pub fn program_raised(st: &St, program: Uuid) {
             .bind(program)
             .fetch_one(&st.db)
             .await?;
-            for p in phones(&st, news.0, None).await? {
-                let n = program_note(&st.cfg, &news, p.locale.as_deref());
-                send(&st, None, news.0, &[(p.id, p.push_token)], &n).await?;
-            }
-            Ok::<_, sqlx::Error>(())
+            let to = (news.0, phones(&st, news.0, None).await?);
+            let write = |locale: Option<&str>| program_note(&st.cfg, &news, locale);
+            ring(&st, None, to, Kind::Ask, write).await
         };
         if let Err(e) = sent.await {
             warn!(error = %e, %program, "push");
@@ -402,6 +438,14 @@ async fn ask(st: &St, id: Uuid) -> Result<(), sqlx::Error> {
     .fetch_optional(&st.db)
     .await?;
     let Some(news) = news else {
+        // Nobody heard of it after all: what the card was about may go on
+        // waiting without it, or the card come back.
+        sqlx::query(
+            "UPDATE asks SET rung = false WHERE id = $1 AND ended_at IS NOT NULL AND answered_at IS NULL",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await?;
         return Ok(());
     };
     let to = (news.0, phones(st, news.0, Some(true)).await?);
@@ -460,7 +504,8 @@ async fn asked_in(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Err
          CROSS JOIN LATERAL (
            SELECT r.to_account AS account_id WHERE r.kind <> 'join'
            UNION ALL SELECT m.account_id FROM group_members m
-           WHERE r.kind = 'join' AND m.group_id = r.group_id AND m.role IN ('owner', 'admin')) t
+           WHERE r.kind = 'join' AND m.group_id = r.group_id AND m.role IN ('owner', 'admin')
+             AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account_id = m.account_id AND b.blocked_id = r.from_account)) t
          WHERE r.id = $1 AND r.status = 'pending' AND ($2::integer IS NULL OR t.account_id = $2)",
     )
     .bind(id)
@@ -720,6 +765,7 @@ mod tests {
             group_name: None,
             group_avatar: None,
             mention: false,
+            level: "all".into(),
         }
     }
 
@@ -934,6 +980,7 @@ mod tests {
             push_token: n.to_string(),
             locale: Some(locale.into()),
             night,
+            channels: true,
         };
         let phones = || {
             vec![
@@ -944,13 +991,17 @@ mod tests {
         };
         let got = alike(phones(), Kind::Direct);
         let ids = |v: &[(Uuid, String)]| v.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        let (night, day) = (&got[0], &got[1]);
         assert_eq!(
-            (got[0].1, ids(&got[0].2)),
+            (night.quiet, ids(&night.phones)),
             (true, vec!["1".into(), "3".into()])
         );
-        assert_eq!((got[1].1, ids(&got[1].2)), (false, vec!["2".to_string()]));
+        assert_eq!(
+            (day.quiet, ids(&day.phones)),
+            (false, vec!["2".to_string()])
+        );
         let got = alike(phones(), Kind::Ask);
-        assert_eq!((got.len(), got[0].1), (1, false));
+        assert_eq!((got.len(), got[0].quiet), (1, false));
 
         let mut n = note(&cfg(), &recipient(2, "lunch?"), &[], None);
         assert_eq!(expo(&n)["sound"], json!("default"));
@@ -964,12 +1015,30 @@ mod tests {
     }
 
     #[test]
+    fn only_apps_that_take_the_number_off_their_icon_get_one() {
+        let phone = |n: u128, channels| Phone {
+            id: Uuid::from_u128(n),
+            push_token: n.to_string(),
+            locale: None,
+            night: false,
+            channels,
+        };
+        let phones = vec![phone(1, true), phone(2, false), phone(3, true)];
+        let got = alike(phones, Kind::Direct);
+        let got: Vec<_> = got.iter().map(|a| (a.badge, a.phones.len())).collect();
+        assert_eq!(got, [(true, 2), (false, 1)]);
+    }
+
+    #[test]
     fn each_message_goes_by_the_switch_it_belongs_to() {
         assert_eq!(recipient(2, "").kind(), Kind::Direct);
         assert_eq!(recipient(1, "").kind(), Kind::Reply);
-        assert_eq!(group(recipient(2, "")).kind(), Kind::Room);
-        let mut r = group(recipient(1, ""));
+        // Where all of it rings, being named makes no difference.
+        let mut r = group(recipient(2, ""));
+        assert_eq!(r.kind(), Kind::Room);
         r.mention = true;
+        assert_eq!(r.kind(), Kind::Room);
+        r.level = "mentions".into();
         assert_eq!(r.kind(), Kind::Mention);
     }
 

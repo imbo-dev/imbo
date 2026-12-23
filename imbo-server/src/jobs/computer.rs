@@ -17,6 +17,7 @@ use super::{
 };
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult, err};
+use crate::quiet::Thing;
 use crate::routes::Body;
 use crate::state::St;
 
@@ -295,7 +296,7 @@ pub async fn stuck(
 
 /// The card is gone and nobody answered it, but the tool's own prompt is
 /// still there. Phones that would have heard of the card and haven't yet
-/// hear of that.
+/// hear of that, now or when they would have of the card.
 async fn only_there(
     st: &St,
     mut tx: Transaction<'_, Postgres>,
@@ -316,6 +317,9 @@ async fn only_there(
     st.events.send(job.account_id, "programs");
     if quiet.rows_affected() > 0 {
         crate::push::job_asks(st, job.id, Some(true));
+    } else if let Some(card) = card {
+        let there = Thing::Job(job.id, Some(true));
+        crate::quiet::instead(st, job.account_id, Thing::Ask(card), there);
     }
     Ok(())
 }
