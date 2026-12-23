@@ -10,7 +10,7 @@ played by this script, so no sign-in is needed or touched. Codex's minute is
 set to 8 seconds, and in `days` a session counts as online for 10 seconds
 after its last Imbo call instead of 30 minutes. Lines go to
 docs/test-runs/<run>-codex-jobs-<case>.txt; exits 1 when any step failed.
-About four minutes in all.
+About five minutes in all.
 """
 
 import http.server
@@ -46,7 +46,12 @@ def reply(items):
     """What the model does next: a call of the job tool, or of the one `tool` names, or words."""
     said = [(i, text(m)) for i, m in enumerate(items) if m.get("type") == "message" and m.get("role") == "user"]
     at, last = next(((i, t) for i, t in reversed(said) if "[Imbo]" in t), (0, ""))
-    if any(m.get("type") == "function_call_output" for m in items[at:]):
+    done = sum(m.get("type") == "function_call_output" for m in items[at:])
+    if "MARK" in last and done < 3:
+        return ({"action": "done", "result": {"n": 9}} if done == 2 else
+                {"tool": "exec_command", "cmd": f"touch {WORK}/mark-{done}.txt", "yield_time_ms": 20000,
+                 "sandbox_permissions": "require_escalated", "justification": "Leave a mark"}), None
+    if done:
         return None, "ok"
     HEARD.append(last)
     if "The owner answered" in last:
@@ -227,6 +232,26 @@ def case_gone():
     began = time.time()
     j = J.until(key, id, lambda j: j.get("finished_at"), 20)
     ok("会话被本人收走，活马上算失败", j.get("error") == "session_closed", f"{j['state']} {j.get('error') or ''} {time.time() - began:.1f}s")
+
+
+def case_card():
+    """Two commands in a row that need a yes, each on a card: the job waits on the card, and only there."""
+    key, app = up(IMBO_FAULT_INJECT="someone-here")
+    conf = open(f"{CODEX}/config.toml").read().replace('approval_policy = "never"', 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"')
+    open(f"{CODEX}/config.toml", "w").write(conf)
+    id = J.start(key, "MARK", content={"schema": SCHEMA})[1]["job"]["id"]
+    seen = []
+    for n in (1, 2):
+        j = J.until(key, id, lambda j: j["state"] == "waiting" and j["question"]["n"] == n, 30)
+        q = J.req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]["questions"][-1]
+        card = next((a for a in J.req("GET", "/v1/asks", app)[1]["asks"] if a.get("allow") is None and not a.get("ended_at")), {})
+        ok(f"第 {n} 条命令：活在等，问题连着那张卡片", j["state"] == "waiting" and q.get("ask_id") == card.get("id") is not None, f"{j['state']} {q}")
+        J.req("POST", f"/v1/asks/{card.get('id')}/answer", app, {"allow": n == 1})
+        q = J.req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]["questions"][-1]
+        seen.append((q["n"], q.get("allow"), q.get("by")))
+    j = J.until(key, id, lambda j: j.get("finished_at"), 30)
+    all = J.req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]["questions"]
+    ok("答一张收一问，没有多出来的问题", seen == [(1, True, "app"), (2, False, "app")] and len(all) == 2 and j["state"] == "done", f"{seen} 共 {len(all)} 问 {j['state']}")
 
 
 def case_reminder():

@@ -118,8 +118,11 @@ struct Seen {
     idle: u32,
     waits: u32,
     nudges: u32,
-    /// The server was told whether the tool waits at the computer.
-    told: Option<bool>,
+    /// The card for what the tool waits for, if there is one.
+    card: Option<Uuid>,
+    /// The server was told whether the tool waits at the computer, and with
+    /// which card.
+    told: Option<(bool, Option<Uuid>)>,
     /// An answer is on its way into the session.
     busy: bool,
 }
@@ -601,22 +604,48 @@ async fn hear(d: D, id: Uuid, h: Held) {
     });
 }
 
+/// What the session waits for its owner to do, and the card that is on, if
+/// any: `kept` while it is open. `cards` are the session's, each with whether
+/// the tool shows its own prompt only after it.
+fn waits_for(
+    doing: Option<&Doing>,
+    mut cards: Vec<(Uuid, bool)>,
+    kept: Option<Uuid>,
+) -> (Option<String>, Option<Uuid>) {
+    let what = match doing {
+        Some(Doing::Waiting(what)) => {
+            cards.retain(|(_, held)| !held);
+            Some(what.clone())
+        }
+        // A subagent asks, and the tool says it is working.
+        _ if !cards.is_empty() => Some("waiting for approval".into()),
+        _ => None,
+    };
+    let card = cards.iter().find(|(c, _)| kept == Some(*c));
+    (what, card.or(cards.first()).map(|(c, _)| *c))
+}
+
 /// The tool stuck at the computer is a question for the owner; a turn that
 /// ended with the job open gets a reminder.
 async fn notice(d: &D, a: &'static dyn Adapter, id: Uuid, h: &Held, doing: Option<Doing>) {
+    let key = (h.tool.clone(), h.session.clone());
+    let cards = d.asks.lock().unwrap().of(&key);
     let (say, remind) = {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.see(id, |s| {
-            let at = match &doing {
-                Some(Doing::Waiting(what)) => Some(what.clone()),
-                _ => None,
-            };
-            s.waits = if at.is_some() { s.waits + 1 } else { 0 };
+            let (at, card) = waits_for(doing.as_ref(), cards, s.card);
+            // Right after an answer the card is gone and the prompt isn't yet.
+            if at.is_none() || s.card != card {
+                s.waits = 0;
+            }
+            s.card = card;
+            s.waits += u32::from(at.is_some());
             let stuck = s.waits >= 2;
             let settled = at.is_none() || stuck;
-            let say = (settled && s.told != Some(stuck)).then(|| at.filter(|_| stuck));
+            let now = Some((stuck, card));
+            let say = (settled && s.told != now).then(|| (at.filter(|_| stuck), card));
             if say.is_some() {
-                s.told = Some(stuck);
+                s.told = now;
             }
             let open = doing == Some(Doing::Idle) && !h.asked;
             s.idle = if open { s.idle + 1 } else { 0 };
@@ -629,7 +658,7 @@ async fn notice(d: &D, a: &'static dyn Adapter, id: Uuid, h: &Held, doing: Optio
         })
         .unwrap_or_default()
     };
-    if let Some(what) = say {
+    if let Some((what, ask_id)) = say {
         let question = what.map(|w| format!("{}: {w}", a.name()));
         let content = JobContent {
             question,
@@ -638,6 +667,7 @@ async fn notice(d: &D, a: &'static dyn Adapter, id: Uuid, h: &Held, doing: Optio
         d.send_frame(ClientFrame::JobStuck {
             job_id: id,
             content,
+            ask_id,
         });
     }
     if remind {
@@ -794,6 +824,26 @@ mod tests {
         let kept = places(&home).len();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(kept, 20);
+    }
+
+    #[test]
+    fn a_session_waits_for_its_prompt_and_for_its_cards() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let prompt = Doing::Waiting("approve Bash: ls".into());
+        let waits = |doing, cards: &[(Uuid, bool)], kept| waits_for(doing, cards.to_vec(), kept);
+        let what = Some("approve Bash: ls".to_string());
+        let both = [(a, false), (b, false)];
+        assert_eq!(
+            waits(Some(&prompt), &both, Some(b)),
+            (what.clone(), Some(b))
+        );
+        assert_eq!(waits(Some(&prompt), &both, None), (what.clone(), Some(a)));
+        // A choice to make there, while a subagent's card is open.
+        assert_eq!(waits(Some(&prompt), &[(a, true)], Some(a)), (what, None));
+        // The subagent's card alone.
+        let (what, card) = waits(Some(&Doing::Working), &[(a, true)], None);
+        assert!(what.is_some() && card == Some(a));
+        assert_eq!(waits(Some(&Doing::Working), &[], Some(a)), (None, None));
     }
 
     #[test]

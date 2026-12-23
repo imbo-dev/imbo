@@ -251,8 +251,12 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         ClientFrame::JobHeard { job_id, n } => {
             jobs::computer::heard(st, caller, job_id, n).await?;
         }
-        ClientFrame::JobStuck { job_id, content } => {
-            jobs::computer::stuck(st, caller, job_id, content.question)
+        ClientFrame::JobStuck {
+            job_id,
+            content,
+            ask_id,
+        } => {
+            jobs::computer::stuck(st, caller, job_id, content.question, ask_id)
                 .await
                 .map_err(|e| anyhow::anyhow!(e.0.detail))?;
         }
