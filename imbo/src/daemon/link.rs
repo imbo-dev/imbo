@@ -96,6 +96,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         api: Some(imbo_proto::API_CHANNELS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
+        wakes: super::spawn::wakes(&d.home),
         tools: Some(told.clone()),
         programs: super::jobs::places(&d.home).into_keys().collect(),
         jobs: d.jobs.lock().unwrap().ids(),

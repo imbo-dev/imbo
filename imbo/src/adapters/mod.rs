@@ -912,6 +912,23 @@ fn forget(tool: &str, pid: u32, session_id: &str) {
     }
 }
 
+/// Where a tool's sessions keep their records, one `<session id> <dir>` line
+/// each in `state/<file>`, so a closed one can be found again (FLOW-WAKE).
+fn remembered_dirs(file: &str) -> String {
+    let path = crate::paths::Home::resolve().state().join(file);
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn remember_dir(file: &str, session_id: &str, dir: &Path) {
+    let known = remembered_dirs(file);
+    let line = format!("{session_id} {}", dir.to_string_lossy());
+    if !known.lines().any(|l| l == line) {
+        let state = crate::paths::Home::resolve().state();
+        let _ = std::fs::create_dir_all(&state);
+        let _ = std::fs::write(state.join(file), format!("{known}{line}\n"));
+    }
+}
+
 /// API-LOCAL-001 from a hook: `session_id` is open in the tool process
 /// `pid`.
 async fn hook_register(tool: &str, session_id: &str, pid: u32) {

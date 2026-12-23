@@ -20,6 +20,8 @@ struct Conn {
     tx: mpsc::UnboundedSender<Outbound>,
     /// What the computer lets its owner open (FLOW-SPAWN).
     spawn: Vec<SpawnTool>,
+    /// Tools whose closed sessions it opens again, besides Claude Code's.
+    wakes: Vec<String>,
     /// It has said which jobs it has, and can be given more.
     takes_jobs: bool,
 }
@@ -47,6 +49,7 @@ impl Hub {
                 account_id,
                 tx,
                 spawn: vec![],
+                wakes: vec![],
                 takes_jobs: false,
             },
         );
@@ -82,9 +85,10 @@ impl Hub {
         self.conns.lock().unwrap().contains_key(&device)
     }
 
-    pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>) {
+    pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>, wakes: Vec<String>) {
         if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
             c.spawn = tools;
+            c.wakes = wakes;
         }
     }
 
@@ -106,6 +110,13 @@ impl Hub {
             .get(&device)
             .map(|c| c.spawn.clone())
             .unwrap_or_default()
+    }
+
+    pub fn wakes(&self, device: Uuid, tool: &str) -> bool {
+        let conns = self.conns.lock().unwrap();
+        conns
+            .get(&device)
+            .is_some_and(|c| c.wakes.iter().any(|t| t == tool))
     }
 
     pub fn send(&self, device: Uuid, frame: ServerFrame) -> bool {

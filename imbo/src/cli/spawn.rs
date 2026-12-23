@@ -1,5 +1,6 @@
 //! `imbo spawn [on | off]`: whether the account's owner may open new
-//! sessions on this computer from the App or the web (FLOW-SPAWN).
+//! sessions on this computer from the App or the web (FLOW-SPAWN), and closed
+//! Codex ones again (FLOW-WAKE).
 
 use clap::Subcommand;
 
@@ -68,6 +69,9 @@ fn show(home: &Home) -> anyhow::Result<()> {
             "  Without Herdr Core only Claude Code and Codex can open, in the background  {}",
             ui::dim("https://herdr.dev/core")
         ),
+    }
+    if !spawn::wakes(home).is_empty() {
+        println!("  A closed Codex session opens again when you write to it there");
     }
     for t in spawn::offer(home) {
         println!("  {}  {} folders", ui::heading(&t.name), t.folders.len());
