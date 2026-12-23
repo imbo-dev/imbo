@@ -100,9 +100,13 @@ def said(*a, **k):
     return b["message_id"]
 
 
-def sql(q, *args):
+def database(**k):
     port = open(f"{L}/server/pg/pgdata/postmaster.pid").read().splitlines()[3].strip()
-    with psycopg.connect(f"postgres://postgres@127.0.0.1:{port}/postgres", autocommit=True) as c:
+    return psycopg.connect(f"postgres://postgres@127.0.0.1:{port}/postgres", **k)
+
+
+def sql(q, *args):
+    with database(autocommit=True) as c:
         cur = c.execute(q, args)
         return cur.fetchall() if cur.description else None
 

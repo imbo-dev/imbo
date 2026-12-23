@@ -263,6 +263,23 @@ pub async fn cards(
     .bind(ids)
     .fetch_all(&mut *db)
     .await?;
+    // Before the items: those of someone who goes in between are left out of
+    // an item that is gone, not missing from one that isn't.
+    let files: Vec<ItemFile> = sqlx::query_as(
+        "SELECT ff.forward_id, ff.n, f.id, f.name, f.size, f.sha256, f.expires_at,
+                f.width, f.height, f.cover_width, f.cover_height
+         FROM forward_files ff JOIN files f ON f.id = ff.file_id
+         WHERE ff.forward_id = ANY($1) AND ff.n <= $2 ORDER BY f.created_at, f.id",
+    )
+    .bind(ids)
+    .bind(first)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut attached: HashMap<(i64, i16), Vec<FileView>> = HashMap::new();
+    for f in files {
+        let at = (f.forward_id, f.n);
+        attached.entry(at).or_default().push(f.file.into());
+    }
     let items: Vec<ItemRow> = sqlx::query_as(
         "SELECT i.forward_id, i.n, i.from_account, a.name,
                 CASE WHEN a.banned_at IS NULL THEN a.avatar_id END AS avatar_id,
@@ -279,21 +296,6 @@ pub async fn cards(
     .bind(chars)
     .fetch_all(&mut *db)
     .await?;
-    let files: Vec<ItemFile> = sqlx::query_as(
-        "SELECT ff.forward_id, ff.n, f.id, f.name, f.size, f.sha256, f.expires_at,
-                f.width, f.height, f.cover_width, f.cover_height
-         FROM forward_files ff JOIN files f ON f.id = ff.file_id
-         WHERE ff.forward_id = ANY($1) AND ff.n <= $2 ORDER BY f.created_at, f.id",
-    )
-    .bind(ids)
-    .bind(first)
-    .fetch_all(&mut *db)
-    .await?;
-    let mut attached: HashMap<(i64, i16), Vec<FileView>> = HashMap::new();
-    for f in files {
-        let at = (f.forward_id, f.n);
-        attached.entry(at).or_default().push(f.file.into());
-    }
     let mut said: HashMap<i64, Vec<ForwardItem>> = HashMap::new();
     for i in items {
         let session = i
@@ -304,16 +306,20 @@ pub async fn cards(
                 tool,
                 avatar: picture(i.session_avatar),
             });
+        let gone = i.body.is_none();
         said.entry(i.forward_id).or_default().push(ForwardItem {
             name: i.name,
             avatar_url: avatar::url_of(cfg, i.avatar_id),
             mine: i.from_account == viewer,
             session,
             created_at: i.said_at,
-            gone: i.body.is_none(),
+            gone,
             body: i.body.unwrap_or_default(),
             cut: i.cut,
-            files: attached.remove(&(i.forward_id, i.n)).unwrap_or_default(),
+            files: attached
+                .remove(&(i.forward_id, i.n))
+                .filter(|_| !gone)
+                .unwrap_or_default(),
             forward: i.inner.map(|n| ForwardCount { count: n as u32 }),
         });
     }

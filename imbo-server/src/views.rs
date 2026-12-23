@@ -152,7 +152,30 @@ pub async fn messages(
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let rows: Vec<MessageRow> = sqlx::query_as(
+    // What hangs on the messages is read before they are, so that one deleted
+    // in between isn't there, rather than there without its files.
+
+    // Attachments, in upload order.
+    let file_rows: Vec<SentFile> = sqlx::query_as(
+        "SELECT message_id, id, name, size, sha256, expires_at,
+                width, height, cover_width, cover_height
+         FROM files WHERE message_id = ANY($1) ORDER BY created_at, id",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    let mut files: HashMap<i64, Vec<FileView>> = HashMap::new();
+    for f in file_rows {
+        files.entry(f.message_id).or_default().push(f.file.into());
+    }
+
+    let (mut mentions, mut topics) = if channels {
+        (mentions_of(db, ids).await?, topics_of(st, ids).await?)
+    } else {
+        Default::default()
+    };
+
+    let mut rows: Vec<MessageRow> = sqlx::query_as(
         "SELECT m.id, m.body, m.created_at, m.conversation_id, c.kind, c.in_group AS group_id, g.name AS group_name,
                 c.name AS room_name, c.channel_id, c.title AS room_title, m.closes, t.title AS closes_title,
                 m.from_account, fa.name AS from_name, m.from_agent_id, m.from_via,
@@ -202,20 +225,6 @@ pub async fn messages(
             .collect()
     };
 
-    // Attachments, in upload order.
-    let file_rows: Vec<SentFile> = sqlx::query_as(
-        "SELECT message_id, id, name, size, sha256, expires_at,
-                width, height, cover_width, cover_height
-         FROM files WHERE message_id = ANY($1) ORDER BY created_at, id",
-    )
-    .bind(ids)
-    .fetch_all(db)
-    .await?;
-    let mut files: HashMap<i64, Vec<FileView>> = HashMap::new();
-    for f in file_rows {
-        files.entry(f.message_id).or_default().push(f.file.into());
-    }
-
     // What replies show of the messages they answer (API-024): the number
     // alone when the viewer can't see it (INV-035).
     let mut originals: Vec<i64> = rows.iter().filter_map(|r| r.quote).collect();
@@ -260,12 +269,8 @@ pub async fn messages(
     } else {
         forwards::cards(&mut *db.acquire().await?, &st.cfg, &which, viewer, part).await?
     };
-
-    let (mut mentions, mut topics) = if channels {
-        (mentions_of(db, ids).await?, topics_of(st, ids).await?)
-    } else {
-        Default::default()
-    };
+    // A card goes only after its message.
+    rows.retain(|r| r.forward_id.is_none_or(|id| cards.contains_key(&id)));
 
     Ok(rows
         .into_iter()
