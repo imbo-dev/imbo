@@ -2,10 +2,11 @@
 """2.0 自己的东西，补进还原出来的库：频道、话题、提到谁、已读到哪。库是 0.2.36 造的，
 升上来以后一个频道一个话题都没有，直接量「频道列表」「某个频道的消息」等于量空表。
 线上现在也没有这类数据，所以这里的量是假设，报告里要写明。
+另外补「我和自己会话的对话」：线上有，那份库里一段都没有，会话列表取每个会话最后一条时要读它。
 
 在容器里跑：
-    lab in su postgres -c "python3 /lab/fill.py [几个群] [每群几个频道] [每频道几条] [每频道几个话题] [每话题几条]"
-缺省 120 个群、每群 3 个频道、每频道 150 条、每频道 2 个话题、每话题 20 条。
+    lab in su postgres -c "python3 /lab/fill.py [几个群] [每群几个频道] [每频道几条] [每频道几个话题] [每话题几条] [每人和自己会话几条]"
+缺省 120 个群、每群 3 个频道、每频道 150 条、每频道 2 个话题、每话题 20 条、每人和自己的会话 500 条。
 """
 
 import sys
@@ -13,8 +14,8 @@ import time
 
 import psycopg
 
-a = [int(x) for x in sys.argv[1:]] + [0] * 5
-GROUPS, CHANS, MSGS, TOPICS, TMSGS = [x or d for x, d in zip(a, (120, 3, 150, 2, 20))]
+a = [int(x) for x in sys.argv[1:]] + [0] * 6
+GROUPS, CHANS, MSGS, TOPICS, TMSGS, OWN = [x or d for x, d in zip(a, (120, 3, 150, 2, 20, 500))]
 WORDS = "'接口改好了','PR 已经合了','重启看看','日志里有这条报错','收到','这个等下聊'"
 
 STEPS = [
@@ -80,6 +81,17 @@ STEPS = [
         JOIN group_members gm ON gm.group_id = c.in_group
         WHERE (gm.account_id + c.id) % 10 < 7
         ON CONFLICT (account_id, conversation_id) DO NOTHING"""),
+    ("每人的会话", """CREATE TEMP TABLE mine AS
+        SELECT account_id, array_agg(id ORDER BY id) AS s FROM agents GROUP BY 1"""),
+    ("和自己会话的对话", """INSERT INTO conversations (kind, account_lo, account_hi)
+        SELECT 'direct', account_id, account_id FROM mine ON CONFLICT DO NOTHING"""),
+    ("和自己会话说的话，一来一回", f"""INSERT INTO messages (conversation_id, from_account, from_agent_id, to_agent_id, body, client_msg_id, created_at)
+        SELECT c.id, account_id, CASE WHEN i % 2 = 0 THEN s[1 + i / 2 % cardinality(s)] END,
+               CASE WHEN i % 2 = 1 THEN s[1 + i / 2 % cardinality(s)] END,
+               (ARRAY[{WORDS}])[1 + i % 6] || ' ' || i, 'fill-' || c.id || '-' || i,
+               now() - interval '18 days' + interval '20 minutes' * i
+        FROM mine JOIN conversations c ON c.account_lo = account_id AND c.account_hi = account_id
+        CROSS JOIN generate_series(1, {OWN}) i"""),
     ("重算统计", "ANALYZE"),
 ]
 
