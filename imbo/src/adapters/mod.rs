@@ -304,6 +304,8 @@ pub enum Doing {
     Working,
     /// Its turn is over.
     Idle,
+    /// The person archived or deleted it.
+    Gone,
     /// The tool waits for an answer at the computer; the text says to what.
     Waiting(String),
 }
@@ -447,6 +449,17 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(Err("this tool takes no notes".into())))
     }
 
+    /// `note` for a session `launch_quiet` opened in `folder`, loaded again
+    /// when the tool has unloaded it.
+    fn tell<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        session_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.note(session_id, text)
+    }
+
     /// Folders the person already lets this tool work in, the latest used
     /// first; a new session opens in no other (FLOW-SPAWN). Empty for tools
     /// Imbo can't open yet.
@@ -490,8 +503,13 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(Err("this tool can't be closed".into())))
     }
 
-    /// `None` when the tool doesn't say.
-    fn doing<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+    /// What a session `launch_quiet` opened in `folder` is doing; `None`
+    /// when the tool doesn't say.
+    fn doing<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Option<Doing>> {
         Box::pin(std::future::ready(None))
     }
 
@@ -589,8 +607,9 @@ fn tool_of(programs: &[PathBuf]) -> Option<&'static str> {
 /// `IMBO_FAULT_INJECT=claude-code,codex` (tool IDs) makes those tools'
 /// inserts fail (for listening tools, hand-overs), `download` makes
 /// attachment downloads fail, `slow-upload` holds each upload 55 seconds,
-/// `file-wait` keeps files to send from opening and `lose-ack` drops each
-/// delivery's first ack (tests of the fallbacks).
+/// `file-wait` keeps files to send from opening, `lose-ack` drops each
+/// delivery's first ack and `short-stay` counts a Codex session as online
+/// for 10 seconds after its last call (tests of the fallbacks).
 pub fn fault(tool: &str) -> bool {
     std::env::var("IMBO_FAULT_INJECT")
         .map(|v| v.split(',').any(|t| t.trim() == tool))

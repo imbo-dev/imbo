@@ -1072,7 +1072,7 @@ async fn to_room(
     // Those who joined since.
     lock_accounts(tx, &readers).await?;
     let others: Vec<i32> = readers.iter().copied().filter(|a| *a != me).collect();
-    let inactive = safety::inactive(&st.db, &st.cfg, &others).await?;
+    let inactive = safety::inactive_in(tx, &st.cfg, &others).await?;
     if !others.is_empty() && others.iter().all(|a| inactive.contains(a)) {
         info!(
             event = "recipient_inactive",

@@ -33,7 +33,7 @@ import psycopg
 
 PG = sys.argv[1].rstrip("/")
 WHAT = sys.argv[2:] or ["fill", "ask", "migrate"]
-PORT = int(os.environ.get("PORT", "18330"))
+PORT = int(os.environ.get("PORT", "18430"))
 ME, GROUPS, CHANNELS, PEOPLE, MESSAGES = 10000000, 100, 50, 2000, 1_000_000
 TOKEN = "imboapp_scale"
 SCRATCH = f"/tmp/imbo-scale-{os.getpid()}"

@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
-"""Migrations 0022 to 0026 on a database that 0.2.36 filled: every account is
+"""Migrations 0022 on, on a database that 0.2.36 filled: every account is
 asked for everything it can read before and after, by the released server, by
 this one as a client from before, and by this one as a client that knows
 channels. Then the released server is put back on the same database, and the
@@ -326,7 +326,8 @@ def main():
     with db() as c:
         done = [r[0] for r in c.execute("SELECT version FROM _sqlx_migrations WHERE success ORDER BY 1")]
         most = {t: c.execute(f"SELECT max(id) FROM {t}").fetchone()[0] for t in ("conversations", "messages")}
-    check("the five migrations run in one go", done[-5:] == [22, 23, 24, 25, 26], f"started in {took:.1f} s")
+    there = sorted(int(f[:4]) for f in os.listdir(f"{os.path.dirname(HERE)}/imbo-server/migrations"))
+    check("the migrations since run in one go", done == there and done[-1] > 21, f"{done[done.index(21) + 1:]}, started in {took:.1f} s")
     new_rows = kept()
     bad = {t: (old_rows[t], new_rows[t]) for t in TABLES if old_rows[t] != new_rows[t] and t != "conversation_prefs"}
     check("every row from before is there and unchanged", not bad, bad or size)
@@ -442,6 +443,12 @@ def commands():
         agent = get("/v1/agents", tc)[1]["agents"][0]["id"]
         s, b = ask("PUT", f"/v1/conversations/{c}/sessions/{agent}", tc, api=2)
         check("a session on 0.2.36 can't be set to listen in a channel", (s, P.typ(b)) == (409, "/errors/session-outdated"), (s, b))
+        new = {"client_msg_id": uuid.uuid4().hex, "body": "x"}
+        m = ask("POST", "/v1/messages", tc, {"to": f"#{gid}", **new}, 2)[1]["message_id"]
+        got = [ask("POST", f"/v1/groups/{gid}/channels", ta, {"name": "with-old", "sessions": [get("/v1/agents", ta)[1]["agents"][0]["id"]]}, 2),
+               ask("POST", "/v1/topics", tc, {"message": m, "title": "with-old", "sessions": [agent], **new, "client_msg_id": uuid.uuid4().hex}, 2)]
+        check("nor does a channel or a topic start with one", [(s, P.typ(b)) for s, b in got] == [(409, "/errors/session-outdated")] * 2
+              and "with-old" not in json.dumps(ask("GET", f"/v1/groups/{gid}/channels", ta, api=2)[1]), got)
         out = run("bob", "send", f"c{c}", "@carol only for channels")
         time.sleep(1.5)
         seen = {who: "only for channels" in run(who, "inbox", "--all") for who in ("alice", "carol")}

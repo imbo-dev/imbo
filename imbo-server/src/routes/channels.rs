@@ -461,8 +461,13 @@ pub async fn create_section(
     Ok((StatusCode::CREATED, Json(SectionResponse { section })))
 }
 
-/// The group a section is in, which I manage and whose lock is taken.
-async fn my_section(st: &St, tx: &mut PgConnection, c: &Caller, id: i64) -> ApiResult<()> {
+/// A transaction to change this section in: I manage its group, whose lock
+/// it holds.
+async fn my_section(
+    st: &St,
+    c: &Caller,
+    id: i64,
+) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
     c.require_person()?;
     let missing = || err(ErrorCode::NotFound, format!("No section {id}."));
     let group: Option<i32> = sqlx::query_scalar(
@@ -474,7 +479,9 @@ async fn my_section(st: &St, tx: &mut PgConnection, c: &Caller, id: i64) -> ApiR
     .fetch_optional(&st.db)
     .await?;
     let g = require_member(st, c, &group.ok_or_else(missing)?.to_string()).await?;
-    manage(tx, &g, c, "change its sections").await
+    let mut tx = st.db.begin().await?;
+    manage(&mut tx, &g, c, "change its sections").await?;
+    Ok(tx)
 }
 
 pub async fn rename_section(
@@ -484,8 +491,7 @@ pub async fn rename_section(
     Body(req): Body<SectionIn>,
 ) -> ApiResult<Json<SectionResponse>> {
     let name = name_of(&req.name, MAX_CHANNEL_NAME_CHARS, "section's name")?;
-    let mut tx = st.db.begin().await?;
-    my_section(&st, &mut tx, &c, id).await?;
+    let mut tx = my_section(&st, &c, id).await?;
     sqlx::query("UPDATE channel_sections SET name = $2 WHERE id = $1")
         .bind(id)
         .bind(&name)
@@ -502,8 +508,7 @@ pub async fn delete_section(
     Extension(c): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let mut tx = st.db.begin().await?;
-    my_section(&st, &mut tx, &c, id).await?;
+    let mut tx = my_section(&st, &c, id).await?;
     sqlx::query("DELETE FROM channel_sections WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
