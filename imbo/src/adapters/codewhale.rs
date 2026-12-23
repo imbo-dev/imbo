@@ -214,10 +214,13 @@ impl Adapter for Codewhale {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let text = std::fs::read_to_string(config_file()).unwrap_or_default();
-        let text = put_back(&text, "control_socket", "enabled", &before);
+        let was = std::fs::read_to_string(config_file()).unwrap_or_default();
+        let text = put_back(&was, "control_socket", "enabled", &before);
         let text = put_back(&text, "tools", "always_load", &before);
-        let _ = write_text(&config_file(), &text);
+        // Not a file of a tool that isn't there.
+        if text != was {
+            let _ = write_text(&config_file(), &text);
+        }
         let _ = std::fs::remove_file(saved(home));
     }
 }
