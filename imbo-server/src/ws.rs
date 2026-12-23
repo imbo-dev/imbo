@@ -205,6 +205,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             .await?;
             st.wakes.online(&online);
             delivery::kick(st, online);
+            crate::wake::again(st, caller.account_id, caller.device_id).await?;
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
             asks::hello(st, caller, &asks).await?;
             drafts::hello(st, caller, drafts, &drafting).await?;

@@ -4,16 +4,18 @@
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
 """When a computer was last there, what someone I block sees of me
-(RULE-013, RULE-018), who hears that a member's role changed, and that my
-own devices hear of my new name, against the local server.
+(RULE-013, RULE-018), who hears that a member's role changed, that my own
+devices hear of my new name, and what becomes of a session nobody
+opens (FLOW-WAKE), against the local server.
 
     . crates/scripts/local-env.sh
-    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me]
+    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me unanswered again]
 
 Run it directly so uv supplies psycopg. Each case starts its own server and
 seed the way parity-tests.py does and writes its lines to
 docs/test-runs/<run>-presence-<case>.txt; exits 1 when any step failed. The
-computers are played by this script. About three quarters of a minute.
+computers are played by this script. About two minutes, one of them in
+`unanswered`.
 """
 
 import datetime
@@ -22,6 +24,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("notice", os.path.join(HERE, "notice-tests.py"))
@@ -198,6 +201,73 @@ def case_me():
     ok("换头像也收到，联系人照旧收到", "contacts" in got[0] and "contacts" in got[1], got)
     sql("UPDATE accounts SET email = 'alice2@imbo.test' WHERE id = %s", A["alice"])
     ok("别的改动不发", not (got := mac.areas(1)), got)
+
+
+def closed(pc, who, title):
+    """A session that was open on that computer: its ID."""
+    s = {"tool": "claude-code", "session_id": str(uuid.uuid4()), "title": title}
+    for online in (True, False):
+        pc.send({"type": "presence", "sessions": [{**s, "online": online}]})
+    mine = lambda: next((a for a in do("GET", "/v1/agents", WEB[who])["agents"] if a["title"] == title), {"online": True})
+    until(lambda: not mine()["online"])
+    return mine()["id"]
+
+
+def write(who, agent):
+    do("POST", f"/v1/agents/{agent}/messages", WEB[who], {"body": "x", "client_msg_id": uuid.uuid4().hex})
+
+
+def wake(who, agent):
+    w = next(a for a in do("GET", "/v1/agents", WEB[who])["agents"] if a["id"] == agent).get("wake") or {}
+    return w.get("state"), w.get("detail")
+
+
+def case_unanswered():
+    """alice's computer doesn't answer when it is to open a session; bob's
+    says why it can't."""
+    T.up()
+    pcs = {w: computer(w, f"{w}-1")[0] for w in ("alice", "bob")}
+    them = {w: closed(pc, w, "关着的") for w, pc in pcs.items()}
+    apps = {w: E.Conn(**{"Authorization": f"Bearer {WEB[w]}", "imbo-api": "2"}) for w in pcs}
+    [a.areas(0.5) for a in apps.values()]
+    for w, pc in pcs.items():
+        write(w, them[w])
+        assert pc.got("wake")
+    pcs["bob"].send({"type": "woken", "agent_id": them["bob"], "error": "Its folder is gone."})
+    heard = {w: a.areas(1) for w, a in apps.items()}
+    now = {w: wake(w, a) for w, a in them.items()}
+    ok("叫了：一边正在打开，一边答了打不开", all("agents" in h for h in heard.values())
+       and now == {"alice": ("waking", None), "bob": ("failed", "Its folder is gone.")}, [heard, now])
+    heard = [apps["alice"].areas(62), apps["bob"].areas(0.5)]
+    ok("60 秒没应答：到点通知去重取；答过的不再通知", "agents" in heard[0] and "agents" not in heard[1], heard)
+    ok("取到的是没应答", wake("alice", them["alice"]) == ("failed", "The computer didn't answer."), wake("alice", them["alice"]))
+
+
+def case_again():
+    """The server restarts while a computer is asked to open a session."""
+    T.up()
+    pc, _ = computer("alice", "one")
+    fresh, old, there, other = (closed(pc, "alice", t) for t in ("刚叫的", "早先的", "终端里写的", "别的电脑写的"))
+    for a in (fresh, old, other):
+        write("alice", a)
+        assert pc.got("wake")
+    # As a program with a sign-in nobody confirmed, on another computer, would.
+    sql("UPDATE messages SET from_device = gen_random_uuid() WHERE to_agent_id = %s", other)
+    sql("UPDATE messages SET created_at = now() - interval '2 minutes' WHERE to_agent_id = %s", old)
+    short = next(a["short_id"] for a in do("GET", "/v1/agents", WEB["alice"])["agents"] if a["id"] == there)
+    do("POST", "/v1/messages", P.computer_token(f"{L}/alice"), {"to": f"{A['alice']}/{short}", "body": "x", "client_msg_id": "there"})
+    subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "server"], check=True, capture_output=True)
+    ok("重启以后没有「正在打开」", wake("alice", fresh) == (None, None), wake("alice", fresh))
+    pc.frames.clear()
+    pc.connect()
+    pc.got("wake", wait=1), time.sleep(1)
+    got = pc.frames
+    pc.frames = []
+    pc.connect()
+    first = pc.got("wake", wait=1.5)
+    now = [wake("alice", a)[0] for a in (fresh, old, there, other)]
+    ok("电脑连回来：刚叫过还没送到的再叫一次，只这一个", now == ["waking", None, None, None], now)
+    ok("又断又连，不重复叫", first is None and not any(f["type"] == "wake" for f in got), [first, got])
 
 
 def main():
