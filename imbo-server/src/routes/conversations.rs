@@ -689,7 +689,8 @@ pub struct SearchQuery {
 }
 
 /// API-086: messages here whose body has `q` in it, any case, newest first;
-/// in a group not the ones from people I block, as API-031.
+/// in a group not the ones from people I block, as API-031. What nobody
+/// said is only words to a client from before, so only it finds those.
 pub async fn search(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -714,7 +715,7 @@ pub async fn search(
     );
     let mut ids: Vec<i64> = sqlx::query_scalar(
         "SELECT m.id FROM messages m
-         WHERE m.conversation_id = $1 AND m.body ILIKE $2
+         WHERE m.conversation_id = $1 AND m.body ILIKE $2 AND NOT ($5 AND m.event IS NOT NULL)
            AND ($3::integer IS NULL OR m.from_account NOT IN
                 (SELECT blocked_id FROM blocks WHERE account_id = $3))
          ORDER BY m.id DESC LIMIT $4",
@@ -723,6 +724,7 @@ pub async fn search(
     .bind(like)
     .bind(hide)
     .bind(FOUND + 1)
+    .bind(c.channels)
     .fetch_all(&st.db)
     .await?;
     let has_more = ids.len() as i64 > FOUND;

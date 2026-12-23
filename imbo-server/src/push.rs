@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::quiet::{self, Kind, Thing};
 use crate::rooms::{self, COUNT, PICK, WAITING};
+use crate::routes::contacts::HANDLES_JOIN;
 use crate::state::St;
 
 const EXPO_PUSH_URL: &str = "https://exp.host/--/api/v2/push/send";
@@ -88,6 +89,8 @@ struct Recipient {
     mention: bool,
     /// How much of the conversation rings for them: `all` or `mentions`.
     level: String,
+    /// Nobody said it: only an App from before events rings.
+    event: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,7 +141,8 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
-                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level
+                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level,
+                m.event IS NOT NULL AS event
          FROM messages m
          JOIN conversations cv ON cv.id = m.conversation_id
          CROSS JOIN LATERAL (
@@ -185,8 +189,12 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
             .await?;
     for r in recipients {
         // An App from before channels knows only these two.
-        let channels = !matches!(r.kind.as_str(), "direct" | "group");
-        let mut phones = phones(st, r.account_id, channels.then_some(true)).await?;
+        let which = match r.kind.as_str() {
+            _ if r.event => Some(false),
+            "direct" | "group" => None,
+            _ => Some(true),
+        };
+        let mut phones = phones(st, r.account_id, which).await?;
         // Only a mention or a forward adds words of our own, in each App's
         // language.
         if !r.mention && r.forwarded == 0 {
@@ -258,7 +266,8 @@ fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
 
 /// The number on the App's icon, counted as the clients do: sessions that
 /// want them, what is unread in their direct conversations and huddles, and
-/// in their groups what each channel is set to, and jobs that wait.
+/// in their groups what each channel is set to, jobs that wait, and requests
+/// waiting for an answer (API-012), muted groups' among them.
 async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
     let sql = format!(
         "WITH c AS MATERIALIZED (
@@ -290,7 +299,9 @@ async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
                     WHERE a.account_id = $1 AND a.tool <> 'terminal'
                       AND (a.online OR a.last_online_at > now() - interval '7 days'))
                  + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
-                    WHERE p.account_id = $1 AND j.state = 'waiting'))::bigint"
+                    WHERE p.account_id = $1 AND j.state = 'waiting')
+                 + (SELECT count(*) FROM requests r WHERE r.status = 'pending'
+                    AND (r.to_account = $1 OR (r.kind = 'join' AND {HANDLES_JOIN}))))::bigint"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(me)
@@ -769,6 +780,7 @@ mod tests {
             group_name: None,
             group_avatar: None,
             mention: false,
+            event: false,
             level: "all".into(),
         }
     }

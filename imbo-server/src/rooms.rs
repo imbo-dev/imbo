@@ -274,20 +274,22 @@ pub const PICK: &str = "SELECT c.*, coalesce(cp.read_up_to, 0) AS read_up_to, co
 FROM conversations c LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = c.id";
 
 /// What waits in the reader's inbox, by conversation: only direct ones and
-/// main channels put anything there.
-pub const WAITING: &str = "SELECT m.conversation_id AS id, count(*) AS n
+/// main channels put anything there. `said` leaves out what nobody said,
+/// which the clients from before count with the rest.
+pub const WAITING: &str =
+    "SELECT m.conversation_id AS id, count(*) AS n, count(*) FILTER (WHERE m.event IS NULL) AS said
 FROM deliveries d JOIN messages m ON m.id = d.message_id
 WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))
   AND d.state IN ('pending', 'pushed') GROUP BY m.conversation_id";
 
 /// `unread` and `at` of a row `c` of [`PICK`], with `w` of [`WAITING`] and
 /// the reader's `channel_people` row `p`. For a direct conversation and a
-/// main channel unread is what the clients from before count: what waits in
-/// the inbox, and what came after `read_up_to` without going there. In the
-/// others it is what came after from someone else, or named the reader. A
-/// topic counts for those in it.
+/// main channel unread is what the clients from before count, less what
+/// nobody said: what waits in the inbox, and what came after `read_up_to`
+/// without going there. In the others it is what came after from someone
+/// else, or named the reader. A topic counts for those in it.
 pub const COUNT: &str = "SELECT
-  CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.n, 0) + CASE
+  CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.said, 0) + CASE
     WHEN c.last_id > c.read_up_to THEN (SELECT count(*) FROM (
       SELECT 1 FROM messages m
       WHERE m.conversation_id = c.id AND m.id > c.read_up_to
@@ -315,6 +317,12 @@ pub const COUNT: &str = "SELECT
                SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal')) AND d.state = 'delivered'))
       LIMIT 999) AS counted) END AS at";
 
+/// The last of a direct conversation `c` for the reader who did what
+/// happened in it last: that doesn't move it up their own list.
+const BEFORE_MINE: &str = "(SELECT m.id FROM messages m
+   WHERE m.conversation_id = c.id AND (m.event IS NULL OR m.from_account <> $1)
+   ORDER BY m.id DESC LIMIT 1)";
+
 pub async fn blocked(db: impl PgExecutor<'_>, me: i32) -> Result<Vec<i32>, sqlx::Error> {
     sqlx::query_scalar("SELECT blocked_id FROM blocks WHERE account_id = $1")
         .bind(me)
@@ -323,17 +331,23 @@ pub async fn blocked(db: impl PgExecutor<'_>, me: i32) -> Result<Vec<i32>, sqlx:
 }
 
 pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Error> {
+    // One that has only what I did myself isn't there for me.
+    let mine = format!(
+        "LEFT JOIN messages own ON own.id = c.last_id AND own.event IS NOT NULL AND own.from_account = $1
+             CROSS JOIN LATERAL (SELECT CASE WHEN own.id IS NULL THEN c.last_id ELSE {BEFORE_MINE} END AS id) shown
+             WHERE c.id IN (
+               SELECT id FROM conversations WHERE account_lo = $1 AND account_hi <> $1
+               UNION ALL SELECT id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
+               UNION ALL SELECT p.conversation_id FROM channel_people p WHERE p.account_id = $1 AND p.group_id IS NULL)
+             AND shown.id IS NOT NULL
+             ORDER BY coalesce(cp.pinned, false) DESC, shown.id DESC LIMIT $3"
+    );
     // `$3` is a number the choice needs, `$4` a channel and `$5` where to
     // start.
     let (pick, order) = match which {
         Which::Mine => (
-            "WHERE c.id IN (
-               SELECT id FROM conversations WHERE account_lo = $1 AND account_hi <> $1
-               UNION ALL SELECT id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
-               UNION ALL SELECT p.conversation_id FROM channel_people p WHERE p.account_id = $1 AND p.group_id IS NULL)
-             AND c.last_id IS NOT NULL
-             ORDER BY coalesce(cp.pinned, false) DESC, c.last_id DESC LIMIT $3",
-            "c.pinned DESC, c.last_id DESC",
+            mine.as_str(),
+            "c.pinned DESC, last_id DESC NULLS LAST",
         ),
         Which::Group(_) => (
             "WHERE c.in_group = $3 AND c.closed_at IS NULL
@@ -373,6 +387,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
                 CASE WHEN c.kind <> 'direct' AND newest.from_account = ANY ($2) THEN
                        (SELECT max(m.id) FROM messages m
                         WHERE m.conversation_id = c.id AND m.from_account <> ALL ($2))
+                     WHEN newest.event IS NOT NULL AND newest.from_account = $1 THEN {BEFORE_MINE}
                      ELSE c.last_id END AS last_id,
                 p.account_id IS NOT NULL AS joined,
                 CASE WHEN c.kind = 'topic' THEN
