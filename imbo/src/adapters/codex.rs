@@ -8,6 +8,7 @@ mod asks;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView};
-use imbo_proto::local::LocalFile;
+use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -25,7 +26,8 @@ use tracing::{info, warn};
 
 use super::{
     Adapter, Ask, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
-    Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, on_path, run,
+    Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window, no_record,
+    on_path, open_elsewhere, run,
 };
 use crate::paths::{Home, exe, user_home};
 use crate::render;
@@ -416,6 +418,17 @@ impl Adapter for Codex {
         })
     }
 
+    fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
+        crate::paths::which("codex").ok_or_else(no_program)?;
+        closed_in(self.config_of(session_id), session_id)
+    }
+
+    /// An archived one asks in the window whether to take it out again.
+    fn resume(&self, folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
+        let codex = crate::paths::which("codex").ok_or_else(no_program)?;
+        Ok(resuming(&codex, folder, session_id))
+    }
+
     fn doing<'a>(
         &'a self,
         folder: &'a Folder,
@@ -557,6 +570,14 @@ impl Codex {
             None => Where::Called(st.adopted.get(thread).and_then(|a| a.home.clone())),
         }
     }
+
+    /// The `CODEX_HOME` a thread belongs to, open or closed.
+    fn config_of(&self, thread: &str) -> PathBuf {
+        match self.home_of(thread) {
+            Where::Loaded(home) | Where::Called(Some(home)) => home,
+            Where::Called(None) => last_home(thread),
+        }
+    }
 }
 
 /// What `codex exec` could act with, each off by name: a message in a topic
@@ -583,13 +604,9 @@ impl Drafter for Codex {
     /// Codex takes no account from a folder's own settings, so the folder
     /// doesn't matter.
     fn folder(&self, session_id: &str) -> Option<Folder> {
-        let config = match self.home_of(session_id) {
-            Where::Loaded(home) | Where::Called(Some(home)) => home,
-            Where::Called(None) => last_home(session_id),
-        };
         Some(Folder {
             path: PathBuf::new(),
-            config,
+            config: self.config_of(session_id),
         })
     }
 
@@ -698,6 +715,63 @@ fn last_home(session_id: &str) -> PathBuf {
         .filter_map(|l| l.split_once(' '))
         .find(|(id, _)| *id == session_id)
         .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home))
+}
+
+/// `Adapter::closed`, with the thread's record in the `CODEX_HOME` `config`.
+fn closed_in(config: PathBuf, session_id: &str) -> Result<Folder, NoResume> {
+    let path = record(&config, session_id)
+        .and_then(|r| begun_in(&r))
+        .ok_or_else(no_record)?;
+    // Whatever has the thread loaded holds this, an app-server of another
+    // program too: a second one could only read along.
+    let lock = config
+        .join("thread-writer-locks")
+        .join(format!("{session_id}.lock"));
+    if crate::procs::locked(&lock) {
+        return Err(open_elsewhere());
+    }
+    Ok(Folder { path, config })
+}
+
+fn resuming(codex: &Path, folder: &Folder, session_id: &str) -> ResumeCommand {
+    let argv = [&*codex.to_string_lossy(), "resume", session_id];
+    in_a_window(folder, &[("CODEX_HOME", &folder.config)], &[], &argv)
+}
+
+fn no_program() -> NoResume {
+    NoResume::new("program", "Codex isn't on PATH.")
+}
+
+/// Where Codex keeps what was said in a thread: under the day it began,
+/// which is in its ID (a UUIDv7), as the clock here had it, or with the
+/// archived ones. There is none before the first message.
+fn record(home: &Path, thread: &str) -> Option<PathBuf> {
+    let (began, _) = uuid::Uuid::parse_str(thread)
+        .ok()?
+        .get_timestamp()?
+        .to_unix();
+    let began = chrono::DateTime::from_timestamp(began as i64, 0)?;
+    let end = format!("-{thread}.jsonl");
+    [-1, 0, 1]
+        .map(|d| (began + chrono::Duration::days(d)).format("sessions/%Y/%m/%d"))
+        .into_iter()
+        .map(|day| home.join(day.to_string()))
+        .chain([home.join("archived_sessions")])
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().ends_with(&end))
+        .map(|e| e.path())
+}
+
+/// The folder in the first line of a record.
+fn begun_in(record: &Path) -> Option<PathBuf> {
+    let mut first = String::new();
+    std::io::BufReader::new(std::fs::File::open(record).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    let v: Value = serde_json::from_str(&first).ok()?;
+    v["payload"]["cwd"].as_str().map(PathBuf::from)
 }
 
 enum Where {
@@ -1256,6 +1330,64 @@ mod tests {
             Some("01a29e39-36df-76b1-bca1-cdc1373075d8")
         );
         assert_eq!(first_since(threads, folder, since + 60_000), None);
+    }
+
+    #[test]
+    fn a_closed_thread_goes_on_where_it_was_begun() {
+        const ID: &str = "01a29e39-36df-76b1-bca1-cdc1373075d8";
+        let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        let closed = || closed_in(home.clone(), ID).map_err(|no| no.reason);
+        let begun = Path::new("/w/my work's 项目");
+        let line = json!({ "type": "session_meta", "payload": { "id": ID, "cwd": begun } });
+        let file = format!("rollout-2026-12-23T00-30-00-{ID}.jsonl");
+        assert_eq!(closed(), Err("record".into()));
+
+        let archived = home.join("archived_sessions");
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(archived.join(&file), format!("{line}\nmore")).unwrap();
+        let folder = closed().unwrap();
+        assert_eq!((&*folder.path, &folder.config), (begun, &home));
+        // Its day here isn't the one its ID gives in UTC.
+        let (s, _) = uuid::Uuid::parse_str(ID)
+            .unwrap()
+            .get_timestamp()
+            .unwrap()
+            .to_unix();
+        for day in [-1, 0, 1] {
+            let day = chrono::DateTime::from_timestamp(s as i64 + day * 86400, 0).unwrap();
+            let dir = home.join(day.format("sessions/%Y/%m/%d").to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::rename(archived.join(&file), dir.join(&file)).unwrap();
+            assert_eq!(closed().as_ref(), Ok(&folder), "{}", dir.display());
+            std::fs::rename(dir.join(&file), archived.join(&file)).unwrap();
+        }
+
+        let c = resuming(Path::new("/b/codex"), &folder, ID);
+        assert_eq!(c.argv, ["/b/codex", "resume", ID]);
+        assert_eq!(c.folder, begun);
+        assert_eq!(c.set, [("CODEX_HOME".to_string(), home.clone())]);
+        assert!(c.unset.iter().any(|k| k == "CODEX_THREAD_ID"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_thread_something_else_has_loaded_isnt_closed() {
+        use std::os::fd::AsRawFd;
+        const ID: &str = "01a29e39-36df-76b1-bca1-cdc1373075d8";
+        let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        for dir in ["archived_sessions", "thread-writer-locks"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let record = home.join(format!("archived_sessions/rollout-{ID}.jsonl"));
+        std::fs::write(record, r#"{"payload":{"cwd":"/w"}}"#).unwrap();
+        let lock = home.join(format!("thread-writer-locks/{ID}.lock"));
+        let lock = std::fs::File::create(lock).unwrap();
+        // What a Codex that was killed leaves behind.
+        assert!(closed_in(home.clone(), ID).is_ok());
+        unsafe { assert_eq!(libc::flock(lock.as_raw_fd(), libc::LOCK_EX), 0) };
+        assert_eq!(closed_in(home.clone(), ID).unwrap_err().reason, "window");
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

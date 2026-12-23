@@ -13,14 +13,15 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use imbo_proto::api::MessageView;
-use imbo_proto::local::LocalFile;
+use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
+use imbo_proto::text::percent_decode;
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use super::{
     Adapter, Change, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
-    clean_argv, drop_empty, edit_json, env, hook_command, object, on_path, read_json,
-    remembered_all, run, server_env, write_json,
+    clean_argv, drop_empty, edit_json, env, hook_command, in_a_window, no_record, object, on_path,
+    open_elsewhere, open_ro, read_json, remembered_all, run, server_env, write_json,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -306,6 +307,30 @@ impl Adapter for Agy {
                 "Antigravity CLI didn't close within 10 seconds.".into(),
             ))
         })
+    }
+
+    fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
+        crate::paths::which("agy").ok_or_else(no_program)?;
+        let config = data_dir();
+        let path = folder_of(&config, session_id).ok_or_else(no_record)?;
+        if process_of(session_id).is_some() {
+            return Err(open_elsewhere());
+        }
+        Ok(Folder { path, config })
+    }
+
+    fn resume(&self, folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
+        let agy = crate::paths::which("agy").ok_or_else(no_program)?;
+        let lock = presence_dir().join(format!("{session_id}.lock"));
+        // One not connected to Imbo, or a server that has it open.
+        let has = |p: &u32| {
+            is_agy(crate::procs::name(*p).as_deref())
+                && crate::procs::open_files(*p).contains(&lock)
+        };
+        if crate::procs::pids().iter().any(has) {
+            return Err(open_elsewhere());
+        }
+        Ok(resuming(&agy, folder, session_id))
     }
 
     fn deliver<'a>(
@@ -647,6 +672,32 @@ fn found(session_id: &str, pid: u32, online: bool) -> Found {
         online,
         folder: crate::procs::cwd(pid),
     }
+}
+
+fn no_program() -> NoResume {
+    NoResume::new("program", "Antigravity CLI isn't on PATH.")
+}
+
+fn resuming(agy: &Path, folder: &Folder, session_id: &str) -> ResumeCommand {
+    in_a_window(
+        folder,
+        &[],
+        &[],
+        &[&agy.to_string_lossy(), "-r", session_id],
+    )
+}
+
+/// The first folder of a conversation's workspace, from the list Antigravity
+/// CLI keeps of them.
+fn folder_of(data: &Path, session_id: &str) -> Option<PathBuf> {
+    let sql = "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1";
+    let uris: String = open_ro(&data.join("conversation_summaries.db"))?
+        .query_row(sql, [session_id], |r| r.get(0))
+        .ok()?;
+    let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
+    uris.iter()
+        .find_map(|u| u.strip_prefix("file://"))
+        .map(|p| percent_decode(p).unwrap_or_else(|| p.into()).into())
 }
 
 /// The title the user gave the conversation, else the one Antigravity CLI
@@ -1051,6 +1102,37 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_closed_conversation_goes_on_in_its_workspace() {
+        let dir = Dir::new();
+        assert_eq!(folder_of(&dir.0, "one"), None);
+        let db = rusqlite::Connection::open(dir.0.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT);
+            INSERT INTO conversation_summaries VALUES
+              ('one', '["file:///w/my%20work''s%20%E9%A1%B9%E7%9B%AE","file:///w/other"]'),
+              ('two', '["file:///w/my work''s 项目"]'),
+              ('three', '[]');
+            "#,
+        )
+        .unwrap();
+        let path = PathBuf::from("/w/my work's 项目");
+        assert_eq!(folder_of(&dir.0, "one").as_ref(), Some(&path));
+        assert_eq!(folder_of(&dir.0, "two").as_ref(), Some(&path));
+        assert_eq!(folder_of(&dir.0, "three"), None);
+        assert_eq!(folder_of(&dir.0, "four"), None);
+
+        let folder = Folder {
+            path,
+            config: dir.0.clone(),
+        };
+        let c = resuming(Path::new("/b/agy"), &folder, "one");
+        assert_eq!(c.argv, ["/b/agy", "-r", "one"]);
+        assert_eq!(c.folder, folder.path);
+        assert!(c.unset.iter().any(|k| k == "ANTIGRAVITY_CONVERSATION_ID"));
     }
 
     #[test]
