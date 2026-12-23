@@ -52,14 +52,15 @@ processes() {
   if [ "$(uname)" = Darwin ]; then ps -axwwE -o pid=,command=; else ps axwwe -o pid=,args=; fi
 }
 
-# The servers with their data in $L, and the daemons, mcp, hook and wait
-# processes with their Imbo home there. The path of the program can't tell:
-# another environment from this checkout runs the same one.
+# The processes of the programs named: servers and their databases with their
+# data in $L, and daemons, mcp, hook and wait processes with their Imbo home
+# there. The path of the program can't tell: another environment from this
+# checkout runs the same one.
 own() {
-  processes | awk -v l="$L/" '
-    $2 !~ /(^|\/)imbo(-server)?$/ { next }
+  processes | awk -v l="$L/" -v names="(^|/)($1)$" '
+    $2 !~ names { next }
     {
-      key = $2 ~ /server$/ ? "IMBO_DATA_DIR" : "IMBO_HOME"; home = at = ""
+      key = $2 ~ /imbo$/ ? "IMBO_HOME" : "IMBO_DATA_DIR"; home = at = ""
       for (i = 3; i <= NF; i++) {
         if (index($i, key "=") == 1) at = substr($i, length(key) + 2)
         if (index($i, "HOME=") == 1) home = substr($i, 6)
@@ -101,9 +102,17 @@ case "${1:-}" in
     # The fake Alipay of alipay-env.sh.
     [ -s "$L/alipay/serve.pid" ] && kill "$(cat "$L/alipay/serve.pid")" 2>/dev/null
     # The server drains connections for up to 5 s; deleting its database
-    # under it leaves it hung on the port.
-    i=0; while [ -n "$(own)" ] && [ $i -lt 50 ]; do own | xargs kill 2>/dev/null; sleep 0.2; i=$((i+1)); done
-    own | xargs kill -9 2>/dev/null
+    # under it leaves it hung on the port. Its Postgres is told to stop at
+    # once rather than left to it: a server killed, or not up yet, leaves it
+    # running, and one that waits for it more than 10 s kills it. A Postgres
+    # killed leaves its shared memory behind, and with 32 of those on a Mac no
+    # new one starts. One that initdb runs isn't told: it would leave its own.
+    i=0; while [ -n "$(own 'imbo|imbo-server|postgres|initdb')" ] && [ $i -lt 50 ]; do
+      own 'imbo|imbo-server' | xargs kill 2>/dev/null
+      [ -z "$(own initdb)" ] && own postgres | xargs kill -QUIT 2>/dev/null
+      sleep 0.2; i=$((i+1))
+    done
+    own 'imbo|imbo-server' | xargs kill -9 2>/dev/null
     # Tools started with HOME=$TH, $TP, $TD or $TA, such as opencode's
     # background service, Hermes Agent's gateway, DeepSeek Harness and
     # Antigravity CLI.
