@@ -36,6 +36,8 @@ spec.loader.exec_module(P)
 L, OUT = P.L, P.OUT
 CASE = ""
 STEP = 0
+# What a good key is told while its program can't take a job.
+SHUT = "This key can't start jobs right now"
 
 
 def ok(what, good, detail=""):
@@ -527,6 +529,14 @@ def case_away():
     time.sleep(0.5)
     pc.connect()
     ok("电脑还留着已结束的，叫它关", pc.got("job_stop", old), "job_stop")
+    req("POST", "/v1/auth/logout", pc.token)
+    s, r, _ = start(key)
+    ok("那台电脑退出了登录：说清楚要去那台电脑上重新登录", (s, P.typ(r), r["title"]) == (403, "/errors/forbidden", SHUT)
+       and r["detail"] == "The computer this program works on is signed out of Imbo. The owner needs to sign in there again.", str(r))
+    pc = Computer(home(), programs=pc.programs)
+    time.sleep(0.5)
+    s, _, _ = start(key)
+    ok("重新登录以后，同一把钥匙又能派", s == 202, f"{s}")
 
 
 def case_access():
@@ -603,6 +613,8 @@ def case_stop():
     s2, r, _ = start(ka)
     ok("关掉一个：在做的、排队的都结束，新的不收", s == 200 and all(j["state"] == "canceled" and j["error"] == "program_off" for j in st)
        and s2 == 403 and pc.got("job_stop", run), f"{s} {s2}")
+    ok("说得清：钥匙没错，是主人关了，去哪里打开", (P.typ(r), r["title"]) == ("/errors/forbidden", SHUT)
+       and r["detail"] == "The owner turned this program off. They can turn it back on in the Imbo app, on their phone or computer.", str(r))
     first = start(kb)[1]["job"]["id"]
     start(kb)
     s, r, h = start(kb)
