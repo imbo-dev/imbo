@@ -119,6 +119,15 @@ impl Home {
         self.state().join("tools")
     }
 
+    /// Folders Imbo made for one session each.
+    pub fn loose_folders_path(&self) -> PathBuf {
+        self.state().join("loose-folders")
+    }
+    /// Folders macOS guards that someone has looked into from the App.
+    pub fn opened_folders_path(&self) -> PathBuf {
+        self.state().join("opened-folders")
+    }
+
     pub fn tools(&self) -> Vec<String> {
         std::fs::read_to_string(self.tools_path())
             .unwrap_or_default()

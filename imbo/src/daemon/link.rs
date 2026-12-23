@@ -5,11 +5,13 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::DeviceTool;
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
+use imbo_proto::{ErrorCode, Problem};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::D;
+use super::sessions::Sessions;
 use crate::net::{WsError, ws_connect};
 use crate::paths::Credentials;
 
@@ -87,8 +89,7 @@ pub(super) fn tools(d: &D) -> Vec<DeviceTool> {
 async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut watch::Receiver<()>) {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
-    let hidden = d.jobs.lock().unwrap().not_begun();
-    let hello = d.sessions.lock().unwrap().hello(&hidden);
+    let hello = d.told(Sessions::hello);
     let n = hello.len();
     let told = tools(d);
     let frame = ClientFrame::Hello {
@@ -101,6 +102,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         programs: super::jobs::places(&d.home).into_keys().collect(),
         jobs: d.jobs.lock().unwrap().ids(),
         asks: d.asks.lock().unwrap().ids(),
+        spawning: d.spawns.lock().unwrap().ids(),
     };
     if sink
         .send(Message::Text(
@@ -121,6 +123,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     d.flush_presence();
     super::jobs::connected(d);
     super::asks::connected(d);
+    super::spawn::connected(d);
     // Connected while the hello went out, before `out` was there to tell.
     let now = tools(d);
     if now != told {
@@ -214,14 +217,41 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(%agent_id, %tool, session = %session_id, "wake");
             d.wake(agent_id, tool, session_id);
         }
-        ServerFrame::Spawn {
-            spawn_id,
+        ServerFrame::Spawn(order) => {
+            info!(spawn_id = %order.spawn_id, tool = %order.tool, by = %order.by, "spawn");
+            super::spawn::begin(d.clone(), order);
+        }
+        ServerFrame::SpawnStop { spawn_id } => super::spawn::stop(d, spawn_id),
+        ServerFrame::Folders { call_id, look } => {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let look = if super::spawn::allowed(&d.home) {
+                    super::folders::look(&d, look).await
+                } else {
+                    Err(Problem::new(ErrorCode::Forbidden, super::spawn::OFF))
+                };
+                let (found, error) = match look {
+                    Ok(f) => (Some(f), None),
+                    Err(e) => (None, Some(e)),
+                };
+                d.send_frame(ClientFrame::Folders {
+                    call_id,
+                    found,
+                    error,
+                });
+            });
+        }
+        ServerFrame::End {
+            call_id,
             tool,
-            folder,
-            by,
+            session_id,
         } => {
-            info!(%spawn_id, %tool, %folder, %by, "spawn");
-            super::spawn::begin(d.clone(), spawn_id, tool, folder, by);
+            let d = d.clone();
+            tokio::spawn(async move {
+                let how = super::end::end(&d, (tool, session_id)).await;
+                d.flush_presence();
+                d.send_frame(ClientFrame::Ended { call_id, how });
+            });
         }
         ServerFrame::Job(order) => {
             info!(job = %order.job_id, program = %order.program, access = %order.access, "job");

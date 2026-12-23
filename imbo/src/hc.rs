@@ -124,6 +124,6 @@ pub async fn screen(t: &Terminal) -> String {
     lines[..lines.len().min(6)].join(" / ")
 }
 
-pub async fn kill(t: &Terminal) {
-    let _ = call("terminal.kill", json!({ "terminal": t.address })).await;
+pub async fn kill(address: &str) {
+    let _ = call("terminal.kill", json!({ "terminal": address })).await;
 }

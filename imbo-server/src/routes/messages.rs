@@ -60,6 +60,7 @@ pub fn refuse_encrypted(enc: &Option<serde_json::Value>) -> ApiResult<()> {
 }
 
 /// A message about to be stored.
+#[derive(Clone)]
 pub struct Draft {
     pub body: String,
     pub client_msg_id: String,
@@ -1294,6 +1295,7 @@ pub fn outdated_sessions(ids: &[Uuid]) -> ApiError {
 }
 
 /// What a message replies to: the message, and the passage of it picked.
+#[derive(Clone)]
 pub struct Quote {
     id: i64,
     text: Option<String>,
@@ -1453,14 +1455,8 @@ pub async fn send_to_agent(
 
 /// The first message to a session FLOW-SPAWN just opened, stored the way
 /// API-043 stores the ones after it.
-pub async fn send_first(
-    st: &St,
-    c: &Caller,
-    agent: Uuid,
-    body: &str,
-    client_msg_id: &str,
-) -> ApiResult<i64> {
-    if let Some(done) = existing_result(st, c, client_msg_id).await? {
+pub async fn send_first(st: &St, c: &Caller, agent: Uuid, draft: &Draft) -> ApiResult<i64> {
+    if let Some(done) = existing_result(st, c, &draft.client_msg_id).await? {
         return Ok(done.message_id);
     }
     let target = Target::Direct {
@@ -1470,15 +1466,7 @@ pub async fn send_first(
         },
         agent: my_session(st, c.account_id, &agent.to_string()).await?,
     };
-    let draft = Draft {
-        body: body.into(),
-        client_msg_id: client_msg_id.into(),
-        files: vec![],
-        quote: None,
-        mentions: None,
-        closes: None,
-    };
-    Ok(store(st, c, &target, &draft).await?.message_id)
+    Ok(store(st, c, &target, draft).await?.message_id)
 }
 
 #[derive(Deserialize)]

@@ -87,16 +87,19 @@ def answer_file(start, req):
     return json.load(open(out))
 
 
-def desktop(**req):
-    """As the desktop App: a process of no other's, whatever runs this script."""
-    def start(argv):
+def apart(argv):
+    """Start it as a process of no other's, whatever runs this script."""
+    if os.fork() == 0:
+        os.setsid()
         if os.fork() == 0:
-            os.setsid()
-            if os.fork() == 0:
-                os.execv(argv[0], argv)
-            os._exit(0)
-        os.wait()
-    return answer_file(start, req)
+            os.execv(argv[0], argv)
+        os._exit(0)
+    os.wait()
+
+
+def desktop(**req):
+    """As the desktop App."""
+    return answer_file(apart, req)
 
 
 def inside(**req):
