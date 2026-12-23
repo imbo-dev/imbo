@@ -11,12 +11,13 @@
 set -eu
 export PATH=/opt/homebrew/bin:$PATH DOCKER_CONTEXT=colima-imbo-perf
 # V=old 是另一台机器：另一套卷、另一个容器，装 0.2.36 和升级前的库。两台不同时开。
-N=imbo-pf${V:+-$V}; HERE=$(cd "$(dirname "$0")" && pwd); REL=${REL:-$HERE/rel}; OUT=${OUT:-$HERE/out}
+# PF 换一套名字，就是另一套容器和卷（night-try.sh 拿拷贝试跑用）。
+P=${PF:-imbo-pf}; N=$P${V:+-$V}; HERE=$(cd "$(dirname "$0")" && pwd); REL=${REL:-$HERE/rel}; OUT=${OUT:-$HERE/out}
 mkdir -p "$OUT"
 case ${1:-} in
   up)
     # 两台共用 18520，所以把另一台也关掉，数据库要关干净，不然下次起来先做恢复。
-    for c in imbo-pf imbo-pf-old; do
+    for c in $P $P-old; do
       if [ -n "$(docker ps -aq -f name="^${c}$")" ]; then docker stop -t 120 $c >/dev/null; docker rm $c >/dev/null; fi
     done
     lim=(--cpus 4 --memory 3g)
