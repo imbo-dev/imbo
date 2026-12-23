@@ -165,6 +165,9 @@ pub enum ClientFrame {
     JobStuck {
         job_id: Uuid,
         content: JobContent,
+        /// The open `ask` for the same thing: it can be answered there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_id: Option<Uuid>,
     },
     /// A session waits for its owner's yes or no (FLOW-ASK). Sent again
     /// after a reconnect.

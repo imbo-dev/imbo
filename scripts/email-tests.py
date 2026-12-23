@@ -208,7 +208,7 @@ def tc341():
     pc = computer_token("alice")
     s1, b1, _ = call("POST", "/v1/me/email/code", {"email": "t341a@imbo.test"}, bearer=pc)
     s2, b2, _ = call("POST", "/v1/me/email", {"email": "t341a@imbo.test", "code": "123456"}, bearer=pc)
-    check(341, 1, "a computer can't", s1 == s2 == 403 and typ(b1) == typ(b2) == "/errors/forbidden" and not lines("email=t341a@imbo.test"), f"{s1} {b1} {s2}")
+    check(341, 1, "a computer can't", s1 == s2 == 403 and typ(b1) == typ(b2) == "/errors/owner-unconfirmed" and not lines("email=t341a@imbo.test"), f"{s1} {b1} {s2}")
     t0 = time.time()
     s, _, _ = call("POST", "/v1/me/email/code", {"email": "t341b@imbo.test"}, bearer=a)
     k = code_of("t341b@imbo.test")

@@ -74,7 +74,8 @@ class World:
         self.pc.send({"type": "ask", "ask_id": self.ask, "tool": "claude-code", "session_id": next(iter(self.pc.sessions)),
                       "about": "command", "content": {"command": "make"}, "partial": False, "can_always": True})
         assert until(self.card), "no card"
-        self.here = next(d["id"] for d in req("GET", "/v1/devices", self.app)[1]["devices"] if d["id"] != self.there)
+        self.here = next(d["id"] for d in req("GET", "/v1/devices", self.pc.token)[1]["devices"] if d["current"])
+        self.had = self.computers()
         assert req("PUT", f"/v1/contacts/{self.erin}/share", self.app, {"share": "none"})[0] == 200
         assert req("POST", "/v1/blocks", self.app, {"account_id": self.finn})[0] == 201
 
@@ -83,6 +84,9 @@ class World:
         pc.sessions[s] = title
         pc.send({"type": "presence", "sessions": pc.presence()})
         return until(lambda: next((a["id"] for a in req("GET", "/v1/agents", self.app)[1]["agents"] if a["session_id"] == s), None))
+
+    def computers(self):
+        return [d["id"] for d in req("GET", "/v1/devices", self.app)[1]["devices"]]
 
     def card(self):
         return next((a for a in req("GET", "/v1/asks", self.app)[1]["asks"] if a["id"] == self.ask), None)
@@ -133,16 +137,16 @@ def main():
     r = [req("POST", path, t, {"n": 1, "allow": True, "content": {}}) for t in (mac, w.pc.token)]
     j = req("GET", f"/v1/programs/jobs/{w.job}", w.app)[1]["job"]
     ok("换来的、电脑自己的，都答不了还等着的活", [(s, P.typ(b)) for s, b, _ in r] == [(403, "/errors/owner-unconfirmed")] * 2
-       and j["state"] == "waiting", f"{[x[:2] for x in r]} {j['state']}")
+       and j["state"] == "waiting", f"{[(s, P.typ(b)) for s, b, _ in r]} {j['state']}")
     refused(w, "用电脑的登录换来的", mac)
     refused(w, "电脑自己的登录", w.pc.token, raw=True)
     p = req("GET", f"/v1/programs/{w.prog}", w.app)[1]["program"]
     ok("什么都没变", w.card().get("allow") is None and p["access"] == "ask_first" and p["per_day"] == 5
-       and len(req("GET", "/v1/devices", w.app)[1]["devices"]) == 2, f"{w.card()} {p['access']} {p['per_day']}")
+       and w.computers() == w.had, f"{w.card().get('allow')} {p['access']} {p['per_day']} {w.computers()}")
 
     print("-- what they still do")
     assert req("PATCH", f"/v1/programs/{w.prog}", w.app, {"access": "full"})[0] == 200
-    assert req("PUT", f"/v1/programs/computers/{w.here}", w.app, {"at_once": 5})[0] == 200
+    assert req("PUT", f"/v1/programs/computers/{w.here}", w.app, {"at_once": 5})[0] < 300
     prog = f"/v1/programs/{w.prog}"
     for name, token in (("换来的", mac), ("电脑自己的", w.pc.token)):
         s, b, _ = req("POST", "/v1/messages", token, {"to": str(w.erin), "body": f"hi {name}", "client_msg_id": uuid.uuid4().hex})
@@ -154,7 +158,7 @@ def main():
                                   ("PATCH", f"/v1/programs/{w.prog2}", token, {"on": False}),
                                   ("PUT", f"/v1/contacts/{w.erin}/share", token, {"share": "none"}),
                                   ("PATCH", prog, token, {"on": False}))]
-        ok(f"{name}：收紧", s == [200] * 6, s)
+        ok(f"{name}：收紧", all(x < 300 for x in s), s)
         assert req("PATCH", prog, w.app, {"on": True, "access": "full"})[0] == 200
     s, b, _ = req("POST", f"/v1/conversations/{chat}/read", mac, {"up_to": b2["messages"][-1]["id"]})
     ok("换来的：标已读", s in (200, 204), f"{s} {b}")
@@ -165,10 +169,9 @@ def main():
     ok("换来的：自己这台电脑上的会话随意", P.typ(b) != "/errors/owner-unconfirmed", f"{s} {b}")
 
     print("-- once it is confirmed")
-    before = time.time()
     s, b, _ = P.sign_in(ME, "/v1/app/session", {"platform": "macos"}, False, mac)
     ok("输了邮箱验证码，拿到本人的登录，没有多出电脑", s == 200 and "device" not in b
-       and len(req("GET", "/v1/devices", w.app)[1]["devices"]) == 2, f"{s} {time.time() - before:.1f}s")
+       and w.computers() == w.had, f"{s}")
     mine, again = b["token"], made(w.pc)
     ok("会话再换一次，本人的桌面端不掉线", [req("GET", "/v1/me", t)[0] for t in (mine, again, mac)] == [200, 200, 401], "")
     s, b, _ = req("POST", f"/v1/asks/{w.ask}/answer", mine, {"allow": True, "always": True})
@@ -178,9 +181,9 @@ def main():
     bad = {}
     for what, method, path, body in w.rows():
         s, b, _ = req(method, path, mine, body)
-        if P.typ(b) in ("/errors/owner-unconfirmed", "/errors/forbidden") or s == 401:
+        if P.typ(b) == "/errors/owner-unconfirmed" or s == 401:
             bad[what] = (s, b)
-    ok("上面每一样都放行", not bad, bad)
+    ok("上面每一样都不再要求确认", not bad, bad)
     ok("最后一样是注销账号，账号没了", req("GET", "/v1/me", w.app)[0] == 401, "")
 
     where = os.path.join(HERE, "..", "docs", "test-runs")

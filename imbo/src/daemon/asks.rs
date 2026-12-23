@@ -134,6 +134,14 @@ impl Asks {
         self.open.values().any(|o| o.key == *key)
     }
 
+    /// The open ones of this session's, and whether the tool shows its own
+    /// prompt only after them.
+    pub fn of(&self, key: &Key) -> Vec<(Uuid, bool)> {
+        let open = self.open.iter().filter(|(_, o)| o.key == *key);
+        open.map(|(id, o)| (*id, o.prompt == Prompt::Held))
+            .collect()
+    }
+
     /// Another account, or none, is signed in here now.
     pub fn drop_all(&mut self) {
         self.open.clear();

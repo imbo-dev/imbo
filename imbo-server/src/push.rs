@@ -110,7 +110,7 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
     for r in recipients {
         // An App from before channels knows only these two.
         let channels = !matches!(r.kind.as_str(), "direct" | "group");
-        let phones = phones(st, r.account_id, channels).await?;
+        let phones = phones(st, r.account_id, channels.then_some(true)).await?;
         // Only a mention adds words of our own, in each App's language.
         let mut by_locale: Vec<(Option<String>, Vec<(Uuid, String)>)> = vec![];
         for (app, token, locale) in phones {
@@ -135,16 +135,16 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
 }
 
 /// The phones an account is signed in on, each with its App's language.
-/// `channels`: only the ones whose App knows channels.
+/// `channels`: only the ones whose App knows channels, or only the others.
 async fn phones(
     st: &St,
     account: i32,
-    channels: bool,
+    channels: Option<bool>,
 ) -> Result<Vec<(Uuid, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, push_token, locale FROM app_sessions
          WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()
-           AND (NOT $2 OR api >= $3)",
+           AND ($2 IS NULL OR coalesce(api >= $3, false) = $2)",
     )
     .bind(account)
     .bind(channels)
@@ -154,13 +154,15 @@ async fn phones(
 }
 
 /// A job waits for its owner; what it asks is left to the App to fetch.
-pub fn job_asks(st: &St, job: Uuid) {
+/// `channels` as in [`phones`]: those that know them can show cards too.
+pub fn job_asks(st: &St, job: Uuid, channels: Option<bool>) {
     about_program(
         st,
         "SELECT p.account_id, p.id, p.name, p.avatar_id, j.id, q.about
          FROM jobs j JOIN programs p ON p.id = j.program_id JOIN job_questions q ON q.job_id = j.id
          WHERE j.id = $1 AND q.answered_at IS NULL ORDER BY q.n DESC LIMIT 1",
         job,
+        channels,
     );
 }
 
@@ -170,12 +172,13 @@ pub fn program_raised(st: &St, program: Uuid) {
         st,
         "SELECT account_id, id, name, avatar_id, NULL::uuid, 'raised' FROM programs WHERE id = $1",
         program,
+        None,
     );
 }
 
 type ProgramNews = (i32, Uuid, String, Option<Uuid>, Option<Uuid>, String);
 
-fn about_program(st: &St, sql: &'static str, id: Uuid) {
+fn about_program(st: &St, sql: &'static str, id: Uuid, channels: Option<bool>) {
     let st = st.clone();
     tokio::spawn(async move {
         let sent = async {
@@ -184,7 +187,7 @@ fn about_program(st: &St, sql: &'static str, id: Uuid) {
             let Some(news) = news else {
                 return Ok(());
             };
-            for (app, token, locale) in phones(&st, news.0, false).await? {
+            for (app, token, locale) in phones(&st, news.0, channels).await? {
                 let n = program_note(&st.cfg, &news, locale.as_deref());
                 send(&st, None, news.0, &[(app, token)], &n).await?;
             }
@@ -256,7 +259,7 @@ pub fn session_asks(st: &St, ask: Uuid) {
             let Some(news) = news else {
                 return Ok(());
             };
-            for (app, token, locale) in phones(&st, news.0, true).await? {
+            for (app, token, locale) in phones(&st, news.0, Some(true)).await? {
                 let n = ask_note(&news, locale.as_deref());
                 send(&st, None, news.0, &[(app, token)], &n).await?;
             }

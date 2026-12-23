@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
+use crate::jobs::computer::card_settled;
 use crate::routes::Body;
 use crate::state::St;
 
@@ -119,7 +120,12 @@ fn forget(st: &St, account: i32, id: Uuid) {
         .execute(&st.db)
         .await;
         match gone {
-            Ok(r) if r.rows_affected() > 0 => st.events.send(account, AREA),
+            Ok(r) if r.rows_affected() > 0 => {
+                st.events.send(account, AREA);
+                if let Err(e) = card_settled(&st, id).await {
+                    warn!(ask = %id, error = %e, "ask");
+                }
+            }
             Ok(_) => {}
             Err(e) => warn!(ask = %id, error = %e, "ask"),
         }
@@ -230,6 +236,7 @@ pub async fn over(st: &St, c: &Caller, id: Uuid, allow: Option<bool>) -> Result<
     if done.rows_affected() > 0 {
         info!(event = "ask_over", ask = %id, allow, "ask");
         st.events.send(c.account_id, AREA);
+        card_settled(st, id).await?;
     }
     Ok(())
 }
@@ -371,5 +378,6 @@ pub async fn answer(
         },
     );
     st.events.send(c.account_id, AREA);
+    card_settled(&st, id).await?;
     Ok(Json(AskResponse { ask: row.into() }))
 }

@@ -3,7 +3,7 @@
 //! here, and not on the server it goes through.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use imbo_proto::api::{FolderLook, FolderView, FoldersResponse};
@@ -176,8 +176,9 @@ impl See {
     fn level(&self, path: &str) -> Result<FoldersResponse, Problem> {
         let missing = || no(ErrorCode::NotFound, "missing", "No such folder there.");
         let at = std::fs::canonicalize(written(path)).map_err(|_| missing())?;
-        // Nothing outside is anyone's business, but for a project elsewhere.
-        if !at.starts_with(home()) && !is_used(&self.used, &at) {
+        // Nothing outside, or that `inside` leaves out, is anyone's business,
+        // but for a project there.
+        if !listed(&at) && !is_used(&self.used, &at) {
             return Err(missing());
         }
         let mut folders = inside(&at).map_err(|e| match e.kind() {
@@ -260,6 +261,14 @@ impl See {
                 .lines()
                 .any(|l| Path::new(l) == path)
     }
+}
+
+/// Whether going down from the home folder leads to `path`.
+fn listed(path: &Path) -> bool {
+    path.strip_prefix(home()).is_ok_and(|rest| {
+        let hidden = |c: Component| c.as_os_str().as_encoded_bytes().starts_with(b".");
+        !rest.starts_with("Library") && !rest.components().any(hidden)
+    })
 }
 
 /// The folders in `at` that people know of, by name.
