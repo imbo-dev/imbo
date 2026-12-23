@@ -166,6 +166,7 @@ struct QuestionRow {
     answered_at: Option<DateTime<Utc>>,
     allow: Option<bool>,
     via: Option<String>,
+    ask_id: Option<Uuid>,
 }
 
 async fn row(st: &St, id: Uuid) -> Result<Option<JobRow>, sqlx::Error> {
@@ -180,7 +181,7 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut parts = parts(st, &ids, whose.parts()).await?;
     let asked: Vec<QuestionRow> = sqlx::query_as(
-        "SELECT job_id, n, about, asked_at, answered_at, allow, via FROM job_questions
+        "SELECT job_id, n, about, asked_at, answered_at, allow, via, ask_id FROM job_questions
          WHERE job_id = ANY($1) ORDER BY job_id, n",
     )
     .bind(&ids)
@@ -224,6 +225,7 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             answered_at: q.answered_at,
             allow: q.allow,
             by: q.via.clone(),
+            ask_id: q.ask_id.filter(|_| whose != For::Program),
             content: None,
         };
         if v.state == "waiting"
@@ -371,20 +373,23 @@ async fn end_one(
     Ok(())
 }
 
-/// The program has asked its owner something: the clock stops.
+/// The program has asked its owner something: the clock stops. `card`: what
+/// it asks is on this one (FLOW-ASK).
 async fn ask(
     tx: &mut PgConnection,
     job: Uuid,
     about: &str,
     text: &Option<String>,
     command: &Option<String>,
+    card: Option<Uuid>,
 ) -> Result<Vec<Job>, sqlx::Error> {
     let n: i32 = sqlx::query_scalar(
-        "INSERT INTO job_questions (job_id, n, about)
-         SELECT $1, coalesce(max(n), 0) + 1, $2 FROM job_questions WHERE job_id = $1 RETURNING n",
+        "INSERT INTO job_questions (job_id, n, about, ask_id)
+         SELECT $1, coalesce(max(n), 0) + 1, $2, $3 FROM job_questions WHERE job_id = $1 RETURNING n",
     )
     .bind(job)
     .bind(about)
+    .bind(card)
     .fetch_one(&mut *tx)
     .await?;
     put(tx, job, "question", n, text).await?;

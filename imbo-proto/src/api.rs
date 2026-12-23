@@ -1963,9 +1963,13 @@ pub struct JobQuestion {
     pub answered_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<bool>,
-    /// Where it was answered: `terminal`, `app` or `web`.
+    /// Where it was answered: `terminal`, `app` or `web`; `desktop` with
+    /// [`ASK_COMPUTER`] only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// For the owner, with [`ASK_COMPUTER`]: the [`AskView`] to answer it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<Uuid>,
     /// Only in `questions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<QuestionContent>,
