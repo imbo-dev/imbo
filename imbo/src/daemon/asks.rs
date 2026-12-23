@@ -1,6 +1,7 @@
 //! FLOW-ASK on the computer: a tool asks before it runs a command or
 //! changes files, and its owner may answer from the App, the web or the
-//! desktop App. The tool's own prompt is there the whole time, or comes
+//! desktop App, always through the server: only it can tell the person from
+//! a session that uses this computer's sign-in. The tool's own prompt is there the whole time, or comes
 //! back when someone sits down at the computer, so no session gets stuck
 //! here. A tool asks through its hook ([`serve`]), or the daemon hears it
 //! from the tool's own server ([`watch`]).
@@ -9,7 +10,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use imbo_proto::api::{AskContent, READ_IT_THERE};
+use anyhow::Context as _;
+use imbo_proto::api::AskContent;
 use imbo_proto::frames::ClientFrame;
 use imbo_proto::local::{AskReply, LocalResponse};
 use imbo_proto::{ErrorCode, Problem};
@@ -89,9 +91,8 @@ enum Prompt {
 struct Open {
     key: Key,
     prompt: Prompt,
-    /// The one it was opened in, while it is there.
+    /// The one that can stop asking for things like this.
     folder: Option<PathBuf>,
-    about: &'static str,
     /// The card shows only the start of it.
     partial: bool,
     frame: ClientFrame,
@@ -99,17 +100,19 @@ struct Open {
 }
 
 enum Said {
-    /// From the App or the web.
-    Afar(bool),
-    /// In the desktop App.
-    Here(bool),
+    Answer {
+        allow: bool,
+        always: bool,
+    },
     /// The session asks the next thing already.
     Past,
 }
 
 enum End {
-    Afar(bool),
-    Here(bool),
+    Answer {
+        allow: bool,
+        always: bool,
+    },
     /// Its prompt went away.
     Terminal,
     /// The tool ended the hook.
@@ -159,64 +162,37 @@ pub fn connected(d: &D) {
     }
 }
 
-pub fn answered(d: &D, id: Uuid, allow: bool) {
+pub fn answered(d: &D, id: Uuid, allow: bool, always: bool) {
     let asks = d.asks.lock().unwrap();
     if allow && asks.open.get(&id).is_some_and(|o| o.partial) {
         warn!(ask = %id, "a yes to what was shown only in part doesn't count");
         return;
     }
-    asks.tell(&id, Said::Afar(allow));
+    asks.tell(&id, Said::Answer { allow, always });
 }
 
-/// `LocalRequest::AnswerAsk`.
-pub fn answer_here(d: &D, id: Uuid, allow: bool, always: bool) -> LocalResponse {
-    let no = |code, why: &str| LocalResponse::err(Problem::new(code, why));
-    let folder = {
-        let asks = d.asks.lock().unwrap();
-        let open = asks.open.get(&id);
-        if allow && open.is_some_and(|o| o.partial) {
-            return no(ErrorCode::InvalidRequest, READ_IT_THERE);
-        }
-        if always && open.is_some_and(|o| !FREE.contains(&o.about)) {
-            return no(
-                ErrorCode::InvalidRequest,
-                "Only commands and changes to files can stop asking first.",
-            );
-        }
-        if always && open.is_some_and(|o| o.folder.is_none()) {
-            return no(
-                ErrorCode::InvalidRequest,
-                "This session isn't in the folder it was opened in; allow it just this once.",
-            );
-        }
-        if !asks.tell(&id, Said::Here(allow)) {
-            return no(
-                ErrorCode::RequestClosed,
-                "This was already answered, or the session no longer waits for it.",
-            );
-        }
-        open.and_then(|o| o.folder.clone())
+/// The yes that reached the tool was for its whole folder.
+fn stop_asking(home: &Home, open: Option<Open>) {
+    let Some(folder) = open.and_then(|o| o.folder) else {
+        return;
     };
-    match folder.filter(|_| allow && always) {
-        Some(f) => {
-            info!(folder = %f.display(), "sessions here no longer ask first");
-            change_free(&d.home, |all| {
-                all.insert(f);
-            })
-        }
-        None => done(),
+    info!(folder = %folder.display(), "sessions here no longer ask first");
+    if let Err(e) = change_free(home, |all| {
+        all.insert(folder);
+    }) {
+        warn!("{e:#}");
     }
 }
 
 /// `LocalRequest::AskAgain`.
 pub fn ask_again(d: &D, folder: &Path) -> LocalResponse {
-    change_free(&d.home, |all| {
+    let saved = change_free(&d.home, |all| {
         all.remove(folder);
-    })
-}
-
-fn done() -> LocalResponse {
-    LocalResponse::ok(200, Value::Null, None)
+    });
+    match saved {
+        Ok(()) => LocalResponse::ok(200, Value::Null, None),
+        Err(e) => LocalResponse::err(Problem::new(ErrorCode::Unavailable, format!("{e:#}"))),
+    }
 }
 
 /// Folders whose sessions no longer ask before what is in [`FREE`]. Kept on
@@ -228,17 +204,12 @@ pub fn free(home: &Home) -> BTreeSet<PathBuf> {
         .unwrap_or_default()
 }
 
-fn change_free(home: &Home, f: impl FnOnce(&mut BTreeSet<PathBuf>)) -> LocalResponse {
+fn change_free(home: &Home, f: impl FnOnce(&mut BTreeSet<PathBuf>)) -> anyhow::Result<()> {
     let mut all = free(home);
     f(&mut all);
     let text = serde_json::to_vec_pretty(&all).unwrap_or_default();
-    match write_private(&home.free_folders_path(), &text) {
-        Ok(()) => done(),
-        Err(e) => LocalResponse::err(Problem::new(
-            ErrorCode::Unavailable,
-            format!("This couldn't be saved on this computer: {e:#}"),
-        )),
-    }
+    write_private(&home.free_folders_path(), &text)
+        .context("This couldn't be saved on this computer")
 }
 
 pub async fn serve(
@@ -255,34 +226,35 @@ pub async fn serve(
         }
     };
     let end = wait(d, a, &key, &ask, &mut rx, &mut lines).await;
-    d.asks.lock().unwrap().open.remove(&ask.id);
-    let ended = |allow: Option<bool>, by: &str| ClientFrame::AskOver {
+    let open = d.asks.lock().unwrap().open.remove(&ask.id);
+    let ended = |allow: Option<bool>| ClientFrame::AskOver {
         ask_id: ask.id,
         allow,
-        by: by.into(),
     };
     let refused = || {
         let t = ask.transcript.as_deref();
         t.is_some_and(|t| a.refused(t, &ask.name, &ask.input))
     };
     let frame = match end {
-        End::Afar(allow) if reply(&mut w, Some(allow)).await => {
+        End::Answer { allow, always } if reply(&mut w, Some(allow)).await => {
+            if always {
+                stop_asking(&d.home, open);
+            }
             ClientFrame::AskHeard { ask_id: ask.id }
         }
-        End::Here(allow) if reply(&mut w, Some(allow)).await => ended(Some(allow), "desktop"),
         End::Terminal => {
             reply(&mut w, None).await;
             // The tool writes a no down a moment later.
             tokio::time::sleep(Duration::from_millis(300)).await;
-            ended(Some(!refused()), "terminal")
+            ended(Some(!refused()))
         }
-        End::Afar(_) | End::Here(_) | End::Left => {
+        End::Answer { .. } | End::Left => {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            ended(refused().then_some(false), "terminal")
+            ended(refused().then_some(false))
         }
         End::Nobody => {
             reply(&mut w, None).await;
-            ended(None, "terminal")
+            ended(None)
         }
         End::SignedOut => {
             reply(&mut w, None).await;
@@ -361,6 +333,7 @@ fn take(d: &D, card: Card) -> Result<mpsc::UnboundedReceiver<Said>, Option<bool>
     }
     d.flush_presence();
     let partial = card.content.more.is_some();
+    let can_stop = folder.filter(|f| FREE.contains(&about) && card.now.as_ref() == Some(f));
     let frame = ClientFrame::Ask {
         ask_id: id,
         tool: key.0.clone(),
@@ -368,6 +341,7 @@ fn take(d: &D, card: Card) -> Result<mpsc::UnboundedReceiver<Said>, Option<bool>
         about: about.into(),
         content: serde_json::to_value(&card.content).unwrap_or_default(),
         partial,
+        can_always: can_stop.is_some(),
     };
     info!(ask = %id, tool = key.0, session = %key.1, about, partial, "ask");
     let (tx, rx) = mpsc::unbounded_channel();
@@ -384,8 +358,7 @@ fn take(d: &D, card: Card) -> Result<mpsc::UnboundedReceiver<Said>, Option<bool>
         Open {
             key,
             prompt: card.prompt,
-            folder: folder.filter(|f| card.now.as_ref() == Some(f)),
-            about,
+            folder: can_stop,
             partial,
             frame,
             tx,
@@ -454,10 +427,9 @@ async fn follow(d: D, mut ask: adapters::Ask) {
             return;
         }
     };
-    let (allow, by) = tokio::select! {
+    let (allow, always) = tokio::select! {
         said = rx.recv() => match said {
-            Some(Said::Afar(allow)) => (allow, None),
-            Some(Said::Here(allow)) => (allow, Some("desktop")),
+            Some(Said::Answer { allow, always }) => (allow, always),
             Some(Said::Past) | None => return,
         },
         end = &mut ask.over => {
@@ -465,17 +437,17 @@ async fn follow(d: D, mut ask: adapters::Ask) {
             return over(&d, id, there(id, end.ok()));
         }
     };
-    d.asks.lock().unwrap().open.remove(&id);
+    let open = d.asks.lock().unwrap().open.remove(&id);
     let _ = ask.answer.send(allow);
     let end = timeout(HEARD, ask.over).await.ok().and_then(Result::ok);
-    let frame = match (end, by) {
-        (Some(Over::Heard), None) => ClientFrame::AskHeard { ask_id: id },
-        (Some(Over::Heard), Some(by)) => ClientFrame::AskOver {
-            ask_id: id,
-            allow: Some(allow),
-            by: by.into(),
-        },
-        (end, _) => there(id, end),
+    let frame = match end {
+        Some(Over::Heard) => {
+            if always {
+                stop_asking(&d.home, open);
+            }
+            ClientFrame::AskHeard { ask_id: id }
+        }
+        end => there(id, end),
     };
     over(&d, id, frame);
 }
@@ -488,7 +460,6 @@ fn there(ask_id: Uuid, end: Option<Over>) -> ClientFrame {
             Some(Over::There(allow)) => Some(allow),
             _ => None,
         },
-        by: "terminal".into(),
     }
 }
 
@@ -516,8 +487,7 @@ async fn wait(
     loop {
         tokio::select! {
             said = rx.recv() => return match said {
-                Some(Said::Afar(allow)) => End::Afar(allow),
-                Some(Said::Here(allow)) => End::Here(allow),
+                Some(Said::Answer { allow, always }) => End::Answer { allow, always },
                 Some(Said::Past) => End::Terminal,
                 None => End::SignedOut,
             },

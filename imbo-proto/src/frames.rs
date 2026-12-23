@@ -179,18 +179,20 @@ pub enum ClientFrame {
         content: serde_json::Value,
         /// `content` is only the start of it.
         partial: bool,
+        /// Sessions in its folder can stop asking first.
+        #[serde(default)]
+        can_always: bool,
     },
     /// The owner's answer reached the tool.
     AskHeard {
         ask_id: Uuid,
     },
-    /// It was answered on this computer, `by` `terminal` or `desktop`;
-    /// without `allow` the tool stopped waiting and nobody answered.
+    /// It was answered in its terminal; without `allow` the tool stopped
+    /// waiting and nobody answered.
     AskOver {
         ask_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow: Option<bool>,
-        by: String,
     },
 }
 
@@ -306,5 +308,8 @@ pub enum ServerFrame {
     AskAnswer {
         ask_id: Uuid,
         allow: bool,
+        /// Sessions in its folder needn't ask first any more.
+        #[serde(default)]
+        always: bool,
     },
 }

@@ -62,15 +62,6 @@ pub fn written(path: &str) -> PathBuf {
     }
 }
 
-/// `path` as [`written`] takes it.
-pub fn shown(path: &Path) -> String {
-    match path.strip_prefix(home()) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => tilde(path),
-    }
-}
-
 /// The folders sessions open in without asking at the computer first, the
 /// latest used first: where a tool is trusted already, and where one is
 /// open.
@@ -201,7 +192,7 @@ impl See {
         let more = folders.len() > LEVEL;
         folders.truncate(LEVEL);
         Ok(FoldersResponse {
-            at: Some(shown(&at)),
+            at: Some(tilde(&at)),
             folders: folders.iter().map(|f| self.view(f)).collect(),
             more,
         })
@@ -246,7 +237,7 @@ impl See {
 
     fn view(&self, path: &Path) -> FolderView {
         FolderView {
-            path: shown(path),
+            path: tilde(path),
             name: path
                 .file_name()
                 .unwrap_or_default()

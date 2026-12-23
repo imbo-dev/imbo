@@ -61,6 +61,10 @@ pub struct Caller {
     pub web: Option<Uuid>,
     /// The App sign-in the request came with (ROLE-WebPerson, ADR-033).
     pub app: Option<Uuid>,
+    /// It is the person: signed in with a code from their email, from their
+    /// phone, or on the web. Not a computer's own sign-in or what is made of
+    /// it: every program and session on that computer can read those.
+    pub confirmed: bool,
     /// The client knows channels; the others see each group as one
     /// conversation, its main channel.
     pub channels: bool,
@@ -86,6 +90,18 @@ impl Caller {
             ));
         }
         Ok(())
+    }
+
+    /// For what lets something do more, answers for the person, reaches
+    /// another computer or makes a new sign-in.
+    pub fn require_owner(&self) -> ApiResult<()> {
+        if self.confirmed {
+            return Ok(());
+        }
+        Err(err(
+            ErrorCode::OwnerUnconfirmed,
+            "Only you can do this: in Imbo on your phone, or in the desktop app once it knows it's you.",
+        ))
     }
 
     /// Signed in on the web or in the App (ROLE-WebPerson), not a computer.
@@ -217,25 +233,26 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: Some(web),
         app: None,
+        confirmed: true,
         channels: false,
     })
 }
 
 async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
     let sql = format!(
-        "SELECT s.id, a.id, a.name, s.device_id, s.ended
+        "SELECT s.id, a.id, a.name, s.device_id, s.from_computer, s.ended
          FROM (SELECT *, {ENDED} AS ended FROM app_sessions) s
          JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = $1"
     );
-    let row: Option<(Uuid, i32, String, Option<Uuid>, Option<String>)> =
+    let row: Option<(Uuid, i32, String, Option<Uuid>, bool, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(token_hash(token))
             .fetch_optional(&st.db)
             .await?;
-    let (app, account_id, name, device) = match row {
-        Some((app, account_id, name, device, None)) => (app, account_id, name, device),
+    let (app, account_id, name, device, from_computer) = match row {
+        Some((app, account_id, name, device, from, None)) => (app, account_id, name, device, from),
         ended => {
-            let reason = ended.and_then(|r| r.4);
+            let reason = ended.and_then(|r| r.5);
             return Err(signed_out(
                 reason.as_deref().unwrap_or(SIGN_IN_REVOKED),
                 "You are signed out here. Sign in again.",
@@ -269,6 +286,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: None,
         app: Some(app),
+        confirmed: !from_computer,
         channels: false,
     })
 }
@@ -342,6 +360,7 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         actor,
         web: None,
         app: None,
+        confirmed: false,
         channels: false,
     })
 }
@@ -503,6 +522,17 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/asks/{id}/answer"),
 ];
 
+/// What only the person may do ([`Caller::confirmed`]). Where it depends on
+/// what is asked for, the endpoint decides.
+const OWNER_ONLY: &[(Method, &str)] = &[
+    (Method::POST, "/v1/asks/{id}/answer"),
+    (Method::POST, "/v1/programs/jobs/{id}/answer"),
+    (Method::DELETE, "/v1/blocks/{account_id}"),
+    (Method::POST, "/v1/me/email/code"),
+    (Method::POST, "/v1/me/email"),
+    (Method::DELETE, "/v1/account"),
+];
+
 fn listed(list: &[(Method, &str)], method: &Method, path: &str) -> bool {
     list.iter().any(|(m, p)| m == method && *p == path)
 }
@@ -526,6 +556,9 @@ fn permitted(st: &St, c: &Caller, req: &Request) -> ApiResult<()> {
         .map(MatchedPath::as_str)
         .unwrap_or_default();
     let method = req.method();
+    if listed(OWNER_ONLY, method, path) {
+        c.require_owner()?;
+    }
     if c.web_person() {
         if !listed(WEB_ALLOWED, method, path) {
             let detail = if c.app.is_some() {

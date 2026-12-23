@@ -319,7 +319,7 @@ def tc144():
     check(144, 1, problem(r, 400, "invalid-request") and still[0] == 200,
           "confirm 'delete' in lower case: 400, nothing deleted", (r[:2], still[0]))
     r = call("DELETE", "/v1/account", token=DA, body={"confirm": "DELETE"})
-    check(144, 2, problem(r, 403, "forbidden"), "with alice's computer token: 403", r[:2])
+    check(144, 2, problem(r, 403, "owner-unconfirmed"), "with alice's computer token: 403", r[:2])
     r = call("DELETE", "/v1/account", token=TA, body={"confirm": "DELETE"})
     check(144, 3, r[0] == 204, "with the App token and DELETE: 204", r[:2])
     r1 = call("GET", "/v1/me", token=TA)

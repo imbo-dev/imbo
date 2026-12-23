@@ -379,12 +379,13 @@ def case_card():
     pc.send({"type": "ask_heard", "ask_id": one})
     pc.send({"type": "job_stuck", "job_id": a, "content": {}})
     two = stop(a, who)
-    pc.send({"type": "ask_over", "ask_id": two, "allow": True, "by": "desktop"})
+    mac = {"platform": "macos", "device": {"name": "Mac", "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+    req("POST", f"/v1/asks/{two}/answer", P.sign_in("dave@imbo.test", "/v1/app/session", mac, False)[1]["token"], {"allow": True})
     ok("在桌面端答的也抄过来", *says(a, "working", True, "desktop"))
     three = stop(a, who)
     req("POST", f"/v1/asks/{three}/answer", app, {"allow": False})
     first = mine(a)[1]
-    pc.send({"type": "ask_over", "ask_id": three, "allow": True, "by": "terminal"})
+    pc.send({"type": "ask_over", "ask_id": three, "allow": True})
     ok("手机上答的没赶上，两边都改成终端里的那次", first["by"] == "app" and says(a, "working", True, "terminal")[0], says(a, "working", True, "terminal")[1])
     n = len(req("GET", f"/v1/programs/jobs/{a}", app)[1]["job"]["questions"])
     pc.send({"type": "job_stuck", "job_id": a, "content": {"question": "Claude Code: approve Bash: make"}, "ask_id": three})
@@ -392,7 +393,7 @@ def case_card():
     ok("电脑晚到的那句不再变成一问", mine(a)[0] == "working" and len(req("GET", f"/v1/programs/jobs/{a}", app)[1]["job"]["questions"]) == n, mine(a)[0])
     before = rung(there, a)
     four = stop(a, who)
-    pc.send({"type": "ask_over", "ask_id": four, "by": "terminal"})
+    pc.send({"type": "ask_over", "ask_id": four})
     pc.send({"type": "job_stuck", "job_id": a, "content": {"question": "Claude Code: approve Bash: make"}})
     time.sleep(0.5)
     now, q = mine(a)
@@ -528,11 +529,12 @@ def case_access():
     path = f"/v1/programs/{pid}"
     id, actor = begin(pc, key)
     tries = {"会话": req("PATCH", path, pc.token, {"access": "full"}, actor)[0],
+             "电脑": req("PATCH", path, pc.token, {"access": "full"})[0],
              "程序自己": req("PATCH", path, key, {"access": "full"})[0]}
     _, other, _ = add(pc, "Other")
     tries["别的程序"] = req("PATCH", path, other, {"access": "full"})[0]
     tries["别人"] = req("PATCH", path, P.app_token("bob@imbo.test"), {"access": "full"})[0]
-    ok("会话、程序、别的程序、别人都升不了", tries == {"会话": 403, "程序自己": 401, "别的程序": 401, "别人": 404}, str(tries))
+    ok("会话、电脑自己、程序、别的程序、别人都升不了", tries == {"会话": 403, "电脑": 403, "程序自己": 401, "别的程序": 401, "别人": 404}, str(tries))
     seen = {"会话": req("GET", "/v1/programs", pc.token, actor=actor)[0], "新建": req("POST", "/v1/programs", pc.token, {"name": "x", "tool": "claude-code", "folder": "~"}, actor)[0]}
     ok("会话看不到、也建不了程序", seen == {"会话": 403, "新建": 403}, str(seen))
     s, _, _ = req("POST", "/v1/programs", app, {"name": "x", "tool": "claude-code", "folder": "~"})
@@ -567,14 +569,13 @@ def case_access():
     s, mac, _ = P.sign_in("dave@imbo.test", "/v1/app/session", mac, False)
     told = lambda: sum("push_logged" in l and "This was set on a computer" in l for l in open(P.LOG, errors="replace"))
     rows = []
-    for by, token in (("app", app), ("terminal", pc.token), ("desktop", mac["token"])):
+    for by, token in (("app", app), ("desktop", mac["token"])):
         had = told()
         req("PATCH", path, token, {"access": "full"})
         time.sleep(1)
         rows.append((by, req("GET", path, app)[1]["changes"][0]["by"], told() - had))
         req("PATCH", path, app, {"access": "ask_first"})
-    ok("从终端、桌面端升档，手机上都提醒；自己在 App 里升的不用",
-       rows == [("app", "app", 0), ("terminal", "terminal", 1), ("desktop", "desktop", 1)], str(rows))
+    ok("在桌面端升档，手机上提醒；自己在 App 里升的不用", rows == [("app", "app", 0), ("desktop", "desktop", 1)], str(rows))
     log = open(P.LOG, errors="replace").read()
     ok("日志里没有任务、结果和钥匙", key not in log and "Do it." not in log, "server.log")
 

@@ -166,7 +166,7 @@ pub fn job_asks(st: &St, job: Uuid, channels: Option<bool>) {
     );
 }
 
-/// A program was set to work without asking first, in a terminal.
+/// A program was set to work without asking first, at a computer.
 pub fn program_raised(st: &St, program: Uuid) {
     about_program(
         st,

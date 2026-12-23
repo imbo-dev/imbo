@@ -66,7 +66,8 @@ async fn ask(st: &St, device: Uuid, frame: impl FnOnce(Uuid) -> ServerFrame) -> 
     tokio::time::timeout(ANSWER, rx).await.ok()?.ok()
 }
 
-/// One of my computers, by the ID in the address.
+/// One of my computers, by the ID in the address. From another computer only
+/// the person themselves reaches it.
 pub async fn computer(st: &St, c: &Caller, raw: &str) -> ApiResult<(Uuid, String)> {
     let not_found = || err(ErrorCode::NotFound, "No such computer.");
     let device = Uuid::parse_str(raw).map_err(|_| not_found())?;
@@ -78,6 +79,9 @@ pub async fn computer(st: &St, c: &Caller, raw: &str) -> ApiResult<(Uuid, String
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(not_found)?;
+    if device != c.device_id {
+        c.require_owner()?;
+    }
     if !st.hub.connected(device) {
         return Err(err(ErrorCode::Unavailable, format!("{name} is offline.")));
     }
@@ -132,6 +136,9 @@ pub async fn end(
     .fetch_optional(&st.db)
     .await?;
     let (device, tool, session_id, online) = row.ok_or_else(not_found)?;
+    if device != Some(c.device_id) {
+        c.require_owner()?;
+    }
     let no = |reason: &str| EndResponse {
         reason: Some(reason.into()),
         ..Default::default()

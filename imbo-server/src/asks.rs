@@ -41,6 +41,7 @@ struct Row {
     about: String,
     content: String,
     partial: bool,
+    can_always: bool,
     asked_at: DateTime<Utc>,
     answered_at: Option<DateTime<Utc>>,
     allow: Option<bool>,
@@ -56,6 +57,7 @@ impl From<Row> for AskView {
             about: r.about,
             content: serde_json::from_str(&r.content).unwrap_or_default(),
             partial: r.partial,
+            can_always: r.can_always,
             asked_at: r.asked_at,
             answered_at: r.answered_at,
             allow: r.allow,
@@ -81,17 +83,21 @@ pub async fn hello(st: &St, c: &Caller, asks: &[Uuid]) -> Result<(), sqlx::Error
     if gone.rows_affected() > 0 {
         st.events.send(c.account_id, AREA);
     }
-    let open: Vec<(Uuid, Option<bool>)> = sqlx::query_as(
-        "SELECT id, allow FROM asks WHERE device_id = $1 AND heard_at IS NULL AND ended_at IS NULL",
+    let open: Vec<(Uuid, Option<bool>, bool)> = sqlx::query_as(
+        "SELECT id, allow, always FROM asks WHERE device_id = $1 AND heard_at IS NULL AND ended_at IS NULL",
     )
     .bind(c.device_id)
     .fetch_all(&st.db)
     .await?;
-    for (ask_id, allow) in open {
+    for (ask_id, allow, always) in open {
         match allow {
             Some(allow) if asks.contains(&ask_id) => {
-                st.hub
-                    .send(c.device_id, ServerFrame::AskAnswer { ask_id, allow });
+                let frame = ServerFrame::AskAnswer {
+                    ask_id,
+                    allow,
+                    always,
+                };
+                st.hub.send(c.device_id, frame);
             }
             Some(_) => forget(st, c.account_id, ask_id),
             None => ring(st, ask_id),
@@ -107,7 +113,7 @@ fn forget(st: &St, account: i32, id: Uuid) {
     tokio::spawn(async move {
         tokio::time::sleep(ASKS_AGAIN).await;
         let gone = sqlx::query(
-            "UPDATE asks SET ended_at = now(), answered_at = NULL, allow = NULL, via = NULL
+            "UPDATE asks SET ended_at = now(), answered_at = NULL, allow = NULL, always = false, via = NULL
              WHERE id = $1 AND heard_at IS NULL AND ended_at IS NULL",
         )
         .bind(id)
@@ -126,15 +132,22 @@ fn forget(st: &St, account: i32, id: Uuid) {
     });
 }
 
+/// What a session wants to do, as in [`AskView`].
+pub struct What {
+    pub about: String,
+    pub content: serde_json::Value,
+    pub partial: bool,
+    pub can_always: bool,
+}
+
 pub async fn asked(
     st: &St,
     c: &Caller,
     id: Uuid,
     (tool, session): (&str, &str),
-    about: &str,
-    (content, partial): (&serde_json::Value, bool),
+    what: What,
 ) -> Result<(), sqlx::Error> {
-    let content = content.to_string();
+    let (about, content) = (what.about.as_str(), what.content.to_string());
     if !ASKS.contains(&about) || content.len() > MAX_CONTENT_BYTES {
         warn!(ask = %id, about, bytes = content.len(), "ask left at the computer");
         return Ok(());
@@ -151,8 +164,8 @@ pub async fn asked(
     // One the computer lost sight of for a moment, as when its daemon
     // restarts, is open again.
     let new = sqlx::query(
-        "INSERT INTO asks (id, account_id, device_id, agent_id, about, content, partial)
-         SELECT $1, $2, $3, a.id, $6, $7, $8 FROM agents a
+        "INSERT INTO asks (id, account_id, device_id, agent_id, about, content, partial, can_always)
+         SELECT $1, $2, $3, a.id, $6, $7, $8, $9 FROM agents a
          WHERE a.account_id = $2 AND a.tool = $4 AND a.session_id = $5
          ON CONFLICT (id) DO UPDATE SET ended_at = NULL
            WHERE asks.device_id = EXCLUDED.device_id AND asks.ended_at IS NOT NULL",
@@ -164,7 +177,8 @@ pub async fn asked(
     .bind(session)
     .bind(about)
     .bind(&content)
-    .bind(partial)
+    .bind(what.partial)
+    .bind(what.can_always)
     .execute(&st.db)
     .await?;
     if new.rows_affected() > 0 {
@@ -172,17 +186,21 @@ pub async fn asked(
         ring(st, id);
         return Ok(());
     }
-    let answer: Option<bool> = sqlx::query_scalar(
-        "SELECT allow FROM asks
+    let answer: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT allow, always FROM asks
          WHERE id = $1 AND device_id = $2 AND answered_at IS NOT NULL AND heard_at IS NULL AND ended_at IS NULL",
     )
     .bind(id)
     .bind(c.device_id)
     .fetch_optional(&st.db)
     .await?;
-    if let Some(allow) = answer {
-        st.hub
-            .send(c.device_id, ServerFrame::AskAnswer { ask_id: id, allow });
+    if let Some((allow, always)) = answer {
+        let frame = ServerFrame::AskAnswer {
+            ask_id: id,
+            allow,
+            always,
+        };
+        st.hub.send(c.device_id, frame);
     }
     Ok(())
 }
@@ -199,18 +217,12 @@ pub async fn heard(st: &St, c: &Caller, id: Uuid) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// The computer settled it. An answer from elsewhere that hadn't reached
-/// the tool yet didn't count.
-pub async fn over(
-    st: &St,
-    c: &Caller,
-    id: Uuid,
-    allow: Option<bool>,
-    by: &str,
-) -> Result<(), sqlx::Error> {
-    let by = if by == "desktop" { by } else { "terminal" };
+/// It was settled in the session's terminal. An answer from elsewhere that
+/// hadn't reached the tool yet didn't count.
+pub async fn over(st: &St, c: &Caller, id: Uuid, allow: Option<bool>) -> Result<(), sqlx::Error> {
     let done = sqlx::query(
-        "UPDATE asks SET allow = $3, via = CASE WHEN $3 IS NULL THEN NULL ELSE $4 END,
+        "UPDATE asks SET allow = $3, always = false,
+                via = CASE WHEN $3 IS NULL THEN NULL ELSE 'terminal' END,
                 answered_at = CASE WHEN $3 IS NULL THEN NULL ELSE now() END,
                 heard_at = CASE WHEN $3 IS NULL THEN NULL ELSE now() END,
                 ended_at = CASE WHEN $3 IS NULL THEN now() ELSE NULL END
@@ -219,11 +231,10 @@ pub async fn over(
     .bind(id)
     .bind(c.device_id)
     .bind(allow)
-    .bind(by)
     .execute(&st.db)
     .await?;
     if done.rows_affected() > 0 {
-        info!(event = "ask_over", ask = %id, allow, by, "ask");
+        info!(event = "ask_over", ask = %id, allow, "ask");
         st.events.send(c.account_id, AREA);
         card_settled(st, id).await?;
     }
@@ -262,7 +273,7 @@ pub async fn sweep(st: &St) -> Result<(), sqlx::Error> {
 // ---- The owner's side ----
 
 const SELECT: &str =
-    "SELECT q.id, q.agent_id, q.about, q.content, q.partial, q.asked_at, q.answered_at, q.allow, q.via,
+    "SELECT q.id, q.agent_id, q.about, q.content, q.partial, q.can_always, q.asked_at, q.answered_at, q.allow, q.via,
             coalesce(q.ended_at, CASE WHEN q.heard_at IS NULL THEN d.revoked_at END) AS ended_at
      FROM asks q JOIN devices d ON d.id = q.device_id";
 
@@ -300,11 +311,15 @@ pub async fn list(
 #[derive(Deserialize)]
 pub struct AnswerIn {
     allow: bool,
+    /// Sessions in its folder needn't ask first any more.
+    #[serde(default)]
+    always: bool,
 }
 
-/// `POST /v1/asks/{id}/answer`, once. Only the apps may call it: a session
-/// with this computer's token can't say yes to itself. Nor can anyone say
-/// yes here to what the card shows only the start of.
+/// `POST /v1/asks/{id}/answer`, once, by the person themselves: a session
+/// can't say yes to itself with its computer's sign-in. Nor can anyone say
+/// yes here to what the card shows only the start of, or `always` from
+/// anywhere but the desktop App on that computer.
 pub async fn answer(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -312,15 +327,18 @@ pub async fn answer(
     Body(req): Body<AnswerIn>,
 ) -> ApiResult<Json<AskResponse>> {
     let device: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE asks q SET answered_at = now(), allow = $3, via = $4 FROM devices d
+        "UPDATE asks q SET answered_at = now(), allow = $3, via = $4, always = $5 FROM devices d
          WHERE q.id = $1 AND q.account_id = $2 AND d.id = q.device_id AND d.revoked_at IS NULL
            AND q.answered_at IS NULL AND q.ended_at IS NULL AND NOT (q.partial AND $3)
+           AND (NOT $5 OR ($3 AND q.can_always AND q.device_id = $6))
          RETURNING q.device_id",
     )
     .bind(id)
     .bind(c.account_id)
     .bind(req.allow)
     .bind(c.via())
+    .bind(req.always)
+    .bind(c.device_id)
     .fetch_optional(&st.db)
     .await?;
     let sql = format!("{SELECT} WHERE q.id = $1 AND q.account_id = $2");
@@ -335,11 +353,13 @@ pub async fn answer(
         if row.allow == Some(req.allow) && row.via.as_deref() == Some(c.via()) {
             return Ok(Json(AskResponse { ask: row.into() }));
         }
-        if req.allow && row.partial && row.answered_at.is_none() && row.ended_at.is_none() {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                imbo_proto::api::READ_IT_THERE,
-            ));
+        if row.answered_at.is_none() && row.ended_at.is_none() {
+            let why = if req.allow && row.partial {
+                imbo_proto::api::READ_IT_THERE
+            } else {
+                "Only in the desktop app on its computer can a yes be for the whole folder, and not for this one."
+            };
+            return Err(err(ErrorCode::InvalidRequest, why));
         }
         return Err(err(
             ErrorCode::RequestClosed,
@@ -354,6 +374,7 @@ pub async fn answer(
         ServerFrame::AskAnswer {
             ask_id,
             allow: req.allow,
+            always: req.always,
         },
     );
     st.events.send(c.account_id, AREA);

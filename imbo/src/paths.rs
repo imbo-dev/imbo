@@ -41,11 +41,18 @@ pub fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imbo"))
 }
 
-/// `p` with the home directory written as `~`.
+/// `p` with the home directory written as `~`, also when `p` has the links
+/// on the way there followed.
 pub fn tilde(p: &Path) -> String {
-    match p.strip_prefix(user_home()) {
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => p.display().to_string(),
+    let home = user_home();
+    let rest = p.strip_prefix(&home).ok().or_else(|| {
+        let home = std::fs::canonicalize(&home).ok()?;
+        p.strip_prefix(home).ok()
+    });
+    match rest {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
     }
 }
 

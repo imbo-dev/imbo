@@ -152,7 +152,10 @@ def tc487():
           f"bob 的会话={got} status={s11} terminal={b11.get('terminal')}")
     rc, out = imbo("bob", "contact", "share", "alice", "all")
     got = sessions_of("alice", "bob")
-    check(487, 12, "bob 改回全部", rc == 0 and got == ["487001", "487002"], f"{out} / bob 的会话={got}")
+    check(487, 12, "bob 在终端里不能放宽", rc != 0 and "Only you can do this" in out and got == [], f"{out} / bob 的会话={got}")
+    s, _ = share_put("bob", i["alice"], {"share": "all"}, bearer=P.app_token("bob@imbo.test"))
+    got = sessions_of("alice", "bob")
+    check(487, 13, "bob 在手机上改回全部", s == 200 and got == ["487001", "487002"], f"{s} / bob 的会话={got}")
 
 
 def tc488():
