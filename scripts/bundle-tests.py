@@ -335,6 +335,14 @@ def deleted(m):
     m.ok("the tool is connected again", until(lambda: m.cursor() == m.usual), m.cursor())
     m.ok("the open session too", until(s.here) and s.contacts()[0])
 
+    shutil.rmtree(m.app)
+    until(lambda: not m.daemons() and not m.loaded())
+    r = m.run(m.terminal, m.usual, "setup")
+    m.ok("deleted again, setup in a terminal brings it back too", r[0] == 0 and m.status() and m.cursor() == m.usual, r)
+    pid = m.daemons()
+    time.sleep(4)
+    m.ok("and from then on it is the person's own: it goes on without the App", m.note() is None and pid and m.daemons() == pid, (m.note(), pid, m.daemons()))
+
 
 def first(m):
     """The command line was there before the App, which is then deleted."""
