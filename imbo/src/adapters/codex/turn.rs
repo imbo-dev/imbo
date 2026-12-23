@@ -97,7 +97,7 @@ fn step(item: &Value) -> Option<Step> {
             "other",
             Some(&format!("{} · {}", text("server")?, text("tool")?)),
         ),
-        "webSearch" => now::step("search", text("query")),
+        "webSearch" => now::search(text("query")),
         _ => return None,
     })
 }
@@ -113,7 +113,7 @@ fn ran(item: &Value) -> Step {
         return now::file("read", name);
     }
     if query.is_some() && only("search") {
-        return now::step("search", query);
+        return now::search(query);
     }
     now::command(&script(item["command"].as_str().unwrap_or_default()))
 }

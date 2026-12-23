@@ -138,8 +138,8 @@ fn step(b: &Value) -> Option<Step> {
         "NotebookEdit" => now::file("edit", given("notebook_path")),
         "Read" => now::file("read", given("file_path")),
         "WebFetch" => now::page(given("url")),
-        "Grep" | "Glob" => now::step("search", given("pattern")),
-        "WebSearch" => now::step("search", given("query")),
+        "Grep" | "Glob" => now::search(given("pattern")),
+        "WebSearch" => now::search(given("query")),
         name => {
             let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
             now::step("other", Some(&format!("{server} · {tool}")))
