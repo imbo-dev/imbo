@@ -32,12 +32,13 @@ const AREAS: &[&str] = &[
     "channels",
     "receipts",
     "asks",
+    "devices",
 ];
 /// Areas whose two-part notice says less than the three-part one that comes
 /// with it (migration 0023).
 const TWICE: &[&str] = &["conversations", "likes"];
 /// Areas clients from before channels don't have.
-const NEW: &[&str] = &["asks"];
+const NEW: &[&str] = &["asks", "devices"];
 /// Sent when notifications may have been missed: fetch everything.
 const ALL: &str = "all";
 /// A ping keeps proxies from closing the connection; each one also checks
@@ -302,6 +303,7 @@ mod tests {
             "1:likes:912",
             "1:groups",
             "1:asks",
+            "1:devices",
         ] {
             e.pass(Notice::parse(p).unwrap());
         }
@@ -320,7 +322,8 @@ mod tests {
                 ("channels", Some(4820193)),
                 ("likes", Some(912)),
                 ("groups", None),
-                ("asks", None)
+                ("asks", None),
+                ("devices", None)
             ]
         );
     }
