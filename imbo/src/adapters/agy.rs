@@ -8,7 +8,8 @@
 //! next model call (ADR-068).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use imbo_proto::api::MessageView;
@@ -17,8 +18,9 @@ use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, on_path, remembered_all, server_env, write_json,
+    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
+    clean_argv, drop_empty, edit_json, env, hook_command, object, on_path, read_json,
+    remembered_all, run, server_env, write_json,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -37,10 +39,20 @@ const MAX_INJECT_FAILURES: u32 = 3;
 /// Turns whose end may ask the agent to run `attach`, per `agy` process.
 const MAX_ASKS: u64 = 3;
 const INJECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The setting that lists the folders `agy` doesn't ask about.
+const TRUSTED: &str = "trustedWorkspaces";
+/// The oldest version with `--no-server`, which `launch` needs.
+const OPENS_SINCE: [u32; 3] = [1, 6, 0];
 
-pub static AGY: Agy = Agy;
+pub static AGY: Agy = Agy {
+    version: Mutex::new(None),
+};
 
-pub struct Agy;
+pub struct Agy {
+    /// The program's version, and when its file was written: `opens` is asked
+    /// too often to run it each time.
+    version: Mutex<Option<(SystemTime, [u32; 3])>>,
+}
 
 impl Adapter for Agy {
     fn id(&self) -> &'static str {
@@ -127,12 +139,12 @@ impl Adapter for Agy {
                 let presence = presence_dir();
                 for pid in crate::procs::pids() {
                     if open.iter().any(|(p, _)| *p == pid)
-                        || crate::procs::name(pid).as_deref() != Some("agy")
+                        || !is_agy(crate::procs::name(pid).as_deref())
                         || print_mode(&crate::procs::args(pid))
                     {
                         continue;
                     }
-                    if let Some(id) = locked_session(&crate::procs::open_files(pid), &presence) {
+                    if let Some(id) = session_of(pid, &presence) {
                         super::remember(TOOL, pid, &id);
                         open.push((pid, id));
                     }
@@ -212,6 +224,90 @@ impl Adapter for Agy {
         })
     }
 
+    fn opens(&self) -> bool {
+        let Install::Found(agy) = self.find() else {
+            return false;
+        };
+        let written = std::fs::metadata(&agy).and_then(|m| m.modified()).ok();
+        let mut known = self.version.lock().unwrap();
+        if known.is_none_or(|(at, _)| Some(at) != written) {
+            let text = run(&agy, &["--version"]).unwrap_or_default();
+            *known = written.zip(version(&text));
+        }
+        known.is_some_and(|(_, v)| v >= OPENS_SINCE)
+    }
+
+    fn folders(&self) -> Vec<Folder> {
+        let one = |path| Folder {
+            path,
+            config: data_dir(),
+        };
+        trusted_in(&settings_file()).into_iter().map(one).collect()
+    }
+
+    /// Trust covers this folder only.
+    fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
+        Box::pin(async move {
+            trust_in(&settings_file(), path)?;
+            Ok(Folder {
+                path: path.into(),
+                config: data_dir(),
+            })
+        })
+    }
+
+    /// The first message goes in with the command: before one, there is no
+    /// conversation and nothing here can reach the session. `agy` holds it
+    /// back until its user is signed in and the folder trusted.
+    fn launch(&self, _folder: &Folder, first: &str) -> Option<Launch> {
+        let agy = crate::paths::which("agy")?;
+        Some(Launch {
+            argv: opening(&agy.to_string_lossy(), first),
+            session_id: None,
+            said: true,
+        })
+    }
+
+    /// `env` and Homebrew's `agy` script both become the program they start,
+    /// so `pid` is the `agy` process. It holds the conversation's lock file
+    /// once its first turn begins.
+    fn launched<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _since: u64,
+        pid: Option<u32>,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let pid = pid?;
+            tokio::task::spawn_blocking(move || session_of(pid, &presence_dir()))
+                .await
+                .ok()?
+        })
+    }
+
+    /// Told to stop, `agy` closes; `agy -r <id>` opens the conversation again.
+    fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
+        Box::pin(async move {
+            let pid = process_of(session_id).ok_or(None)?;
+            let id = session_id.to_string();
+            let only = tokio::task::spawn_blocking(move || is_only(&id, pid, &presence_dir()));
+            if !only.await.unwrap_or(false) {
+                return Err(None);
+            }
+            // SAFETY: only sends a signal.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            for _ in 0..100 {
+                if !crate::procs::alive(pid) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(Some(
+                "Antigravity CLI didn't close within 10 seconds.".into(),
+            ))
+        })
+    }
+
     fn deliver<'a>(
         &'a self,
         session_id: &'a str,
@@ -244,8 +340,10 @@ impl Adapter for Agy {
         on_path("agy")
     }
 
+    /// Homebrew runs it as `antigravity`, a name the desktop App may have
+    /// too; the folder it is in is the CLI's own.
     fn processes(&self) -> &'static [&'static str] {
-        &["agy"]
+        &["agy", "/antigravity-cli/"]
     }
 
     fn changes(&self) -> String {
@@ -438,6 +536,76 @@ fn locked_session(files: &[PathBuf], presence: &Path) -> Option<String> {
         .filter_map(|f| f.file_stem()?.to_str());
     let id = ids.next()?;
     ids.all(|other| other == id).then(|| id.to_string())
+}
+
+/// The command that opens a session with `first`. Whatever its user set,
+/// not on the shared server: that holds many, and which one a window shows
+/// couldn't be told.
+fn opening(agy: &str, first: &str) -> Vec<String> {
+    let first = format!("--prompt-interactive={first}");
+    clean_argv(&[], &[], &[agy, "--no-server", &first])
+}
+
+/// The conversation `pid` has open, when it is the only one.
+fn session_of(pid: u32, presence: &Path) -> Option<String> {
+    locked_session(&crate::procs::open_files(pid), presence)
+}
+
+/// Whether ending `pid` ends `session_id` and nothing else. A server or an
+/// editor's agent goes on to other conversations, even while it has just the
+/// one open.
+fn is_only(session_id: &str, pid: u32, presence: &Path) -> bool {
+    let serves = |a: &String| {
+        matches!(
+            a.as_str(),
+            "server" | "remote-control" | "acp" | "--hub" | "-hub"
+        )
+    };
+    session_of(pid, presence).as_deref() == Some(session_id)
+        && !crate::procs::args(pid).iter().skip(1).any(serves)
+}
+
+/// By the name of its process: Homebrew keeps the program's own.
+fn is_agy(name: Option<&str>) -> bool {
+    matches!(name, Some("agy" | "antigravity"))
+}
+
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.trim().split(['.', '-']).map(|p| p.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// The folders `settings` trusts, by their real paths. `agy` adds new ones at
+/// the end.
+fn trusted_in(settings: &Path) -> Vec<PathBuf> {
+    let v = read_json(settings).unwrap_or_default();
+    let mut out = vec![];
+    for path in v[TRUSTED].as_array().into_iter().flatten().rev() {
+        if let Some(path) = path.as_str().and_then(super::openable)
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Note the yes to `agy`'s question about `path`. It looks for the folder it
+/// was started in letter by letter: one listed through a link, or above this
+/// one, doesn't count.
+fn trust_in(settings: &Path, path: &Path) -> Result<(), String> {
+    let path = json!(path.to_string_lossy());
+    edit_json(settings, &format!("\"{TRUSTED}\": [{path}]"), |root| {
+        let trusted = root
+            .entry(TRUSTED)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("`{TRUSTED}` isn't a list"))?;
+        if !trusted.contains(&path) {
+            trusted.push(path.clone());
+        }
+        Ok(())
+    })
 }
 
 /// The session behind a command the agent runs. A subagent's commands name
@@ -727,6 +895,191 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    /// A folder of its own for a test, by its real path; gone with it.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("imbo-agy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(std::fs::canonicalize(dir).unwrap())
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let dir = self.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A process that holds `locks` open, started with `args`.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn new(locks: &[PathBuf], args: &[&str]) -> Self {
+            use std::io::Read;
+            let open: String = (3..)
+                .zip(locks)
+                .map(|(n, l)| format!("exec {n}>'{}'; ", l.display()))
+                .collect();
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{open}echo; read _"), "agy"])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // It says so once they are open.
+            let said = child.stdout.as_mut().unwrap();
+            said.read_exact(&mut [0]).unwrap();
+            Self(child)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn sessions_open_from_the_version_that_can_do_without_a_server() {
+        for (text, opens) in [
+            ("1.6.2\n", true),
+            ("1.6.0", true),
+            ("1.10.0", true),
+            ("1.5.32", false),
+            ("0.9.9", false),
+            ("", false),
+            ("agy: command failed", false),
+        ] {
+            assert_eq!(
+                version(text).is_some_and(|v| v >= OPENS_SINCE),
+                opens,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_opens_with_the_message_and_the_users_own_permissions() {
+        let argv = opening(
+            "/bin/agy",
+            "[from alice]\n-p --print\n\n---\n[Imbo message]",
+        );
+        let unset = ["-u", "ANTIGRAVITY_CONVERSATION_ID"].map(String::from);
+        assert!(argv.windows(2).any(|w| w == unset));
+        let agy = &argv[argv.iter().position(|a| a == "/bin/agy").unwrap()..];
+        assert_eq!(
+            agy[1..],
+            [
+                "--no-server",
+                "--prompt-interactive=[from alice]\n-p --print\n\n---\n[Imbo message]"
+            ]
+        );
+        // The hooks leave runs with `-p` alone.
+        assert!(!print_mode(agy));
+    }
+
+    #[test]
+    fn folders_are_the_trusted_ones_still_there_the_last_added_first() {
+        let dir = Dir::new();
+        let settings = dir.0.join("settings.json");
+        assert_eq!(trusted_in(&settings), Vec::<PathBuf>::new());
+        let (a, b) = (dir.folder("a"), dir.folder("b"));
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let list = json!([a, b, dir.0.join("gone"), user_home(), "/", 7, link]);
+        std::fs::write(&settings, json!({ TRUSTED: list }).to_string()).unwrap();
+        assert_eq!(trusted_in(&settings), [a, b]);
+        std::fs::write(&settings, "{ // by hand").unwrap();
+        assert_eq!(trusted_in(&settings), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn trust_adds_this_folder_and_leaves_the_rest() {
+        let dir = Dir::new();
+        let settings = dir.0.join("settings.json");
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&settings).unwrap()).unwrap();
+        let new = dir.folder("code/new");
+        trust_in(&settings, &new).unwrap();
+        assert_eq!(read(), json!({ TRUSTED: [new] }));
+
+        // `agy` takes neither the folder above nor a link for the folder.
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        let theirs = json!({
+            "colorScheme": "dark",
+            TRUSTED: [dir.0.join("code"), link],
+            "permissions": { "allow": ["command(git status)"] },
+            "later": { "unknown": [1.5, null] },
+        });
+        std::fs::write(&settings, theirs.to_string()).unwrap();
+        trust_in(&settings, &new).unwrap();
+        let mut both = theirs;
+        both[TRUSTED].as_array_mut().unwrap().push(json!(new));
+        assert_eq!(read(), both);
+        trust_in(&settings, &new).unwrap();
+        assert_eq!(read(), both);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_stay_as_they_are() {
+        let dir = Dir::new();
+        let settings = dir.0.join("settings.json");
+        for text in [
+            "{ \"colorScheme\": \"dark\", // mine\n}",
+            "[]",
+            "{\"trustedWorkspaces\": \"/code\"}",
+        ] {
+            std::fs::write(&settings, text).unwrap();
+            let e = trust_in(&settings, &dir.0).unwrap_err();
+            assert!(
+                e.contains("Add this yourself: \"trustedWorkspaces\": [\"/"),
+                "{e}"
+            );
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_new_session_is_the_one_its_process_has_open() {
+        let dir = Dir::new();
+        let lock = |id: &str| dir.0.join(format!("{id}.lock"));
+        // The owner opens one of their own at the same moment.
+        let theirs = Running::new(&[lock("theirs")], &[]);
+        let ours = Running::new(&[lock("ours")], &["--no-server"]);
+        assert_eq!(session_of(ours.0.id(), &dir.0).as_deref(), Some("ours"));
+        assert_eq!(session_of(theirs.0.id(), &dir.0).as_deref(), Some("theirs"));
+        // Signing in, or asking about the folder.
+        let waits = Running::new(&[], &["--no-server"]);
+        assert_eq!(session_of(waits.0.id(), &dir.0), None);
+    }
+
+    #[test]
+    fn only_a_process_with_nothing_but_the_session_is_ended() {
+        let dir = Dir::new();
+        let lock = |id: &str| dir.0.join(format!("{id}.lock"));
+        let one = Running::new(&[lock("one")], &["--no-server", "--prompt-interactive=hi"]);
+        assert!(is_only("one", one.0.id(), &dir.0));
+        assert!(!is_only("another", one.0.id(), &dir.0));
+        let two = Running::new(&[lock("two"), lock("three")], &[]);
+        assert!(!is_only("two", two.0.id(), &dir.0));
+        for serves in [&["server", "run"][..], &["--hub", "--hub-port", "0"]] {
+            let shared = Running::new(&[lock("four")], serves);
+            assert!(!is_only("four", shared.0.id(), &dir.0), "{serves:?}");
+        }
+        let none = Running::new(&[], &[]);
+        assert!(!is_only("one", none.0.id(), &dir.0));
     }
 
     #[test]
