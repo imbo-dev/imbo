@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
+    Adapter, Change, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
     clean_argv, drop_empty, edit_json, env, hook_command, object, on_path, read_json,
     remembered_all, run, server_env, write_json,
 };
@@ -346,12 +346,14 @@ impl Adapter for Agy {
         &["agy", "/antigravity-cli/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Antigravity CLI  {}  plugin imbo; {}  permissions.allow for Imbo's tools and `imbo hook antigravity attach`",
-            tilde(&plugin_dir()),
-            tilde(&settings_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (plugin_dir(), "plugin imbo".into()),
+            (
+                settings_file(),
+                "permissions.allow for Imbo's tools and `imbo hook antigravity attach`".into(),
+            ),
+        ]
     }
 
     /// Antigravity CLI reads its plugins when a session starts.

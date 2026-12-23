@@ -13,11 +13,10 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, on_path, our_hook, remembered_all, server_env,
+    Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, drop_empty,
+    edit_json, env, hook_command, object, on_path, our_hook, remembered_all, server_env,
 };
 use crate::paths::{Home, exe, tilde, user_home};
-use crate::ui;
 
 /// Uploads can outlast Kimi Code's default wait for a tool call
 /// (API-MCP-001).
@@ -25,6 +24,7 @@ const CALL_TIMEOUT_MS: u64 = 840_000;
 /// Hook context longer than this is cut.
 const CONTEXT_LIMIT: usize = 9000;
 const HOOK_EVENTS: [&str; 4] = ["SessionStart", "Stop", "UserPromptSubmit", "SessionEnd"];
+const YOLO: &str = "default_permission_mode = \"yolo\"";
 /// What `imbo setup` says when new sessions keep asking (ADR-044).
 const APPROVE_HINT: &str = "Kimi Code asks before Imbo's tools and `imbo wait` in each new session; choose \"Approve for this session\" there.";
 
@@ -172,12 +172,14 @@ impl Adapter for Kimi {
         &["kimi", "kimi-code", "/@moonshot-ai/kimi-code/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Kimi Code  {}  mcpServers.imbo; {}  session start, stop, prompt and session end hooks",
-            tilde(&mcp_file()),
-            tilde(&config_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (mcp_file(), "mcpServers.imbo".into()),
+            (
+                config_file(),
+                "session start, stop, prompt and session end hooks".into(),
+            ),
+        ]
     }
 
     /// Kimi Code reads both files when a session starts.
@@ -211,29 +213,19 @@ impl Adapter for Kimi {
     /// The permission rules Kimi Code 2.4 offers aren't read, so Imbo's
     /// tools and `imbo wait` run without asking only in yolo or auto mode
     /// (ADR-044): asked, and changed only on yes.
-    fn after_connect(&self, home: &Home, interactive: bool) -> std::io::Result<Option<String>> {
+    fn more(&self, _home: &Home) -> Option<More> {
         let text = std::fs::read_to_string(config_file()).unwrap_or_default();
-        if matches!(mode(&text).as_str(), "yolo" | "auto") {
-            return Ok(None);
-        }
-        if !interactive {
-            return Ok(Some(APPROVE_HINT.into()));
-        }
-        let yes = cliclack::confirm(
-            "Start new Kimi Code sessions in yolo mode? Then Kimi Code doesn't ask before Imbo's tools, nor before other edits and commands",
-        )
-        .initial_value(false)
-        .interact()?;
-        if !yes {
-            return Ok(Some(APPROVE_HINT.into()));
-        }
-        Ok(Some(match set_yolo(home) {
-            Ok(()) => {
-                "New Kimi Code sessions start in yolo mode; `imbo uninstall` puts the mode back"
-                    .into()
-            }
-            Err(e) => format!("{e}  {}", ui::dim(APPROVE_HINT)),
-        }))
+        (!matches!(mode(&text).as_str(), "yolo" | "auto")).then(|| More {
+            question: "Start new Kimi Code sessions in yolo mode? Then Kimi Code doesn't ask before Imbo's tools, nor before other edits and commands".into(),
+            change: (config_file(), YOLO.into()),
+            optional: true,
+            unset: APPROVE_HINT,
+        })
+    }
+
+    fn set_more(&self, home: &Home) -> Result<&'static str, String> {
+        set_yolo(home)?;
+        Ok("New Kimi Code sessions start in yolo mode; `imbo uninstall` puts the mode back")
     }
 
     fn disconnect(&self, home: &Home, _bin: Option<&Path>) {
@@ -464,9 +456,7 @@ fn set_yolo(home: &Home) -> Result<(), String> {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let before = mode_line(&text).map(|(_, v)| v).unwrap_or_default();
     std::fs::write(saved_mode_path(home), &before).map_err(|e| e.to_string())?;
-    edit_toml(&path, "default_permission_mode = \"yolo\"", |t| {
-        with_mode(t, Some("yolo"))
-    })
+    edit_toml(&path, YOLO, |t| with_mode(t, Some("yolo")))
 }
 
 /// Put back the mode `set_yolo` replaced, unless the user changed it since.

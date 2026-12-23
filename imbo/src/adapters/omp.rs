@@ -16,8 +16,8 @@ use super::pi::version_of;
 use super::sockets::{Sockets, extension};
 use super::told::Told;
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, changed, command, env,
-    lines_changed, now, on_path, other, remember, remembered, remembered_all, run, visible,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, changed, command,
+    env, lines_changed, now, on_path, other, remember, remembered, remembered_all, run, visible,
     write_text, written,
 };
 use crate::paths::{Home, tilde, user_home};
@@ -186,8 +186,8 @@ impl Adapter for Omp {
         &["omp", "/@oh-my-pi/"]
     }
 
-    fn changes(&self) -> String {
-        format!("Oh My Pi  {}  extension imbo", tilde(&extension_file()))
+    fn changes(&self) -> Vec<Change> {
+        vec![(extension_file(), "extension imbo".into())]
     }
 
     /// Oh My Pi loads extensions when it starts.

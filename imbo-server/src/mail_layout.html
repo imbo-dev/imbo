@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<!--
+The page of the HTML mails. mail.rs fills it in, with mail_code.html or
+mail_download.html as the middle rows of the table. Don't write a name in double
+braces in a comment: it would be filled in too.
+
+Mail clients drop CSS variables, and some drop <style>, so the light values are
+inline and only the dark ones are up here. From brand/next, tokens.resolved.json
+and tokens.resolved.dark.json, all under semantic.color:
+  light    dark
+  #FFFFFF  #1C1C1E  surface.raised    page
+  #1B1B1E  #ECECEE  text.primary      .ink
+  #55555B  #BEBEC4  text.secondary    .soft
+  #66666C  #A3A3AB  text.tertiary     .faint
+  #2357D8  #80AAFF  text.link         .link
+  #F2F2F4  #29292C  action.secondary  .tile, the code's keycap
+  #D9D9DE  #414147  key.plainEdge     .tile border
+  #CBCBD1  #08080A  key.plainLip      .tile bottom edge
+  #2A2A2F  #ECECEE  action.primary    .key, the button
+  #050506  #9C9CA4  key.inkLip        .key bottom edge, in light all four
+  #FFFFFF  #161618  text.onAction     .word
+  #E0E0E0  #3C3C3E  border.subtle     .rule, laid over the page color
+Edges are borders, not shadows, and all spacing is td padding: Outlook on
+Windows draws with Word, which has no shadows, corners, max-width or table
+margins. Outlook's other dark modes turn a td's dark borders light and leave a
+table's alone: the key needs that, or it melts into the dark page, so its
+borders are on its td; the others are on their tables.
+-->
+<html lang="{{lang}}" xmlns:o="urn:schemas-microsoft-com:office:office">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<meta name="format-detection" content="telephone=no">
+<title>{{title}}</title>
+<style>
+:root { color-scheme: light dark; }
+a[x-apple-data-detectors] { color: inherit !important; text-decoration: none !important; }
+@media (prefers-color-scheme: dark) {
+  .page { background-color: #1C1C1E !important; }
+  .ink { color: #ECECEE !important; }
+  .soft { color: #BEBEC4 !important; }
+  .faint { color: #A3A3AB !important; }
+  .link { color: #80AAFF !important; }
+  .tile { background-color: #29292C !important; border-color: #414147 #414147 #08080A !important; }
+  .key { background-color: #ECECEE !important; border-color: #ECECEE #ECECEE #9C9CA4 !important; }
+  .word { color: #161618 !important; }
+  .rule { border-color: #3C3C3E !important; }
+}
+</style>
+<!-- Outlook.com. On its own: a client that can't read these selectors may drop the whole block. -->
+<style>
+.page[data-ogsb], [data-ogsb] .page { background-color: #1C1C1E !important; }
+[data-ogsc] .ink { color: #ECECEE !important; }
+[data-ogsc] .soft { color: #BEBEC4 !important; }
+[data-ogsc] .faint { color: #A3A3AB !important; }
+[data-ogsc] .link { color: #80AAFF !important; }
+[data-ogsb] .tile { background-color: #29292C !important; border-color: #414147 #414147 #08080A !important; }
+[data-ogsb] .key { background-color: #ECECEE !important; border-color: #ECECEE #ECECEE #9C9CA4 !important; }
+[data-ogsc] .word { color: #161618 !important; }
+[data-ogsb] .rule { border-color: #3C3C3E !important; }
+</style>
+<!--[if mso]>
+<xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml>
+<style>h1, td, a { font-family: {{word_font}} !important; }</style>
+<![endif]-->
+</head>
+<body class="page" style="margin:0;padding:0;background-color:#FFFFFF;">
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">{{lead}}{{pad}}</div>
+<table class="page" lang="{{lang}}" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#FFFFFF" style="background-color:#FFFFFF;color:#1B1B1E;">
+<tr>
+<td align="center" style="padding:40px 20px;">
+<!--[if mso]><table role="presentation" width="480" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
+<tr>
+<td class="ink" align="left" style="font-family:{{font}};font-size:16px;font-weight:700;color:#1B1B1E;"><img src="cid:icon" width="44" height="44" alt="Imbo" style="display:block;border:0;width:44px;height:44px;"></td>
+</tr>
+<tr>
+<td align="left" style="padding:24px 0 0;"><h1 class="ink" style="margin:0;font-family:{{font}};font-size:28px;line-height:1.3;font-weight:700;letter-spacing:{{tracking}};color:#1B1B1E;">{{title}}</h1></td>
+</tr>
+<tr>
+<td class="soft" align="left" style="padding:12px 0 0;font-family:{{font}};font-size:16px;line-height:{{leading}};color:#55555B;">{{lead}}</td>
+</tr>
+{{body}}
+<tr>
+<td>
+<table class="rule" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #E0E0E0;border-collapse:separate;">
+<tr>
+<td class="faint" align="left" style="padding:16px 0 0;font-family:{{font}};font-size:13px;line-height:{{leading}};color:#66666C;">{{about}}<br><a class="link" href="https://imbo.dev" style="color:#2357D8;text-decoration:underline;">imbo.dev</a></td>
+</tr>
+</table>
+</td>
+</tr>
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td>
+</tr>
+</table>
+</body>
+</html>

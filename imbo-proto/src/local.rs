@@ -11,6 +11,15 @@ use serde_json::Value;
 use crate::api::{FolderLook, JobReport, SpawnTool};
 use crate::problem::Problem;
 
+/// Items `from` to `to`, from 1, of forwarded chat: the message's own when
+/// `within` is empty, or the one inside that item (`3`, `3.1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardPart {
+    pub within: String,
+    pub from: usize,
+    pub to: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalRequest {
@@ -60,6 +69,9 @@ pub enum LocalRequest {
         message_id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_id: Option<uuid::Uuid>,
+        /// Those of the chat it forwards, for these items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward: Option<ForwardPart>,
     },
     /// API-LOCAL-010: a listener waits for the session's next messages. The
     /// connection stays open; the daemon answers with one `WaitReply` line
@@ -152,6 +164,17 @@ pub enum LocalRequest {
     AnswerFolder {
         id: uuid::Uuid,
         allow: bool,
+    },
+    /// The tools installed on this computer, looked for anew. The body is a
+    /// list of `LocalTool`.
+    FindTools,
+    /// Connect one of them. `more` is the person's answer about its
+    /// `MoreChange`, left out until they gave one. The body is a
+    /// `ToolConnected`.
+    ConnectTool {
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        more: Option<bool>,
     },
     /// The tools connected on this computer changed, as `Home::tools` has
     /// them; the daemon tells the server.
@@ -286,6 +309,69 @@ pub struct AtStep {
     pub input: Value,
     #[serde(default)]
     pub ended: Option<DateTime<Utc>>,
+}
+
+/// A tool installed on this computer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalTool {
+    pub tool: String,
+    pub name: String,
+    /// Sessions open now.
+    pub sessions: u32,
+    pub connected: bool,
+    /// Why Imbo doesn't work with the version here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
+    pub changes: Vec<ToolChange>,
+}
+
+/// A file or folder connecting a tool changes, and what in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolChange {
+    /// With `~` for the home folder.
+    pub path: String,
+    pub what: String,
+}
+
+/// A setting of a tool that changes more than Imbo, asked about on its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MoreChange {
+    pub path: String,
+    pub line: String,
+    /// The tool is connected without it too.
+    pub optional: bool,
+}
+
+/// What came of connecting a tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ToolConnected {
+    Connected {
+        /// A step that failed, and how to do it by hand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+        /// Still to be asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        more: Option<MoreChange>,
+        /// Sessions are open that Imbo doesn't see until they are opened
+        /// again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reopen: bool,
+    },
+    /// Not connected before there is an answer to this.
+    Asks {
+        more: MoreChange,
+    },
+    /// The answer was no.
+    Skipped,
+    /// Not installed any more.
+    Missing,
+    Unsupported {
+        why: String,
+    },
+    Failed {
+        why: String,
+    },
 }
 
 /// `imbo status` payload.

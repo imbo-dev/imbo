@@ -1098,7 +1098,12 @@ async fn check_in_it(tx: &mut PgConnection, room: &Room, c: &Caller) -> ApiResul
 }
 
 /// The topic, or with `temps` the huddle, in the path, locked.
-async fn my_topic(tx: &mut PgConnection, c: &Caller, raw: &str, temps: bool) -> ApiResult<Room> {
+pub async fn my_topic(
+    tx: &mut PgConnection,
+    c: &Caller,
+    raw: &str,
+    temps: bool,
+) -> ApiResult<Room> {
     let id = rooms::parse_id(raw)?;
     let room = locked(tx, c, id).await?;
     if !(room.topic() || (temps && room.temp())) {
@@ -1200,7 +1205,9 @@ pub async fn close(
     .bind(written.message_id())
     .execute(&mut *tx)
     .await?;
+    let drafts = crate::drafts::close(&mut tx, id).await?;
     tx.commit().await?;
+    drafts.tell(&st);
     let sent = finish(&st, &c, written).await?;
     closed(sent.message_id).await
 }

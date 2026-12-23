@@ -1,10 +1,13 @@
 //! Phone notifications through Expo's push service (ADR-034, FLOW-APP-PUSH).
+//! Whether one goes out, and how loud, is up to [`crate::quiet`].
 
 use serde_json::{Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::quiet::{self, Kind, Thing};
+use crate::rooms::{self, COUNT, PICK, WAITING};
 use crate::state::St;
 
 const EXPO_PUSH_URL: &str = "https://exp.host/--/api/v2/push/send";
@@ -18,11 +21,46 @@ pub fn messages(st: &St, ids: Vec<i64>) {
     let st = st.clone();
     tokio::spawn(async move {
         for id in ids {
-            if let Err(e) = message(&st, id).await {
+            if let Err(e) = message(&st, id, None).await {
                 warn!(error = %e, message_id = id, "push");
             }
         }
     });
+}
+
+/// What they missed at a computer they have left, if it still matters.
+pub async fn missed(st: &St, account: i32, thing: Thing) -> Result<(), sqlx::Error> {
+    match thing {
+        Thing::Message(id) => message(st, id, Some(account)).await,
+        Thing::Request(id) => asked_in(st, id, Some(account)).await,
+        Thing::Ask(id) => ask(st, id).await,
+        Thing::Job(id, channels) => job(st, id, channels).await,
+    }
+}
+
+/// One of a person's phones.
+#[derive(sqlx::FromRow)]
+struct Phone {
+    /// Its App sign-in.
+    id: Uuid,
+    push_token: String,
+    /// The App's language.
+    locale: Option<String>,
+    /// It is night there, and theirs are quiet.
+    night: bool,
+    /// Its App knows channels. One that doesn't never takes a number off its
+    /// icon again.
+    channels: bool,
+}
+
+/// Phones that get the same.
+struct Alike {
+    locale: Option<String>,
+    /// As in [`Note`].
+    quiet: bool,
+    /// With the number on the App's icon.
+    badge: bool,
+    phones: Vec<(Uuid, String)>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -32,6 +70,8 @@ struct Recipient {
     from_name: String,
     from_avatar: Option<Uuid>,
     body: String,
+    /// How many messages it forwards.
+    forwarded: i64,
     conversation_id: i64,
     message_id: i64,
     kind: String,
@@ -46,6 +86,8 @@ struct Recipient {
     group_avatar: Option<Uuid>,
     /// A group message whose `@` named this person (RULE-015).
     mention: bool,
+    /// How much of the conversation rings for them: `all` or `mentions`.
+    level: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -53,9 +95,37 @@ struct Note {
     title: String,
     body: String,
     data: Value,
+    /// Into the list without a sound or lighting the screen.
+    quiet: bool,
+    /// The number on the App's icon.
+    badge: Option<i64>,
 }
 
-async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
+impl Note {
+    fn new(title: String, body: String, data: Value) -> Self {
+        Self {
+            title,
+            body,
+            data,
+            quiet: false,
+            badge: None,
+        }
+    }
+}
+
+impl Recipient {
+    fn kind(&self) -> Kind {
+        match self.kind.as_str() {
+            "direct" if self.from_account == self.account_id => Kind::Reply,
+            "direct" => Kind::Direct,
+            _ if self.level == "mentions" => Kind::Mention,
+            _ => Kind::Room,
+        }
+    }
+}
+
+/// `missed`: only to this one, if they haven't read it since.
+async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Error> {
     // What lands in a terminal inbox, and what is said in a channel, a topic
     // or a huddle for everyone in it (ADR-046), minus what the person sent
     // themselves from a terminal, the web or the App and what someone they
@@ -64,10 +134,11 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
     let recipients: Vec<Recipient> = sqlx::query_as(
         "SELECT r.account_id, m.from_account, fa.name AS from_name,
                 fa.avatar_id AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
+                (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id) AS forwarded,
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
-                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention
+                g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level
          FROM messages m
          JOIN conversations cv ON cv.id = m.conversation_id
          CROSS JOIN LATERAL (
@@ -94,9 +165,14 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
            AND (cv.kind = 'direct' OR NOT EXISTS (
                 SELECT 1 FROM blocks b WHERE b.account_id = r.account_id AND b.blocked_id = m.from_account))
            AND NOT coalesce(gp.muted, false)
-           AND (n.level = 'all' OR (n.level = 'mentions' AND n.mention))",
+           AND (n.level = 'all' OR (n.level = 'mentions' AND n.mention))
+           AND ($2::integer IS NULL OR (
+                r.account_id = $2 AND coalesce(cp.read_up_to, 0) < m.id AND NOT EXISTS (
+                  SELECT 1 FROM deliveries d JOIN agents t ON t.id = d.agent_id AND t.tool = 'terminal'
+                  WHERE d.message_id = m.id AND t.account_id = $2 AND d.state NOT IN ('pending', 'pushed'))))",
     )
     .bind(id)
+    .bind(missed)
     .fetch_all(&st.db)
     .await?;
     if recipients.is_empty() {
@@ -110,41 +186,127 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
     for r in recipients {
         // An App from before channels knows only these two.
         let channels = !matches!(r.kind.as_str(), "direct" | "group");
-        let phones = phones(st, r.account_id, channels.then_some(true)).await?;
-        // Only a mention adds words of our own, in each App's language.
-        let mut by_locale: Vec<(Option<String>, Vec<(Uuid, String)>)> = vec![];
-        for (app, token, locale) in phones {
-            let locale = locale.filter(|_| r.mention);
-            match by_locale.iter_mut().find(|(l, _)| *l == locale) {
-                Some((_, v)) => v.push((app, token)),
-                None => by_locale.push((locale, vec![(app, token)])),
-            }
+        let mut phones = phones(st, r.account_id, channels.then_some(true)).await?;
+        // Only a mention or a forward adds words of our own, in each App's
+        // language.
+        if !r.mention && r.forwarded == 0 {
+            phones.iter_mut().for_each(|p| p.locale = None);
         }
-        for (locale, phones) in by_locale {
-            send(
-                st,
-                Some(id),
-                r.account_id,
-                &phones,
-                &note(&st.cfg, &r, &files, locale.as_deref()),
-            )
-            .await?;
-        }
+        let write = |locale: Option<&str>| note(&st.cfg, &r, &files, locale);
+        let to = (r.account_id, phones);
+        tell(st, to, r.kind(), Thing::Message(id), write).await?;
     }
     Ok(())
 }
 
-/// The phones an account is signed in on, each with its App's language.
-/// `channels`: only the ones whose App knows channels, or only the others.
-async fn phones(
+/// Tells these phones of theirs, unless they turned the kind off or are at
+/// a computer.
+async fn tell(
     st: &St,
-    account: i32,
-    channels: Option<bool>,
-) -> Result<Vec<(Uuid, String, Option<String>)>, sqlx::Error> {
+    (account, phones): (i32, Vec<Phone>),
+    kind: Kind,
+    thing: Thing,
+    write: impl Fn(Option<&str>) -> Note,
+) -> Result<(), sqlx::Error> {
+    if phones.is_empty() || !quiet::passes(st, account, kind, thing).await? {
+        return Ok(());
+    }
+    let message = match thing {
+        Thing::Message(id) => Some(id),
+        _ => None,
+    };
+    ring(st, message, (account, phones), kind, write).await
+}
+
+async fn ring(
+    st: &St,
+    message: Option<i64>,
+    (account, phones): (i32, Vec<Phone>),
+    kind: Kind,
+    write: impl Fn(Option<&str>) -> Note,
+) -> Result<(), sqlx::Error> {
+    let badge = badge(st, account).await?;
+    for a in alike(phones, kind) {
+        let mut n = write(a.locale.as_deref());
+        (n.quiet, n.badge) = (a.quiet, a.badge.then_some(badge));
+        send(st, message, account, &a.phones, &n).await?;
+    }
+    Ok(())
+}
+
+fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
+    let mut out: Vec<Alike> = vec![];
+    for p in phones {
+        let quiet = p.night && kind != Kind::Ask;
+        let same = |a: &&mut Alike| (&a.locale, a.quiet, a.badge) == (&p.locale, quiet, p.channels);
+        match out.iter_mut().find(same) {
+            Some(a) => a.phones.push((p.id, p.push_token)),
+            None => out.push(Alike {
+                locale: p.locale,
+                quiet,
+                badge: p.channels,
+                phones: vec![(p.id, p.push_token)],
+            }),
+        }
+    }
+    out
+}
+
+/// The number on the App's icon, counted as the clients do: sessions that
+/// want them, what is unread in their direct conversations and huddles, and
+/// in their groups what each channel is set to, and jobs that wait.
+async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
+    let sql = format!(
+        "WITH c AS MATERIALIZED (
+           {PICK} WHERE c.id IN (
+             SELECT id FROM conversations WHERE account_lo = $1 AND account_hi <> $1
+             UNION ALL SELECT id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
+             UNION ALL SELECT p.conversation_id FROM channel_people p WHERE p.account_id = $1 AND p.group_id IS NULL
+             UNION ALL SELECT g.id FROM group_members gm JOIN conversations g ON g.in_group = gm.group_id
+               LEFT JOIN conversations up ON up.id = g.channel_id
+               LEFT JOIN group_prefs gp ON gp.group_id = gm.group_id AND gp.account_id = $1
+               WHERE gm.account_id = $1 AND g.archived_at IS NULL AND g.closed_at IS NULL
+                 AND up.archived_at IS NULL AND NOT coalesce(gp.muted, false))
+             AND (c.last_id > coalesce(cp.read_up_to, 0) OR c.kind IN ('direct', 'group'))
+         ), waiting AS ({WAITING}), wants AS (
+           SELECT m.from_agent_id AS id FROM deliveries d JOIN messages m ON m.id = d.message_id
+           WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))
+             AND d.state IN ('pending', 'pushed') AND m.from_account = $1
+           UNION SELECT q.agent_id FROM asks q JOIN devices d ON d.id = q.device_id
+           WHERE q.account_id = $1 AND q.answered_at IS NULL AND q.ended_at IS NULL AND d.revoked_at IS NULL
+           UNION SELECT unnest($3::uuid[]))
+         SELECT (coalesce((SELECT sum(CASE WHEN c.level = 'none' THEN 0
+                                           WHEN c.level = 'mentions' AND c.kind IN ('group', 'channel') THEN n.at
+                                           ELSE n.unread END)
+                           FROM c
+                           LEFT JOIN waiting w ON w.id = c.id
+                           LEFT JOIN channel_people p ON p.conversation_id = c.id AND p.account_id = $1
+                           CROSS JOIN LATERAL ({COUNT}) n), 0)
+                 + (SELECT count(*) FROM agents a JOIN wants w ON w.id = a.id
+                    WHERE a.account_id = $1 AND a.tool <> 'terminal'
+                      AND (a.online OR a.last_online_at > now() - interval '7 days'))
+                 + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
+                    WHERE p.account_id = $1 AND j.state = 'waiting'))::bigint"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(me)
+        .bind(rooms::blocked(&st.db, me).await?)
+        .bind(st.activities.stuck())
+        .fetch_one(&st.db)
+        .await
+}
+
+/// The phones an account is signed in on.
+/// `channels`: only the ones whose App knows channels, or only the others.
+async fn phones(st: &St, account: i32, channels: Option<bool>) -> Result<Vec<Phone>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, push_token, locale FROM app_sessions
-         WHERE account_id = $1 AND push_token IS NOT NULL AND revoked_at IS NULL AND expires_at > now()
-           AND ($2 IS NULL OR coalesce(api >= $3, false) = $2)",
+        "SELECT s.id, s.push_token, s.locale,
+                coalesce(a.quiet_night, true)
+                  AND coalesce(extract(hour FROM now() AT TIME ZONE s.tz) NOT BETWEEN 8 AND 22, false) AS night,
+                coalesce(s.api >= $3, false) AS channels
+         FROM app_sessions s LEFT JOIN alerts a ON a.account_id = s.account_id
+         WHERE s.account_id = $1 AND s.push_token IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at > now()
+           AND ($2 IS NULL OR coalesce(s.api >= $3, false) = $2)",
     )
     .bind(account)
     .bind(channels)
@@ -155,49 +317,65 @@ async fn phones(
 
 /// A job waits for its owner; what it asks is left to the App to fetch.
 /// `channels` as in [`phones`]: those that know them can show cards too.
-pub fn job_asks(st: &St, job: Uuid, channels: Option<bool>) {
-    about_program(
-        st,
-        "SELECT p.account_id, p.id, p.name, p.avatar_id, j.id, q.about
-         FROM jobs j JOIN programs p ON p.id = j.program_id JOIN job_questions q ON q.job_id = j.id
-         WHERE j.id = $1 AND q.answered_at IS NULL ORDER BY q.n DESC LIMIT 1",
-        job,
-        channels,
-    );
-}
-
-/// A program was set to work without asking first, at a computer.
-pub fn program_raised(st: &St, program: Uuid) {
-    about_program(
-        st,
-        "SELECT account_id, id, name, avatar_id, NULL::uuid, 'raised' FROM programs WHERE id = $1",
-        program,
-        None,
-    );
-}
-
-type ProgramNews = (i32, Uuid, String, Option<Uuid>, Option<Uuid>, String);
-
-fn about_program(st: &St, sql: &'static str, id: Uuid, channels: Option<bool>) {
+pub fn job_asks(st: &St, id: Uuid, channels: Option<bool>) {
     let st = st.clone();
     tokio::spawn(async move {
-        let sent = async {
-            let news: Option<ProgramNews> =
-                sqlx::query_as(sql).bind(id).fetch_optional(&st.db).await?;
-            let Some(news) = news else {
-                return Ok(());
-            };
-            for (app, token, locale) in phones(&st, news.0, channels).await? {
-                let n = program_note(&st.cfg, &news, locale.as_deref());
-                send(&st, None, news.0, &[(app, token)], &n).await?;
-            }
-            Ok::<_, sqlx::Error>(())
-        };
-        if let Err(e) = sent.await {
-            warn!(error = %e, %id, "push");
+        if let Err(e) = job(&st, id, channels).await {
+            warn!(error = %e, job = %id, "push");
         }
     });
 }
+
+async fn job(st: &St, id: Uuid, channels: Option<bool>) -> Result<(), sqlx::Error> {
+    let news: Option<ProgramNews> = sqlx::query_as(
+        "SELECT p.account_id, p.id, p.name, p.avatar_id, j.id, q.about
+         FROM jobs j JOIN programs p ON p.id = j.program_id JOIN job_questions q ON q.job_id = j.id
+         WHERE j.id = $1 AND j.state = 'waiting' AND q.answered_at IS NULL ORDER BY q.n DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some(news) = news else {
+        return Ok(());
+    };
+    // Put off twice, it may be for all phones while what it waits for now is
+    // on a card, which rings by itself on the ones that can show it.
+    let on_card: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM job_questions
+           WHERE job_id = $1 AND answered_at IS NULL AND ask_id IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    let channels = channels.or(on_card.then_some(false));
+    let to = (news.0, phones(st, news.0, channels).await?);
+    let write = |locale: Option<&str>| program_note(&st.cfg, &news, locale);
+    tell(st, to, Kind::Ask, Thing::Job(id, channels), write).await
+}
+
+/// A program was set to work without asking first, at a computer. Whoever
+/// did it may sit there still, so the phones ring whatever they are set to.
+pub fn program_raised(st: &St, program: Uuid) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        let sent = async {
+            let news: ProgramNews = sqlx::query_as(
+                "SELECT account_id, id, name, avatar_id, NULL::uuid, 'raised' FROM programs WHERE id = $1",
+            )
+            .bind(program)
+            .fetch_one(&st.db)
+            .await?;
+            let to = (news.0, phones(&st, news.0, None).await?);
+            let write = |locale: Option<&str>| program_note(&st.cfg, &news, locale);
+            ring(&st, None, to, Kind::Ask, write).await
+        };
+        if let Err(e) = sent.await {
+            warn!(error = %e, %program, "push");
+        }
+    });
+}
+
+type ProgramNews = (i32, Uuid, String, Option<Uuid>, Option<Uuid>, String);
 
 fn program_note(cfg: &Config, news: &ProgramNews, locale: Option<&str>) -> Note {
     let (_, program, name, avatar, job, what) = news;
@@ -235,40 +413,44 @@ fn program_note(cfg: &Config, news: &ProgramNews, locale: Option<&str>) -> Note 
     if let Some(url) = crate::avatar::url_of(cfg, *avatar) {
         data["avatar_url"] = json!(url);
     }
-    Note {
-        title: name.clone(),
-        body: if locale == Some("zh-Hans") { zh } else { en }.into(),
-        data,
-    }
+    let body = if locale == Some("zh-Hans") { zh } else { en };
+    Note::new(name.clone(), body.into(), data)
 }
 
 /// A session waits for its owner's yes or no; what it wants to do is left
 /// to the App to fetch. Apps from before channels have nowhere to show it.
-pub fn session_asks(st: &St, ask: Uuid) {
+pub fn session_asks(st: &St, id: Uuid) {
     let st = st.clone();
     tokio::spawn(async move {
-        let sent = async {
-            let news: Option<AskNews> = sqlx::query_as(
-                "SELECT q.account_id, q.agent_id, coalesce(a.custom_title, a.title), d.name, q.id, q.about
-                 FROM asks q JOIN agents a ON a.id = q.agent_id JOIN devices d ON d.id = q.device_id
-                 WHERE q.id = $1",
-            )
-            .bind(ask)
-            .fetch_optional(&st.db)
-            .await?;
-            let Some(news) = news else {
-                return Ok(());
-            };
-            for (app, token, locale) in phones(&st, news.0, Some(true)).await? {
-                let n = ask_note(&news, locale.as_deref());
-                send(&st, None, news.0, &[(app, token)], &n).await?;
-            }
-            Ok::<_, sqlx::Error>(())
-        };
-        if let Err(e) = sent.await {
-            warn!(error = %e, %ask, "push");
+        if let Err(e) = ask(&st, id).await {
+            warn!(error = %e, ask = %id, "push");
         }
     });
+}
+
+async fn ask(st: &St, id: Uuid) -> Result<(), sqlx::Error> {
+    let news: Option<AskNews> = sqlx::query_as(
+        "SELECT q.account_id, q.agent_id, coalesce(a.custom_title, a.title), d.name, q.id, q.about
+         FROM asks q JOIN agents a ON a.id = q.agent_id JOIN devices d ON d.id = q.device_id
+         WHERE q.id = $1 AND q.answered_at IS NULL AND q.ended_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some(news) = news else {
+        // Nobody heard of it after all: what the card was about may go on
+        // waiting without it, or the card come back.
+        sqlx::query(
+            "UPDATE asks SET rung = false WHERE id = $1 AND ended_at IS NOT NULL AND answered_at IS NULL",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+        return Ok(());
+    };
+    let to = (news.0, phones(st, news.0, Some(true)).await?);
+    let write = |locale: Option<&str>| ask_note(&news, locale);
+    tell(st, to, Kind::Ask, Thing::Ask(id), write).await
 }
 
 type AskNews = (i32, Uuid, String, String, Uuid, String);
@@ -285,11 +467,88 @@ fn ask_note((_, agent, title, computer, ask, about): &AskNews, locale: Option<&s
         ),
         _ => ("停下来等你点头。", "Waiting for your OK."),
     };
-    Note {
-        title: format!("{title} · {computer}"),
-        body: if locale == Some("zh-Hans") { zh } else { en }.into(),
-        data: json!({ "agent_id": agent, "ask_id": ask }),
+    let body = if locale == Some("zh-Hans") { zh } else { en };
+    let data = json!({ "agent_id": agent, "ask_id": ask });
+    Note::new(format!("{title} · {computer}"), body.into(), data)
+}
+
+/// Someone wants them as a contact or in a group, or asks to join one they
+/// run. Apps from before channels have nowhere to show it.
+pub fn request(st: &St, id: i64) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        if let Err(e) = asked_in(&st, id, None).await {
+            warn!(error = %e, request = id, "push");
+        }
+    });
+}
+
+#[derive(sqlx::FromRow)]
+struct RequestNews {
+    account_id: i32,
+    id: i64,
+    kind: String,
+    note: Option<String>,
+    from_account: i32,
+    from_name: String,
+    from_avatar: Option<Uuid>,
+    group_id: Option<i32>,
+    group_name: Option<String>,
+}
+
+async fn asked_in(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Error> {
+    let news: Vec<RequestNews> = sqlx::query_as(
+        "SELECT t.account_id, r.id, r.kind, r.note, a.id AS from_account, a.name AS from_name,
+                a.avatar_id AS from_avatar, g.id AS group_id, g.name AS group_name
+         FROM requests r JOIN accounts a ON a.id = r.from_account LEFT JOIN chat_groups g ON g.id = r.group_id
+         CROSS JOIN LATERAL (
+           SELECT r.to_account AS account_id WHERE r.kind <> 'join'
+           UNION ALL SELECT m.account_id FROM group_members m
+           WHERE r.kind = 'join' AND m.group_id = r.group_id AND m.role IN ('owner', 'admin')
+             AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.account_id = m.account_id AND b.blocked_id = r.from_account)) t
+         WHERE r.id = $1 AND r.status = 'pending' AND ($2::integer IS NULL OR t.account_id = $2)",
+    )
+    .bind(id)
+    .bind(missed)
+    .fetch_all(&st.db)
+    .await?;
+    for r in news {
+        let to = (r.account_id, phones(st, r.account_id, Some(true)).await?);
+        let write = |locale: Option<&str>| request_note(&st.cfg, &r, locale);
+        tell(st, to, Kind::Request, Thing::Request(id), write).await?;
     }
+    Ok(())
+}
+
+fn request_note(cfg: &Config, r: &RequestNews, locale: Option<&str>) -> Note {
+    let zh = locale == Some("zh-Hans");
+    let group = r.group_name.as_deref().unwrap_or_default();
+    let (what, says) = match (r.kind.as_str(), zh) {
+        ("group", true) => ("invite", format!("请你进「{group}」")),
+        ("group", false) => ("invite", format!("Invites you to {group}")),
+        ("join", true) => ("join", format!("想进「{group}」")),
+        ("join", false) => ("join", format!("Wants to join {group}")),
+        (_, true) => ("contact", "想加你为联系人".into()),
+        (_, false) => ("contact", "Wants to add you".into()),
+    };
+    let note = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let body = match (note, zh) {
+        (Some(n), true) => format!("{says}：{n}"),
+        (Some(n), false) => format!("{says}: {n}"),
+        (None, _) => says,
+    };
+    let mut data = json!({
+        "request": what, "request_id": r.id,
+        "sender": who(cfg, r.from_account.into(), &r.from_name, r.from_avatar),
+    });
+    if let Some(id) = r.group_id {
+        data["group_id"] = json!(id);
+    }
+    Note::new(
+        r.from_name.clone(),
+        body.chars().take(PREVIEW_CHARS).collect(),
+        data,
+    )
 }
 
 /// The sender, or the group, as the App shows it beside the notification (ADR-064).
@@ -304,11 +563,20 @@ fn who(cfg: &Config, id: i64, name: &str, avatar: Option<Uuid>) -> Value {
 /// `locale` is the App's language (API-050), for a mention's words. `data`
 /// carries where a reply typed on the notification goes (ADR-064).
 fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> Note {
-    let body = if r.body.trim().is_empty() {
+    let mut body = if r.body.trim().is_empty() {
         files.join(", ")
     } else {
         r.body.chars().take(PREVIEW_CHARS).collect()
     };
+    if r.forwarded > 0 {
+        let n = r.forwarded;
+        let what = match locale {
+            Some("zh-Hans") => format!("[转发] {n} 条聊天记录"),
+            _ if n == 1 => "[Forwarded] 1 message".into(),
+            _ => format!("[Forwarded] {n} messages"),
+        };
+        body = format!("{body} {what}").trim_start().into();
+    }
     let mut data = json!({
         "conversation_id": r.conversation_id,
         "message_id": r.message_id,
@@ -339,7 +607,7 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
             (Some(name), None) | (None, Some(name)) => name.clone(),
             (None, None) => r.from_name.clone(),
         };
-        return Note { title, body, data };
+        return Note::new(title, body, data);
     }
     // A reply from one of the person's own sessions is titled by the session.
     let own_session = r.from_account == r.account_id;
@@ -354,24 +622,39 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
         (false, Some(_), Some(short)) => data["to"] = json!(format!("{}/{short}", r.from_account)),
         _ => data["to"] = json!(r.from_account.to_string()),
     }
-    Note { title, body, data }
+    Note::new(title, body, data)
 }
 
 /// The notification as Expo gets it, less the phone: a reply action on it, the
 /// sender's picture beside it, a chat's notifications stacked together
 /// (ADR-064). A program's have no reply action and stack by program, and
 /// what a session asks by session.
+///
+/// An iPhone is quiet by the level, an Android phone by the channel. One
+/// that doesn't have the channel shows nothing, so it goes only to Apps that
+/// said where they are, which make it first (FLOW-QUIET).
 fn expo(n: &Note) -> Value {
     let text = |k: &str| n.data[k].as_str().map(String::from);
     let (category, thread) = match (text("program_id"), text("ask_id")) {
         (Some(p), _) => ("program", p),
         (_, Some(_)) => ("ask", text("agent_id").unwrap_or_default()),
+        _ if text("request").is_some() => ("request", "request".into()),
         _ => ("message", n.data["conversation_id"].to_string()),
     };
-    json!({
-        "title": n.title, "body": n.body, "data": n.data, "sound": "default",
+    let mut v = json!({
+        "title": n.title, "body": n.body, "data": n.data,
         "categoryId": category, "mutableContent": true, "threadId": thread,
-    })
+    });
+    if n.quiet {
+        v["interruptionLevel"] = json!("passive");
+        v["channelId"] = json!("quiet");
+    } else {
+        v["sound"] = json!("default");
+    }
+    if let Some(badge) = n.badge {
+        v["badge"] = json!(badge);
+    }
+    v
 }
 
 async fn send(
@@ -469,6 +752,7 @@ mod tests {
             from_name: "bob".into(),
             from_avatar: None,
             body: body.into(),
+            forwarded: 0,
             conversation_id: 7,
             message_id: 70,
             kind: "direct".into(),
@@ -481,6 +765,7 @@ mod tests {
             group_name: None,
             group_avatar: None,
             mention: false,
+            level: "all".into(),
         }
     }
 
@@ -644,6 +929,117 @@ mod tests {
         assert_eq!(v["categoryId"], json!("ask"));
         assert_eq!(v["threadId"], json!(agent));
         assert!(ask_note(&news, None).body.starts_with("Wants to run"));
+    }
+
+    #[test]
+    fn a_request_says_who_wants_what_and_where_it_is_answered() {
+        let mut r = RequestNews {
+            account_id: 1,
+            id: 5,
+            kind: "contact".into(),
+            note: Some("  一起做发布 ".into()),
+            from_account: 2,
+            from_name: "bob".into(),
+            from_avatar: None,
+            group_id: None,
+            group_name: None,
+        };
+        let n = request_note(&cfg(), &r, Some("zh-Hans"));
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str()),
+            ("bob", "想加你为联系人：一起做发布")
+        );
+        let sender = json!({ "id": 2, "name": "bob" });
+        assert_eq!(
+            n.data,
+            json!({ "request": "contact", "request_id": 5, "sender": sender })
+        );
+        let v = expo(&n);
+        assert_eq!(
+            (&v["categoryId"], &v["threadId"]),
+            (&json!("request"), &json!("request"))
+        );
+        (r.kind, r.note) = ("join".into(), None);
+        (r.group_id, r.group_name) = (Some(1234567), Some("release".into()));
+        let n = request_note(&cfg(), &r, None);
+        assert_eq!(n.body, "Wants to join release");
+        assert_eq!(
+            (&n.data["request"], &n.data["group_id"]),
+            (&json!("join"), &json!(1234567))
+        );
+        r.kind = "group".into();
+        let n = request_note(&cfg(), &r, None);
+        assert_eq!(n.body, "Invites you to release");
+        assert_eq!(n.data["request"], json!("invite"));
+    }
+
+    #[test]
+    fn at_night_only_what_waits_for_a_yes_makes_a_sound() {
+        let phone = |n: u128, locale: &str, night| Phone {
+            id: Uuid::from_u128(n),
+            push_token: n.to_string(),
+            locale: Some(locale.into()),
+            night,
+            channels: true,
+        };
+        let phones = || {
+            vec![
+                phone(1, "en", true),
+                phone(2, "en", false),
+                phone(3, "en", true),
+            ]
+        };
+        let got = alike(phones(), Kind::Direct);
+        let ids = |v: &[(Uuid, String)]| v.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        let (night, day) = (&got[0], &got[1]);
+        assert_eq!(
+            (night.quiet, ids(&night.phones)),
+            (true, vec!["1".into(), "3".into()])
+        );
+        assert_eq!(
+            (day.quiet, ids(&day.phones)),
+            (false, vec!["2".to_string()])
+        );
+        let got = alike(phones(), Kind::Ask);
+        assert_eq!((got.len(), got[0].quiet), (1, false));
+
+        let mut n = note(&cfg(), &recipient(2, "lunch?"), &[], None);
+        assert_eq!(expo(&n)["sound"], json!("default"));
+        assert_eq!(expo(&n).get("badge"), None);
+        (n.quiet, n.badge) = (true, Some(3));
+        let v = expo(&n);
+        assert_eq!(v.get("sound"), None);
+        assert_eq!(v["interruptionLevel"], json!("passive"));
+        assert_eq!(v["channelId"], json!("quiet"));
+        assert_eq!(v["badge"], json!(3));
+    }
+
+    #[test]
+    fn only_apps_that_take_the_number_off_their_icon_get_one() {
+        let phone = |n: u128, channels| Phone {
+            id: Uuid::from_u128(n),
+            push_token: n.to_string(),
+            locale: None,
+            night: false,
+            channels,
+        };
+        let phones = vec![phone(1, true), phone(2, false), phone(3, true)];
+        let got = alike(phones, Kind::Direct);
+        let got: Vec<_> = got.iter().map(|a| (a.badge, a.phones.len())).collect();
+        assert_eq!(got, [(true, 2), (false, 1)]);
+    }
+
+    #[test]
+    fn each_message_goes_by_the_switch_it_belongs_to() {
+        assert_eq!(recipient(2, "").kind(), Kind::Direct);
+        assert_eq!(recipient(1, "").kind(), Kind::Reply);
+        // Where all of it rings, being named makes no difference.
+        let mut r = group(recipient(2, ""));
+        assert_eq!(r.kind(), Kind::Room);
+        r.mention = true;
+        assert_eq!(r.kind(), Kind::Room);
+        r.level = "mentions".into();
+        assert_eq!(r.kind(), Kind::Mention);
     }
 
     #[test]

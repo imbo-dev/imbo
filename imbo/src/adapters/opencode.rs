@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Ask, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, drop_empty, edit_json, env, object, open_ro, openable, run, server_env,
+    Adapter, Ask, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage,
+    Quiet, Registration, drop_empty, edit_json, env, object, open_ro, openable, run, server_env,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 use crate::render;
 
 mod asks;
@@ -440,11 +440,11 @@ impl Adapter for Opencode {
         &["opencode", "opencode2", ".opencode"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "opencode  {}  mcp.servers.imbo (codemode off); \"imbo_*\": \"allow\" in permission",
-            tilde(&config_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![(
+            config_file(),
+            "mcp.servers.imbo (codemode off); \"imbo_*\": \"allow\" in permission".into(),
+        )]
     }
 
     /// opencode picks up config changes by itself.

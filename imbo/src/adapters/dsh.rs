@@ -17,8 +17,8 @@ use tracing::{info, warn};
 
 use super::told::Told;
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, changed, command, env,
-    now, on_path, other, run, server_env, socket_call, typed, visible, write_text, written,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, changed, command,
+    env, now, on_path, other, run, server_env, socket_call, typed, visible, write_text, written,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -290,8 +290,8 @@ impl Adapter for Dsh {
         &["dsh", "/@deepseek-ai/dsh/"]
     }
 
-    fn changes(&self) -> String {
-        format!("DeepSeek Harness  {}  plugin imbo", tilde(&patch_file()))
+    fn changes(&self) -> Vec<Change> {
+        vec![(patch_file(), "plugin imbo".into())]
     }
 
     /// dsh reloads its plugin list when the file changes; open sessions get

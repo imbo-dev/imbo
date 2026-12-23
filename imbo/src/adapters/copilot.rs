@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use super::sockets::{Sockets, extension};
 use super::told::Told;
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, changed, command,
-    edit_json, env, now, on_path, other, read_json, run, write_text,
+    Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, changed,
+    command, edit_json, env, now, on_path, other, read_json, run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
@@ -183,18 +183,20 @@ impl Adapter for Copilot {
         &["copilot", "/@github/copilot/"]
     }
 
-    fn consent(&self) -> Option<String> {
-        (!experimental(&settings())).then(|| {
-            "Turn on GitHub Copilot CLI's experimental mode? Imbo runs in it as an extension. It also turns on what else GitHub is still trying out, such as cloud sessions, on-device models, MCP Apps and password prompts".into()
+    fn more(&self, _home: &Home) -> Option<More> {
+        (!experimental(&settings())).then(|| More {
+            question: "Turn on GitHub Copilot CLI's experimental mode? Imbo runs in it as an extension. It also turns on what else GitHub is still trying out, such as cloud sessions, on-device models, MCP Apps and password prompts".into(),
+            change: (settings(), "experimental: true".into()),
+            optional: false,
+            unset: "",
         })
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "GitHub Copilot CLI  {}  extension imbo; {}  experimental: true",
-            tilde(&extension_dir()),
-            tilde(&settings())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (extension_dir(), "extension imbo".into()),
+            (settings(), "experimental: true".into()),
+        ]
     }
 
     /// Copilot CLI asks before it runs an extension for the first time.

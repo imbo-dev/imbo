@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::problem::Problem;
+
 pub type AccountId = i32;
 pub type GroupId = i32;
 pub type MessageId = i64;
@@ -100,6 +102,10 @@ pub struct MeResponse {
     /// Absent from servers older than 0.2.7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessView>,
+    /// The server takes a terminal for the person (`IMBO_TRUST_TERMINAL`);
+    /// only told to a computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
 }
 
 /// Whether the account may send and receive (RULE-007).
@@ -719,6 +725,99 @@ pub struct MessageView {
     /// yet: a client shows a number it doesn't know as needing an update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<u32>,
+    /// The piece of chat it forwards; `body` is what the sender added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<ForwardView>,
+}
+
+/// Forwarded chat, as copied when it was sent. Among messages it has the
+/// first few items cut short; API-100 gives them all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardView {
+    pub source: ForwardSource,
+    pub count: u32,
+    pub items: Vec<ForwardItem>,
+}
+
+/// Where forwarded chat is from. `kind` is `channel`, `topic`, `temp`,
+/// `direct` (two `people`) or `session` (one of `people` and their
+/// `sessions`, none for what came to their inbox).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ForwardSource {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Missing for a main channel nobody renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+}
+
+/// One message of forwarded chat: no number of it, nor of who said it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// The session that said it, as it was called then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<ForwardSession>,
+    /// The reader's account said it: in person, or that session of theirs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    pub created_at: DateTime<Utc>,
+    pub body: String,
+    /// `body` is only the start of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileView>,
+    /// It forwarded something itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<ForwardCount>,
+    /// Whoever said it deleted their account, and it went with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardSession {
+    pub title: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ForwardCount {
+    pub count: u32,
+}
+
+/// API-100 getForward.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardResponse {
+    pub forward: ForwardView,
+}
+
+/// API-099 forward: what became of it in each conversation, in the order
+/// they were given.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardedResponse {
+    pub results: Vec<Forwarded>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Forwarded {
+    pub client_msg_id: String,
+    #[serde(flatten)]
+    pub sent: Option<SendResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Problem>,
 }
 
 /// A session or a person, by number, with the name it has now.
@@ -811,6 +910,9 @@ pub struct ReplyRef {
     /// place of `preview` (REQ-123).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// How many messages it forwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<u32>,
 }
 
 /// One of the reader's own sessions, as `siblings` lists it.
@@ -1060,6 +1162,66 @@ pub struct PushTokenRequest {
     /// writes into a notification (ADR-057).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Where the phone is, by its IANA name, for its nights (FLOW-QUIET).
+    /// One nobody knows counts as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+}
+
+/// Which news a person's phones and computers tell them of (FLOW-QUIET),
+/// one set for the whole account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alerts {
+    /// A session or a program waits for their yes or no.
+    pub ask: bool,
+    /// Their own session wrote back.
+    pub reply: bool,
+    pub mention: bool,
+    pub direct: bool,
+    /// Someone wants to add them, join their group or have them in one.
+    pub request: bool,
+    /// Phones hold still while they are at a computer.
+    pub here_first: bool,
+    /// From 23:00 to 8:00 only [`Alerts::ask`] makes a sound.
+    pub quiet_night: bool,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            ask: true,
+            reply: true,
+            mention: true,
+            direct: true,
+            request: true,
+            here_first: true,
+            quiet_night: true,
+        }
+    }
+}
+
+/// The ones to change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlertsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_night: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsResponse {
+    pub alerts: Alerts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1311,6 +1473,9 @@ pub struct LinkPreview {
     pub expires_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whoever asks is signed in and in the group already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
 }
 
 /// API-091 likeMessage, API-092 unlikeMessage: who has a 👍 on the message
@@ -1913,6 +2078,9 @@ pub struct JobContent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobView {
     pub id: Uuid,
+    /// The program's own ID for it, if it gave one; for the program only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// `queued`, `working`, `waiting` (for the owner), `done`, `failed`,
     /// `canceled` or `expired`.
     pub state: String,
@@ -2105,4 +2273,69 @@ pub struct AsksResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskResponse {
     pub ask: AskView,
+}
+
+// ---- drafts of what came of a topic (FLOW-DRAFT) ----
+
+/// The computer went away or its daemon started again.
+pub const DRAFT_LOST: &str = "lost";
+/// Not done in time.
+pub const DRAFT_SLOW: &str = "slow";
+/// The sign-in is out of usage for now.
+pub const DRAFT_QUOTA: &str = "quota";
+pub const DRAFT_SIGNED_OUT: &str = "signed_out";
+/// The sign-in's terms don't allow use by programs.
+pub const DRAFT_PLAN: &str = "plan";
+pub const DRAFT_OTHER: &str = "other";
+
+/// What a session of mine would write as a topic's close, for me to change
+/// and post. Only I see it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicDraft {
+    pub id: Uuid,
+    /// `writing`, `ready` or `failed`.
+    pub state: String,
+    pub session: AgentRef,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// With `failed`, one of the `DRAFT_` constants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What the tool said about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The newest message it was written from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to: Option<MessageId>,
+    /// How many messages it was written from, and how many older ones didn't
+    /// fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<i32>,
+    /// Messages in the topic since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// A session of mine in the topic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftSession {
+    #[serde(flatten)]
+    pub agent: AgentRef,
+    /// Why it can't write one now: `offline`, its computer is away;
+    /// `outdated`, that computer has an older Imbo; `tool`, its tool can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<TopicDraft>,
+    /// The first one writes it unless another is named.
+    pub sessions: Vec<DraftSession>,
 }

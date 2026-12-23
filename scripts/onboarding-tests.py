@@ -5,7 +5,7 @@
 # ///
 """What someone new meets first: the mail with the link to Imbo for their
 computer, the tools each computer has, and the note and the sessions online a
-group link shows.
+group link shows, in the App and on the site.
 
     . crates/scripts/local-env.sh
     crates/scripts/onboarding-tests.py <RUN-ID> [case ...]
@@ -36,6 +36,7 @@ P, E, L, A, APP, S = C.P, C.E, C.L, C.A, C.APP, C.S
 ok, ask, code, do, sql = C.ok, C.ask, C.code, C.do, C.sql
 ENV = os.path.join(HERE, "local-env.sh")
 LINK = "/v1/me/download-link"
+PAGE = "https://imbo.dev/download"
 REVIEW = "review@imbo.test"
 
 
@@ -58,12 +59,12 @@ def app(who):
 
 def download():
     r = send(**app("alice"))
-    ok("the App sends it, without a body or an answer", r == (204, None, 0) and mails() == [("https://imbo.dev", "alice@imbo.test")], (r, mails()))
+    ok("the App sends it, without a body or an answer", r == (204, None, 0) and mails() == [(PAGE, "alice@imbo.test")], (r, mails()))
     r = send({"email": "bob@imbo.test", "to": "bob@imbo.test"}, content_type="application/json", **app("alice"))
-    ok("always to one's own address, whatever is asked", r[0] == 204 and mails()[1:] == [("https://imbo.dev", "alice@imbo.test")], (r, mails()))
+    ok("always to one's own address, whatever is asked", r[0] == 204 and mails()[1:] == [(PAGE, "alice@imbo.test")], (r, mails()))
     ck = P.web_cookie("carol@imbo.test")
     r = [send(cookie=ck), send(cookie=ck, origin=P.ORIGIN)]
-    ok("so does the web app, from its own page only", [x[0] for x in r] == [403, 204] and mails()[2:] == [("https://imbo.dev", "carol@imbo.test")], (r, mails()))
+    ok("so does the web app, from its own page only", [x[0] for x in r] == [403, 204] and mails()[2:] == [(PAGE, "carol@imbo.test")], (r, mails()))
     token = {"authorization": f"Bearer {P.computer_token(f'{L}/alice')}"}
     r = [send(**token), send(imbo_actor_session=f"claude-code:{S['a1'][2]}", **token), send()]
     ok("not a computer's sign-in, a session, or nobody", [code(x) for x in r] == [(403, "forbidden")] * 2 + [(401, "unauthorized")] and len(mails()) == 3, r)
@@ -72,7 +73,7 @@ def download():
     ok("the store reviewers' address gets no mail", r[0] == 204 and len(mails()) == 3, (r, mails()))
     r = [send(**app("alice")) for _ in range(9)]
     ok("ten a day", [x[0] for x in r] == [204] * 8 + [429] and code(r[-1]) == (429, "rate-limited") and 86_300 < r[-1][2] <= 86_400 and len(mails()) == 11, r[-1])
-    ok("each on their own", send(**app("bob"))[0] == 204)
+    ok("each on their own, to the page in their language", send(accept_language="zh-CN,zh;q=0.9", **app("bob"))[0] == 204 and mails()[-1] == ("https://imbo.dev/zh/download", "bob@imbo.test"), mails()[-1])
     # The minute is only waited for without IMBO_SKIP_CODE_WAIT; the count of
     # the day starts afresh with the server.
     os.environ.update(IMBO_SKIP_CODE_WAIT="0", IMBO_DOWNLOAD_URL="https://imbo.dev/get?from=app&v=2")
@@ -230,7 +231,37 @@ def notes():
     ok("the group is dissolved: neither", closed(k, "revoked"), look(k))
 
 
-CASES = [tools, setup, notes, download]
+def site():
+    """The page on imbo.dev that a link opens."""
+    g, _ = C.group("site", "bob")
+    link = do("POST", f"/v1/groups/{g}/links", "alice")["link"]["code"]
+    web = {w: P.web_cookie(f"{w}@imbo.test") for w in ("bob", "dave")}
+
+    def get(path, origin, cookie=None, method="GET"):
+        c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+        c.request(method, path, None, {"origin": origin} | ({"cookie": cookie} if cookie else {}))
+        r = c.getresponse()
+        raw = r.read()
+        return r.status, (json.loads(raw) if raw else None), r.getheader("access-control-allow-origin"), r.getheader("access-control-allow-credentials")
+
+    at, here = f"/v1/links/{link}", "https://imbo.dev"
+    r = get(at, here)
+    ok("it reads what the link shows", r[0] == 200 and r[2:] == (here, "true") and "member" not in r[1], r)
+    r = get("/v1/links/nope", here)
+    ok("and why one doesn't open", r[0] == 404 and r[2] == here, r)
+    r = get(at, here, web["bob"])
+    ok("someone in the group already is told so", r[0] == 200 and r[1].get("member") is True, r)
+    r = [get(at, here, web["dave"]), get(at, here, "imbo_session=gone")]
+    ok("not someone who isn't, nor a sign-in that ended", all(x[0] == 200 and "member" not in x[1] for x in r), r)
+    s, r = ask("GET", at, "bob")
+    ok("the App is told too", s == 200 and r.get("member") is True, r)
+    r = [get(p, here, web["bob"], m) for m, p in (("GET", "/v1/me"), ("GET", "/v1/groups"), ("POST", at + "/join"), ("OPTIONS", at))]
+    ok("nothing else is open to it", all(x[2] is None for x in r), r)
+    r = get(at, "https://imbo.dev.example.com", web["bob"])
+    ok("nor the link to another site", r[2] is None, r)
+
+
+CASES = [tools, setup, notes, site, download]
 
 
 def main():

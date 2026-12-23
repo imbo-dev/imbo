@@ -81,6 +81,12 @@ pub enum ClientFrame {
         /// The `spawn`s it is still at.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spawning: Vec<Uuid>,
+        /// Tools here that can draft what came of a topic (FLOW-DRAFT), and
+        /// the drafts it is still at; daemons from before don't say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drafts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        drafting: Vec<Uuid>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -194,6 +200,30 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow: Option<bool>,
     },
+    /// Answer to `draft`.
+    Drafted(Drafted),
+}
+
+/// How a draft came out: `body`, or the `reason` there is none, one of the
+/// `DRAFT_` constants.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Drafted {
+    pub draft_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The newest message it is from, how many it is from, and how many older
+    /// ones didn't fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The tool's own words about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// A new session to open. Without `folder` and `project` it gets a new empty
@@ -315,5 +345,17 @@ pub enum ServerFrame {
         /// Sessions in its folder needn't ask first any more.
         #[serde(default)]
         always: bool,
+    },
+    /// Draft what came of this topic with the tool and the sign-in of this
+    /// session, which hears nothing of it.
+    Draft {
+        draft_id: Uuid,
+        conversation: i64,
+        tool: String,
+        session_id: String,
+    },
+    /// Nobody wants that draft any more.
+    DraftStop {
+        draft_id: Uuid,
     },
 }

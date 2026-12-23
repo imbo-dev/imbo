@@ -132,7 +132,11 @@ fn main() {
     let cli = Cli::parse();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let code = match cli.cmd {
-        Cmd::Daemon => run_async(daemon::run()),
+        Cmd::Daemon => {
+            // SAFETY: nothing else runs yet.
+            unsafe { std::env::set_var("PATH", paths::path()) };
+            run_async(daemon::run())
+        }
         Cmd::Fit => fit::child(),
         Cmd::Mcp => run_current(mcp::run()),
         Cmd::Hook { args } => run_current(cli::hook::hook(args)),

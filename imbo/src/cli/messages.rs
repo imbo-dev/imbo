@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 use imbo_proto::api::{
-    FileView, InboxItem, InboxResponse, MessageResponse, MessageView, PullResponse, SendResponse,
+    FileView, ForwardResponse, ForwardView, InboxItem, InboxResponse, MessageResponse, MessageView,
+    PullResponse, SendResponse,
 };
-use imbo_proto::local::{FetchResponse, LocalRequest};
+use imbo_proto::local::{FetchResponse, ForwardPart, LocalRequest};
+use imbo_proto::text::strip_control;
 use imbo_proto::{ErrorCode, MAX_BODY_CHARS, TOOL_TERMINAL};
 use serde_json::json;
 
@@ -169,19 +171,42 @@ fn sessions(n: u32) -> String {
     }
 }
 
+/// Message `id`, with all of the chat it forwards.
+async fn whole(id: i64) -> anyhow::Result<MessageView> {
+    let r: MessageResponse = api_as("GET", &format!("/v1/messages/{id}"), None).await?;
+    let mut m = r.message;
+    if m.forward.is_some() {
+        let r: ForwardResponse = api_as("GET", &files::forward_path(id, ""), None).await?;
+        m.forward = Some(r.forward);
+    }
+    Ok(m)
+}
+
 /// `imbo get`: download a message's files one by one (API-LOCAL-009).
 pub async fn get(id: i64) -> anyhow::Result<()> {
-    let r: MessageResponse = api_as("GET", &format!("/v1/messages/{id}"), None).await?;
-    let m = r.message;
-    if m.files.is_empty() {
+    let m = whole(id).await?;
+    if !files::has_files(&m) {
         println!("{}", ui::dim(format!("Message #{id} has no files.")));
         return Ok(());
     }
     let home = crate::paths::Home::resolve();
     let paths = files::local_paths(&home, id, &m.files);
+    let mut all: Vec<_> = (m.files.iter().cloned().zip(paths))
+        .map(|(f, p)| (f, p, None))
+        .collect();
+    for (i, item) in m.forward.iter().flat_map(|f| &f.items).enumerate() {
+        let n = i + 1;
+        let part = ForwardPart {
+            within: String::new(),
+            from: n,
+            to: n,
+        };
+        let its = files::of_items(&home, id, "", n, std::slice::from_ref(item));
+        all.extend(its.into_iter().map(|(f, p)| (f, p, Some(part.clone()))));
+    }
     let local = Local::new();
     let mut failed = false;
-    for (f, p) in m.files.iter().zip(&paths) {
+    for (f, p, part) in &all {
         if std::fs::metadata(p).is_ok_and(|x| x.len() == f.size)
             && files::sha256_file(p).is_ok_and(|(_, sha)| sha == f.sha256)
         {
@@ -196,6 +221,7 @@ pub async fn get(id: i64) -> anyhow::Result<()> {
         let req = LocalRequest::FetchFiles {
             message_id: id,
             file_id: Some(f.id),
+            forward: part.clone(),
         };
         let got = match local.files_op(&req).await {
             Ok(v) => serde_json::from_value::<FetchResponse>(v)
@@ -260,6 +286,59 @@ fn print_files(m: &MessageView, indent: &str) {
     }
 }
 
+/// The chat a message forwards: all of it, or a line for each of the first.
+fn print_forward(id: i64, f: &ForwardView, indent: &str, full: bool) {
+    println!(
+        "{indent}  {}",
+        ui::dim(format!(
+            "forwarded from {} · {} message(s)",
+            render::source(&f.source),
+            f.count
+        ))
+    );
+    for i in &f.items {
+        let mut who = strip_control(&i.name, false);
+        if let Some(s) = &i.session {
+            who.push_str(&format!(" · {}", strip_control(&s.title, false)));
+        }
+        println!(
+            "{indent}  │ {}  {}",
+            ui::heading(who),
+            ui::dim(ui::ago(i.created_at))
+        );
+        let body = strip_control(&i.body, true);
+        for line in body.lines().take(if full { usize::MAX } else { 1 }) {
+            println!("{indent}  │   {line}");
+        }
+        for file in &i.files {
+            let line = format!(
+                "file {}  {}",
+                strip_control(&file.name, false),
+                human_size(file.size)
+            );
+            println!("{indent}  │   {}", ui::dim(line));
+        }
+        if let Some(inner) = i.forward {
+            println!(
+                "{indent}  │   {}",
+                ui::dim(format!("forwards {} message(s)", inner.count))
+            );
+        }
+        if i.gone {
+            println!(
+                "{indent}  │   {}",
+                ui::dim("gone: they deleted their account")
+            );
+        }
+    }
+    let how = match (full, f.items.iter().any(|i| !i.files.is_empty())) {
+        (true, true) => format!("download the files with `imbo get {id}`"),
+        (true, false) => return,
+        (false, _) => format!("read all of it with `imbo inbox {id}`"),
+    };
+    println!("{indent}  {}", ui::dim(how));
+}
+
 fn print_message(m: &MessageView, indent: &str, full: bool, state: &str) {
     println!(
         "{indent}{}  {}  {}  {state}",
@@ -281,6 +360,9 @@ fn print_message(m: &MessageView, indent: &str, full: bool, state: &str) {
         println!("{indent}  {line}");
     }
     print_files(m, indent);
+    if let Some(f) = &m.forward {
+        print_forward(m.id, f, indent, full);
+    }
     if full {
         println!("{indent}{}", ui::dim(format!("reply to: {}", m.reply_to)));
     }
@@ -288,8 +370,7 @@ fn print_message(m: &MessageView, indent: &str, full: bool, state: &str) {
 
 pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
     if let Some(id) = id {
-        let r: MessageResponse = api_as("GET", &format!("/v1/messages/{id}"), None).await?;
-        print_message(&r.message, "", true, "");
+        print_message(&whole(id).await?, "", true, "");
         return Ok(());
     }
     // Outside a session, new inbox messages are shown once and

@@ -48,6 +48,7 @@ A = {}  # account IDs
 APP = {}  # App tokens
 S = {}  # sessions by title: (agent ID, whose, session ID)
 CASE, N = "", 0
+NAME = "channels"
 
 
 def ok(what, cond, detail=""):
@@ -436,6 +437,14 @@ def topics():
        and [x["body"] for x in page("alice", c, "?limit=100") if x.get("closes", {}).get("id") == t] == ["结论：按 order_id", "结论：改按 user_id"], [again["state"], s])
     s, r = topic(None, said("bob", c, "root 4"), "from a session", "hello", actor="b2")
     ok("a session opens one, for its owner and itself", s == 201 and [p["name"] for p in r["conversation"]["people"]] == ["bob"] and [x["title"] for x in r["conversation"]["sessions"]] == ["b2"], r)
+
+    # Only from what is said in a channel.
+    h = temp("alice", "a huddle", "in a huddle", accounts=[A["bob"]])[1]
+    count = lambda: sql("SELECT count(*) FROM conversations WHERE kind = 'topic'")[0][0]
+    was = count()
+    r = {what: code(topic("bob", x)) for what, x in (("direct", said("alice", str(A["bob"]), "between us")), ("topic", said("alice", lone, "in a topic")), ("huddle", h["message_id"]))}
+    ok("none from a direct message, another topic or a huddle, though bob reads them all", set(r.values()) == {(404, "not-found")} and count() == was
+       and [ask("GET", f"/v1/conversations/{x}/messages", "bob")[0] for x in (lone, h["conversation"]["id"])] == [200] * 2, r)
 
 
 def at_once():
@@ -1029,7 +1038,7 @@ def main():
     root = os.path.dirname(HERE)
     out = next((d for d in (f"{root}/docs/test-runs", f"{root}/../docs/test-runs") if os.path.isdir(d)), None)
     if out:
-        open(f"{out}/{run.lower()}-channels.txt", "w").write("\n".join(P.OUT) + "\n")
+        open(f"{out}/{run.lower()}-{NAME}.txt", "w").write("\n".join(P.OUT) + "\n")
     print(f"failed steps: {P.FAILS}")
     if not os.environ.get("KEEP"):
         subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "down"], capture_output=True)

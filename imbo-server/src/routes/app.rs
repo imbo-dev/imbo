@@ -15,9 +15,10 @@ use super::groups::{cancel_group, close_requests, lock_group, post_notice};
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::state::St;
-use crate::{avatar, delivery, pay, push, safety};
+use crate::{avatar, delivery, forwards, pay, push, safety};
 
 const MAX_PUSH_TOKEN: usize = 200;
+const MAX_TZ: usize = 64;
 
 /// API-049–051 change only the App sign-in the request came with.
 fn app_only(c: &Caller) -> ApiResult<Uuid> {
@@ -72,6 +73,14 @@ pub async fn register_push(
             "locale must be en or zh-Hans.",
         ));
     }
+    // Only one the database can tell the time in.
+    let tz = req.tz.filter(|tz| (1..=MAX_TZ).contains(&tz.len()));
+    let known = sqlx::query("SELECT now() AT TIME ZONE $1")
+        .bind(&tz)
+        .execute(&st.db)
+        .await
+        .is_ok();
+    let tz = tz.filter(|_| known);
     let mut tx = st.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(6, hashtext($1))")
         .bind(token)
@@ -82,13 +91,16 @@ pub async fn register_push(
         .bind(app)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE app_sessions SET push_token = $1, locale = $3, api = $4 WHERE id = $2")
-        .bind(token)
-        .bind(app)
-        .bind(&req.locale)
-        .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE app_sessions SET push_token = $1, locale = $3, api = $4, tz = $5 WHERE id = $2",
+    )
+    .bind(token)
+    .bind(app)
+    .bind(&req.locale)
+    .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
+    .bind(&tz)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -139,8 +151,12 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     // who can see where it did, or once could, as their read marks and the
     // record of who came and went tell.
     let holders: Vec<i32> = sqlx::query_scalar(
-        "WITH places AS (
-           SELECT conversation_id AS id FROM messages WHERE from_account = $1
+        "WITH RECURSIVE cards (id) AS (
+           SELECT forward_id FROM forward_items WHERE from_account = $1
+           UNION SELECT i.forward_id FROM forward_items i JOIN cards ON i.inner_id = cards.id
+         ), places AS (
+           SELECT conversation_id AS id FROM messages
+           WHERE from_account = $1 OR forward_id IN (SELECT id FROM cards)
            UNION SELECT conversation_id FROM channel_events WHERE by_account = $1 OR $1 = ANY(accounts)
          ), who AS (
            SELECT unnest(imbo_readers(c)) AS id FROM conversations c JOIN places p ON p.id = c.id
@@ -166,6 +182,10 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM blocks WHERE account_id = $1 OR blocked_id = $1")
+        .bind(me)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM alerts WHERE account_id = $1")
         .bind(me)
         .execute(&mut *tx)
         .await?;
@@ -258,6 +278,16 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .bind(me)
         .execute(&mut *tx)
         .await?;
+    // What others forwarded of his stays without his words, and nothing
+    // holds the cards of his own any more.
+    forwards::forget(&mut tx, me).await?;
+    let cards: Vec<i64> = sqlx::query_scalar("SELECT id FROM forwards WHERE account_id = $1")
+        .bind(me)
+        .fetch_all(&mut *tx)
+        .await?;
+    for card in cards {
+        forwards::sweep(&mut *tx, Some(card)).await?;
+    }
     // Huddles are left as groups are, and a topic's or a huddle's title is
     // something its opener wrote.
     sqlx::query("DELETE FROM channel_people WHERE account_id = $1")

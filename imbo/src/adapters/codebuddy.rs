@@ -15,11 +15,11 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, allow_rule, drop_empty,
-    edit_json, hook_command, object, on_path, read_json, remember, remembered_all, run, server_env,
-    set_hook,
+    Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, allow_rule,
+    drop_empty, edit_json, hook_command, object, on_path, read_json, remember, remembered_all, run,
+    server_env, set_hook,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 
 /// The oldest version Imbo was tried with.
 const MIN_VERSION: [u32; 3] = [2, 191, 3];
@@ -194,20 +194,25 @@ impl Adapter for CodeBuddy {
         ]
     }
 
-    fn consent(&self) -> Option<String> {
-        (!allowed()).then(|| {
-            format!(
+    fn more(&self, _home: &Home) -> Option<More> {
+        (!allowed()).then(|| More {
+            question: format!(
                 "Let CodeBuddy Code run Imbo's tools without asking you each time? Your agent can then send and read messages on its own. It adds {RULE} to permissions.allow, which covers any MCP server named imbo and nothing else"
-            )
+            ),
+            change: (settings_file(), format!("permissions.allow: {RULE}")),
+            optional: false,
+            unset: "",
         })
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "CodeBuddy Code  {}  mcpServers.imbo; {}  {RULE} in permissions.allow, SessionStart and UserPromptSubmit hooks",
-            tilde(&mcp_file()),
-            tilde(&settings_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (mcp_file(), "mcpServers.imbo".into()),
+            (
+                settings_file(),
+                format!("{RULE} in permissions.allow, SessionStart and UserPromptSubmit hooks"),
+            ),
+        ]
     }
 
     fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {

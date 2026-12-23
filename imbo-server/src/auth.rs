@@ -63,7 +63,9 @@ pub struct Caller {
     pub app: Option<Uuid>,
     /// It is the person: signed in with a code from their email, from their
     /// phone, or on the web. Not a computer's own sign-in or what is made of
-    /// it: every program and session on that computer can read those.
+    /// it: every program and session on that computer can read those. A server
+    /// without the apps can count its terminals too (`IMBO_TRUST_TERMINAL`), but
+    /// never an App sign-in made there, nor a session that says it is one.
     pub confirmed: bool,
     /// The client knows channels; the others see each group as one
     /// conversation, its main channel.
@@ -286,6 +288,8 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: None,
         app: Some(app),
+        // Never with IMBO_TRUST_TERMINAL either: an App sign-in can change the
+        // email and delete the account, and any program there can make one.
         confirmed: !from_computer,
         channels: false,
     })
@@ -357,10 +361,10 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         account_id,
         name,
         device_id,
+        confirmed: actor.is_none() && st.cfg.trust_terminal,
         actor,
         web: None,
         app: None,
-        confirmed: false,
         channels: false,
     })
 }
@@ -417,6 +421,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PUT, "/v1/messages/{id}/like"),
     (Method::DELETE, "/v1/messages/{id}/like"),
     (Method::GET, "/v1/messages/{id}/receipts"),
+    (Method::GET, "/v1/messages/{id}/forward"),
+    (Method::POST, "/v1/forwards"),
     (Method::GET, "/v1/billing"),
     (Method::POST, "/v1/billing/checkout"),
     (Method::POST, "/v1/billing/portal"),
@@ -439,6 +445,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::POST, "/v1/me/download-link"),
+    (Method::GET, "/v1/me/alerts"),
+    (Method::PATCH, "/v1/me/alerts"),
     (Method::GET, "/v1/events"),
     (Method::GET, "/v1/programs"),
     (Method::POST, "/v1/programs/off"),
@@ -474,6 +482,9 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PATCH, "/v1/topics/{id}"),
     (Method::POST, "/v1/topics/{id}/close"),
     (Method::POST, "/v1/topics/{id}/reopen"),
+    (Method::GET, "/v1/topics/{id}/draft"),
+    (Method::POST, "/v1/topics/{id}/draft"),
+    (Method::DELETE, "/v1/topics/{id}/draft"),
     (Method::POST, "/v1/temps"),
     (Method::POST, "/v1/temps/{id}/channel"),
     (Method::POST, "/v1/links/{code}/join"),
@@ -488,6 +499,8 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::POST, "/v1/me/download-link"),
+    (Method::GET, "/v1/me/alerts"),
+    (Method::PATCH, "/v1/me/alerts"),
     (Method::POST, "/v1/devices/{id}/sessions"),
     (Method::POST, "/v1/devices/{id}/folders"),
     (Method::GET, "/v1/spawns/{id}"),
@@ -594,6 +607,23 @@ pub async fn unread_count(st: &St, agent: Uuid) -> Result<i64, sqlx::Error> {
     .await
 }
 
+/// What never reaches a handler, such as an ID in the path or a number in
+/// the query that isn't one, axum turns away in plain text. It goes out as a
+/// problem like every other error.
+async fn as_problem(res: Response) -> Response {
+    let text = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|t| t.as_bytes().starts_with(b"text/plain"));
+    if res.status() != StatusCode::BAD_REQUEST || !text {
+        return res;
+    }
+    let why = axum::body::to_bytes(res.into_body(), 16 * 1024)
+        .await
+        .unwrap_or_default();
+    err(ErrorCode::InvalidRequest, String::from_utf8_lossy(&why)).into_response()
+}
+
 /// Request id, no-store unless the route set its own caching (API-047),
 /// and the problem `instance` for every route.
 pub async fn common(req: Request, next: Next) -> Response {
@@ -604,7 +634,8 @@ pub async fn common(req: Request, next: Next) -> Response {
         .filter(|v| !v.is_empty() && v.len() <= 64)
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::now_v7().to_string());
-    let mut res = REQUEST_ID.scope(id.clone(), next.run(req)).await;
+    let run = async { as_problem(next.run(req).await).await };
+    let mut res = REQUEST_ID.scope(id.clone(), run).await;
     let h = res.headers_mut();
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -615,13 +646,23 @@ pub async fn common(req: Request, next: Next) -> Response {
     res
 }
 
-/// Cross-origin access for the web app only, with cookies (DESIGN §8).
+/// Where a group link opens. A page there reads what the link shows.
+const SITE_ORIGIN: &str = "https://imbo.dev";
+
+/// Cross-origin access with cookies: all of it for the web app, and for the
+/// site only what a group link shows (DESIGN §8).
 pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
+    let link = req.method() == Method::GET
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/v1/links/")
+            .is_some_and(|code| !code.contains('/'));
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o))
+        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o) || (link && *o == SITE_ORIGIN))
         .and_then(|o| HeaderValue::from_str(o).ok());
     let Some(origin) = origin else {
         return next.run(req).await;

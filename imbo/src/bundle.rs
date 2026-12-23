@@ -188,13 +188,13 @@ fn id_of(app: &Path) -> Option<String> {
     let mut cmd = Command::new("plutil");
     cmd.args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist"));
-    let out = within(cmd, SHELL).filter(|o| o.status.success())?;
+    let out = within(cmd, SHELL).ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// PATH, and where the tools keep their files, as the person's own terminal
 /// has them.
-fn login_env() -> Vec<(String, String)> {
+pub fn login_env() -> Vec<(String, String)> {
     const FROM: &str = "__imbo__";
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = Command::new(shell);
@@ -277,7 +277,7 @@ fn moved_to(id: &str) -> Option<PathBuf> {
     }
     let mut cmd = Command::new("mdfind");
     cmd.arg(format!("kMDItemCFBundleIdentifier == '{id}'"));
-    let out = within(cmd, Duration::from_secs(20))?;
+    let out = within(cmd, Duration::from_secs(20)).ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(PathBuf::from)

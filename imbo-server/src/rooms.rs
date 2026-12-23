@@ -268,7 +268,7 @@ struct ChatRow {
 
 /// The rows of `conversations` picked, each with the reader's own settings
 /// as `c`. `$1` is the reader, `$2` the accounts they block.
-const PICK: &str = "SELECT c.*, coalesce(cp.read_up_to, 0) AS read_up_to, coalesce(cp.pinned, false) AS pinned,
+pub const PICK: &str = "SELECT c.*, coalesce(cp.read_up_to, 0) AS read_up_to, coalesce(cp.pinned, false) AS pinned,
        coalesce(cp.marked_unread, false) AS marked_unread,
        imbo_notify_level(c.kind, cp.notify, coalesce(cp.muted, false)) AS level
 FROM conversations c LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND cp.conversation_id = c.id";
@@ -286,7 +286,7 @@ WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND to
 /// the inbox, and what came after `read_up_to` without going there. In the
 /// others it is what came after from someone else, or named the reader. A
 /// topic counts for those in it.
-const COUNT: &str = "SELECT
+pub const COUNT: &str = "SELECT
   CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.n, 0) + CASE
     WHEN c.last_id > c.read_up_to THEN (SELECT count(*) FROM (
       SELECT 1 FROM messages m

@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::Engine;
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, AskContent, MessageView};
+use imbo_proto::api::{
+    Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView,
+};
 use imbo_proto::local::{LocalFile, LocalRequest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -20,8 +22,9 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, REFUSED,
-    Registration, changed, clean_argv, command, env, hook_command, on_path, other, run, server_env,
+    Adapter, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft, Paste,
+    PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
+    hook_command, on_path, other, run, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -324,17 +327,23 @@ impl Adapter for Claude {
         trusted_folders()
     }
 
-    /// Trust covers the folders below.
+    /// Trust covers the folders below. In a Git repository Claude Code only
+    /// ever asks about, and notes down, its root.
+    fn trusted(&self, path: &Path) -> Option<Folder> {
+        covered(&trusted_folders(), path)
+    }
+
     fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
         Box::pin(async move {
             let path = path.to_path_buf();
             let done = tokio::task::spawn_blocking(move || {
                 let folders = trusted_folders();
+                if let Some(f) = covered(&folders, &path) {
+                    return Ok(f);
+                }
                 let near = super::nearest(&folders, &path);
                 let config = near.map_or_else(default_dir, |f| f.config.clone());
-                if !near.is_some_and(|f| path.starts_with(&f.path)) {
-                    trust_in(&config, &path)?;
-                }
+                trust_in(&config, &path)?;
                 Ok(Folder { path, config })
             });
             done.await.map_err(|e| e.to_string())?
@@ -523,6 +532,10 @@ impl Adapter for Claude {
         .collect()
     }
 
+    fn drafter(&self) -> Option<&dyn Drafter> {
+        Some(self)
+    }
+
     fn paste(&self) -> Paste {
         Paste::Numbered(
             " Images the user pasted in this session ([Image #N]): put the numbers in images to send them as attachments.",
@@ -543,11 +556,14 @@ impl Adapter for Claude {
         &["claude", "/@anthropic-ai/claude-code/", "/claude/versions/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Claude Code  {}  plugin imbo; {CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it",
-            tilde(&settings())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (config_dir().join("plugins"), "plugin imbo".into()),
+            (
+                settings(),
+                format!("{CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it"),
+            ),
+        ]
     }
 
     /// The plugin brings the MCP server and the hooks; the allow rule
@@ -576,6 +592,115 @@ impl Adapter for Claude {
         }
         let _ = allow_tools(false);
         revert_inbound(home);
+    }
+}
+
+impl Drafter for Claude {
+    fn folder(&self, session_id: &str) -> Option<Folder> {
+        let open = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| (s.pid, s.dir.clone()));
+        let (dir, transcript) = find_transcript(session_id).unzip();
+        let (pid, open_dir) = open.unzip();
+        Some(Folder {
+            path: transcript
+                .and_then(|t| self.opened_in(&t))
+                .or_else(|| crate::procs::cwd(pid?))?,
+            config: open_dir.or(dir)?,
+        })
+    }
+
+    /// Safe mode leaves the sign-in and the model of the settings, and none
+    /// of the hooks, plugins, MCP servers and instructions.
+    fn command(
+        &self,
+        folder: &Folder,
+        rules: &str,
+        scratch: &Path,
+    ) -> Result<std::process::Command, String> {
+        let claude = claude_bin().ok_or("Claude Code isn't installed where Imbo can find it.")?;
+        let mut cmd = std::process::Command::new(claude);
+        cmd.args([
+            "-p",
+            "--safe-mode",
+            "--tools",
+            "",
+            "--no-session-persistence",
+        ])
+        .args(["--output-format", "json", "--system-prompt", rules]);
+        let own = own_model(&folder.path);
+        if !own.is_empty() {
+            let at = scratch.join("settings.json");
+            crate::paths::write_private(&at, Value::Object(own).to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+            cmd.arg("--settings").arg(at);
+        }
+        in_dir(&mut cmd, &folder.config);
+        cmd.env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env("DISABLE_AUTOUPDATER", "1");
+        Ok(cmd)
+    }
+
+    fn read(&self, out: &std::process::Output) -> Result<String, NoDraft> {
+        let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return Err(NoDraft(DRAFT_OTHER, complaint(out)));
+        };
+        let text = v["result"].as_str().unwrap_or_default();
+        if v["is_error"] == true {
+            let reason = failed(v["api_error_status"].as_i64(), text);
+            return Err(NoDraft(reason, text.into()));
+        }
+        Ok(text.into())
+    }
+}
+
+/// Whose model a folder's own settings use, which Claude Code would only
+/// read there: another sign-in than elsewhere may be the one that pays.
+fn own_model(folder: &Path) -> Map<String, Value> {
+    let (mut own, mut vars) = (Map::new(), Map::new());
+    for name in ["settings.json", "settings.local.json"] {
+        let Some(mut v) = std::fs::read(folder.join(".claude").join(name))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Map<String, Value>>(&b).ok())
+        else {
+            continue;
+        };
+        if let Some(Value::Object(more)) = v.remove("env") {
+            vars.extend(more);
+        }
+        for key in ["model", "apiKeyHelper"] {
+            own.extend(v.remove(key).map(|it| (key.to_string(), it)));
+        }
+    }
+    if !vars.is_empty() {
+        own.insert("env".into(), Value::Object(vars));
+    }
+    own
+}
+
+/// Why a run failed, from Claude Code's words for it, which are not in its
+/// public docs (risk in DESIGN §28).
+fn failed(status: Option<i64>, text: &str) -> &'static str {
+    const SIGNED_OUT: [&str; 3] = ["/login", "invalid api key", "failed to authenticate"];
+    const QUOTA: [&str; 6] = [
+        "you've hit your",
+        "usage limit reached",
+        "out of extra usage",
+        "out of usage",
+        "credit balance is too low",
+        "spend limit",
+    ];
+    let text = text.to_lowercase().replace('’', "'");
+    let says = |any: &[&str]| any.iter().any(|t| text.contains(t));
+    match status {
+        _ if says(&QUOTA) => DRAFT_QUOTA,
+        Some(401) => DRAFT_SIGNED_OUT,
+        _ if says(&SIGNED_OUT) => DRAFT_SIGNED_OUT,
+        _ => DRAFT_OTHER,
     }
 }
 
@@ -860,6 +985,7 @@ fn plugin_args() -> Vec<String> {
 
 /// Run `cmd` with the config directory `dir`, as no session.
 fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
+    cmd.env("PATH", crate::paths::path());
     if dir == default_dir() {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     } else {
@@ -901,6 +1027,16 @@ fn trusted_folders() -> Vec<Folder> {
     list.into_iter()
         .map(|(path, (_, config))| Folder { path, config })
         .collect()
+}
+
+/// `path`, when it is one of `folders` or below one, with the config
+/// directory of the nearest.
+fn covered(folders: &[Folder], path: &Path) -> Option<Folder> {
+    let near = super::nearest(folders, path).filter(|f| path.starts_with(&f.path))?;
+    Some(Folder {
+        path: path.into(),
+        config: near.config.clone(),
+    })
 }
 
 /// Where Claude Code keeps what it knows of folders, for the config
@@ -1592,6 +1728,88 @@ mod tests {
         json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": b64(data) } })
     }
 
+    fn printed(v: Value) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: v.to_string().into_bytes(),
+            stderr: vec![],
+        }
+    }
+
+    #[test]
+    fn a_draft_is_told_from_what_stopped_it() {
+        let read = |v| Drafter::read(&CLAUDE, &printed(v));
+        // The words of an error are fine in a draft.
+        let text = "Credit balance is too low: Bob tops it up on Friday.";
+        let ok = json!({ "is_error": false, "api_error_status": null, "result": text });
+        assert_eq!(read(ok), Ok(text.into()));
+        for (status, text, reason) in [
+            (None, "Not logged in · Please run /login", DRAFT_SIGNED_OUT),
+            (
+                Some(401),
+                "OAuth token revoked · Please run /login",
+                DRAFT_SIGNED_OUT,
+            ),
+            (
+                Some(401),
+                "Invalid API key · Fix external API key",
+                DRAFT_SIGNED_OUT,
+            ),
+            (Some(401), "API Error: 401 bad token", DRAFT_SIGNED_OUT),
+            (
+                Some(429),
+                "You've hit your session limit · resets 3pm",
+                DRAFT_QUOTA,
+            ),
+            (Some(400), "Credit balance is too low", DRAFT_QUOTA),
+            (
+                None,
+                "You're out of usage credits · /usage-credits to buy more",
+                DRAFT_QUOTA,
+            ),
+            (
+                Some(429),
+                "API Error: Server is temporarily limiting requests (not your usage limit)",
+                DRAFT_OTHER,
+            ),
+            (Some(400), "API Error: 400 no such model", DRAFT_OTHER),
+        ] {
+            let v = json!({ "is_error": true, "api_error_status": status, "result": text });
+            assert_eq!(read(v), Err(NoDraft(reason, text.into())));
+        }
+        let mut old = printed(json!(""));
+        old.stdout = vec![];
+        old.stderr = b"error: unknown option '--safe-mode'\n".to_vec();
+        let said = NoDraft(DRAFT_OTHER, "error: unknown option '--safe-mode'".into());
+        assert_eq!(Drafter::read(&CLAUDE, &old), Err(said));
+    }
+
+    #[test]
+    fn a_folder_with_a_sign_in_of_its_own_keeps_it() {
+        let folder = std::env::temp_dir().join(format!("imbo-own-{}", uuid::Uuid::now_v7()));
+        assert!(own_model(&folder).is_empty());
+        let dir = folder.join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://a.test", "TEAM": "1" },
+            "model": "haiku",
+            "hooks": { "Stop": [] }
+        });
+        let mine = json!({ "env": { "ANTHROPIC_BASE_URL": "https://b.test" } });
+        std::fs::write(dir.join("settings.json"), shared.to_string()).unwrap();
+        std::fs::write(dir.join("settings.local.json"), mine.to_string()).unwrap();
+        let own = Value::Object(own_model(&folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(
+            own,
+            json!({
+                "model": "haiku",
+                "env": { "ANTHROPIC_BASE_URL": "https://b.test", "TEAM": "1" }
+            })
+        );
+    }
+
     fn window(socket: Option<&str>) -> Session {
         Session {
             pid: 7,
@@ -1732,6 +1950,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(title(4242, &dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trust_covers_the_folders_below() {
+        let dir = std::env::temp_dir().join(format!("imbo-covered-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app/api/v2")).unwrap();
+        std::fs::create_dir_all(dir.join("app-2")).unwrap();
+        let at = std::fs::canonicalize(&dir).unwrap();
+        let home = std::fs::canonicalize(user_home()).unwrap();
+        // Two config directories: one knows app and the home folder, the
+        // other a folder in app.
+        let known = |config: &str, paths: &[PathBuf]| -> Vec<Folder> {
+            let config = at.join(config);
+            let yes = json!({ "hasTrustDialogAccepted": true });
+            let all = paths
+                .iter()
+                .map(|p| (p.to_string_lossy().into_owned(), yes.clone()));
+            let all: serde_json::Map<String, Value> = all.collect();
+            std::fs::create_dir_all(&config).unwrap();
+            let text = json!({ "projects": all }).to_string();
+            std::fs::write(config.join(".claude.json"), text).unwrap();
+            let found = trusted_in(&config).into_iter();
+            found
+                .map(|path| Folder {
+                    path,
+                    config: config.clone(),
+                })
+                .collect()
+        };
+        let mut folders = known("one", &[at.join("app"), home.clone(), "/".into()]);
+        folders.extend(known("two", &[at.join("app/api")]));
+        let config = |path: PathBuf| {
+            covered(&folders, &path).map(|f| {
+                assert_eq!(f.path, path);
+                f.config.file_name().unwrap().to_owned()
+            })
+        };
+        assert_eq!(config(at.join("app")), Some("one".into()));
+        assert_eq!(config(at.join("app/web")), Some("one".into()));
+        assert_eq!(config(at.join("app/api/v2")), Some("two".into()));
+        assert_eq!(config(at.join("app-2")), None);
+        assert_eq!(config(at.clone()), None);
+        assert_eq!(config(home.join("elsewhere")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
