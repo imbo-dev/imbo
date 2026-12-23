@@ -113,7 +113,7 @@ class Mac:
         return until(lambda: (lambda s: s["connected"] and s)(self.ask(op="status")), wait)
 
     def daemons(self):
-        out = subprocess.run(["ps", "-axwwE", "-o", "pid=,command="], capture_output=True, text=True).stdout
+        out = subprocess.run(["ps", "-axwwE", "-o", "pid=,command="], capture_output=True, text=True, errors="replace").stdout
         return [int(l.split()[0]) for l in out.splitlines() if "imbo daemon " in l and f"IMBO_HOME={self.imbo}" in l.split()]
 
     def loaded(self):

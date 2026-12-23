@@ -254,6 +254,8 @@ def tc492():
     i = P.ids()
     fake("bob", "492001", "t492a")
     fake("carol", "492101", "t492c")
+    sessions_of("alice", "bob", ["492001"])
+    sessions_of("alice", "carol", ["492101"])
     _, mine = call("GET", "/v1/agents", bearer=tok("bob"))[:2]
     _, theirs = call("GET", "/v1/agents", bearer=tok("carol"))[:2]
     bob_s = next(a["id"] for a in mine["agents"] if a["short_id"] == "492001")
