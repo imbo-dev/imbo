@@ -426,7 +426,6 @@ fn der_item(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     (t == tag && rest.len() >= len).then(|| rest.split_at(len))
 }
 
-/// Both IMBO_REVIEW_EMAIL and IMBO_REVIEW_CODE, or no review sign-in.
 fn download_url(set: Option<String>) -> anyhow::Result<String> {
     let url = set.unwrap_or_else(|| "https://imbo.dev".into());
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -435,6 +434,7 @@ fn download_url(set: Option<String>) -> anyhow::Result<String> {
     Ok(url)
 }
 
+/// Both IMBO_REVIEW_EMAIL and IMBO_REVIEW_CODE, or no review sign-in.
 fn review_from_env() -> anyhow::Result<Option<Review>> {
     let (Some(email), Some(code)) = (var("IMBO_REVIEW_EMAIL"), var("IMBO_REVIEW_CODE")) else {
         return Ok(None);
