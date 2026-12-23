@@ -30,9 +30,16 @@ import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("parity", os.path.join(HERE, "parity-tests.py"))
-P = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(P)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, f"{name}-tests.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+P, E = load("parity"), load("events")
 L, OUT = P.L, P.OUT
 CASE = ""
 STEP = 0
@@ -698,7 +705,15 @@ def case_address():
     _, key, secret = add(pc, callback=at.url)
     at.answers = [500]
     id, actor = begin(pc, key, key="error-8841")
+    app, seen = P.app_token("dave@imbo.test"), []
+    page = E.Conn(Authorization=f"Bearer {app}")
     pc.report(id, actor, "done", result={"n": 1})
+    end = time.time() + 10
+    while time.time() < end and seen[-1:] != [("delivered", 2)]:
+        if "programs" in page.areas(0.2):
+            call = req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]["calls"][-1]
+            seen.append((call["state"], call["attempts"]))
+    ok("每试完一次都告诉主人：没成的看得到试过一次，送到的看得到送到了", seen[-2:] == [("trying", 1), ("delivered", 2)], str(seen))
     kinds = at.wait(2)
     _, h, body = at.got[-1]
     h = {k.lower(): v for k, v in h.items()}
