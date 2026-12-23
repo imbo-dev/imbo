@@ -225,10 +225,14 @@ async fn ring(
     kind: Kind,
     write: impl Fn(Option<&str>) -> Note,
 ) -> Result<(), sqlx::Error> {
-    let badge = badge(st, account).await?;
-    for a in alike(phones, kind) {
+    let phones = alike(phones, kind);
+    let badge = match phones.iter().any(|a| a.badge) {
+        true => Some(badge(st, account).await?),
+        false => None,
+    };
+    for a in phones {
         let mut n = write(a.locale.as_deref());
-        (n.quiet, n.badge) = (a.quiet, a.badge.then_some(badge));
+        (n.quiet, n.badge) = (a.quiet, badge.filter(|_| a.badge));
         send(st, message, account, &a.phones, &n).await?;
     }
     Ok(())
