@@ -95,12 +95,16 @@ jobs:
           cp install.sh art/install.sh
           echo "${GITHUB_REF_NAME#v}" > art/version
           cd art && sha256sum imbo-*.tar.gz > checksums.txt && cat checksums.txt
-      # The newest release has the Android app (mobile/scripts/android.sh puts it there); the new one carries it on, so
-      # releases/latest/download/Imbo-android.apk keeps working.
-      - name: carry the Android app over
+      # The newest release has the Android app (mobile/scripts/android.sh puts it there) and the desktop app with
+      # desktop.json, where it looks for updates (scripts/release.sh of imbo-desktop puts them there); the new one carries
+      # them on, so releases/latest/download/… keeps working.
+      - name: carry the Android and desktop apps over
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download --pattern Imbo-android.apk --dir art || echo "the newest release has no Imbo-android.apk"
+        run: |
+          for f in Imbo-android.apk 'Imbo-macos-*.zip' desktop.json; do
+            gh release download --pattern "$f" --dir art || echo "the newest release has no $f"
+          done
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}

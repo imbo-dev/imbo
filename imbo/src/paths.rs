@@ -1,5 +1,6 @@
 //! Local files under `~/.imbo` (or `IMBO_HOME`).
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -161,6 +162,20 @@ impl Home {
         );
     }
 
+    pub fn add_tool(&self, id: &str) {
+        let mut all = self.tools();
+        if !all.iter().any(|t| t == id) {
+            all.push(id.into());
+            self.save_tools(&all.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    /// Folders to look for commands in besides PATH, one a line: those of
+    /// tools installed after the service was set up with the PATH of then.
+    pub fn more_path(&self) -> PathBuf {
+        self.state().join("path")
+    }
+
     pub fn ensure(&self) -> anyhow::Result<()> {
         for d in [self.dir.clone(), self.logs(), self.state()] {
             std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
@@ -265,10 +280,17 @@ pub fn hostname() -> String {
     "computer".into()
 }
 
-/// Find an executable on PATH.
+/// Where to look for commands: PATH, then the folders in `Home::more_path`.
+pub fn path() -> OsString {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let more = std::fs::read_to_string(Home::resolve().more_path()).unwrap_or_default();
+    let more = more.lines().map(PathBuf::from);
+    std::env::join_paths(std::env::split_paths(&own).chain(more)).unwrap_or(own)
+}
+
+/// Find an executable on [`path`].
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    std::env::split_paths(&path())
         .map(|d| d.join(name))
         .find(|p| {
             p.metadata()

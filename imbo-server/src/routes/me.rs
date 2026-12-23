@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::Body;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
+use crate::mail::Lang;
 use crate::state::St;
 use crate::views;
 
@@ -127,6 +128,7 @@ pub async fn rename(
 pub async fn send_download_link(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
+    headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
     let limit = |key: &str, max, window, detail: &str| {
         let key = format!("download-{key}:{}", c.account_id);
@@ -155,7 +157,7 @@ pub async fn send_download_link(
     // The store reviewers' address gets no mail.
     if st.cfg.review_code(&email).is_none() {
         st.mailer
-            .send_download(&email, &st.cfg.download_url)
+            .send_download(&email, &st.cfg.download_url, Lang::of(&headers))
             .await
             .map_err(|e| {
                 warn!(error = %e, "send download link failed");

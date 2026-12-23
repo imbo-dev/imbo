@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 
 use super::sockets::{Sockets, extension};
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, run,
-    write_text,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path,
+    run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
@@ -147,8 +147,8 @@ impl Adapter for CmdCode {
         &["command-code", "commandcode", "/command-code/"]
     }
 
-    fn changes(&self) -> String {
-        format!("Command Code  {}  mod imbo", tilde(&mod_file()))
+    fn changes(&self) -> Vec<Change> {
+        vec![(mod_file(), "mod imbo".into())]
     }
 
     /// Command Code loads mods when a session starts.

@@ -15,11 +15,11 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_key, env,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, drop_key, env,
     hook_command, our_hook, read_json, remember, remembered, remembered_all, server_env, set_key,
     write_json, write_text,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 
 /// The oldest version Imbo was tried with. The unified package says
 /// `grok 2.0.25 (public 1.0.116)`, the plain one `grok 1.0.116`.
@@ -227,12 +227,17 @@ impl Adapter for Grok {
         &["grok", "gork", "agent-host", "/.grok/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Grok Build  {}  mcp_servers.imbo, {RULE} and the listener command in permission.allow; {}  SessionStart, SessionEnd and Stop hooks",
-            tilde(&config_file()),
-            tilde(&hooks_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (
+                config_file(),
+                format!("mcp_servers.imbo, {RULE} and the listener command in permission.allow"),
+            ),
+            (
+                hooks_file(),
+                "SessionStart, SessionEnd and Stop hooks".into(),
+            ),
+        ]
     }
 
     /// Grok reads these when a session starts.

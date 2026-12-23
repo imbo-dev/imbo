@@ -599,6 +599,23 @@ pub async fn unread_count(st: &St, agent: Uuid) -> Result<i64, sqlx::Error> {
     .await
 }
 
+/// What never reaches a handler, such as an ID in the path or a number in
+/// the query that isn't one, axum turns away in plain text. It goes out as a
+/// problem like every other error.
+async fn as_problem(res: Response) -> Response {
+    let text = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|t| t.as_bytes().starts_with(b"text/plain"));
+    if res.status() != StatusCode::BAD_REQUEST || !text {
+        return res;
+    }
+    let why = axum::body::to_bytes(res.into_body(), 16 * 1024)
+        .await
+        .unwrap_or_default();
+    err(ErrorCode::InvalidRequest, String::from_utf8_lossy(&why)).into_response()
+}
+
 /// Request id, no-store unless the route set its own caching (API-047),
 /// and the problem `instance` for every route.
 pub async fn common(req: Request, next: Next) -> Response {
@@ -609,7 +626,8 @@ pub async fn common(req: Request, next: Next) -> Response {
         .filter(|v| !v.is_empty() && v.len() <= 64)
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::now_v7().to_string());
-    let mut res = REQUEST_ID.scope(id.clone(), next.run(req)).await;
+    let run = async { as_problem(next.run(req).await).await };
+    let mut res = REQUEST_ID.scope(id.clone(), run).await;
     let h = res.headers_mut();
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -620,13 +638,23 @@ pub async fn common(req: Request, next: Next) -> Response {
     res
 }
 
-/// Cross-origin access for the web app only, with cookies (DESIGN §8).
+/// Where a group link opens. A page there reads what the link shows.
+const SITE_ORIGIN: &str = "https://imbo.dev";
+
+/// Cross-origin access with cookies: all of it for the web app, and for the
+/// site only what a group link shows (DESIGN §8).
 pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
+    let link = req.method() == Method::GET
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/v1/links/")
+            .is_some_and(|code| !code.contains('/'));
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o))
+        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o) || (link && *o == SITE_ORIGIN))
         .and_then(|o| HeaderValue::from_str(o).ok());
     let Some(origin) = origin else {
         return next.run(req).await;

@@ -13,11 +13,12 @@ use imbo_proto::local::{LocalFile, LocalRequest};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, allow_rule, drop_empty,
-    edit_json, env, hook_command, object, our_hook, remember, remembered_all, server_env,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, allow_rule,
+    drop_empty, edit_json, env, hook_command, object, our_hook, remember, remembered_all,
+    server_env,
 };
 use crate::local::{Heard, Local};
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 
 /// Cursor drops hook context over 10000 characters, counted together with
 /// other hooks' context.
@@ -210,13 +211,15 @@ impl Adapter for Cursor {
         &["cursor-agent", "/cursor-agent/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Cursor  {}  mcpServers.imbo; {}  stop, preToolUse, postToolUse, beforeSubmitPrompt hooks; {}  {RULE} in permissions.allow",
-            tilde(&mcp_file()),
-            tilde(&hooks_file()),
-            tilde(&cli_config())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (mcp_file(), "mcpServers.imbo".into()),
+            (
+                hooks_file(),
+                "stop, preToolUse, postToolUse, beforeSubmitPrompt hooks".into(),
+            ),
+            (cli_config(), format!("{RULE} in permissions.allow")),
+        ]
     }
 
     /// The command line reads these files when it starts.

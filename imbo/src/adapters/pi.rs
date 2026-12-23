@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 
 use super::sockets::{Sockets, extension};
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, run,
-    write_text,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path,
+    run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
@@ -133,8 +133,8 @@ impl Adapter for Pi {
         &["pi", "/pi-coding-agent/"]
     }
 
-    fn changes(&self) -> String {
-        format!("pi  {}  extension imbo", tilde(&extension_file()))
+    fn changes(&self) -> Vec<Change> {
+        vec![(extension_file(), "extension imbo".into())]
     }
 
     /// pi loads extensions when a session starts.

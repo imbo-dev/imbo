@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 
 use super::sockets::{Sockets, extension};
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, run,
-    write_text,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path,
+    run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
@@ -145,8 +145,8 @@ impl Adapter for Cline {
         &["cline", ".cline"]
     }
 
-    fn changes(&self) -> String {
-        format!("Cline CLI  {}  plugin imbo", tilde(&plugin_file()))
+    fn changes(&self) -> Vec<Change> {
+        vec![(plugin_file(), "plugin imbo".into())]
     }
 
     /// Cline loads plugins when a session starts.

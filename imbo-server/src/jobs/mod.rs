@@ -131,6 +131,7 @@ impl For {
 #[derive(sqlx::FromRow)]
 struct JobRow {
     id: Uuid,
+    key: String,
     program_id: Uuid,
     account_id: i32,
     name: String,
@@ -152,7 +153,7 @@ struct JobRow {
 }
 
 const JOB_SQL: &str =
-    "SELECT j.id, j.program_id, j.account_id, p.name, p.avatar_id, j.access, j.state, j.rev,
+    "SELECT j.id, j.key, j.program_id, j.account_id, p.name, p.avatar_id, j.access, j.state, j.rev,
             j.error, j.rejections, j.offline, j.created_at, j.started_at, j.due_at, j.finished_at,
             a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.online
      FROM jobs j JOIN programs p ON p.id = j.program_id LEFT JOIN agents a ON a.id = j.agent_id";
@@ -191,6 +192,8 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
     for r in rows {
         let mut v = JobView {
             id: r.id,
+            // Without one the job's ID took its place.
+            key: Some(r.key).filter(|k| whose == For::Program && *k != r.id.to_string()),
             rev: r.rev,
             error: r.error,
             rejections: r.rejections,

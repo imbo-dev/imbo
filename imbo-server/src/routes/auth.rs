@@ -28,6 +28,7 @@ use crate::auth::{
     APP_DAYS, Caller, WEB_COOKIE, new_app_token, new_token, require_web_origin, token_hash,
 };
 use crate::error::{ApiResult, err, rate_limited};
+use crate::mail::{CodeFor, Lang};
 use crate::state::St;
 
 const CODE_TTL_MIN: i64 = 10;
@@ -100,7 +101,7 @@ pub async fn request_code(
     };
     store_code(&st, &email, None, &code).await?;
     if review.is_none() {
-        mail_code(&st, &email, &code).await?;
+        mail_code(&st, &headers, &email, &code, CodeFor::SignIn).await?;
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -183,14 +184,23 @@ async fn store_code(st: &St, email: &str, account: Option<i32>, code: &str) -> A
     Ok(())
 }
 
-async fn mail_code(st: &St, email: &str, code: &str) -> ApiResult<()> {
-    st.mailer.send_code(email, code).await.map_err(|e| {
-        warn!(error = %e, "send code failed");
-        err(
-            ErrorCode::EmailSendFailed,
-            "The code could not be emailed. Try again in a minute.",
-        )
-    })
+async fn mail_code(
+    st: &St,
+    headers: &HeaderMap,
+    email: &str,
+    code: &str,
+    purpose: CodeFor,
+) -> ApiResult<()> {
+    st.mailer
+        .send_code(email, code, purpose, Lang::of(headers))
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "send code failed");
+            err(
+                ErrorCode::EmailSendFailed,
+                "The code could not be emailed. Try again in a minute.",
+            )
+        })
 }
 
 /// `/errors/account-banned`, with whom to write to (DESIGN §14).
@@ -820,7 +830,7 @@ pub async fn request_email_change(
 
     let code = new_code();
     store_code(&st, &email, Some(c.account_id), &code).await?;
-    mail_code(&st, &email, &code).await?;
+    mail_code(&st, &headers, &email, &code, CodeFor::NewEmail).await?;
     info!(
         event = "email_change_code",
         account_id = c.account_id,

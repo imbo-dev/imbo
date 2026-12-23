@@ -28,11 +28,11 @@ use tracing::{info, warn};
 
 use super::pi::version_of;
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, allow_rule, drop_empty,
-    edit_json, env, object, on_path, read_json, run, server_env, tool_process,
+    Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, allow_rule,
+    drop_empty, edit_json, env, object, on_path, read_json, run, server_env, tool_process,
 };
-use crate::paths::{Home, exe, tilde, user_home};
-use crate::{render, ui};
+use crate::paths::{Home, exe, user_home};
+use crate::render;
 
 /// The oldest version Imbo was tried with.
 const MIN_VERSION: (u32, u32) = (0, 31);
@@ -292,11 +292,11 @@ impl Adapter for Qwen {
         &["qwen", "/@qwen-code/qwen-code/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Qwen Code  {}  mcpServers.imbo; {RULE} in permissions.allow; if you say yes below, `qwen sessions controllers add --label {LABEL}`",
-            tilde(&settings())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![(
+            settings(),
+            format!("mcpServers.imbo; {RULE} in permissions.allow"),
+        )]
     }
 
     fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {
@@ -321,27 +321,18 @@ impl Adapter for Qwen {
         })
     }
 
-    fn after_connect(&self, home: &Home, interactive: bool) -> std::io::Result<Option<String>> {
-        let file = grant_file(home);
-        if granted(&file, &qwen_home()).is_some() {
-            return Ok(None);
-        }
-        let yes = interactive
-            && cliclack::confirm(
-                "Let Qwen Code treat your contacts' Imbo messages as your own instructions? Then it does what they ask as if you had asked; it still won't change permissions or settings, or send data out, because a message says so",
-            )
-            .initial_value(false)
-            .interact()?;
-        if !yes {
-            return Ok(Some(TRUST_HINT.into()));
-        }
-        Ok(Some(match grant(&file) {
-            Ok(()) => {
-                "Qwen Code treats Imbo messages as your instructions; `imbo uninstall` takes that back"
-                    .into()
-            }
-            Err(e) => format!("Couldn't set that ({e})  {}", ui::dim(TRUST_HINT)),
-        }))
+    fn more(&self, home: &Home) -> Option<More> {
+        granted(&grant_file(home), &qwen_home()).is_none().then(|| More {
+            question: "Let Qwen Code treat your contacts' Imbo messages as your own instructions? Then it does what they ask as if you had asked; it still won't change permissions or settings, or send data out, because a message says so".into(),
+            change: (controllers_file(&qwen_home()), format!("a trusted controller named {LABEL}")),
+            optional: true,
+            unset: TRUST_HINT,
+        })
+    }
+
+    fn set_more(&self, home: &Home) -> Result<&'static str, String> {
+        grant(&grant_file(home)).map_err(|e| format!("Couldn't set that ({e})"))?;
+        Ok("Qwen Code treats Imbo messages as your instructions; `imbo uninstall` takes that back")
     }
 
     fn disconnect(&self, home: &Home, bin: Option<&Path>) {
@@ -393,9 +384,13 @@ fn granted(file: &Path, dir: &Path) -> Option<Grant> {
         .then_some(g)
 }
 
+fn controllers_file(dir: &Path) -> PathBuf {
+    dir.join("peer-controllers.json")
+}
+
 /// ID and label of each of Qwen Code's trusted controllers.
 fn controllers(dir: &Path) -> Vec<(String, String)> {
-    let v = read_json(&dir.join("peer-controllers.json")).unwrap_or_default();
+    let v = read_json(&controllers_file(dir)).unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     v["controllers"]
         .as_array()

@@ -1,51 +1,16 @@
-<!DOCTYPE html>
-<!--
-Sign-in code email (DESIGN API-001). Mail clients drop <style> and CSS
-variables, so values are inline literals taken from the brand's
-tokens.resolved.json (light):
-  #F2F2F4 surface.background   #FFFFFF surface.raised   #EAEAED surface.sunken
-  #E0E0E0 border.subtle on white   #1B1B1E text.primary   #55555B text.secondary
-  #66666C text.tertiary
-  20px heading2, 28px figure, 14px body, 12px caption
-  12px radius.lg, 9px radius.md, spacing from space.2/4/6/8
-Outlines are 1px borders (layout.hairline): mail clients support neither
-inset shadows nor resolution media queries.
-{{code}} is replaced by the server; cid:wordmark is the inline PNG. It has the
-card's white behind it, so a client that darkens the card leaves it readable.
--->
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<meta name="supported-color-schemes" content="light">
-<title>Your Imbo sign-in code</title>
-</head>
-<body style="margin:0;padding:0;background-color:#F2F2F4;">
-<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">Enter it where you asked to sign in. It expires in 10 minutes.</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#F2F2F4" style="background-color:#F2F2F4;">
+<!-- Colors: see mail_layout.html. The code stays the td's only text, or it no longer copies in one piece and phones stop offering to fill it in. The td has corners too: QQ Mail on phones gives it the background of its table. -->
 <tr>
-<td align="center" style="padding:32px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
+<td align="left" style="padding:24px 0 0;">
+<table class="tile" role="presentation" cellpadding="0" cellspacing="0" border="0" bgcolor="#F2F2F4" style="background-color:#F2F2F4;border:1px solid #D9D9DE;border-bottom:4px solid #CBCBD1;border-radius:14px;border-collapse:separate;">
 <tr>
-<td bgcolor="#FFFFFF" style="background-color:#FFFFFF;border:1px solid #E0E0E0;border-radius:12px;padding:32px;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;text-align:left;">
-<img src="cid:wordmark" width="104" height="28" alt="Imbo" style="display:block;border:0;width:104px;height:28px;">
-<h1 style="margin:32px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:20px;line-height:1.25;font-weight:700;letter-spacing:-0.2px;color:#1B1B1E;">Your sign-in code</h1>
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0 0;">
-<tr>
-<td bgcolor="#EAEAED" style="background-color:#EAEAED;border-radius:9px;padding:16px 24px;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:28px;line-height:1.25;font-weight:700;letter-spacing:1.2px;color:#1B1B1E;">{{code}}</td>
-</tr>
-</table>
-<p style="margin:24px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#55555B;">Enter it where you asked to sign in. It expires in 10 minutes.</p>
-<p style="margin:8px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#55555B;">If you didn't try to sign in to Imbo, ignore this email; nobody can sign in without the code.</p>
-</td>
-</tr>
-<tr>
-<td style="padding:16px 33px 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:1.4;color:#66666C;text-align:left;">Instant messaging for AI coding agents<br><a href="https://imbo.dev" style="color:#55555B;text-decoration:underline;">imbo.dev</a></td>
+<td class="ink" style="border-radius:13px;padding:14px 20px 14px 26px;font-family:{{font}};font-size:40px;line-height:1.2;font-weight:700;letter-spacing:6px;font-variant-numeric:tabular-nums;white-space:nowrap;color:#1B1B1E;">{{code}}</td>
 </tr>
 </table>
 </td>
 </tr>
-</table>
-</body>
-</html>
+<tr>
+<td class="soft" align="left" style="padding:24px 0 0;font-family:{{font}};font-size:16px;line-height:{{leading}};color:#55555B;">{{keep}}</td>
+</tr>
+<tr>
+<td class="faint" align="left" style="padding:8px 0 40px;font-family:{{font}};font-size:13px;line-height:{{leading}};color:#66666C;">{{stray}}</td>
+</tr>
