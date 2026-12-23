@@ -5,13 +5,13 @@ use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
 use imbo_proto::ErrorCode;
-use imbo_proto::api::{DeleteAccountRequest, PushTokenRequest};
+use imbo_proto::api::{DeleteAccountRequest, GroupRef, PushTokenRequest};
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
 use tracing::info;
 use uuid::Uuid;
 
 use super::Body;
-use super::groups::{cancel_group, close_requests, lock_group, post_notice};
+use super::groups::{cancel_group, close_requests, ended, lock_group, post_notice};
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::state::St;
@@ -375,12 +375,14 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     let mut notices = vec![];
     for (gid, name, members) in &dissolved {
         let inactive = safety::inactive_in(&mut tx, &st.cfg, members).await?;
+        let (id, name) = (*gid, name.clone());
+        let body = format!("Group {name} (#{id}) was dissolved because {why}.");
+        let event = ended(GroupRef { id, name }, None, None);
         for to in members {
             if inactive.contains(to) {
                 continue;
             }
-            let body = format!("Group {name} (#{gid}) was dissolved because {why}.");
-            notices.push(post_notice(&mut tx, me, None, *to, body).await?);
+            notices.push(post_notice(&mut tx, me, None, *to, body.clone(), &event).await?);
         }
     }
     tx.commit().await?;

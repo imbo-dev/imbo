@@ -28,6 +28,7 @@ const SHOWN_CHARS: i32 = 280;
 pub const FORWARDED: &str = "[转发的聊天记录 / Forwarded chat]";
 
 /// Copies `messages`, which `me` picked in one conversation, into a card.
+/// What nobody said is no message to a client of 2.0: it can't be picked.
 pub async fn copy(
     tx: &mut PgConnection,
     me: i32,
@@ -46,6 +47,7 @@ pub async fn copy(
         "SELECT m.id, m.conversation_id, char_length(m.body)
          FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
          WHERE m.id = ANY($1) AND ($3 OR cv.kind IN ('direct', 'group')) AND imbo_reads(cv, $2)
+           AND NOT ($3 AND m.event IS NOT NULL)
            AND (cv.kind = 'direct' OR m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))",
     )
     .bind(messages)

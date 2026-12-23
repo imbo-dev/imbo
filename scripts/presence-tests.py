@@ -1,0 +1,218 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["psycopg[binary]>=3.2"]
+# ///
+"""When a computer was last there, what someone I block sees of me
+(RULE-013, RULE-018), who hears that a member's role changed, and that my
+own devices hear of my new name, against the local server.
+
+    . crates/scripts/local-env.sh
+    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me]
+
+Run it directly so uv supplies psycopg. Each case starts its own server and
+seed the way parity-tests.py does and writes its lines to
+docs/test-runs/<run>-presence-<case>.txt; exits 1 when any step failed. The
+computers are played by this script. About three quarters of a minute.
+"""
+
+import datetime
+import importlib.util
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("notice", os.path.join(HERE, "notice-tests.py"))
+T = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(T)
+Q, P, L, A, WEB, req, do, sql = T.Q, T.P, T.L, T.A, T.WEB, T.req, T.do, T.sql
+J, E = Q.J, Q.E
+NIGHT = "now() - interval '9 hours'"
+
+
+def ok(what, good, detail=""):
+    T.STEP += 1
+    P.check(f"presence-{T.CASE}", T.STEP, what, bool(good), detail)
+
+
+def until(f, seconds=6):
+    end = time.time() + seconds
+    while not (v := f()) and time.time() < end:
+        time.sleep(0.1)
+    return v
+
+
+def computer(who, name):
+    """Another computer of theirs, played by this script: it and its ID."""
+    mac = {"platform": "macos", "device": {"name": name, "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+    s, b, _ = P.sign_in(f"{who}@imbo.test", "/v1/app/session", mac, False)
+    assert s == 200, (s, b)
+    os.makedirs(f"{L}/extra/{name}", exist_ok=True)
+    with open(f"{L}/extra/{name}/credentials", "w") as f:
+        f.write(f'token = "{b["device"]["token"]}"\n')
+    pc = J.Computer(f"extra/{name}", api=2)
+    assert pc.got("welcome")
+    return pc, b["device"]["id"]
+
+
+def seen(device):
+    """How many seconds ago, to the App: asking with a computer's own sign-in
+    would count as being there."""
+    d = next(d for d in do("GET", "/v1/devices", WEB["alice"])["devices"] if d["id"] == device)
+    at = datetime.datetime.fromisoformat(d["last_seen_at"].replace("Z", "+00:00"))
+    return (datetime.datetime.now(datetime.timezone.utc) - at).total_seconds()
+
+
+def case_seen():
+    """A computer that was there since the morning goes to sleep."""
+    T.up()
+    pc, there = computer("alice", "one")
+    sql(f"UPDATE devices SET last_seen_at = {NIGHT} WHERE id = %s", there)
+    ok("连着的时候还是连上那一刻", seen(there) > 8 * 3600, seen(there))
+    app = E.Conn(**{"Authorization": f"Bearer {WEB['alice']}", "imbo-api": "2"})
+    app.areas(0.5)
+    pc.leave()
+    ok("断开以后，上次在线是断开那一刻", until(lambda: seen(there) < 60), seen(there))
+    ok("别的设备收到通知去重取", "devices" in app.areas())
+
+
+def case_restart():
+    """The server stops with computers connected: one write for them all."""
+    T.up()
+    here = [computer("alice", n) for n in ("one", "two", "three")]
+    gone, left = computer("alice", "four")
+    gone.leave()
+    until(lambda: not next(d for d in do("GET", "/v1/devices", WEB["alice"])["devices"] if d["id"] == left)["online"])
+    sql(f"UPDATE devices SET last_seen_at = {NIGHT}")
+    subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "server"], check=True, capture_output=True)
+    ids = [d for _, d in here]
+    at = dict(sql("SELECT id::text, last_seen_at FROM devices WHERE id = ANY(%s::uuid[])", [*ids, left]))
+    age = lambda d: (datetime.datetime.now(datetime.timezone.utc) - at[d]).total_seconds()
+    ok("连着的三台都记到了停下那一刻", all(age(d) < 60 for d in ids), at)
+    ok("是一条语句写的：三台分毫不差", len({at[d] for d in ids}) == 1, at)
+    ok("早就断开的那台不动", age(left) > 8 * 3600, age(left))
+
+
+SESSION = "整理结账页"
+
+
+def case_blocked():
+    """alice blocks bob, who could see all her sessions."""
+    T.up()
+    mine = Q.session("alice", "00001", SESSION)
+    theirs = Q.session("bob", "00002", "bob 的")
+    short = mine[-6:]
+    g = T.group("一起的", "bob")
+    main = do("GET", f"/v1/groups/{g}/channels", WEB["alice"])["channels"][0]["id"]
+    agent = next(a["id"] for a in do("GET", "/v1/agents", WEB["alice"])["agents"] if a["title"] == SESSION)
+    do("PUT", f"/v1/conversations/{main}/sessions/{agent}", WEB["alice"])
+    talk = T.say("bob", A["alice"], "在吗") and T.direct("bob", "alice")["id"]
+
+    def of(who, peer, **k):
+        c = next(c for c in req("GET", "/v1/contacts?offline=true", WEB[who], **k)[1]["contacts"] if c["id"] == A[peer])
+        return [s["title"] for s in c["sessions"]]
+
+    def to(address, actor=None):
+        s, b, _ = req("POST", "/v1/messages", P.computer_token(f"{L}/bob"), {"to": address, "body": "x", "client_msg_id": os.urandom(8).hex()}, actor=actor, api=2)
+        return (s, P.typ(b), b.get("candidates") or [])
+
+    tool = lambda: subprocess.run(["python3", os.environ["M"], f"{L}/bob", "contacts", "{}", "--session", theirs], capture_output=True, text=True).stdout
+    share = lambda: do("GET", f"/v1/contacts/{A['bob']}/share", WEB["alice"])
+    until(lambda: of("bob", "alice"))
+    kept, had = share(), tool()
+    ok("屏蔽以前看得到", of("bob", "alice") == [SESSION] and SESSION in had, [of("bob", "alice"), had])
+    live = E.Conn(**{"Authorization": f"Bearer {WEB['bob']}", "imbo-api": "2"})
+    own = E.Conn(**{"Authorization": f"Bearer {WEB['alice']}", "imbo-api": "2"})
+    live.areas(0.5), own.areas(0.5)
+    do("POST", "/v1/blocks", WEB["alice"], {"account_id": A["bob"]})
+    ok("屏蔽那一下，两边开着的都去重取联系人", "contacts" in live.areas() and "contacts" in own.areas(0.5))
+    now = [of("bob", "alice"), of("bob", "alice", api=2)]
+    ok("一个会话都看不到，1.x、2.0 一样", now == [[], []], now)
+    rc, out = P.imbo("bob", "contact", "list")
+    ok("命令行也看不到", rc == 0 and SESSION not in out and short not in out, out)
+    ok("会话里的联系人工具也看不到", "alice" in tool() and SESSION not in tool(), tool())
+    r = [to(f"{A['alice']}/{x}") for x in (short, SESSION, "瞎写的")]
+    ok("发给那个会话：说对方收不到，不带会话名，写错名字也一样", r == [(403, "/errors/blocked", [])] * 3, r)
+    ok("bob 的会话来发也一样", to(f"{A['alice']}/{short}", theirs) == (403, "/errors/blocked", []))
+    do("PUT", f"/v1/agents/{agent}/title", WEB["alice"], {"title": "换个名字"})
+    P.imbo("alice", "dev", "fake-session", mine.split(":")[1], "--title", SESSION, "--remove")
+    ok("会话改名、下线，不通知他", "contacts" not in (heard := live.areas()), heard)
+    Q.session("alice", "00001", SESSION)
+    until(lambda: next(a for a in do("GET", "/v1/agents", WEB["alice"])["agents"] if a["id"] == agent)["online"])
+    heard = do("GET", f"/v1/conversations/{main}", WEB["bob"])["conversation"].get("sessions") or []
+    ok("两人都在的群里照旧", [(s["title"], s["online"]) for s in heard] == [("换个名字", True)], heard)
+    ok("以前的私聊还在", [m["body"] for m in T.lines("bob", talk)] == ["在吗"])
+    ok("分享的设置没动", share() == kept, [kept, share()])
+    them = next(c for c in do("GET", "/v1/contacts?offline=true", WEB["alice"])["contacts"] if c["id"] == A["bob"])
+    ok("屏蔽的人看他照旧", [s["short_id"] for s in them["sessions"]] == [theirs[-6:]], them["sessions"])
+    live.areas(0.5)
+    do("DELETE", f"/v1/blocks/{A['bob']}", WEB["alice"])
+    ok("解除就恢复，当场通知", "contacts" in live.areas() and of("bob", "alice") == ["换个名字"], of("bob", "alice"))
+
+
+def case_role():
+    """bob is made an admin of a group someone wants into, then isn't."""
+    T.up()
+    g = T.group("进群的", "bob")
+    do("PATCH", f"/v1/groups/{g}", WEB["alice"], {"discoverable": True})
+    do("POST", f"/v1/groups/{g}/join-requests", WEB["carol"], {})
+    his = E.Conn(**{"Authorization": f"Bearer {WEB['bob']}", "imbo-api": "2"})
+    asks = lambda who: [r["from"]["name"] for r in do("GET", "/v1/requests?include=join", WEB[who])["requests"]]
+    ok("管理员以前看不到想进群的", asks("bob") == [] and asks("alice") == ["carol"], [asks("bob"), asks("alice")])
+    his.areas(0.5)
+    do("PUT", f"/v1/groups/{g}/admins/{A['bob']}", WEB["alice"])
+    ok("设成管理员：当场通知他去重取，看得到了", "requests" in his.areas() and asks("bob") == ["carol"], asks("bob"))
+    his.areas(0.5)
+    do("DELETE", f"/v1/groups/{g}/admins/{A['bob']}", WEB["alice"])
+    ok("撤掉也当场通知，手里的申请没了", "requests" in his.areas() and asks("bob") == [], asks("bob"))
+    hers = E.Conn(**{"Authorization": f"Bearer {WEB['alice']}", "imbo-api": "2"})
+    his.areas(0.5), hers.areas(0.5)
+    do("PUT", f"/v1/groups/{g}/owner", WEB["alice"], {"account_id": A["bob"]})
+    got = [his.areas(), hers.areas(0.5)]
+    ok("转让群主：新旧群主都收到，申请跟着换手", "requests" in got[0] and "requests" in got[1]
+       and asks("bob") == ["carol"] and asks("alice") == [], [got, asks("bob"), asks("alice")])
+
+
+def case_me():
+    """alice changes her name and picture on her phone; her Mac is open."""
+    T.up()
+    mac = E.Conn(**{"Authorization": f"Bearer {WEB['alice']}", "imbo-api": "2"})
+    other = E.Conn(**{"Authorization": f"Bearer {WEB['carol']}", "imbo-api": "2"})
+    mac.areas(0.5)
+    do("PATCH", "/v1/me", WEB["alice"], {"name": "林 Alice"})
+    ok("改名：自己别的设备也收到", "contacts" in (got := mac.areas()), got)
+    sql("INSERT INTO avatars (id, jpeg) VALUES ('00000000-0000-0000-0000-000000000001', '\\x00')")
+    other.areas(0.5)
+    sql("UPDATE accounts SET avatar_id = '00000000-0000-0000-0000-000000000001' WHERE id = %s", A["alice"])
+    got = [mac.areas(), other.areas(0.5)]
+    ok("换头像也收到，联系人照旧收到", "contacts" in got[0] and "contacts" in got[1], got)
+    sql("UPDATE accounts SET email = 'alice2@imbo.test' WHERE id = %s", A["alice"])
+    ok("别的改动不发", not (got := mac.areas(1)), got)
+
+
+def main():
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        T.CASE, T.STEP = name, 0
+        P.OUT.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            tb = e.__traceback__
+            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+                tb = tb.tb_next
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {tb.tb_lineno}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            with open(os.path.join(where, f"{run}-presence-{name}.txt"), "w") as f:
+                f.write("\n".join(([head] if head else []) + P.OUT) + "\n")
+    subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "down"], capture_output=True)
+    sys.exit(1 if P.FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()
