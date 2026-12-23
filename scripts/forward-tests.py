@@ -6,7 +6,7 @@
 """Forwarding chat (FLOW-FORWARD), against the local server: what the card
 holds and who may see it, files, one inside another, what a session and a
 client from before 2.0 are given, and someone in one deleting their account,
-while it is being read as well.
+while it is being read or reported as well.
 
     . crates/scripts/local-env.sh
     crates/scripts/forward-tests.py <RUN-ID> [case ...]
@@ -413,6 +413,48 @@ def between():
     ok("and one that is only a card goes with the card", y not in [x["id"] for x in r] and stays in [x["id"] for x in r], [(x["id"], x["body"], "forward" in x) for x in r])
 
 
+def reported():
+    """Someone deletes their account while a report on them is being stored."""
+    def report(who):
+        got.append(ask("POST", "/v1/reports", "carol", {"account_id": A[who], "reason": "spam"}))
+
+    def waits(kind, on):
+        for _ in range(100):
+            if sql(f"SELECT 1 FROM pg_locks WHERE NOT granted AND {on}"):
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"the report didn't come to {kind}")
+    f, _ = upload("bob", "proof.txt", b"proof")
+    m = said("bob", str(A["carol"]), "a threat", files=[f])
+    got, t = [], threading.Thread(target=report, args=("bob",))
+    with C.database() as c:
+        c.execute("LOCK TABLE files")
+        t.start()
+        waits("the files", "relation = 'files'::regclass")
+        c.execute("SET LOCAL lock_timeout = '500ms'")
+        try:
+            with c.transaction():
+                c.execute("SELECT 1 FROM accounts WHERE id = %s FOR NO KEY UPDATE", [A["bob"]])
+                for q in ("DELETE FROM deliveries WHERE message_id = %s", "DELETE FROM files WHERE message_id = %s", "DELETE FROM messages WHERE id = %s"):
+                    c.execute(q, [m])
+            waited = False
+        except C.psycopg.errors.LockNotAvailable:
+            waited = True
+    t.join()
+    last = sql("SELECT snapshot FROM reports WHERE target_id = %s ORDER BY id DESC LIMIT 1", A["bob"])[0][0][-1]
+    ok("their deletion waits, and the report has the message with its file",
+       (got[0][0], waited, last["body"], last["files"]) == (201, True, "a threat", [{"name": "proof.txt", "size": 5}]), [got, waited, last])
+    got, t = [], threading.Thread(target=report, args=("fay",))
+    with C.database() as c:
+        c.execute("SELECT 1 FROM accounts WHERE id = %s FOR NO KEY UPDATE", [A["fay"]])
+        t.start()
+        waits("their row", "locktype = 'transactionid'")
+        c.execute("INSERT INTO deleted_accounts (id) VALUES (%s)", [A["fay"]])
+    t.join()
+    sql("DELETE FROM deleted_accounts WHERE id = %s", A["fay"])
+    ok("one whose deletion came first can't be reported any more", code(got[0]) == (404, "account-not-found"), got)
+
+
 def gone():
     """Someone in it deletes their account."""
     g, main = group("go", "bob", "carol", "hal")
@@ -441,7 +483,7 @@ def gone():
     ok("the card of a message that went with them is gone", cards() == left - 1, [left, cards()])
 
 
-CASES = [card, sources, rights, places, files, inside, session, before, around, between, gone]
+CASES = [card, sources, rights, places, files, inside, session, before, around, between, reported, gone]
 
 if __name__ == "__main__":
     C.CASES, C.NAME = CASES, "forwards"
