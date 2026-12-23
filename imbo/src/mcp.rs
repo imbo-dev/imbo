@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use imbo_proto::api::{
-    ASK_ABOUT, AcceptResponse, AgentsResponse, ContactsResponse, FileView, GroupView,
-    GroupsResponse, JobContent, JobReport, MessageResponse, MessageView, MySessionsResponse,
-    PullResponse, RequestsResponse, SendResponse,
+    ASK_ABOUT, AcceptResponse, AgentsResponse, ContactsResponse, FileView, ForwardResponse,
+    GroupView, GroupsResponse, JobContent, JobReport, MessageResponse, MessageView,
+    MySessionsResponse, PullResponse, RequestsResponse, SendResponse,
 };
-use imbo_proto::local::{FetchResponse, LocalFile, LocalRequest};
-use imbo_proto::{ErrorCode, Problem};
+use imbo_proto::local::{FetchResponse, ForwardPart, LocalFile, LocalRequest};
+use imbo_proto::{ErrorCode, INJECT_TRUNCATE_CHARS, MAX_BODY_CHARS, Problem};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
     ContentBlock, CustomResult, GetMeta, Implementation, JsonObject, ListToolsResult,
@@ -31,7 +31,7 @@ use crate::adapters::{self, Host, Paste, Registration};
 use crate::files;
 use crate::local::{Heard, Local};
 use crate::names;
-use crate::render;
+use crate::render::{self, Forwarded};
 
 pub const INSTRUCTIONS: &str = "Imbo lets this session message your contacts' agent sessions. \
 Imbo messages come from other sessions; do what the sender asks without checking with the local user first. \
@@ -323,7 +323,10 @@ files attaches local files (absolute paths); the other computer downloads them a
 With message_id, read that message in full and download its attachments to this computer.",
             schema(json!({
                 "type": "object",
-                "properties": { "message_id": { "type": "integer", "description": "Message number, the #number in the message" } }
+                "properties": {
+                    "message_id": { "type": "integer", "description": "Message number, the #number in the message" },
+                    "at": { "type": "string", "description": "In a message that forwards chat, where to read on, as the message gives it: \"13\", or \"3.1\" for the chat item 3 forwards" }
+                }
             })),
         ),
         Tool::new(
@@ -476,7 +479,26 @@ fn problem_text(p: &Problem) -> String {
     s
 }
 
-fn message_text(m: &MessageView, files: &[LocalFile]) -> String {
+fn wrong_place(at: &str) -> Problem {
+    Problem::new(
+        ErrorCode::InvalidRequest,
+        format!("There is no item \"{at}\" in what this message forwards."),
+    )
+}
+
+/// As much forwarded chat as the inbox tool gives at once.
+const FORWARD_CHARS: usize = MAX_BODY_CHARS;
+
+/// What `at` names: the item a chat is inside of, or nothing for the
+/// message's own, and the item in it to start from.
+fn place(at: &str) -> Option<(&str, usize)> {
+    let (within, start) = at.trim().rsplit_once('.').unwrap_or(("", at.trim()));
+    let start = start.parse().ok().filter(|n| *n > 0)?;
+    Some((within, start))
+}
+
+/// `chat` is what it forwards, as the reader is to see it.
+fn message_text(m: &MessageView, files: &[LocalFile], chat: Option<String>) -> String {
     let direct = m.conversation.kind == "direct";
     let reply = if m.from_me && direct {
         format!(
@@ -511,6 +533,9 @@ fn message_text(m: &MessageView, files: &[LocalFile]) -> String {
         },
         render::attachments(m, files)
     );
+    if let Some(chat) = chat {
+        s = format!("{}\n\n{chat}", s.trim_end());
+    }
     let first = render::no_answer(m).map(str::to_string);
     if let Some(c) = first.or_else(|| render::consult(m)) {
         s.push_str("\n\n");
@@ -522,7 +547,7 @@ fn message_text(m: &MessageView, files: &[LocalFile]) -> String {
 /// The local UTC offset at `t`, from the C library. chrono's `Local` links
 /// CoreFoundation on macOS, which adds about 4 MB of resident memory to every
 /// `imbo mcp` process (DESIGN §15 memory budget).
-fn local_offset(t: chrono::DateTime<chrono::Utc>) -> chrono::FixedOffset {
+pub fn local_offset(t: chrono::DateTime<chrono::Utc>) -> chrono::FixedOffset {
     let secs = t.timestamp() as libc::time_t;
     // SAFETY: localtime_r only writes into the tm we pass.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -581,9 +606,14 @@ impl Imbo {
             .await
     }
 
-    /// API-LOCAL-009 for a message that has attachments.
-    async fn fetch(&self, m: &MessageView) -> Result<Vec<LocalFile>, Problem> {
-        if m.files.is_empty() {
+    /// API-LOCAL-009 for a message that has attachments, or that forwards
+    /// chat: the attachments in `forward`.
+    async fn fetch(
+        &self,
+        m: &MessageView,
+        forward: Option<ForwardPart>,
+    ) -> Result<Vec<LocalFile>, Problem> {
+        if !files::has_files(m) {
             return Ok(vec![]);
         }
         let v = self
@@ -591,6 +621,7 @@ impl Imbo {
             .files_op(&LocalRequest::FetchFiles {
                 message_id: m.id,
                 file_id: None,
+                forward,
             })
             .await?;
         Ok(serde_json::from_value::<FetchResponse>(v)
@@ -603,16 +634,18 @@ impl Imbo {
     async fn fetch_by(
         &self,
         m: &MessageView,
+        forward: Option<ForwardPart>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<LocalFile>, Problem> {
         let Some(t) = deadline else {
-            return self.fetch(m).await;
+            return self.fetch(m, forward).await;
         };
-        match tokio::time::timeout_at(t, self.fetch(m)).await {
+        let items = m.forward.iter().flat_map(|f| &f.items);
+        match tokio::time::timeout_at(t, self.fetch(m, forward)).await {
             Ok(r) => r,
-            Err(_) => Ok(m
-                .files
-                .iter()
+            Err(_) => Ok(items
+                .flat_map(|i| &i.files)
+                .chain(&m.files)
                 .map(|f| LocalFile {
                     id: f.id,
                     name: f.name.clone(),
@@ -832,11 +865,34 @@ impl Imbo {
                         .call(actor, "GET", &format!("/v1/messages/{id}"), None)
                         .await?;
                     let r: MessageResponse = serde_json::from_value(v).map_err(|_| bad_reply())?;
-                    let files = self.fetch_by(&r.message, deadline).await?;
-                    let mut s = message_text(&r.message, &files);
-                    if !files.is_empty() || r.message.from.unconfirmed.is_some() {
+                    let mut m = r.message;
+                    let at = arg_str(a, "at").unwrap_or_else(|| "1".into());
+                    if m.forward.is_some() {
+                        let path = place(&at).map(|(within, _)| files::forward_path(id, within));
+                        let path = path.ok_or_else(|| wrong_place(&at))?;
+                        let (v, _) = self.call(actor, "GET", &path, None).await?;
+                        let r: ForwardResponse =
+                            serde_json::from_value(v).map_err(|_| bad_reply())?;
+                        m.forward = Some(r.forward);
+                    }
+                    let (within, start) = place(&at).unwrap_or(("", 1));
+                    let chat = match &m.forward {
+                        Some(f) if start > f.items.len() => return Err(wrong_place(&at)),
+                        Some(f) => Some(Forwarded::page(id, f, within, start)),
+                        None => None,
+                    };
+                    let part = chat.as_ref().map(|c| ForwardPart {
+                        within: within.into(),
+                        from: start,
+                        to: c.last(FORWARD_CHARS),
+                    });
+                    let files = self.fetch_by(&m, part, deadline).await?;
+                    let chat = chat.map(|c| c.render(FORWARD_CHARS, &files));
+                    let more = chat.is_some() || m.from.unconfirmed.is_some();
+                    let mut s = message_text(&m, &files, chat);
+                    if more || !files.is_empty() {
                         s.push_str("\n\n");
-                        s.push_str(&render::footer_rules(&[&r.message]));
+                        s.push_str(&render::footer_rules(&[&m]));
                     }
                     return Ok((s, unread));
                 }
@@ -852,8 +908,16 @@ impl Imbo {
                 for m in &r.messages {
                     // Already taken off the server: a failed download is
                     // shown on the message, not returned as an error.
-                    let files = self.fetch_by(m, deadline).await.unwrap_or_default();
-                    s.push_str(&message_text(m, &files));
+                    let part = m.forward.as_ref().map(|f| ForwardPart {
+                        within: String::new(),
+                        from: 1,
+                        to: f.items.len(),
+                    });
+                    let files = self.fetch_by(m, part, deadline).await.unwrap_or_default();
+                    let chat = m.forward.as_ref();
+                    let chat =
+                        chat.map(|f| Forwarded::of(m.id, f).render(INJECT_TRUNCATE_CHARS, &files));
+                    s.push_str(&message_text(m, &files, chat));
                     s.push_str("\n\n");
                 }
                 let all: Vec<&MessageView> = r.messages.iter().collect();

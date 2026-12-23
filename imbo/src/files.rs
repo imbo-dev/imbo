@@ -5,7 +5,7 @@ use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use imbo_proto::api::FileView;
+use imbo_proto::api::{FileView, ForwardItem, MessageView};
 use imbo_proto::text::clean_file_name;
 use imbo_proto::{ErrorCode, MAX_FILES, MAX_MESSAGE_FILE_BYTES, Problem};
 use sha2::{Digest, Sha256};
@@ -89,6 +89,82 @@ pub fn local_paths(home: &Home, message_id: i64, files: &[FileView]) -> Vec<Path
         .into_iter()
         .map(|n| dir.join(n))
         .collect()
+}
+
+/// Where the files of forwarded chat go: a folder for each item, named by
+/// where the item is, so one never takes the place of another's.
+pub fn item_paths(
+    home: &Home,
+    message_id: i64,
+    within: &str,
+    n: usize,
+    files: &[FileView],
+) -> Vec<PathBuf> {
+    let dir = message_dir(home, message_id).join(inner(within, n));
+    local_names(files)
+        .into_iter()
+        .map(|name| dir.join(name))
+        .collect()
+}
+
+/// Item `n` of the forwarded chat at `within`, as `at` names it.
+pub fn inner(within: &str, n: usize) -> String {
+    match within {
+        "" => n.to_string(),
+        _ => format!("{within}.{n}"),
+    }
+}
+
+/// API-100, for the forwarded chat at `within`.
+pub fn forward_path(message_id: i64, within: &str) -> String {
+    match within {
+        "" => format!("/v1/messages/{message_id}/forward"),
+        _ => format!("/v1/messages/{message_id}/forward?at={within}"),
+    }
+}
+
+/// The files of items `from` on of the forwarded chat at `within`, and
+/// where each goes on this computer.
+pub fn of_items(
+    home: &Home,
+    message_id: i64,
+    within: &str,
+    from: usize,
+    items: &[ForwardItem],
+) -> Vec<(FileView, PathBuf)> {
+    items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, item)| {
+            let paths = item_paths(home, message_id, within, from + i, &item.files);
+            item.files.iter().cloned().zip(paths)
+        })
+        .collect()
+}
+
+/// What comes to this computer with a message: its attachments, or of the
+/// chat it forwards the first files, as much as one message can bring. The
+/// others wait until they are asked for.
+pub fn with_message(home: &Home, m: &MessageView) -> Vec<(FileView, PathBuf)> {
+    let paths = local_paths(home, m.id, &m.files);
+    let mut out: Vec<_> = m.files.iter().cloned().zip(paths).collect();
+    if let Some(f) = &m.forward {
+        let mut left = MAX_MESSAGE_FILE_BYTES;
+        out.extend(
+            of_items(home, m.id, "", 1, &f.items)
+                .into_iter()
+                .map_while(|(file, path)| {
+                    left = left.checked_sub(file.size)?;
+                    Some((file, path))
+                }),
+        );
+    }
+    out
+}
+
+pub fn has_files(m: &MessageView) -> bool {
+    let forwarded = m.forward.iter().flat_map(|f| &f.items);
+    !m.files.is_empty() || forwarded.flat_map(|i| &i.files).next().is_some()
 }
 
 fn unreadable(path: &str, why: &str) -> Problem {

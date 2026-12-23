@@ -10,7 +10,7 @@ use imbo_proto::text::{percent_encode, validate_group_name};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{IN_THE_APP, Reported, api, api_as, group_id, pad, report, stop, tool_name};
+use super::{Reported, api, api_as, group_id, only_you, pad, report, tool_name};
 use crate::local::{Local, env_actor};
 use crate::paths::Home;
 use crate::ui;
@@ -55,13 +55,16 @@ pub enum GroupCmd {
     },
     #[command(hide = true)]
     Transfer {
-        #[arg(allow_hyphen_values = true)]
-        _rest: Vec<String>,
+        group: String,
+        account_id: i32,
+        #[arg(long, short)]
+        yes: bool,
     },
     #[command(hide = true)]
     Dissolve {
-        #[arg(allow_hyphen_values = true)]
-        _rest: Vec<String>,
+        group: String,
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Change the picture of a group you own or are an admin of (JPEG or PNG, up to 5 MB).
     Avatar {
@@ -173,12 +176,48 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
             ));
             Ok(())
         }
-        GroupCmd::Transfer { .. } => stop(format!(
-            "Only you can hand a group to someone else: do it {IN_THE_APP}."
-        )),
-        GroupCmd::Dissolve { .. } => stop(format!(
-            "Only you can dissolve a group: do it {IN_THE_APP}."
-        )),
+        GroupCmd::Transfer {
+            group,
+            account_id,
+            yes,
+        } => {
+            only_you("hand a group to someone else").await?;
+            let gid = group_id(&group).await?;
+            if !confirmed(
+                yes,
+                format!("Make {account_id} the owner of {group}? You stay in it as a member."),
+            )? {
+                return Ok(());
+            }
+            let r: GroupResponse = api_as(
+                "PUT",
+                &format!("/v1/groups/{gid}/owner"),
+                Some(json!({ "account_id": account_id })),
+            )
+            .await?;
+            let owner = r.group.owner.as_ref().map_or(String::new(), |o| {
+                format!("{} {}", o.name, ui::dim(format!("({})", o.id)))
+            });
+            ui::ok_line(&format!(
+                "{} now owns {}",
+                ui::heading(owner),
+                ui::heading(&r.group.name)
+            ));
+            Ok(())
+        }
+        GroupCmd::Dissolve { group, yes } => {
+            only_you("dissolve a group").await?;
+            let gid = group_id(&group).await?;
+            if !confirmed(
+                yes,
+                format!("Dissolve {group}? Everyone leaves it and it can't be used again."),
+            )? {
+                return Ok(());
+            }
+            api("DELETE", &format!("/v1/groups/{gid}"), None).await?;
+            ui::ok_line(&format!("Dissolved {}", ui::heading(&group)));
+            Ok(())
+        }
         GroupCmd::Avatar {
             group,
             picture,

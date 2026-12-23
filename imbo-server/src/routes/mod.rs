@@ -3,10 +3,11 @@ mod app;
 pub(crate) mod auth;
 pub(crate) mod avatars;
 mod billing;
-mod channels;
+pub mod channels;
 mod contacts;
 mod conversations;
 mod files;
+mod forwards;
 mod groups;
 mod health;
 mod links;
@@ -24,7 +25,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{asks, dev, events, jobs, qr, quiet, ws};
+use crate::{asks, dev, drafts, events, jobs, qr, quiet, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -68,6 +69,8 @@ pub fn router(st: St) -> Router {
             put(messages::like).delete(messages::unlike),
         )
         .route("/v1/messages/{id}/receipts", get(messages::receipts))
+        .route("/v1/messages/{id}/forward", get(forwards::get))
+        .route("/v1/forwards", post(forwards::forward))
         .route("/v1/inbox", get(messages::list_inbox))
         .route("/v1/inbox/pull", post(messages::pull))
         .route("/v1/files", post(files::upload))
@@ -119,6 +122,10 @@ pub fn router(st: St) -> Router {
         .route("/v1/topics/{id}", patch(channels::retitle))
         .route("/v1/topics/{id}/close", post(channels::close))
         .route("/v1/topics/{id}/reopen", post(channels::reopen))
+        .route(
+            "/v1/topics/{id}/draft",
+            get(drafts::get).post(drafts::ask).delete(drafts::discard),
+        )
         .route("/v1/temps", post(channels::open_temp))
         .route("/v1/temps/{id}/channel", post(channels::to_channel))
         .route("/v1/links/{code}/join", post(links::join))

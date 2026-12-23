@@ -401,7 +401,7 @@ async fn finish_ban(st: &St, target: i32, b: safety::Banned) -> (bool, bool) {
         st.hub.close(*d, CLOSE_UNAUTHORIZED, "account banned");
     }
     delivery::notify_canceled(st, b.canceled).await;
-    safety::after_ban(&st.db, &st.cfg, &st.http, &st.mailer, target, b.newly).await
+    safety::after_ban(&st.db, &st.cfg, &st.http, target, b.newly).await
 }
 
 // ---- accounts ----

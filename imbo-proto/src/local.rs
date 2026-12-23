@@ -10,6 +10,15 @@ use serde_json::Value;
 use crate::api::{FolderLook, JobReport, SpawnTool};
 use crate::problem::Problem;
 
+/// Items `from` to `to`, from 1, of forwarded chat: the message's own when
+/// `within` is empty, or the one inside that item (`3`, `3.1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardPart {
+    pub within: String,
+    pub from: usize,
+    pub to: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalRequest {
@@ -59,6 +68,9 @@ pub enum LocalRequest {
         message_id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_id: Option<uuid::Uuid>,
+        /// Those of the chat it forwards, for these items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward: Option<ForwardPart>,
     },
     /// API-LOCAL-010: a listener waits for the session's next messages. The
     /// connection stays open; the daemon answers with one `WaitReply` line
