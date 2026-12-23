@@ -24,6 +24,7 @@ use crate::auth::{Caller, revoked};
 use crate::billing;
 use crate::delivery;
 use crate::error::{ApiError, ApiResult, err, rate_limited};
+use crate::forwards::{self, Part};
 use crate::rooms::{self, Room, lock_accounts};
 use crate::safety;
 use crate::share;
@@ -1353,15 +1354,15 @@ async fn check_reply(
     q: &Quote,
     group: bool,
 ) -> ApiResult<()> {
-    let original: Option<(String, bool)> = sqlx::query_as(
-        "SELECT m.body, m.forward_id IS NOT NULL FROM messages m WHERE m.id = $1 AND m.conversation_id = $2
+    let original: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT m.body, m.forward_id FROM messages m WHERE m.id = $1 AND m.conversation_id = $2
            AND NOT ($4 AND m.from_account IN (SELECT blocked_id FROM blocks WHERE account_id = $3))",
     )
     .bind(q.id)
     .bind(conversation)
     .bind(c.account_id)
     .bind(group)
-    .fetch_optional(tx)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some((mut body, card)) = original else {
         return Err(err(
@@ -1369,9 +1370,15 @@ async fn check_reply(
             "Can't find the message to reply to.",
         ));
     };
-    if card && !c.channels && q.text.is_some() {
-        let shown = views::messages(st, &[q.id], c.account_id, false).await?;
-        body = shown.into_iter().map(|m| m.body).collect();
+    if let Some(id) = card
+        && !c.channels
+        && q.text.is_some()
+    {
+        let all = Part::All(MAX_BODY_CHARS);
+        let cards = forwards::cards(tx, &st.cfg, &[id], c.account_id, all).await?;
+        if let Some(card) = cards.get(&id) {
+            body = forwards::as_text(&body, card);
+        }
     }
     if q.text.as_ref().is_some_and(|t| !body.contains(t.as_str())) {
         return Err(err(

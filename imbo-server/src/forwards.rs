@@ -9,10 +9,11 @@ use imbo_proto::api::{
 };
 use imbo_proto::text::truncate_chars;
 use imbo_proto::{ErrorCode, INJECT_TRUNCATE_CHARS, MAX_BODY_CHARS, MAX_FORWARD_CHARS};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::avatar;
+use crate::config::Config;
 use crate::error::{ApiResult, err};
 use crate::rooms::lock_accounts;
 use crate::state::St;
@@ -237,7 +238,8 @@ pub enum Part {
 
 /// The cards `ids` as `viewer` gets them.
 pub async fn cards(
-    st: &St,
+    db: &mut PgConnection,
+    cfg: &Config,
     ids: &[i64],
     viewer: i32,
     part: Part,
@@ -257,7 +259,7 @@ pub async fn cards(
          FROM forwards f WHERE f.id = ANY($1)",
     )
     .bind(ids)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *db)
     .await?;
     let items: Vec<ItemRow> = sqlx::query_as(
         "SELECT i.forward_id, i.n, i.from_account, a.name,
@@ -273,7 +275,7 @@ pub async fn cards(
     .bind(ids)
     .bind(first)
     .bind(chars)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *db)
     .await?;
     let files: Vec<ItemFile> = sqlx::query_as(
         "SELECT ff.forward_id, ff.n, f.id, f.name, f.size, f.sha256, f.expires_at,
@@ -283,7 +285,7 @@ pub async fn cards(
     )
     .bind(ids)
     .bind(first)
-    .fetch_all(&st.db)
+    .fetch_all(&mut *db)
     .await?;
     let mut attached: HashMap<(i64, i16), Vec<FileView>> = HashMap::new();
     for f in files {
@@ -302,7 +304,7 @@ pub async fn cards(
             });
         said.entry(i.forward_id).or_default().push(ForwardItem {
             name: i.name,
-            avatar_url: avatar::url_of(&st.cfg, i.avatar_id),
+            avatar_url: avatar::url_of(cfg, i.avatar_id),
             mine: i.from_account == viewer,
             session,
             created_at: i.said_at,
@@ -334,7 +336,10 @@ pub async fn cards(
 }
 
 /// Which of `messages` carry a card, and which one.
-pub async fn carried(db: &PgPool, messages: &[i64]) -> Result<HashMap<i64, i64>, sqlx::Error> {
+pub async fn carried(
+    db: impl PgExecutor<'_>,
+    messages: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT id, forward_id FROM messages WHERE id = ANY($1) AND forward_id IS NOT NULL",
     )
@@ -361,7 +366,14 @@ pub async fn for_a_session(
     }
     let of = carried(&st.db, &ids).await?;
     let which: Vec<i64> = of.values().copied().collect();
-    let whole = cards(st, &which, viewer, Part::All(INJECT_TRUNCATE_CHARS)).await?;
+    let whole = cards(
+        &mut *st.db.acquire().await?,
+        &st.cfg,
+        &which,
+        viewer,
+        Part::All(INJECT_TRUNCATE_CHARS),
+    )
+    .await?;
     for m in messages {
         let Some(card) = of.get(&m.id).and_then(|c| whole.get(c)) else {
             continue;

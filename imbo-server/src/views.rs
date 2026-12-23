@@ -247,7 +247,11 @@ pub async fn messages(
     } else {
         Part::All(MAX_BODY_CHARS)
     };
-    let cards = forwards::cards(st, &which, viewer, part).await?;
+    let cards = if which.is_empty() {
+        HashMap::new()
+    } else {
+        forwards::cards(&mut *db.acquire().await?, &st.cfg, &which, viewer, part).await?
+    };
 
     let (mut mentions, mut topics) = if channels {
         (mentions_of(db, ids).await?, topics_of(st, ids).await?)

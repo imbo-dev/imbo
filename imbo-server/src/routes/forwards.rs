@@ -173,9 +173,15 @@ pub async fn get(
     let card = forwards::inside(&st.db, id, &at)
         .await?
         .ok_or_else(nothing)?;
-    let forward = forwards::cards(&st, &[card], c.account_id, Part::All(MAX_FORWARD_CHARS))
-        .await?
-        .remove(&card)
-        .ok_or_else(nothing)?;
+    let forward = forwards::cards(
+        &mut *st.db.acquire().await?,
+        &st.cfg,
+        &[card],
+        c.account_id,
+        Part::All(MAX_FORWARD_CHARS),
+    )
+    .await?
+    .remove(&card)
+    .ok_or_else(nothing)?;
     Ok(Json(ForwardResponse { forward }))
 }
