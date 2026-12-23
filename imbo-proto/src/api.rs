@@ -680,7 +680,7 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<AgentRef>,
     /// The reader sent it themselves, not from a session (RULE-012). A
-    /// session never gets it on an `unconfirmed` one.
+    /// session that knows `unconfirmed` never gets it on such a one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_me: bool,
     /// Delivery state, on what the person sent their own session (API-036,

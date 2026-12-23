@@ -64,7 +64,7 @@ class World:
         self.elsewhere, self.there = b["token"], b["device"]["id"]
         os.makedirs(f"{L}/extra/two")
         open(f"{L}/extra/two/credentials", "w").write(f'token = "{b["device"]["token"]}"\n')
-        self.pc2 = J.Computer("extra/two")
+        self.pc2 = J.Computer("extra/two", api=2)
         self.prog, key, _ = J.add(self.pc, per_day=5)
         self.prog2, _, _ = J.add(self.pc2, "Elsewhere", per_day=5)
         self.session, self.session2 = (self.opens(c, t) for c, t in ((self.pc, "这台的"), (self.pc2, "那台的")))
@@ -213,9 +213,23 @@ def main():
            and "unconfirmed" not in got["from"], f"{s} {got.get('from')} from_me={got.get('from_me')}")
     actor = f"claude-code:{next(iter(w.pc2.sessions))}"
     m = w.writes(mac, 2, "再看一遍")[1]
-    s, b, _ = req("GET", f"/v1/messages/{m.get('id')}", w.pc2.token, actor=actor)
-    ok("会话自己按编号再读，也是没确认", s == 200 and b["message"]["from"].get("unconfirmed") == here
-       and not b["message"].get("from_me"), f"{s} {b}")
+
+    def again(api):
+        """The session reads it again: by number, then out of its inbox."""
+        one = req("GET", f"/v1/messages/{m['id']}", w.pc2.token, actor=actor, api=api)[1]["message"]
+        box = req("POST", "/v1/inbox/pull", w.pc2.token, {}, actor=actor, api=api)[1]["messages"]
+        return [bool(x.get("from_me")) for x in (one, *(b for b in box if b["id"] == m["id"]))]
+    r = again(None)
+    ok("会话按编号再读、从收件箱取，也是没确认；请求里自称什么版本不算", r == [False, False], r)
+    # 1.x takes a contact's word without asking first, its user's not.
+    w.pc2.leave()
+    w.pc2.api = None
+    w.pc2.connect()
+    time.sleep(0.5)
+    s, m, _ = w.writes(mac, 2, "给 1.x 的那台")
+    r = [bool(m.get("from_me")), *again(2)]
+    ok("那台是 1.x：推送、按编号、收件箱三条路都还当本人的话，删东西这类照旧先问",
+       s == 201 and m.get("body") == "给 1.x 的那台" and r == [True, True, True], f"{s} {r}")
 
     print("-- once it is confirmed")
     s, b, _ = P.sign_in(ME, "/v1/app/session", {"platform": "macos"}, False, mac)

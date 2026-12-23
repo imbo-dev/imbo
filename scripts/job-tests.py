@@ -44,11 +44,13 @@ def ok(what, good, detail=""):
     P.check(f"jobs-{CASE}", STEP, what, bool(good), detail)
 
 
-def req(method, path, token, body=None, actor=None):
+def req(method, path, token, body=None, actor=None, api=None):
     """(status, body, headers)."""
     h = {"content-type": "application/json", "authorization": f"Bearer {token}"}
     if actor:
         h["imbo-actor-session"] = actor
+    if api:
+        h["imbo-api"] = str(api)
     c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=70)
     c.request(method, path, body=json.dumps(body, ensure_ascii=False).encode() if body is not None else None, headers=h)
     r = c.getresponse()
@@ -58,9 +60,11 @@ def req(method, path, token, body=None, actor=None):
 
 
 class Computer:
-    """A signed-in computer: the daemon's WebSocket and its REST calls."""
+    """A signed-in computer: the daemon's WebSocket and its REST calls, of
+    1.x unless `api` is 2."""
 
-    def __init__(self, who, programs=(), jobs=()):
+    def __init__(self, who, programs=(), jobs=(), api=None):
+        self.api = api
         self.token = P.computer_token(f"{L}/{who}")
         self.sessions, self.frames = {}, []
         self.programs, self.jobs = list(programs), list(jobs)
@@ -78,7 +82,7 @@ class Computer:
         assert b" 101 " in head, head
         self.sock.settimeout(None)
         threading.Thread(target=self.read, args=(self.sock,), daemon=True).start()
-        self.send({"type": "hello", "client_version": "0.2.36", "sessions": self.presence(),
+        self.send({"type": "hello", "client_version": "0.2.36", "api": self.api, "sessions": self.presence(),
                    "programs": self.programs, "jobs": self.jobs})
 
     def presence(self):

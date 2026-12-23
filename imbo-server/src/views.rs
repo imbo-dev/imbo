@@ -78,12 +78,31 @@ struct FileRow {
     cover_height: Option<i32>,
 }
 
-/// What a session is told: one nobody confirmed isn't its user's own words
-/// (RULE-012), to sessions of older versions of Imbo too.
-pub fn for_a_session(messages: &mut [MessageView]) {
-    for m in messages {
-        m.from_me &= m.from.unconfirmed.is_none();
+/// What a session on `device` is told: one nobody confirmed isn't its user's
+/// own words (RULE-012). Imbo 1.x doesn't know `unconfirmed`, and has its
+/// sessions do what a contact asks without asking first; of what their user
+/// wrote they ask about the four kinds, so there it stays that. A computer
+/// is 1.x unless its daemon said otherwise when it connected.
+pub async fn for_a_session(
+    db: &PgPool,
+    messages: &mut [MessageView],
+    device: Uuid,
+) -> Result<(), sqlx::Error> {
+    if messages.iter().all(|m| m.from.unconfirmed.is_none()) {
+        return Ok(());
     }
+    let knows: Option<bool> =
+        sqlx::query_scalar("SELECT coalesce(api, 1) >= $2 FROM devices WHERE id = $1")
+            .bind(device)
+            .bind(imbo_proto::API_CHANNELS)
+            .fetch_optional(db)
+            .await?;
+    if knows == Some(true) {
+        for m in messages {
+            m.from_me &= m.from.unconfirmed.is_none();
+        }
+    }
+    Ok(())
 }
 
 /// Message views by id, in id order. `viewer` decides which side of a direct

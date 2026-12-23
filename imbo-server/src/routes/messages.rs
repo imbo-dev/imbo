@@ -1613,7 +1613,7 @@ pub async fn pull(
     let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
-        views::for_a_session(&mut messages);
+        views::for_a_session(&st.db, &mut messages, c.device_id).await?;
     }
     Ok(Json(PullResponse { messages }))
 }
@@ -1641,7 +1641,7 @@ pub async fn get_message(
     }
     let mut messages = views::messages(&st, &[id], c.account_id, c.channels).await?;
     if c.actor.is_some() {
-        views::for_a_session(&mut messages);
+        views::for_a_session(&st.db, &mut messages, c.device_id).await?;
     }
     let message = messages.into_iter().next().ok_or_else(not_found)?;
     Ok(Json(MessageResponse { message }))
