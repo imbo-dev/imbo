@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 L = os.environ["L"]
 LOG = f"{L}/server.log"
 ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local-env.sh")
@@ -43,7 +45,7 @@ def call(method, path, body=None, bearer=None, cookie=None, xff=None):
         h["origin"] = ORIGIN
     if xff:
         h["x-forwarded-for"] = xff
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
     r = c.getresponse()
     raw = r.read()
@@ -244,7 +246,7 @@ def tc479():
     while subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0:
         time.sleep(0.2)
     env = {k: v for k, v in os.environ.items() if k != "IMBO_MAIL_LOG_ONLY"}
-    env.update(IMBO_DATA_DIR=f"{L}/server", IMBO_LISTEN="127.0.0.1:18080", IMBO_DEV="1",
+    env.update(IMBO_DATA_DIR=f"{L}/server", IMBO_LISTEN=f"127.0.0.1:{PORT}", IMBO_DEV="1",
                IMBO_SKIP_CODE_WAIT="1", IMBO_SMTP_URL="smtp://127.0.0.1:9")
     with open(LOG, "a") as log:
         p = subprocess.Popen([os.environ["S"]], cwd=L, env=env, stdout=log, stderr=log)

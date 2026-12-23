@@ -17,6 +17,8 @@ import os
 import subprocess
 import sys
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
 
@@ -52,7 +54,7 @@ def liked(auth, cid, body):
 
 def as_session(who, method, path):
     """`who`'s session SESSION calling with the computer token: the status."""
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request(method, path, headers={"authorization": f"Bearer {P.computer_token(f'{L}/{who}')}",
                                      "imbo-actor-session": f"claude-code:{SESSION}"})
     r = c.getresponse()

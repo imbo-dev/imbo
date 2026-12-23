@@ -340,7 +340,7 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     // RULE-008, RULE-014: inactive members get no notice (INV-014).
     let mut notices = vec![];
     for (gid, name, members) in &dissolved {
-        let inactive = safety::inactive(&st.db, &st.cfg, members).await?;
+        let inactive = safety::inactive_in(&mut tx, &st.cfg, members).await?;
         for to in members {
             if inactive.contains(to) {
                 continue;

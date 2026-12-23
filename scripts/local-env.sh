@@ -10,8 +10,8 @@
 # IMBO_TEST_HOME and IMBO_TEST_PORT before any of the above. parity-tests.py,
 # receipt-tests.py, app-login.sh, web-login.sh, the web's inbox, send, bubbles,
 # wake and receipts scripts and the App's app-ui.py (but for its cases that put
-# a proxy on 18080) follow them; the other test scripts keep to /tmp/imbo-t
-# and 18080.
+# a proxy on 18080) follow them, and so do the *-tests.py here but for
+# iap-tests.py and alipay-tests.py, which keep to 18080.
 ROOT=$(cd "$(dirname "${BASH_SOURCE:-$0}")/.." && pwd)
 export L=${IMBO_TEST_HOME:-/tmp/imbo-t} IMBO_TEST_PORT=${IMBO_TEST_PORT:-18080}
 export TH=$L/th TP=$L/tp TD=$L/td TA=$L/ta

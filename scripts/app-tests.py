@@ -25,8 +25,10 @@ import time
 import urllib.error
 import urllib.request
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 L, IMBO, M = os.environ["L"], os.environ["IMBO"], os.environ["M"]
-U = "http://127.0.0.1:18080"
+U = f"http://127.0.0.1:{PORT}"
 WEB = "https://app.imbo.dev"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 FAILS = 0

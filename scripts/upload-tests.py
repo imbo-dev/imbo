@@ -39,6 +39,8 @@ import urllib.parse
 import uuid
 import zlib
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 L = os.environ["L"]
 MB = 1024 * 1024
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,7 +58,7 @@ def upload(name, size):
     """Sends the whole body, then reads the answer: (status, parsed body), or
     (None, the error that cut the request off)."""
     body = os.urandom(1024) * (size // 1024)
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=60)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
     try:
         c.request("POST", "/v1/files", body=body, headers={
             "authorization": f"Bearer {token(name)}",
@@ -105,7 +107,7 @@ def auth(who):
 
 def req(method, path, body=None, **headers):
     """One request with a body of bytes: (status, JSON or bytes, the response)."""
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=60)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
     c.request(method, path, body=body, headers=headers)
     r = c.getresponse()
     data = r.read()
@@ -411,7 +413,7 @@ def tc713():
         sys.exit("TC-713: set OLD_SERVER to an imbo-server built before migration 0021")
     subprocess.run(["sh", ENV, "down"], capture_output=True)
     os.makedirs(f"{L}/work")
-    env = {**os.environ, "IMBO_DATA_DIR": f"{L}/server", "IMBO_LISTEN": "127.0.0.1:18080",
+    env = {**os.environ, "IMBO_DATA_DIR": f"{L}/server", "IMBO_LISTEN": f"127.0.0.1:{PORT}",
            "IMBO_MAIL_LOG_ONLY": "1", "IMBO_DEV": "1", "IMBO_SKIP_CODE_WAIT": "1"}
     # Started the way local-env.sh starts the server, so `local-env.sh server` can replace it.
     subprocess.run(["sh", "-c", 'nohup "$0" >> server.log 2>&1 & echo $! > server.pid', old],
