@@ -78,6 +78,7 @@ impl RequestRow {
             avatar_url: None,
             group_avatar_url: None,
             member_count: None,
+            group_owner: None,
         }
     }
 }
@@ -354,7 +355,7 @@ pub async fn list_requests(
     let notes_hidden = !show_note && rows.iter().any(|r| r.note.is_some());
     let mut requests: Vec<RequestItem> = rows.into_iter().map(|r| r.into_item(show_note)).collect();
     if c.channels && !c.is_agent() {
-        with_pictures(&st, &mut requests).await?;
+        with_pictures(&st, &mut requests, c.account_id).await?;
     }
     Ok(Json(RequestsResponse {
         requests,
@@ -363,7 +364,7 @@ pub async fn list_requests(
 }
 
 /// What a card about a request shows of the person and the group.
-async fn with_pictures(st: &St, requests: &mut [RequestItem]) -> ApiResult<()> {
+async fn with_pictures(st: &St, requests: &mut [RequestItem], me: i32) -> ApiResult<()> {
     let from: Vec<i32> = requests.iter().map(|r| r.from.id).collect();
     let people = safety::avatars(&st.db, &st.cfg, &from).await?;
     let ids: Vec<i32> = requests
@@ -371,9 +372,13 @@ async fn with_pictures(st: &St, requests: &mut [RequestItem]) -> ApiResult<()> {
         .filter_map(|r| r.group.as_ref())
         .map(|g| g.id)
         .collect();
-    let groups: Vec<(i32, Option<Uuid>, i64)> = sqlx::query_as(
-        "SELECT g.id, g.avatar_id, (SELECT count(*) FROM group_members m WHERE m.group_id = g.id)
-         FROM chat_groups g WHERE g.id = ANY($1)",
+    type Row = (i32, Option<Uuid>, i64, Option<i32>, Option<String>);
+    let groups: Vec<Row> = sqlx::query_as(
+        "SELECT g.id, g.avatar_id, (SELECT count(*) FROM group_members m WHERE m.group_id = g.id), o.id, o.name
+         FROM chat_groups g
+         LEFT JOIN group_members om ON om.group_id = g.id AND om.role = 'owner'
+         LEFT JOIN accounts o ON o.id = om.account_id
+         WHERE g.id = ANY($1)",
     )
     .bind(&ids)
     .fetch_all(&st.db)
@@ -381,9 +386,15 @@ async fn with_pictures(st: &St, requests: &mut [RequestItem]) -> ApiResult<()> {
     for r in requests {
         r.avatar_url = people.get(&r.from.id).cloned();
         let group = r.group.as_ref().map(|g| g.id);
-        if let Some((_, picture, members)) = groups.iter().find(|g| Some(g.0) == group) {
+        if let Some((_, picture, members, owner, name)) = groups.iter().find(|g| Some(g.0) == group)
+        {
             r.group_avatar_url = crate::avatar::url_of(&st.cfg, *picture);
             r.member_count = Some(*members);
+            if r.kind == "join" && r.status == "pending" && r.from.id == me {
+                r.group_owner = owner
+                    .zip(name.clone())
+                    .map(|(id, name)| AccountRef { id, name });
+            }
         }
     }
     Ok(())

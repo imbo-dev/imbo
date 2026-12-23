@@ -597,6 +597,7 @@ pub async fn invite(
         avatar_url: None,
         group_avatar_url: None,
         member_count: None,
+        group_owner: None,
     };
     Ok((StatusCode::CREATED, Json(RequestResponse { request })))
 }
@@ -1108,6 +1109,7 @@ pub async fn apply(
         avatar_url: None,
         group_avatar_url: None,
         member_count: None,
+        group_owner: None,
     };
     Ok((StatusCode::CREATED, Json(RequestResponse { request })))
 }
