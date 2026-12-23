@@ -99,8 +99,10 @@ This is from a real run with Claude Code; yours will be worded differently.
 - **Both webhooks are checked** before anything in them is used: GitHub's
   with `X-Hub-Signature-256`, Imbo's as a [Standard
   Webhook](https://www.standardwebhooks.com) no older than five minutes.
+- **The job's `key` is the issue,** `acme/shop#12`, and comes back with every
+  event: the bot doesn't have to note which job is for which issue.
 - **Events can come twice, or late.** A job's `rev` only goes up, so the bot
-  skips anything that isn't newer than what it has.
+  keeps the newest it heard of and skips the rest.
 - GitHub doesn't send an event again by itself. When the bot was down or
-  couldn't reach Imbo, press *Redeliver* in the webhook's settings; the
-  job's `key` is the issue, so none is done twice.
+  couldn't reach Imbo, press *Redeliver* in the webhook's settings; the same
+  key is the same job, so none is done twice.

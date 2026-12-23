@@ -8,6 +8,7 @@ pub enum ErrorCode {
     InvalidEmail,
     CodeInvalid,
     Unauthorized,
+    KeyInvalid,
     NotLoggedIn,
     Forbidden,
     OwnerUnconfirmed,
@@ -76,11 +77,12 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 69] = [
+    pub const ALL: [ErrorCode; 70] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
         Self::Unauthorized,
+        Self::KeyInvalid,
         Self::NotLoggedIn,
         Self::Forbidden,
         Self::OwnerUnconfirmed,
@@ -154,6 +156,7 @@ impl ErrorCode {
             Self::InvalidEmail => "invalid-email",
             Self::CodeInvalid => "code-invalid",
             Self::Unauthorized => "unauthorized",
+            Self::KeyInvalid => "key-invalid",
             Self::NotLoggedIn => "not-logged-in",
             Self::Forbidden => "forbidden",
             Self::OwnerUnconfirmed => "owner-unconfirmed",
@@ -237,7 +240,7 @@ impl ErrorCode {
             | Self::InvalidEmail
             | Self::CodeInvalid
             | Self::FileUnreadable => 400,
-            Self::Unauthorized | Self::NotLoggedIn => 401,
+            Self::Unauthorized | Self::KeyInvalid | Self::NotLoggedIn => 401,
             Self::SubscriptionRequired => 402,
             Self::Forbidden
             | Self::OwnerUnconfirmed
@@ -302,6 +305,7 @@ impl ErrorCode {
             Self::InvalidEmail => "Invalid email address",
             Self::CodeInvalid => "Wrong code",
             Self::Unauthorized => "Not signed in on this computer",
+            Self::KeyInvalid => "This key doesn't work",
             Self::NotLoggedIn => "Not logged in",
             Self::Forbidden => "Only the account owner can do this",
             Self::OwnerUnconfirmed => "Confirm it's you first",

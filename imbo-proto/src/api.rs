@@ -1913,6 +1913,9 @@ pub struct JobContent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobView {
     pub id: Uuid,
+    /// The program's own ID for it, if it gave one; for the program only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// `queued`, `working`, `waiting` (for the owner), `done`, `failed`,
     /// `canceled` or `expired`.
     pub state: String,

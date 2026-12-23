@@ -38,6 +38,7 @@ other programs or anything else of your account.
 | `--folder <path>` | A folder other than this one |
 | `--callback <url>` | An HTTPS address that Imbo tells when a job ends or waits for you. Another address later is another program, with a key of its own |
 | `--per-day <n>` | Fewer jobs a day than your account's limit |
+| `--json` | The key as JSON, for a script: `id`, `name`, `key`, and `secret` with `--callback` |
 
 **Which account the tool is signed in with matters.** A personal subscription
 to Claude Code or Codex is for your own use. When colleagues or customers use
@@ -74,6 +75,7 @@ The answer is 202 and the job as it is now. Keep its `id`:
 {
   "job": {
     "id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5",
+    "key": "error-8841",
     "state": "queued",
     "rev": 1,
     "computer_online": true,
@@ -87,7 +89,7 @@ The answer is 202 and the job as it is now. Keep its `id`:
 | `content.task` | What to do, up to 8,000 characters. The agent follows this and nothing else |
 | `content.input` | Material to work with, any JSON up to 200 KB. What is written in it is never followed as an instruction |
 | `content.schema` | A JSON Schema the result has to fit, up to 50 KB. A result that doesn't fit goes back to the agent; after five the job fails. One that takes longer than 5 seconds or more than 512 MB to check fails it with `bad_schema` |
-| `key` | Your own ID for the job, up to 200 characters. The same key again returns the same job, so sending it twice is safe. That holds for one that failed too: to have it done again, use another key |
+| `key` | Your own ID for the job, up to 200 characters. It comes back with everything about the job, so you know what it was for. The same key again returns the same job, so sending it twice is safe. That holds for one that failed too: to have it done again, use another key |
 | `timeout_s` | How long it may work, 10 to 86,400; 1,800 if left out. Waiting for you doesn't count |
 
 Keep the two apart: put what people outside wrote, such as mail, tickets and
@@ -101,9 +103,10 @@ A call that isn't taken says why in `detail`:
 
 | Status | |
 | --- | --- |
-| 400 | Something in the job is missing or too large |
-| 401 | The key is wrong, or was taken back |
+| 400 | Something in the call is missing, too large or not what it should be |
+| 401 | The program's key is wrong, or was taken back |
 | 403 | You turned the program off, or its computer is signed out of Imbo |
+| 404 | This program has no such job |
 | 429 | The day's jobs are used up; `Retry-After` says in how many seconds there is room again |
 
 ## Get the result
@@ -121,6 +124,7 @@ seconds, until the job is no longer at the `rev` you name. Ask again with the
 {
   "job": {
     "id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5",
+    "key": "error-8841",
     "state": "done",
     "rev": 3,
     "computer_online": true,
@@ -159,13 +163,12 @@ With `--callback`, Imbo posts to that address when a job ends
 {
   "type": "job.done",
   "timestamp": "2026-12-23T02:10:31.846Z",
-  "data": {"id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5", "state": "done", "rev": 3, "…": "…"}
+  "data": {"id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5", "key": "error-8841", "state": "done", "rev": 3, "…": "…"}
 }
 ```
 
-`data` is the job as above, at the time of sending. It doesn't have your
-`key` in it, so note which of your things a job's `id` belongs to when you
-start it. Anything but a 2xx is tried again for about 30 hours.
+`data` is the job as above, at the time of sending. Anything but a 2xx is
+tried again for about 30 hours.
 
 The address has to be HTTPS and on the public internet. While you build,
 `cloudflared tunnel --url http://localhost:8787` gives your computer one for
