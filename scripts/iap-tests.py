@@ -140,7 +140,7 @@ def ae(*args):
 
 def tx(account, original, *more, submit=None, product="monthly", env="Sandbox", expires="+30d"):
     args = ["transaction", "--account", str(account), "--original", str(original), "--product", product,
-            "--env", env, "--expires", expires, *more]
+            "--env", env, f"--expires={expires}", *more]
     if submit:
         args += ["--submit", submit]
     return ae(*args)
@@ -447,7 +447,7 @@ def tc263():
     check(263, 4, r[0] == 200 and b["access"]["state"] == "expired" and b["subscription"]["status"] == "past_due"
           and "Subscription required" in sent, "revoked: 200; alice expired, status stays past_due; send refused",
           (r, b, sent))
-    st(2000000282, "--account", str(A), "--state", "expired", "--expires", "-1d")
+    st(2000000282, "--account", str(A), "--state", "expired", "--expires=-1d")
     r = tx(A, 2000000282, submit="alice")
     s = (r[1] or {}).get("subscription") if isinstance(r[1], dict) else None
     check(263, 5, r[0] == 200 and s["status"] == "canceled" and near(s["paid_until"], -DAY),
@@ -466,7 +466,7 @@ def tc263():
           "Apple slow: 502 after 9-12 s, not recorded", (brief(r), round(took, 1), rows))
     st(2000000283, "--fail", "off")
     r = tx(A, 2000000283, submit="alice")
-    n = notify("DID_CHANGE_RENEWAL_STATUS", 2000000283, "--subtype", "AUTO_RENEW_DISABLED", "--signed", "-1m")
+    n = notify("DID_CHANGE_RENEWAL_STATUS", 2000000283, "--subtype", "AUTO_RENEW_DISABLED", "--signed=-1m")
     o = outcome()
     s = sub_of("alice")
     row = sql("SELECT status FROM subscriptions WHERE id = '2000000283'")
@@ -598,7 +598,7 @@ def tc265():
     check(265, 2, r1[0] == 200 and r2[0] == 200 and o1 == "applied" and near(p1, 60 * DAY) and o2 == "duplicate"
           and p2 == p1 and rows == [(1,)], "same UUID twice: applied 60 days, then duplicate unchanged; stored once",
           (r1, o1, p1, r2, o2, p2, rows))
-    r = notify("DID_RENEW", 2000000301, "--expires", "+10d", "--signed", "-2h")
+    r = notify("DID_RENEW", 2000000301, "--expires", "+10d", "--signed=-2h")
     check(265, 3, r[0] == 200 and outcome() == "stale" and paid() == p1, "signed 2 h ago: stale, unchanged",
           (r, outcome(), paid()))
     r = notify("DID_RENEW", 2000000301, "--expires", "+70d", env="Production")
@@ -733,7 +733,7 @@ def tc267():
     code, out = imbo("alice", "contacts")
     check(267, 4, r[0] == 204 and me[0] == 401 and "bob" not in out, "auto-renew off: 204; bob signed out; not a contact",
           (brief(r), me[0], out[-300:]))
-    status(2000000322, "--account", str(C), "--env", "Sandbox", "--state", "expired", "--expires", "-1d")
+    status(2000000322, "--account", str(C), "--env", "Sandbox", "--state", "expired", "--expires=-1d")
     t = tx(C, 2000000322, expires="-1d", submit="carol")
     r = delete("carol")
     lines = [x for x in fake() if "2000000322" in x]
@@ -875,12 +875,12 @@ def tc285():
     r = tx(A, 2000000361, submit="alice")
     b = billing("alice")[1]
     check(285, 1, r[0] == 200 and b["access"]["state"] == "paid", "alice hands in 2000000361: 200, paid", (brief(r), b))
-    r = notify("REFUND_REVERSED", 2000000361, "--signed", "-1h")
+    r = notify("REFUND_REVERSED", 2000000361, "--signed=-1h")
     o = outcome()
     b = billing("alice")[1]
     check(285, 2, r[0] == 200 and o == "applied" and b["access"]["state"] == "paid",
           "REFUND_REVERSED signed an hour ago: 200 applied; still paid", (r, o, b))
-    r = notify("REFUND", 2000000361, "--signed", "-2h")
+    r = notify("REFUND", 2000000361, "--signed=-2h")
     o = outcome()
     b = billing("alice")[1]
     rv = revoked(2000000361)

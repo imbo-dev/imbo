@@ -282,8 +282,8 @@ impl Adapter for Grok {
                 write_json(&hooks_file(), &Value::Object(root))
             };
         }
-        let text = std::fs::read_to_string(config_file()).unwrap_or_default();
-        let text = drop_key(&text, "mcp_servers.imbo", "command");
+        let was = std::fs::read_to_string(config_file()).unwrap_or_default();
+        let text = drop_key(&was, "mcp_servers.imbo", "command");
         let text = drop_key(&text, "mcp_servers.imbo", "args");
         let text = drop_key(&text, "mcp_servers.imbo", "env");
         let ours = [RULE.to_string(), wait_rule(home)];
@@ -296,7 +296,10 @@ impl Adapter for Grok {
         } else {
             set_key(&text, "permission", "allow", &list(&left)).0
         };
-        let _ = write_text(&config_file(), &text);
+        // Not a file of a tool that isn't there.
+        if text != was {
+            let _ = write_text(&config_file(), &text);
+        }
     }
 }
 

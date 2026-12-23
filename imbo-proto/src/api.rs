@@ -305,6 +305,9 @@ pub struct RequestItem {
     pub group_avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_count: Option<i64>,
+    /// And whose group it is, while mine to join it waits for an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_owner: Option<AccountRef>,
 }
 
 /// An account someone is about to add, looked up by its ID or email; no
@@ -2012,6 +2015,11 @@ pub struct ProgramView {
     /// Jobs that aren't over, and those among them that wait for the owner.
     pub open: i64,
     pub questions: i64,
+    /// Those of `questions` whose session waits for the same, on a card
+    /// (FLOW-ASK) or stuck at the computer, and counts by itself: a badge
+    /// counts the others.
+    #[serde(default)]
+    pub on_cards: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<String>,
     /// The last characters of its key.

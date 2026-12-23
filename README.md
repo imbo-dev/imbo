@@ -82,7 +82,6 @@ you are and the terminal carries on.
 type the first line, and it starts on that machine. You allow this once, at that
 computer, with `imbo spawn on`.
 
-<!-- Before 2.0.0: swap in screenshots of the released app. -->
 <img src=".github/assets/phone.png" width="100%" alt="Two phones. On the left, a session wants to change 3 files and waits for Allow or Don't allow. On the right, a sheet for a new session: the first line, the tool, the computer, the folder and a Start button.">
 
 ## Keep the tools you have

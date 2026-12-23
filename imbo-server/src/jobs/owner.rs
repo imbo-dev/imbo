@@ -21,7 +21,9 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::program::{KEY_PREFIX, lock_programs};
-use super::{AT_ONCE, For, JOB_SQL, JobRow, calls, end, go_on, lock, no_job, put, row, say};
+use super::{
+    AT_ONCE, For, JOB_SQL, JobRow, calls, end, go_on, lock, no_job, put, row, say, with_session,
+};
 use crate::auth::{Caller, token_hash};
 use crate::avatar;
 use crate::error::{ApiError, ApiResult, err};
@@ -57,15 +59,16 @@ struct ProgramRow {
     today: i64,
     open: i64,
     questions: i64,
+    on_cards: i64,
     last_job_at: Option<DateTime<Utc>>,
 }
 
 async fn programs(st: &St, account: i32) -> Result<Vec<ProgramView>, sqlx::Error> {
-    let rows: Vec<ProgramRow> = sqlx::query_as(
+    let sql = format!(
         "SELECT p.id, p.name, p.avatar_id, p.turned_on, p.access, p.tool, p.folder, p.per_day,
                 p.callback, p.key_hint, p.created_at,
                 d.id AS device_id, d.name AS device_name, c.at_once,
-                j.today, j.open, j.questions, j.last_job_at
+                j.today, j.open, j.questions, j.on_cards, j.last_job_at
          FROM programs p
          LEFT JOIN devices d ON d.id = p.device_id AND d.revoked_at IS NULL
          LEFT JOIN job_computers c ON c.device_id = d.id
@@ -73,13 +76,17 @@ async fn programs(st: &St, account: i32) -> Result<Vec<ProgramView>, sqlx::Error
            (SELECT count(*) FILTER (WHERE created_at > now() - interval '24 hours') AS today,
                    count(*) FILTER (WHERE finished_at IS NULL) AS open,
                    count(*) FILTER (WHERE state = 'waiting') AS questions,
+                   count(*) FILTER (WHERE state = 'waiting' AND {}) AS on_cards,
                    max(created_at) AS last_job_at
-            FROM jobs WHERE program_id = p.id) j
+            FROM jobs j WHERE j.program_id = p.id) j
          WHERE p.account_id = $1 AND p.revoked_at IS NULL ORDER BY p.id",
-    )
-    .bind(account)
-    .fetch_all(&st.db)
-    .await?;
+        with_session("$2")
+    );
+    let rows: Vec<ProgramRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(account)
+        .bind(st.activities.stuck())
+        .fetch_all(&st.db)
+        .await?;
     let most = st.cfg.jobs_per_day;
     Ok(rows
         .into_iter()
@@ -106,6 +113,7 @@ async fn programs(st: &St, account: i32) -> Result<Vec<ProgramView>, sqlx::Error
             today: r.today,
             open: r.open,
             questions: r.questions,
+            on_cards: r.on_cards,
             callback: r.callback,
             key_hint: r.key_hint,
             created_at: r.created_at,

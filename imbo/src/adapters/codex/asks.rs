@@ -27,8 +27,9 @@ use crate::adapters::{Ask, Over, command, other, typed, written};
 
 const LOOK: Duration = Duration::from_secs(2);
 /// What was turned down in the terminal ends as declined within this long
-/// after its request.
-const LATE: Duration = Duration::from_millis(400);
+/// after its request: a few milliseconds, but over 400 on a busy computer. A
+/// yes says nothing until what it was for has ended.
+const LATE: Duration = Duration::from_secs(2);
 
 type Turns = &'static Mutex<BTreeMap<String, Turn>>;
 

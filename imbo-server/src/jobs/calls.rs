@@ -114,6 +114,7 @@ pub(super) async fn of(st: &St, job: Uuid) -> Result<Vec<JobCall>, sqlx::Error> 
 struct Due {
     id: Uuid,
     job_id: Uuid,
+    account_id: i32,
     kind: String,
     created_at: DateTime<Utc>,
     callback: String,
@@ -126,7 +127,7 @@ pub(super) async fn due(st: &St) -> Result<(), sqlx::Error> {
         "UPDATE job_calls c SET next_at = now() + interval '1 minute' FROM jobs j, programs p
          WHERE j.id = c.job_id AND p.id = j.program_id AND p.callback IS NOT NULL AND c.id IN
            (SELECT id FROM job_calls WHERE next_at <= now() ORDER BY next_at LIMIT 50)
-         RETURNING c.id, c.job_id, c.kind, c.created_at, p.callback, p.secret",
+         RETURNING c.id, c.job_id, p.account_id, c.kind, c.created_at, p.callback, p.secret",
     )
     .fetch_all(&st.db)
     .await?;
@@ -146,8 +147,9 @@ pub(super) async fn due(st: &St) -> Result<(), sqlx::Error> {
                 .bind(r.err())
                 .execute(&st.db)
                 .await;
-            if let Err(e) = done {
-                warn!(error = %e, "jobs.call");
+            match done {
+                Ok(_) => st.events.send(call.account_id, "programs"),
+                Err(e) => warn!(error = %e, "jobs.call"),
             }
         });
     }

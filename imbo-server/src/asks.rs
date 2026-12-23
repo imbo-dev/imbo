@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::jobs::computer::card_settled;
+use crate::jobs::session_waits;
 use crate::routes::Body;
 use crate::state::St;
 
@@ -72,16 +73,18 @@ impl From<Row> for AskView {
 /// What this computer's tools still wait for. Both sides may have missed
 /// something while it was away.
 pub async fn hello(st: &St, c: &Caller, asks: &[Uuid]) -> Result<(), sqlx::Error> {
-    let gone = sqlx::query(
+    let gone: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE asks SET ended_at = now()
-         WHERE device_id = $1 AND answered_at IS NULL AND ended_at IS NULL AND id <> ALL($2)",
+         WHERE device_id = $1 AND answered_at IS NULL AND ended_at IS NULL AND id <> ALL($2)
+         RETURNING agent_id",
     )
     .bind(c.device_id)
     .bind(asks)
-    .execute(&st.db)
+    .fetch_all(&st.db)
     .await?;
-    if gone.rows_affected() > 0 {
+    if !gone.is_empty() {
         st.events.send(c.account_id, AREA);
+        session_waits(st, c.account_id, &gone).await?;
     }
     let open: Vec<(Uuid, Option<bool>, bool)> = sqlx::query_as(
         "SELECT id, allow, always FROM asks WHERE device_id = $1 AND heard_at IS NULL AND ended_at IS NULL",
@@ -112,24 +115,31 @@ fn forget(st: &St, account: i32, id: Uuid) {
     let st = st.clone();
     tokio::spawn(async move {
         tokio::time::sleep(ASKS_AGAIN).await;
-        let gone = sqlx::query(
+        let gone: Result<Option<Uuid>, _> = sqlx::query_scalar(
             "UPDATE asks SET ended_at = now(), answered_at = NULL, allow = NULL, always = false, via = NULL
-             WHERE id = $1 AND heard_at IS NULL AND ended_at IS NULL",
+             WHERE id = $1 AND heard_at IS NULL AND ended_at IS NULL RETURNING agent_id",
         )
         .bind(id)
-        .execute(&st.db)
+        .fetch_optional(&st.db)
         .await;
         match gone {
-            Ok(r) if r.rows_affected() > 0 => {
-                st.events.send(account, AREA);
-                if let Err(e) = card_settled(&st, id).await {
+            Ok(Some(agent)) => {
+                if let Err(e) = settled(&st, account, id, agent).await {
                     warn!(ask = %id, error = %e, "ask");
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(e) => warn!(ask = %id, error = %e, "ask"),
         }
     });
+}
+
+/// This card of `agent` is closed: everyone hears of it, and what else
+/// counts or waits for the same.
+async fn settled(st: &St, account: i32, card: Uuid, agent: Uuid) -> Result<(), sqlx::Error> {
+    st.events.send(account, AREA);
+    card_settled(st, card).await?;
+    session_waits(st, account, &[agent]).await
 }
 
 /// What a session wants to do, as in [`AskView`].
@@ -163,12 +173,13 @@ pub async fn asked(
     }
     // One the computer lost sight of for a moment, as when its daemon
     // restarts, is open again.
-    let new = sqlx::query(
+    let new: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO asks (id, account_id, device_id, agent_id, about, content, partial, can_always)
          SELECT $1, $2, $3, a.id, $6, $7, $8, $9 FROM agents a
          WHERE a.account_id = $2 AND a.tool = $4 AND a.session_id = $5
          ON CONFLICT (id) DO UPDATE SET ended_at = NULL
-           WHERE asks.device_id = EXCLUDED.device_id AND asks.ended_at IS NOT NULL",
+           WHERE asks.device_id = EXCLUDED.device_id AND asks.ended_at IS NOT NULL
+         RETURNING agent_id",
     )
     .bind(id)
     .bind(c.account_id)
@@ -179,10 +190,11 @@ pub async fn asked(
     .bind(&content)
     .bind(what.partial)
     .bind(what.can_always)
-    .execute(&st.db)
+    .fetch_optional(&st.db)
     .await?;
-    if new.rows_affected() > 0 {
+    if let Some(agent) = new {
         st.events.send(c.account_id, AREA);
+        session_waits(st, c.account_id, &[agent]).await?;
         ring(st, id);
         return Ok(());
     }
@@ -220,23 +232,22 @@ pub async fn heard(st: &St, c: &Caller, id: Uuid) -> Result<(), sqlx::Error> {
 /// It was settled in the session's terminal. An answer from elsewhere that
 /// hadn't reached the tool yet didn't count.
 pub async fn over(st: &St, c: &Caller, id: Uuid, allow: Option<bool>) -> Result<(), sqlx::Error> {
-    let done = sqlx::query(
+    let done: Option<Uuid> = sqlx::query_scalar(
         "UPDATE asks SET allow = $3, always = false,
                 via = CASE WHEN $3 IS NULL THEN NULL ELSE 'terminal' END,
                 answered_at = CASE WHEN $3 IS NULL THEN NULL ELSE now() END,
                 heard_at = CASE WHEN $3 IS NULL THEN NULL ELSE now() END,
                 ended_at = CASE WHEN $3 IS NULL THEN now() ELSE NULL END
-         WHERE id = $1 AND device_id = $2 AND heard_at IS NULL AND ended_at IS NULL",
+         WHERE id = $1 AND device_id = $2 AND heard_at IS NULL AND ended_at IS NULL RETURNING agent_id",
     )
     .bind(id)
     .bind(c.device_id)
     .bind(allow)
-    .execute(&st.db)
+    .fetch_optional(&st.db)
     .await?;
-    if done.rows_affected() > 0 {
+    if let Some(agent) = done {
         info!(event = "ask_over", ask = %id, allow, "ask");
-        st.events.send(c.account_id, AREA);
-        card_settled(st, id).await?;
+        settled(st, c.account_id, id, agent).await?;
     }
     Ok(())
 }
@@ -377,7 +388,6 @@ pub async fn answer(
             always: req.always,
         },
     );
-    st.events.send(c.account_id, AREA);
-    card_settled(&st, id).await?;
+    settled(&st, c.account_id, id, row.agent_id).await?;
     Ok(Json(AskResponse { ask: row.into() }))
 }
