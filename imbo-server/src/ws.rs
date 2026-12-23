@@ -11,6 +11,7 @@ use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Account, DeviceTool, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
 use imbo_proto::text::{clean_title, short_id, strip_control};
+use imbo_proto::{ErrorCode, Problem};
 use sqlx::types::Json;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::activity;
 use crate::asks;
 use crate::auth::Caller;
+use crate::calls::Answer;
 use crate::delivery;
 use crate::hub::Outbound;
 use crate::jobs;
@@ -98,6 +100,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     if st.hub.unregister(device, conn_id) {
         // Connection gone: every session reported by this device is offline.
         st.activities.gone(device);
+        st.calls.gone(device);
         let _ = sqlx::query(
             "UPDATE agents SET online = false, last_online_at = now() WHERE device_id = $1 AND online",
         )
@@ -142,9 +145,11 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             programs,
             jobs,
             asks,
+            spawning,
         } => {
             st.hub.set_spawn(caller.device_id, spawn, wakes);
             st.activities.gone(caller.device_id);
+            crate::spawn::hello(st, caller, &spawning);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, api = $3, tools = $4, last_seen_at = now()
                  WHERE id = $1",
@@ -233,10 +238,35 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             spawn_id,
             session_id,
             attach,
+            reason,
             error,
         } => {
-            info!(%spawn_id, error = error.as_deref().unwrap_or(""), "spawned");
-            crate::spawn::answer(st, caller, spawn_id, session_id, attach, error).await;
+            info!(%spawn_id, reason = reason.as_deref().unwrap_or(""), "spawned");
+            let how = crate::spawn::Spawned {
+                session_id,
+                attach,
+                reason,
+                error,
+            };
+            crate::spawn::answer(st, caller, spawn_id, how).await;
+        }
+        ClientFrame::Spawning { spawn_id, asking } => {
+            info!(%spawn_id, asking, "spawning");
+            crate::spawn::asking(st, caller, spawn_id, asking);
+        }
+        ClientFrame::Folders {
+            call_id,
+            found,
+            error,
+        } => {
+            let no = || Problem::new(ErrorCode::Unavailable, "The computer gave no answer.");
+            let how = found.ok_or_else(|| error.unwrap_or_else(no));
+            st.calls
+                .answer(caller.device_id, call_id, Answer::Folders(how));
+        }
+        ClientFrame::Ended { call_id, how } => {
+            st.calls
+                .answer(caller.device_id, call_id, Answer::Ended(how));
         }
         ClientFrame::JobOpened {
             job_id,
@@ -251,8 +281,12 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         ClientFrame::JobHeard { job_id, n } => {
             jobs::computer::heard(st, caller, job_id, n).await?;
         }
-        ClientFrame::JobStuck { job_id, content } => {
-            jobs::computer::stuck(st, caller, job_id, content.question)
+        ClientFrame::JobStuck {
+            job_id,
+            content,
+            ask_id,
+        } => {
+            jobs::computer::stuck(st, caller, job_id, content.question, ask_id)
                 .await
                 .map_err(|e| anyhow::anyhow!(e.0.detail))?;
         }
@@ -310,6 +344,10 @@ async fn apply_presence(
         }
         let title = clean_title(&item.title, &item.session_id);
         let project = item.project.as_ref().and_then(clean_project);
+        let opened_for = item
+            .spawn_id
+            .filter(|id| st.spawns.is_for(caller.device_id, *id));
+        let id = opened_for.unwrap_or_else(Uuid::now_v7);
         let id: Uuid = sqlx::query_scalar(
             "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
@@ -325,7 +363,7 @@ async fn apply_presence(
                last_online_at = now()
              RETURNING id",
         )
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(caller.account_id)
         .bind(caller.device_id)
         .bind(&item.tool)

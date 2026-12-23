@@ -153,26 +153,63 @@ pub struct DeviceTool {
     pub connected: bool,
 }
 
-/// A tool a computer can open new sessions of, and the folders it may open
-/// them in, the latest used first.
+/// A tool a computer can open new sessions of.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpawnTool {
     pub tool: String,
     pub name: String,
-    pub folders: Vec<String>,
+}
+
+/// A look at a computer's folders (FLOW-FOLDERS): one level of them, those
+/// with `find` in their names, or with an empty `find` the ones used before,
+/// the latest first. With neither, the home folder's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderLook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FoldersResponse {
+    /// The folder `folders` are in; absent for a search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub folders: Vec<FolderView>,
+    /// There are more than fit here.
+    #[serde(default)]
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FolderView {
+    /// As people write it, `~/code/shop`.
+    pub path: String,
+    pub name: String,
+    /// `Project::key` of the sessions in it; absent where none can open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// It has folders in it.
+    pub has_more: bool,
+    /// Sessions open here without asking at the computer first.
+    pub used: bool,
 }
 
 /// How opening a new session went.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpawnView {
+    /// The new session's `agent_id` too, from before it is there.
     pub id: Uuid,
-    /// `starting`, `started` or `failed`.
+    /// `asking` while someone has to allow the folder at the computer, then
+    /// `starting`, and `started` or `failed`.
     pub state: String,
-    /// Why it failed, for the person to read.
+    /// Why it failed, one of [`SPAWN_FAILS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// More about it: what the tool's screen says, or an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<Uuid>,
     /// The first message, once it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<MessageId>,
@@ -181,9 +218,43 @@ pub struct SpawnView {
     pub attach: Option<String>,
 }
 
+/// `off`: the computer doesn't allow it from elsewhere. `tool`: this tool
+/// isn't there or can't be opened. `folder`: no such folder, or the whole
+/// home folder. `denied`, `unanswered`: at the computer, about the folder.
+/// `canceled`: by me. `stuck`: the tool waits for an answer at the computer.
+/// `ended`: the tool ended right away. `slow`: it didn't come online in
+/// time. `lost`: the computer went away or started again. `unsent`: it
+/// opened, but my message didn't get to it. `other`: see `detail`.
+pub const SPAWN_FAILS: [&str; 12] = [
+    "off",
+    "tool",
+    "folder",
+    "denied",
+    "unanswered",
+    "canceled",
+    "stuck",
+    "ended",
+    "slow",
+    "lost",
+    "unsent",
+    "other",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnResponse {
     pub spawn: SpawnView,
+}
+
+/// How ending a session went (FLOW-END).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EndResponse {
+    pub ended: bool,
+    /// Why not: `by_hand`, Imbo can't close this tool's sessions; `offline`,
+    /// its computer is; `silent`, its computer didn't answer; `other`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,9 +533,8 @@ pub const BUSY: &str = "busy";
 pub const OPENING: &str = "opening";
 /// It waits for its owner at the computer, for something no card can answer.
 pub const STUCK: &str = "stuck";
-/// What [`STUCK`] is for: to sign in to the tool, to trust the folder, or
-/// anything else.
-pub const STUCK_ON: [&str; 3] = ["login", "trust", "other"];
+/// What [`STUCK`] is for: to sign in to the tool, or anything else.
+pub const STUCK_ON: [&str; 2] = ["login", "other"];
 
 /// The step a session is at. Clients make the sentence of it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1893,9 +1963,13 @@ pub struct JobQuestion {
     pub answered_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<bool>,
-    /// Where it was answered: `terminal`, `app` or `web`.
+    /// Where it was answered: `terminal`, `app` or `web`; `desktop` with
+    /// [`ASK_COMPUTER`] only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// For the owner, with [`ASK_COMPUTER`]: the [`AskView`] to answer it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<Uuid>,
     /// Only in `questions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<QuestionContent>,

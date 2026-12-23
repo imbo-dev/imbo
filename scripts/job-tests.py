@@ -323,6 +323,82 @@ def case_ask():
     ok("电脑上答了就接着算", until(key, id, lambda j: j["state"] == "working")["state"] == "working", "working")
 
 
+def case_card():
+    """The tool waits at the computer for what is on a card too: one thing, one ring, one answer."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_PUSH_LOG_ONLY="1")
+    pc = Computer(home())
+    _, key, _ = add(pc)
+    app, old = P.app_token("dave@imbo.test"), P.app_token("dave@imbo.test")
+    for token, name, api in ((app, "new", "2"), (old, "old", None)):
+        c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=10)
+        c.request("PUT", "/v1/app/push", json.dumps({"push_token": f"ExponentPushToken[card-{name}]"}),
+                  {"content-type": "application/json", "authorization": f"Bearer {token}", **({"imbo-api": api} if api else {})})
+        assert c.getresponse().status < 300
+
+    def rung(marker, job=None):
+        time.sleep(0.6)
+        return sum('event="push_logged"' in l and marker in l and (job or "") in l for l in open(P.LOG, errors="replace"))
+
+    def stop(id, actor, card=True):
+        """The session stops to run a command; the card, if there is one."""
+        ask = str(uuid.uuid4()) if card else None
+        if card:
+            pc.send({"type": "ask", "ask_id": ask, "tool": "claude-code", "session_id": actor.split(":")[1], "about": "command",
+                     "content": {"command": "make"}, "partial": False})
+        pc.send({"type": "job_stuck", "job_id": id, "content": {"question": "Claude Code: approve Bash: make"}, **({"ask_id": ask} if card else {})})
+        until(key, id, lambda j: j["state"] == "waiting")
+        return ask
+
+    def mine(id):
+        j = req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]
+        return j["state"], j["questions"][-1] if j["questions"] else {}
+
+    def says(id, state, allow, by):
+        end = time.time() + 5
+        while True:
+            now, q = mine(id)
+            if (now, q.get("allow"), q.get("by")) == (state, allow, by) or time.time() > end:
+                return (now, q.get("allow"), q.get("by")) == (state, allow, by), f"{now} {q.get('allow')} {q.get('by')}"
+            time.sleep(0.1)
+    there, yes = "Needs you at the computer", "Wants to run a command"
+    a, who = begin(pc, key)
+    began = time.time()
+    one = stop(a, who)
+    j, (_, q) = job(key, a), mine(a)
+    ok("有卡片照样是 waiting，程序看不到是哪张卡片", j["state"] == "waiting" and "ask_id" not in j["question"] and q.get("ask_id") == one, f"{j['state']} {q.get('ask_id') == one}")
+    ok("只有 1.x 手机响「去电脑前」", rung(there, a) == 1, f"{rung(there, a)} 次")
+    b, who_b = begin(pc, key)
+    two = stop(b, who_b, card=False)
+    ok("没有卡片的两部手机都响", rung(there, b) == 2, f"{rung(there, b)} 次")
+    pc.send({"type": "job_stuck", "job_id": b, "content": {}})
+    time.sleep(max(0, began + 16.5 - time.time()))
+    ok("满 15 秒，2.0 手机由卡片响一次", rung(yes) == 1, f"{rung(yes)} 次")
+    s, _, _ = req("POST", f"/v1/asks/{one}/answer", app, {"allow": False})
+    now, q = mine(a)
+    ok("卡片上一答，活马上接着算，谁答的、同没同意都跟卡片一样", s == 200 and (now, q["allow"], q["by"]) == ("working", False, "app"), f"{now} {q['allow']} {q['by']}")
+    pc.send({"type": "ask_heard", "ask_id": one})
+    pc.send({"type": "job_stuck", "job_id": a, "content": {}})
+    two = stop(a, who)
+    pc.send({"type": "ask_over", "ask_id": two, "allow": True, "by": "desktop"})
+    ok("在桌面端答的也抄过来", *says(a, "working", True, "desktop"))
+    three = stop(a, who)
+    req("POST", f"/v1/asks/{three}/answer", app, {"allow": False})
+    first = mine(a)[1]
+    pc.send({"type": "ask_over", "ask_id": three, "allow": True, "by": "terminal"})
+    ok("手机上答的没赶上，两边都改成终端里的那次", first["by"] == "app" and says(a, "working", True, "terminal")[0], says(a, "working", True, "terminal")[1])
+    n = len(req("GET", f"/v1/programs/jobs/{a}", app)[1]["job"]["questions"])
+    pc.send({"type": "job_stuck", "job_id": a, "content": {"question": "Claude Code: approve Bash: make"}, "ask_id": three})
+    time.sleep(0.5)
+    ok("电脑晚到的那句不再变成一问", mine(a)[0] == "working" and len(req("GET", f"/v1/programs/jobs/{a}", app)[1]["job"]["questions"]) == n, mine(a)[0])
+    before = rung(there, a)
+    four = stop(a, who)
+    pc.send({"type": "ask_over", "ask_id": four, "by": "terminal"})
+    pc.send({"type": "job_stuck", "job_id": a, "content": {"question": "Claude Code: approve Bash: make"}})
+    time.sleep(0.5)
+    now, q = mine(a)
+    ok("卡片收了、终端里还问着：还是同一问，2.0 手机这时才响，1.x 不再响", now == "waiting" and "ask_id" not in q and rung(there, a) == before + 2, f"{now} 多响 {rung(there, a) - before} 次")
+
+
 def case_results():
     """What doesn't fit, what is given up, what can't be opened."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)

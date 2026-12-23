@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, Activity, DeviceTool, JobContent, MessageId, MessageView, Project, QuestionContent,
-    RequestId, SpawnTool,
+    Account, Activity, DeviceTool, EndResponse, FolderLook, FoldersResponse, JobContent, MessageId,
+    MessageView, Project, QuestionContent, RequestId, SpawnTool,
 };
+use crate::problem::Problem;
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
@@ -35,6 +36,9 @@ pub struct PresenceItem {
     /// The project folder it was opened in, when its computer knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// The `spawn` it was opened for, whose ID becomes its `agent_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -74,6 +78,9 @@ pub enum ClientFrame {
         /// What its sessions wait for its owner to allow.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         asks: Vec<Uuid>,
+        /// The `spawn`s it is still at.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spawning: Vec<Uuid>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -102,7 +109,14 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// Answer to `spawn`: the new session is online, or `error` says why not.
+    /// Someone at this computer has to allow the folder first (`asking`), or
+    /// just did.
+    Spawning {
+        spawn_id: Uuid,
+        asking: bool,
+    },
+    /// Answer to `spawn`: the new session is online, or `reason`, one of
+    /// [`crate::api::SPAWN_FAILS`], says why not, and `error` more about it.
     Spawned {
         spawn_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +125,23 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attach: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// Answer to `folders`; without `found`, `error` says why.
+    Folders {
+        call_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        found: Option<FoldersResponse>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Problem>,
+    },
+    /// Answer to `end`.
+    Ended {
+        call_id: Uuid,
+        #[serde(flatten)]
+        how: EndResponse,
     },
     /// Answer to `job`: this session was opened for it and has it.
     JobOpened {
@@ -135,6 +165,9 @@ pub enum ClientFrame {
     JobStuck {
         job_id: Uuid,
         content: JobContent,
+        /// The open `ask` for the same thing: it can be answered there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_id: Option<Uuid>,
     },
     /// A session waits for its owner's yes or no (FLOW-ASK). Sent again
     /// after a reconnect.
@@ -159,6 +192,30 @@ pub enum ClientFrame {
         allow: Option<bool>,
         by: String,
     },
+}
+
+/// A new session to open. Without `folder` and `project` it gets a new empty
+/// folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnOrder {
+    pub spawn_id: Uuid,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// `Project::key` of a folder used before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Where the owner asked from: `app`, `web` or `desktop`, and then which
+    /// computer.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The first message, to show to whoever has to allow the folder; the
+    /// server sends it to the session once it is online.
+    pub body: String,
+    /// The App's name for the request. The desktop App told this computer
+    /// about its own ones, `LocalRequest::OpenHere`.
+    pub client_msg_id: String,
 }
 
 /// A job to do, each part as the program sent it.
@@ -213,13 +270,23 @@ pub enum ServerFrame {
         tool: String,
         session_id: String,
     },
-    /// Open a new session of `tool` in `folder` (FLOW-SPAWN).
-    Spawn {
+    /// Open a new session (FLOW-SPAWN).
+    Spawn(SpawnOrder),
+    /// The owner no longer wants it.
+    SpawnStop {
         spawn_id: Uuid,
+    },
+    /// Say what folders this computer has; nobody keeps the answer.
+    Folders {
+        call_id: Uuid,
+        #[serde(flatten)]
+        look: FolderLook,
+    },
+    /// End this session (FLOW-END).
+    End {
+        call_id: Uuid,
         tool: String,
-        folder: String,
-        /// Where the owner asked from: `app` or `web`.
-        by: String,
+        session_id: String,
     },
     /// Open a session for this job.
     Job(JobOrder),

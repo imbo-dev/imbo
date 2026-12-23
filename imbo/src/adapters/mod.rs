@@ -492,11 +492,24 @@ pub trait Adapter: Send + Sync {
         self.note(session_id, text)
     }
 
+    /// Whether Imbo can open new sessions of it (FLOW-SPAWN).
+    fn opens(&self) -> bool {
+        false
+    }
+
     /// Folders the person already lets this tool work in, the latest used
-    /// first; a new session opens in no other (FLOW-SPAWN). Empty for tools
-    /// Imbo can't open yet.
+    /// first. Empty for tools Imbo can't open yet.
     fn folders(&self) -> Vec<Folder> {
         vec![]
+    }
+
+    /// Let the tool work in `path`, as a yes to its own question about the
+    /// folder would. The person has agreed.
+    fn trust<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
+        Box::pin(std::future::ready(Err(format!(
+            "Imbo can't open {} yet.",
+            self.name()
+        ))))
     }
 
     /// How to open a new session in a terminal, with the tool's own
@@ -533,6 +546,12 @@ pub trait Adapter: Send + Sync {
         _session_id: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(std::future::ready(Err("this tool can't be closed".into())))
+    }
+
+    /// End a session, however it was opened and whatever it is doing; its
+    /// conversation is kept (FLOW-END). `Err(None)` when Imbo can't.
+    fn end<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
+        Box::pin(std::future::ready(Err(None)))
     }
 
     /// What a session `launch_quiet` opened in `folder` is doing; `None`
@@ -703,6 +722,15 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Of the folders a tool trusts, the one `path` is in, or the latest used:
+/// a session there gets its account and settings.
+fn nearest<'a>(folders: &'a [Folder], path: &Path) -> Option<&'a Folder> {
+    let above = folders.iter().filter(|f| path.starts_with(&f.path));
+    above
+        .max_by_key(|f| f.path.components().count())
+        .or(folders.first())
 }
 
 /// A folder a tool trusts, by its real path, when a new session may open in

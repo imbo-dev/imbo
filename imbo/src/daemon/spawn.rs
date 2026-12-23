@@ -1,26 +1,187 @@
 //! FLOW-SPAWN on the computer: the account's owner opens a new session here
-//! from the App or the web. Off until `imbo spawn on`; the switch is kept on
-//! this computer, so nothing the server sends can turn it on. It also decides
-//! whether closed Codex sessions open again (FLOW-WAKE).
+//! from the App, the web or another computer. Off until it is turned on
+//! here, with `imbo spawn on` or in the desktop App; the switch is kept on
+//! this computer, so nothing the server sends can turn it on. In a folder
+//! nobody has used, someone here has to allow it first.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use imbo_proto::api::SpawnTool;
-use imbo_proto::frames::ClientFrame;
+use imbo_proto::frames::{ClientFrame, SpawnOrder};
+use imbo_proto::local::{FolderAsk, LocalResponse};
+use imbo_proto::{ErrorCode, Problem};
+use serde_json::Value;
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::D;
+use super::sessions::{Key, Sessions};
+use super::{D, folders};
 use crate::adapters::{self, Adapter, Folder};
 use crate::hc;
-use crate::paths::Home;
+use crate::paths::{Config, Home};
 
-pub const OFF: &str = "Opening sessions is off on this computer.";
 /// A new session has this long to come online.
 const ONLINE_WITHIN: Duration = Duration::from_secs(45);
-/// Folders offered per tool, the latest used first.
-const MAX_FOLDERS: usize = 50;
+/// Someone has this long to allow a folder.
+const ALLOW_WITHIN: Duration = Duration::from_secs(3600);
+/// The desktop App's request reaches the server and comes back within this.
+const HERE_WITHIN: Duration = Duration::from_secs(120);
+/// How the last ones went, told again after a reconnect in case the server
+/// missed it.
+const KEEP_DONE: usize = 20;
+
+pub const OFF: &str = "Opening sessions is off on this computer.";
+
+#[derive(Default)]
+pub struct Spawns {
+    going: HashMap<Uuid, Going>,
+    done: VecDeque<(Uuid, ClientFrame)>,
+    /// What the desktop App here said it is about to open.
+    here: Vec<(String, Instant)>,
+}
+
+#[derive(Default)]
+struct Going {
+    ask: Option<(FolderAsk, oneshot::Sender<Result<(), Fail>>)>,
+    opens: Option<Opens>,
+}
+
+/// A session that is being opened, until it is known which one it is: the
+/// server hears of it only then.
+struct Opens {
+    tool: &'static str,
+    folder: PathBuf,
+    /// Those of the tool from before.
+    before: HashSet<String>,
+}
+
+/// Why it failed: one of [`imbo_proto::api::SPAWN_FAILS`], and more about it.
+struct Fail(&'static str, Option<String>);
+
+impl From<String> for Fail {
+    fn from(e: String) -> Self {
+        Fail("other", Some(e))
+    }
+}
+
+impl Spawns {
+    /// For `hello`.
+    pub fn ids(&self) -> Vec<Uuid> {
+        let done = self.done.iter().map(|(id, _)| *id);
+        self.going.keys().copied().chain(done).collect()
+    }
+
+    pub fn asks(&self) -> Vec<FolderAsk> {
+        let asks = self.going.values().filter_map(|g| g.ask.as_ref());
+        let mut asks: Vec<_> = asks.map(|(a, _)| a.clone()).collect();
+        asks.sort_by_key(|a| a.id);
+        asks
+    }
+
+    /// Nobody may open anything here from elsewhere any more.
+    pub fn drop_asks(&mut self) {
+        for g in self.going.values_mut() {
+            if let Some((_, tx)) = g.ask.take() {
+                let _ = tx.send(Err(Fail("off", None)));
+            }
+        }
+    }
+
+    /// Sessions being opened that nobody can say yet for whom.
+    pub fn unknown(&self, sessions: &Sessions) -> Vec<Key> {
+        let opens = self.going.values().filter_map(|g| g.opens.as_ref());
+        opens
+            .flat_map(|o| sessions.new_in(o.tool, &o.folder, &o.before))
+            .collect()
+    }
+
+    fn take_here(&mut self, client_msg_id: &str) -> bool {
+        self.here.retain(|(_, at)| at.elapsed() < HERE_WITHIN);
+        let at = self.here.iter().position(|(id, _)| id == client_msg_id);
+        at.map(|i| self.here.remove(i)).is_some()
+    }
+}
+
+/// Everything the server may have missed.
+pub fn connected(d: &D) {
+    let spawns = d.spawns.lock().unwrap();
+    for (id, _) in spawns.going.iter().filter(|(_, g)| g.ask.is_some()) {
+        d.send_frame(ClientFrame::Spawning {
+            spawn_id: *id,
+            asking: true,
+        });
+    }
+    for (_, f) in &spawns.done {
+        d.send_frame(f.clone());
+    }
+}
+
+/// `LocalRequest::OpenHere`.
+pub fn open_here(d: &D, client_msg_id: String) -> LocalResponse {
+    let mut spawns = d.spawns.lock().unwrap();
+    spawns.here.push((client_msg_id, Instant::now()));
+    done()
+}
+
+/// `LocalRequest::AnswerFolder`.
+pub fn answer_folder(d: &D, id: Uuid, allow: bool) -> LocalResponse {
+    let mut spawns = d.spawns.lock().unwrap();
+    let Some((ask, tx)) = spawns.going.get_mut(&id).and_then(|g| g.ask.take()) else {
+        return LocalResponse::err(Problem::new(
+            ErrorCode::RequestClosed,
+            "Nobody waits for this any more.",
+        ));
+    };
+    info!(folder = ask.path, allow, "answered for a folder");
+    let _ = tx.send(if allow {
+        Ok(())
+    } else {
+        Err(Fail("denied", None))
+    });
+    done()
+}
+
+/// The owner took it back.
+pub fn stop(d: &D, id: Uuid) {
+    if let Some(g) = d.spawns.lock().unwrap().going.get_mut(&id) {
+        g.ask = None;
+    }
+}
+
+/// `LocalRequest::AllowPhone`.
+pub fn allow(d: &D, on: bool) -> LocalResponse {
+    let account = d.creds().map(|c| c.account_id);
+    if on && account.is_none() {
+        return LocalResponse::err(Problem::new(
+            ErrorCode::NotLoggedIn,
+            "Sign in on this computer first.",
+        ));
+    }
+    let saved = d.home.save_config(&Config {
+        spawn_for: account.filter(|_| on),
+        ..d.home.config()
+    });
+    if let Err(e) = saved {
+        return LocalResponse::err(Problem::new(
+            ErrorCode::Unavailable,
+            format!("This couldn't be saved on this computer: {e:#}"),
+        ));
+    }
+    if !on {
+        d.spawns.lock().unwrap().drop_asks();
+    }
+    // The next hello says it.
+    d.reload_creds();
+    done()
+}
+
+fn done() -> LocalResponse {
+    LocalResponse::ok(200, Value::Null, None)
+}
 
 /// Whether the owner of the account signed in here turned it on.
 pub fn allowed(home: &Home) -> bool {
@@ -28,29 +189,21 @@ pub fn allowed(home: &Home) -> bool {
         .is_some_and(|c| home.config().spawn_for == Some(c.account_id))
 }
 
-/// What the App and the web may ask this computer to open; empty while it
-/// is off.
-pub fn offer(home: &Home) -> Vec<SpawnTool> {
-    if !allowed(home) {
-        return vec![];
-    }
-    adapters::all()
+/// Tools new sessions can be opened of on this computer.
+pub fn opens() -> Vec<SpawnTool> {
+    let found = adapters::all()
         .iter()
-        .filter(|a| matches!(a.find(), adapters::Install::Found(_)))
-        .filter_map(|a| {
-            let mut folders: Vec<String> = a
-                .folders()
-                .iter()
-                .map(|f| f.path.to_string_lossy().into_owned())
-                .collect();
-            folders.truncate(MAX_FOLDERS);
-            (!folders.is_empty()).then(|| SpawnTool {
-                tool: a.id().into(),
-                name: a.name().into(),
-                folders,
-            })
-        })
-        .collect()
+        .filter(|a| a.opens() && matches!(a.find(), adapters::Install::Found(_)));
+    let one = |a: &&dyn Adapter| SpawnTool {
+        tool: a.id().into(),
+        name: a.name().into(),
+    };
+    found.map(one).collect()
+}
+
+/// Those that may be opened from elsewhere; empty while it is off.
+pub fn offer(home: &Home) -> Vec<SpawnTool> {
+    if allowed(home) { opens() } else { vec![] }
 }
 
 /// Tools besides Claude Code whose closed sessions the owner can open again
@@ -68,16 +221,26 @@ pub fn log_path(home: &Home) -> std::path::PathBuf {
     home.logs().join("spawn.log")
 }
 
-pub fn begin(d: D, spawn_id: Uuid, tool: String, folder: String, by: String) {
+pub fn begin(d: D, o: SpawnOrder) {
+    let mut spawns = d.spawns.lock().unwrap();
+    spawns.going.insert(o.spawn_id, Going::default());
+    let here = spawns.take_here(&o.client_msg_id);
+    drop(spawns);
     tokio::spawn(async move {
-        let done = open(&d, spawn_id, &tool, &folder).await;
+        let mut at = None;
+        let done = open(&d, &o, here, &mut at).await;
         let result = match &done {
             Ok((session, attach)) => format!("opened {session} ({attach})"),
-            Err(e) => format!("failed: {e}"),
+            Err(Fail(why, more)) => format!("{why}: {}", more.as_deref().unwrap_or("-")),
         };
-        info!(%spawn_id, result, "spawn");
-        let at = chrono::Utc::now().format("%FT%TZ");
-        let line = format!("{at}  {by}  {tool}  {folder}  {result}\n");
+        info!(spawn_id = %o.spawn_id, result, "spawn");
+        let line = format!(
+            "{}  {}  {}  {}  {result}\n",
+            chrono::Utc::now().format("%FT%TZ"),
+            o.by,
+            o.tool,
+            at.as_deref().unwrap_or(Path::new("-")).display(),
+        );
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -86,56 +249,158 @@ pub fn begin(d: D, spawn_id: Uuid, tool: String, folder: String, by: String) {
         if let Err(e) = log {
             warn!(error = %e, "spawn.log");
         }
-        let (session_id, attach, error) = match done {
-            Ok((s, a)) => (Some(s), Some(a), None),
-            Err(e) => (None, None, Some(e)),
+        let (session_id, attach, reason, error) = match done {
+            Ok((s, a)) => (Some(s), Some(a), None, None),
+            Err(Fail(why, more)) => (None, None, Some(why.to_string()), more),
         };
-        // The server looks the session up by this presence.
-        d.flush_presence();
-        d.send_frame(ClientFrame::Spawned {
-            spawn_id,
+        if let Some(s) = &session_id {
+            let key = (o.tool.clone(), s.clone());
+            d.sessions.lock().unwrap().opened_for(&key, o.spawn_id);
+        }
+        let frame = ClientFrame::Spawned {
+            spawn_id: o.spawn_id,
             session_id,
             attach,
+            reason,
             error,
-        });
+        };
+        {
+            let mut spawns = d.spawns.lock().unwrap();
+            spawns.going.remove(&o.spawn_id);
+            spawns.done.push_back((o.spawn_id, frame.clone()));
+            if spawns.done.len() > KEEP_DONE {
+                spawns.done.pop_front();
+            }
+        }
+        // The server looks the session up by this presence.
+        d.flush_presence();
+        d.send_frame(frame);
     });
 }
 
-/// The new session and the command that joins it in a terminal.
-async fn open(d: &D, spawn_id: Uuid, tool: &str, folder: &str) -> Result<(String, String), String> {
-    if !allowed(&d.home) {
-        return Err(OFF.into());
+/// The new session and the command that joins it in a terminal. `at` is the
+/// folder, once it is settled.
+async fn open(
+    d: &D,
+    o: &SpawnOrder,
+    here: bool,
+    at: &mut Option<PathBuf>,
+) -> Result<(String, String), Fail> {
+    if !here && !allowed(&d.home) {
+        return Err(Fail("off", None));
     }
-    let a = adapters::get(tool).ok_or("Imbo doesn't know this tool.")?;
-    let folder = a
-        .folders()
-        .into_iter()
-        .find(|f| f.path.to_string_lossy() == folder)
-        .ok_or_else(|| {
-            format!(
-                "{} hasn't been used in that folder on this computer.",
-                a.name()
-            )
-        })?;
+    let a = adapters::get(&o.tool)
+        .filter(|a| a.opens() && matches!(a.find(), adapters::Install::Found(_)))
+        .ok_or(Fail("tool", None))?;
+    let none = Fail("folder", None);
+    let (path, made) = match (&o.folder, &o.project) {
+        (Some(f), _) => (adapters::openable(folders::written(f)).ok_or(none)?, false),
+        (_, Some(key)) => (folders::of_project(d, key).ok_or(none)?, false),
+        _ => (folders::make(d).map_err(|e| e.to_string())?, true),
+    };
+    *at = Some(path.clone());
+    if !here && !made && !folders::is_used(&folders::used(d), &path) {
+        ask(d, o, &path).await?;
+    }
+    let opened = opened(d, o, a, &path).await;
+    if made && opened.is_err() {
+        // Only while there is nothing in it.
+        let _ = std::fs::remove_dir(&path);
+    }
+    opened
+}
+
+/// Wait for someone here to allow it.
+async fn ask(d: &D, o: &SpawnOrder, path: &Path) -> Result<(), Fail> {
+    let (tx, rx) = oneshot::channel();
+    let ask = FolderAsk {
+        id: o.spawn_id,
+        path: folders::shown(path),
+        tool: o.tool.clone(),
+        by: o.by.clone(),
+        from: o.from.clone(),
+        first: o.body.clone(),
+    };
+    let asking = |asking| {
+        d.send_frame(ClientFrame::Spawning {
+            spawn_id: o.spawn_id,
+            asking,
+        })
+    };
+    if let Some(g) = d.spawns.lock().unwrap().going.get_mut(&o.spawn_id) {
+        g.ask = Some((ask, tx));
+    }
+    asking(true);
+    let said = tokio::time::timeout(ALLOW_WITHIN, rx).await;
+    stop(d, o.spawn_id);
+    match said {
+        Ok(Ok(said)) => said?,
+        Ok(Err(_)) => return Err(Fail("canceled", None)),
+        Err(_) => return Err(Fail("unanswered", None)),
+    }
+    asking(false);
+    Ok(())
+}
+
+async fn opened(
+    d: &D,
+    o: &SpawnOrder,
+    a: &'static dyn Adapter,
+    path: &Path,
+) -> Result<(String, String), Fail> {
+    let folder = a.trust(path).await?;
+    let before = d.sessions.lock().unwrap().ids_of(a.id());
+    if let Some(g) = d.spawns.lock().unwrap().going.get_mut(&o.spawn_id) {
+        g.opens = Some(Opens {
+            tool: a.id(),
+            folder: path.into(),
+            before,
+        });
+    }
     if hc::find().is_none() {
         let q = a.launch_quiet(&folder).await?;
-        let session = online(d, a, &q.session_id)
-            .await
-            .ok_or("It opened but didn't come online within 45 seconds.")?;
+        let Some(session) = online(d, a, &q.session_id).await else {
+            let _ = a.close(&folder, &q.session_id).await;
+            return Err(Fail("slow", None));
+        };
         return Ok((session, q.attach));
     }
-    let name = format!("imbo-{}", &spawn_id.simple().to_string()[24..]);
-    let launch = a
-        .launch(&folder)
-        .ok_or_else(|| format!("Imbo can't open {} yet.", a.name()))?;
+    let name = format!("imbo-{}", &o.spawn_id.simple().to_string()[24..]);
+    let launch = a.launch(&folder).ok_or(Fail("tool", None))?;
     let since = chrono::Utc::now().timestamp_millis() as u64;
     let t = hc::run(&launch.argv, &folder.path.to_string_lossy(), &name).await?;
     match in_terminal(d, a, &folder, launch.session_id, since, &t).await {
-        Ok(session) => Ok((session, format!("hc attach {}", t.name))),
+        Ok(session) => {
+            remember_terminal(&d.home, &session, &t);
+            Ok((session, format!("hc attach {}", t.name)))
+        }
         Err(e) => {
-            hc::kill(&t).await;
+            hc::kill(&t.address).await;
             Err(e)
         }
+    }
+}
+
+/// The terminal each session was opened in, one `<session id> <address>`
+/// line each.
+fn terminals(home: &Home) -> PathBuf {
+    home.state().join("terminals")
+}
+
+fn remember_terminal(home: &Home, session: &str, t: &hc::Terminal) {
+    let known = std::fs::read_to_string(terminals(home)).unwrap_or_default();
+    let line = format!("{known}{session} {}\n", t.address);
+    if let Err(e) = std::fs::write(terminals(home), line) {
+        warn!(error = %e, "terminals");
+    }
+}
+
+/// Close the terminal Imbo opened `session` in, if it did.
+pub async fn close_terminal(home: &Home, session: &str) {
+    let known = std::fs::read_to_string(terminals(home)).unwrap_or_default();
+    let mut lines = known.lines().filter_map(|l| l.split_once(' '));
+    if let Some((_, address)) = lines.find(|(s, _)| *s == session) {
+        hc::kill(address).await;
     }
 }
 
@@ -148,7 +413,7 @@ async fn in_terminal(
     mut session: Option<String>,
     since: u64,
     t: &hc::Terminal,
-) -> Result<String, String> {
+) -> Result<String, Fail> {
     let deadline = tokio::time::Instant::now() + ONLINE_WITHIN;
     let mut blocked = 0;
     loop {
@@ -160,18 +425,16 @@ async fn in_terminal(
             return Ok(s);
         }
         let why = match hc::state(t).await? {
-            hc::State::Ended => "ended right away",
-            hc::State::Blocked if blocked == 1 => "waits for an answer at the computer",
+            hc::State::Ended => "ended",
+            hc::State::Blocked if blocked == 1 => "stuck",
             hc::State::Blocked => {
                 blocked += 1;
                 continue;
             }
-            hc::State::Running if tokio::time::Instant::now() > deadline => {
-                "didn't come online within 45 seconds"
-            }
+            hc::State::Running if tokio::time::Instant::now() > deadline => "slow",
             hc::State::Running => continue,
         };
-        return Err(format!("{} {why}: {}", a.name(), hc::screen(t).await));
+        return Err(Fail(why, Some(hc::screen(t).await)));
     }
 }
 

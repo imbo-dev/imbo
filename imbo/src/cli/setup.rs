@@ -69,7 +69,7 @@ impl Step {
     }
 }
 
-async fn daemon_status() -> Option<DaemonStatus> {
+pub(super) async fn daemon_status() -> Option<DaemonStatus> {
     let res = Local::new()
         .send_with(&LocalRequest::Status, Duration::from_secs(3))
         .await

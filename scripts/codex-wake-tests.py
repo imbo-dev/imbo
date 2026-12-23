@@ -10,7 +10,7 @@ with Codex's minute set to 8 seconds (40 in `missed`). bob's daemon is kept
 from finding Herdr Core, so sessions open in Codex's server and not in this
 computer's terminals. Lines go to
 docs/test-runs/<run>-codex-wake-<case>.txt; exits 1 when any step failed.
-About six minutes.
+About eight minutes.
 """
 
 import glob
@@ -22,14 +22,23 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("codexmessages", os.path.join(HERE, "codex-message-tests.py"))
-M = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(M)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", ""), os.path.join(HERE, f"{name}-tests.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+M, A = load("codex-message"), load("ask")
 C, P, J, L, OUT, ok, until = M.C, M.P, M.J, M.L, M.OUT, M.ok, M.until
 WORK = os.path.realpath(C.WORK)
+A.HOME = f"{L}/bob"
 
 
 def reply(items):
@@ -49,24 +58,29 @@ C.reply = reply
 class Phone:
     def __init__(self):
         self.auth = {"bearer": P.app_token("bob@imbo.test")}
+        self.asked = 0
 
     def get(self, path):
         return P.call("GET", path, **self.auth)[1]
 
     def offers(self):
-        """Folders the phone can open Codex in."""
-        return [f for d in self.get("/v1/devices")["devices"] for t in d.get("spawn", []) if t["tool"] == "codex" for f in t["folders"]]
+        """Computers the phone can open Codex on."""
+        return [d["id"] for d in self.get("/v1/devices")["devices"] for t in d.get("spawn", []) if t["tool"] == "codex"]
 
-    def open(self, words):
+    def open(self, words, **where):
         """A new Codex session on bob's computer, opened with `words`."""
-        device = next(d["id"] for d in self.get("/v1/devices")["devices"] if d.get("spawn"))
-        s, b, _ = P.call("POST", f"/v1/devices/{device}/sessions",
-                         {"tool": "codex", "folder": WORK, "body": words, "client_msg_id": str(uuid.uuid4())}, **self.auth)
+        s, b, _ = P.call("POST", f"/v1/devices/{self.offers()[0]}/sessions",
+                         {"tool": "codex", "body": words, "client_msg_id": str(uuid.uuid4()), **(where or {"folder": WORK})}, **self.auth)
         assert s == 202, (s, b)
         view = lambda: self.get(f"/v1/spawns/{b['spawn']['id']}")["spawn"]
         until(lambda: view()["state"] != "starting", 50)
+        if view()["state"] == "asking":
+            r = A.desktop(op="answer_folder", id=b["spawn"]["id"], allow=True)
+            assert r["ok"], r
+            self.asked += 1
+            until(lambda: view()["state"] not in ("starting", "asking"), 50)
         assert view()["state"] == "started", view()
-        return Session(self, view()["agent_id"])
+        return Session(self, b["spawn"]["id"])
 
 
 class Session:
@@ -217,7 +231,7 @@ def case_old():
     phone = Phone()
     pc = J.Computer("bob")
     codex = {"tool": "codex", "session_id": str(uuid.uuid4()), "title": "old-codex"}
-    spawn = [{"tool": "codex", "name": "Codex", "folders": [WORK]}]
+    spawn = [{"tool": "codex", "name": "Codex"}]
     hello = {"type": "hello", "client_version": "0.2.36", "sessions": [], "spawn": spawn}
     pc.send(hello)
     pc.send({"type": "presence", "sessions": [{**codex, "online": True}]})
@@ -287,6 +301,56 @@ def case_reasons():
     C.codex("thread/delete", threadId=s.id)
     s.send("why-7")
     ok("会话记录删了", (d := s.failed()) == "No record of this session on this computer.", d)
+
+
+def case_folder():
+    """Opened in a folder Codex doesn't know, and in a new empty one."""
+    _, phone = begin()
+    config = f"{C.CODEX}/config.toml"
+    home = os.path.realpath(f"{L}/no-hc")
+    os.makedirs(f"{home}/code/new/inner")
+    before = tomllib.load(open(config, "rb"))
+    s = phone.open("folder-1", folder="~/code/new")
+    ok("没用过的文件夹：电脑上点了允许就开始，第一句话送到", phone.asked == 1 and until(lambda: heard("folder-1"), 20) is not None, f"问了 {phone.asked} 次，收到 {heard('folder-1')} 次")
+    after = tomllib.load(open(config, "rb"))
+    new = after["projects"].pop(f"{home}/code/new", None)
+    ok("Codex 从此信任它，别的设置没动", new == {"trust_level": "trusted"} and after == before, (new, after.keys() ^ before.keys()))
+    phone.open("folder-2", folder="~/code/new/inner")
+    ok("里面一层不再问，也能开", phone.asked == 1 and until(lambda: heard("folder-2"), 20) is not None, f"问了 {phone.asked} 次，收到 {heard('folder-2')} 次")
+    phone.open("folder-3", project=s.view()["project"]["key"])
+    ok("按项目开", until(lambda: heard("folder-3"), 20) is not None, "")
+    s = phone.open("folder-4", tool="codex")
+    made = os.listdir(f"{home}/Imbo")
+    ok("不选文件夹，开在新建的空文件夹里，不算项目", phone.asked == 1 and len(made) == 1 and until(lambda: heard("folder-4"), 20) is not None
+       and not s.view().get("project"), (made, s.view().get("project")))
+
+
+def case_end():
+    """Ended by its owner from the phone: at once when idle, and in the middle of a turn."""
+    _, phone = begin()
+
+    def end(s):
+        return P.call("POST", f"/v1/agents/{s.agent}/end", {}, **phone.auth)[:2]
+    s = phone.open("end-1")
+    until(lambda: heard("end-1") and s.view().get("state") == "idle", 20)
+    r = end(s)
+    ok("闲着的 Codex：马上结束，手机上显示已关闭", r == (200, {"ended": True}) and not s.view()["online"], (r, s.view()["online"]))
+    s.send("end-2")
+    ok("再发一条，又把它叫醒，接着原来的聊", until(lambda: heard("end-2") and s.view()["online"], 40) is not None, f"收到 {heard('end-2')} 次")
+    until(lambda: s.view().get("state") == "idle", 20)
+    s.send("end-3 SLOW")
+    until(lambda: heard("end-3") and s.view().get("state") == "busy", 20)
+    began = time.time()
+    r = end(s)
+    ok("正在干活的也马上停下", r == (200, {"ended": True}) and time.time() - began < 8 and not s.view()["online"], (r, round(time.time() - began, 1)))
+    time.sleep(16)
+    ok("过一会儿也没自己回来", not s.view()["online"], s.view()["online"])
+    w = M.Window()
+    v = lambda: next((a for a in phone.get("/v1/agents")["agents"] if a["session_id"] == w.session), None)
+    until(lambda: v() and v()["online"], 20)
+    r = P.call("POST", f"/v1/agents/{v()['id']}/end", {}, **phone.auth)[:2]
+    ok("自己开着窗口的，也能结束", r == (200, {"ended": True}) and not v()["online"], (r, v()["online"]))
+    w.close()
 
 
 def case_home():

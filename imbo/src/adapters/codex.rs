@@ -287,6 +287,37 @@ impl Adapter for Codex {
         })
     }
 
+    fn opens(&self) -> bool {
+        true
+    }
+
+    /// Trust covers this folder only.
+    fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
+        Box::pin(async move {
+            let folders = self.folders();
+            if let Some(f) = folders.iter().find(|f| f.path == path) {
+                return Ok(f.clone());
+            }
+            let config = super::nearest(&folders, path)
+                .map_or_else(|| real(&config_dir()), |f| f.config.clone());
+            let key = path.to_string_lossy();
+            let key = key.replace('\\', "\\\\").replace('"', "\\\"");
+            let mut rpc = serve(&config).await?;
+            let write = json!({
+                "keyPath": format!("projects.\"{key}\".trust_level"),
+                "value": "trusted",
+                "mergeStrategy": "upsert",
+            });
+            let r = rpc.call("config/value/write", write).await;
+            rpc.close().await;
+            r?;
+            Ok(Folder {
+                path: path.into(),
+                config,
+            })
+        })
+    }
+
     fn folders(&self) -> Vec<Folder> {
         let mut out: Vec<Folder> = vec![];
         for config in self.homes() {
@@ -343,6 +374,23 @@ impl Adapter for Codex {
 
     fn opens_quietly(&self) -> bool {
         true
+    }
+
+    /// The window it is open in says so, and offers to open it again.
+    fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
+        Box::pin(async move {
+            let Where::Loaded(config) = self.home_of(session_id) else {
+                return Err(None);
+            };
+            let folder = Folder {
+                path: PathBuf::new(),
+                config,
+            };
+            self.close(&folder, session_id).await?;
+            // Its tool process may still count it as open.
+            self.state.lock().unwrap().adopted.remove(session_id);
+            Ok(())
+        })
     }
 
     /// Archiving takes the thread out of the server, which ends what it is

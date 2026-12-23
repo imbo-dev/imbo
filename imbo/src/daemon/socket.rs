@@ -110,7 +110,11 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
             )));
         }
         LocalRequest::Call { path, .. } if path.starts_with("/v1/programs") => {}
-        LocalRequest::AnswerAsk { .. } | LocalRequest::AskAgain { .. } => {}
+        LocalRequest::AnswerAsk { .. }
+        | LocalRequest::AskAgain { .. }
+        | LocalRequest::AllowPhone { .. }
+        | LocalRequest::OpenHere { .. }
+        | LocalRequest::AnswerFolder { .. } => {}
         _ => return None,
     }
     let who = tokio::task::spawn_blocking(move || {
@@ -236,6 +240,13 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             always,
         } => super::asks::answer_here(d, ask_id, allow, always),
         LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
+        LocalRequest::AllowPhone { on } => super::spawn::allow(d, on),
+        LocalRequest::OpenHere { client_msg_id } => super::spawn::open_here(d, client_msg_id),
+        LocalRequest::AnswerFolder { id, allow } => super::spawn::answer_folder(d, id, allow),
+        LocalRequest::Folders { look } => match super::folders::look(d, look).await {
+            Ok(f) => LocalResponse::ok(200, serde_json::to_value(f).unwrap_or_default(), None),
+            Err(p) => LocalResponse::err(p),
+        },
         LocalRequest::FakeSession {
             tool,
             session_id,
@@ -276,6 +287,9 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
                 latest_version: crate::update::available(&d.home),
                 min_version: link.outdated.clone(),
                 free_folders: super::asks::free(&d.home).into_iter().collect(),
+                phone: super::spawn::allowed(&d.home),
+                opens: super::spawn::opens(),
+                folder_asks: d.spawns.lock().unwrap().asks(),
             };
             LocalResponse::ok(200, serde_json::to_value(status).unwrap_or_default(), None)
         }

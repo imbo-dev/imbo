@@ -8,7 +8,7 @@ use imbo_proto::api::{
     ASK_ABOUT, ASK_COMPUTER, JobContent, JobReport, JobResponse, QuestionContent,
 };
 use imbo_proto::frames::ServerFrame;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -225,35 +225,136 @@ pub async fn heard(st: &St, c: &Caller, job: Uuid, n: i32) -> Result<(), sqlx::E
 }
 
 /// The tool itself waits for an answer at the computer, or no longer does.
-pub async fn stuck(st: &St, c: &Caller, id: Uuid, question: Option<String>) -> ApiResult<()> {
+/// What it waits for may be on a `card` too, which rings by itself on the
+/// phones that can show it.
+pub async fn stuck(
+    st: &St,
+    c: &Caller,
+    id: Uuid,
+    question: Option<String>,
+    card: Option<Uuid>,
+) -> ApiResult<()> {
     if !here(st, c, id).await? {
         return Ok(());
     }
     let mut tx = st.db.begin().await?;
     let job = lock(&mut tx, c.account_id, id).await?;
-    let changed = match (job.state.as_str(), question) {
-        ("working", Some(text)) => ask(&mut tx, id, ASK_COMPUTER, &cut(Some(text)), &None).await?,
-        ("waiting", None) => {
-            let done = sqlx::query(
-                "UPDATE job_questions SET answered_at = now(), heard_at = now(), via = 'terminal'
-                 WHERE job_id = $1 AND about = $2 AND answered_at IS NULL",
-            )
-            .bind(id)
-            .bind(ASK_COMPUTER)
-            .execute(&mut *tx)
-            .await?;
-            if done.rows_affected() == 0 {
-                return Ok(());
-            }
-            go_on(&mut tx, id).await?
+    // Said before, and on which card.
+    let before: Option<(i32, Option<Uuid>)> = sqlx::query_as(
+        "SELECT n, ask_id FROM job_questions WHERE job_id = $1 AND about = $2 AND answered_at IS NULL",
+    )
+    .bind(id)
+    .bind(ASK_COMPUTER)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if job.state != "working" && (job.state != "waiting" || before.is_none()) {
+        return Ok(());
+    }
+    // Locked: an answer to it either is here already or finds the question.
+    let card: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, answered_at IS NOT NULL FROM asks
+         WHERE id = $1 AND device_id = $2 AND ended_at IS NULL FOR SHARE",
+    )
+    .bind(card)
+    .bind(c.device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if card.is_some_and(|(_, answered)| answered) {
+        return Ok(());
+    }
+    let card = card.map(|(id, _)| id);
+    let mut changed = vec![];
+    if let Some((n, on)) = before {
+        if question.is_some() && on == card {
+            return Ok(());
         }
-        _ => return Ok(()),
-    };
-    let asked = changed.iter().any(|j| j.state == "waiting");
+        if question.is_some() && card.is_none() {
+            return only_there(st, tx, &job, n, on).await;
+        }
+        sqlx::query(
+            "UPDATE job_questions SET answered_at = now(), heard_at = now(), via = 'terminal'
+             WHERE job_id = $1 AND n = $2",
+        )
+        .bind(id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await?;
+        changed = go_on(&mut tx, id).await?;
+    }
+    let asks = question.is_some();
+    if asks {
+        changed = ask(&mut tx, id, ASK_COMPUTER, &cut(question), &None, card).await?;
+    }
     tx.commit().await?;
     say(st, &changed);
-    if asked {
-        crate::push::job_asks(st, id);
+    if asks {
+        crate::push::job_asks(st, id, card.map(|_| false));
+    }
+    Ok(())
+}
+
+/// The card is gone and nobody answered it, but the tool's own prompt is
+/// still there. Phones that would have heard of the card and haven't yet
+/// hear of that.
+async fn only_there(
+    st: &St,
+    mut tx: Transaction<'_, Postgres>,
+    job: &Job,
+    n: i32,
+    card: Option<Uuid>,
+) -> ApiResult<()> {
+    sqlx::query("UPDATE job_questions SET ask_id = NULL WHERE job_id = $1 AND n = $2")
+        .bind(job.id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await?;
+    let quiet = sqlx::query("UPDATE asks SET rung = true WHERE id = $1 AND NOT rung")
+        .bind(card)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    st.events.send(job.account_id, "programs");
+    if quiet.rows_affected() > 0 {
+        crate::push::job_asks(st, job.id, Some(true));
+    }
+    Ok(())
+}
+
+/// How a card ended changed. The question that is on it says the same: an
+/// answer settles it, and one that turns out not to have counted is taken
+/// back or replaced by the one that did.
+pub async fn card_settled(st: &St, card: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = st.db.begin().await?;
+    let job: Option<(Uuid, i32)> = sqlx::query_as(
+        "SELECT j.id, j.account_id FROM jobs j JOIN job_questions q ON q.job_id = j.id
+         WHERE q.ask_id = $1 FOR UPDATE OF j",
+    )
+    .bind(card)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((job, account)) = job else {
+        return Ok(());
+    };
+    let open: Vec<bool> = sqlx::query_scalar(
+        "UPDATE job_questions q SET allow = a.allow, via = a.via, heard_at = now(),
+                answered_at = coalesce(a.answered_at, q.answered_at)
+         FROM asks a, job_questions was
+         WHERE a.id = $1 AND q.ask_id = a.id AND was.job_id = q.job_id AND was.n = q.n
+           AND (a.answered_at IS NOT NULL OR q.answered_at IS NOT NULL)
+         RETURNING was.answered_at IS NULL",
+    )
+    .bind(card)
+    .fetch_all(&mut *tx)
+    .await?;
+    let on = if open.contains(&true) {
+        go_on(&mut tx, job).await?
+    } else {
+        vec![]
+    };
+    tx.commit().await?;
+    say(st, &on);
+    if !open.is_empty() {
+        st.events.send(account, "programs");
     }
     Ok(())
 }
@@ -311,14 +412,14 @@ pub async fn report(
                 return Err(bad("content.question must have the question."));
             }
             let c = req.content;
-            ask(&mut tx, id, about, &cut(c.question), &cut(c.command)).await?
+            ask(&mut tx, id, about, &cut(c.question), &cut(c.command), None).await?
         }
         _ => return Err(bad("action must be done, fail, ask or misfit.")),
     };
     tx.commit().await?;
     say(&st, &changed);
     if req.action == "ask" {
-        crate::push::job_asks(&st, id);
+        crate::push::job_asks(&st, id, None);
     }
     let r = row(&st, id).await?.ok_or_else(no_job)?;
     let job = view(&st, r, For::Program).await?;

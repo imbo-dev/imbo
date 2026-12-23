@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use anyhow::Context;
 use base64::Engine;
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, AskContent, MessageView};
@@ -315,8 +316,29 @@ impl Adapter for Claude {
         })
     }
 
+    fn opens(&self) -> bool {
+        true
+    }
+
     fn folders(&self) -> Vec<Folder> {
         trusted_folders()
+    }
+
+    /// Trust covers the folders below.
+    fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
+        Box::pin(async move {
+            let path = path.to_path_buf();
+            let done = tokio::task::spawn_blocking(move || {
+                let folders = trusted_folders();
+                let near = super::nearest(&folders, &path);
+                let config = near.map_or_else(default_dir, |f| f.config.clone());
+                if !near.is_some_and(|f| path.starts_with(&f.path)) {
+                    trust_in(&config, &path)?;
+                }
+                Ok(Folder { path, config })
+            });
+            done.await.map_err(|e| e.to_string())?
+        })
     }
 
     fn launch(&self, folder: &Folder) -> Option<Launch> {
@@ -364,6 +386,37 @@ impl Adapter for Claude {
 
     fn opens_quietly(&self) -> bool {
         true
+    }
+
+    /// Told to stop, Claude Code tidies up and prints how to come back.
+    fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
+        Box::pin(async move {
+            let (pid, dir) = {
+                let map = self.sessions.lock().unwrap();
+                let s = map.get(session_id).ok_or(None)?;
+                (s.pid, s.dir.clone())
+            };
+            let f = read(&dir.join("sessions").join(format!("{pid}.json"))).ok_or(None)?;
+            if f.session_id.as_deref() != Some(session_id) || !alive(pid) {
+                return Err(None);
+            }
+            if f.job_id.is_some() {
+                let folder = Folder {
+                    path: PathBuf::new(),
+                    config: dir,
+                };
+                return Ok(self.close(&folder, session_id).await?);
+            }
+            // SAFETY: only sends a signal.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            for _ in 0..100 {
+                if !alive(pid) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(Some("Claude Code didn't close within 10 seconds.".into()))
+        })
     }
 
     fn close<'a>(
@@ -849,13 +902,64 @@ fn trusted_folders() -> Vec<Folder> {
         .collect()
 }
 
-fn trusted_in(dir: &Path) -> Vec<PathBuf> {
-    let file = if dir == default_dir() {
+/// Where Claude Code keeps what it knows of folders, for the config
+/// directory `dir`.
+fn folders_file(dir: &Path) -> PathBuf {
+    if dir == default_dir() {
         user_home().join(".claude.json")
     } else {
         dir.join(".claude.json")
-    };
-    let v: Value = std::fs::read(file)
+    }
+}
+
+/// Note the yes to Claude Code's question about `path`, as Claude Code does:
+/// under its lock, a directory that whoever holds it renews every few
+/// seconds, and with the whole file replaced at once.
+fn trust_in(dir: &Path, path: &Path) -> Result<(), String> {
+    const STALE: Duration = Duration::from_secs(10);
+    let file = folders_file(dir);
+    // Several config directories can share one file through links.
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let no = |e: String| format!("Imbo couldn't write to {}: {e}", tilde(&file));
+    let lock = PathBuf::from(format!("{}.lock", file.display()));
+    let start = std::time::Instant::now();
+    while let Err(e) = std::fs::create_dir(&lock) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(no(e.to_string()));
+        }
+        let made = std::fs::metadata(&lock).and_then(|m| m.modified());
+        if made.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE)) {
+            let _ = std::fs::remove_dir(&lock);
+        } else if start.elapsed() > STALE {
+            return Err(no("another program is writing to it".into()));
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let done = (|| {
+        let mut v = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e.into()),
+        };
+        let v: &mut serde_json::Map<String, Value> =
+            v.as_object_mut().context("it isn't an object")?;
+        let folders = v.entry("projects").or_insert_with(|| json!({}));
+        let folders = folders
+            .as_object_mut()
+            .context("projects isn't an object")?;
+        let one = folders
+            .entry(path.to_string_lossy())
+            .or_insert_with(|| json!({}));
+        one["hasTrustDialogAccepted"] = true.into();
+        crate::paths::write_private(&file, &serde_json::to_vec_pretty(v)?)
+    })();
+    let _ = std::fs::remove_dir(&lock);
+    done.map_err(|e: anyhow::Error| no(format!("{e:#}")))
+}
+
+fn trusted_in(dir: &Path) -> Vec<PathBuf> {
+    let v: Value = std::fs::read(folders_file(dir))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -1496,6 +1600,46 @@ mod tests {
             token: socket.map(String::from),
             failures: 0,
         }
+    }
+
+    #[test]
+    fn a_folder_is_trusted_without_losing_what_else_is_there() {
+        let dir = std::env::temp_dir().join(format!("imbo-trust-{}", std::process::id()));
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let app = std::fs::canonicalize(app).unwrap();
+        // None yet.
+        trust_in(&dir, &app).unwrap();
+        assert_eq!(trusted_in(&dir), std::slice::from_ref(&app));
+
+        let file = dir.join(".claude.json");
+        let lock = dir.join(".claude.json.lock");
+        let text = format!(
+            r#"{{"b":1.5,"a":[2],"projects":{{"{}":{{"lastCost":3,"hasTrustDialogAccepted":false}}}}}}"#,
+            app.display()
+        );
+        std::fs::write(&file, &text).unwrap();
+        // Someone else writes to it a moment longer.
+        std::fs::create_dir(&lock).unwrap();
+        let other = lock.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_dir(other).unwrap();
+        });
+        let start = std::time::Instant::now();
+        trust_in(&dir, &app).unwrap();
+        t.join().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300) && !lock.exists());
+        let now = std::fs::read_to_string(&file).unwrap();
+        let now: String = now.split_whitespace().collect();
+        assert_eq!(now, text.replace("false", "true"));
+
+        // One we can't read is left alone.
+        std::fs::write(&file, "{ half").unwrap();
+        assert!(trust_in(&dir, &app).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ half");
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
