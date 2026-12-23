@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "imbo"
-version = "0.2.36"
+version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "imbo-proto"
-version = "0.2.36"
+version = "2.0.0-alpha.1"
 dependencies = [
  "chrono",
  "jsonschema",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "imbo-server"
-version = "0.2.36"
+version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "app-store-server-library",

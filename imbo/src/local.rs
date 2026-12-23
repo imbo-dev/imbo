@@ -66,8 +66,15 @@ impl Local {
         if let Some(s) = self.connect().await {
             return Ok(s);
         }
-        // Not signed in, as after `imbo uninstall`: the tool processes of
-        // sessions still open must not bring the daemon back.
+        // After its App was deleted, and not signed in, as after `imbo
+        // uninstall`: the tool processes of sessions still open must not
+        // bring the daemon back.
+        if self.home.left_path().exists() {
+            return Err(Problem::new(
+                ErrorCode::DaemonUnavailable,
+                "Imbo stopped on this computer because its App was deleted. Open the App again, or run `imbo setup` in a terminal.",
+            ));
+        }
         if self.home.credentials().is_none() {
             return Err(Problem::new(
                 ErrorCode::DaemonUnavailable,

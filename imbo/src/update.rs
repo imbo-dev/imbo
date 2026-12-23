@@ -27,23 +27,42 @@ pub fn base() -> String {
         .to_string()
 }
 
-fn parse(v: &str) -> Option<([u64; 3], bool)> {
+/// In the order versions sort in: a release after its own pre-releases, and
+/// those by their parts, numbers before words.
+#[derive(PartialEq, PartialOrd)]
+struct Version([u64; 3], bool, Vec<Part>);
+
+#[derive(PartialEq, PartialOrd)]
+enum Part {
+    Number(u64),
+    Word(String),
+}
+
+fn parse(v: &str) -> Option<Version> {
     let (core, pre) = match v.trim().split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (v.trim(), false),
+        Some((c, p)) => (c, Some(p)),
+        None => (v.trim(), None),
     };
     let mut n = core.split('.').map(|p| p.parse::<u64>().ok());
     let r = [n.next()??, n.next()??, n.next()??];
-    n.next().is_none().then_some((r, pre))
+    let parts = pre.into_iter().flat_map(|p| p.split('.'));
+    let parts = parts.map(|p| {
+        p.parse()
+            .map_or_else(|_| Part::Word(p.into()), Part::Number)
+    });
+    n.next()
+        .is_none()
+        .then(|| Version(r, pre.is_none(), parts.collect()))
 }
 
 /// True when version `a` is newer than `b`; false when either doesn't parse.
 pub fn newer(a: &str, b: &str) -> bool {
-    match (parse(a), parse(b)) {
-        // A release sorts after its own pre-releases.
-        (Some((x, xp)), Some((y, yp))) => x > y || (x == y && !xp && yp),
-        _ => false,
-    }
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// 2.0.0-alpha.1 and the like.
+pub fn is_trial(v: &str) -> bool {
+    v.contains('-')
 }
 
 fn curl(args: &[&str], retries: u32) -> anyhow::Result<Vec<u8>> {
@@ -169,24 +188,30 @@ fn download(base: &str, tmp: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// The version a program reports, e.g. "0.2.11" from "imbo 0.2.11".
-fn version_of(bin: &Path) -> anyhow::Result<String> {
+pub fn version_of(bin: &Path) -> anyhow::Result<String> {
     let out = Command::new(bin)
         .arg("--version")
         .output()
-        .context("run the new program")?;
+        .with_context(|| format!("run {}", bin.display()))?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .strip_prefix("imbo ")
         .filter(|v| out.status.success() && parse(v).is_some())
         .map(str::to_string)
-        .context("the new program doesn't run on this computer")
+        .with_context(|| format!("{} doesn't run on this computer", bin.display()))
 }
 
 /// Put `new` in place of `target`: copied next to it, then renamed over it.
-fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
+/// Only its content: a copy would take along macOS's mark of a download.
+pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let staged = target.with_file_name(format!(".imbo-update-{}", std::process::id()));
-    std::fs::copy(new, &staged).with_context(|| format!("write {}", staged.display()))?;
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    std::fs::read(new)
+        .and_then(|program| std::fs::write(&staged, program))
+        .with_context(|| format!("write {}", staged.display()))?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     std::fs::rename(&staged, target).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
@@ -246,6 +271,13 @@ mod tests {
         assert!(!newer("0.2.9", "0.2.10"));
         assert!(newer("0.2.10", "0.2.10-rc.1"));
         assert!(!newer("0.2.10-rc.1", "0.2.10"));
+        assert!(newer("2.0.0-alpha.2", "2.0.0-alpha.1"));
+        assert!(newer("2.0.0-alpha.10", "2.0.0-alpha.9"));
+        assert!(!newer("2.0.0-alpha.1", "2.0.0-alpha.1"));
+        assert!(newer("2.0.0-beta.1", "2.0.0-alpha.9"));
+        assert!(newer("2.0.0-alpha.1", "0.2.36"));
+        assert!(!newer("0.2.36", "2.0.0-alpha.1"));
+        assert!(newer("2.0.0", "2.0.0-alpha.9"));
         assert!(!newer("garbage", "0.2.10"));
         assert!(!newer("0.2", "0.1.0"));
         assert!(!newer("0.2.10.1", "0.1.0"));

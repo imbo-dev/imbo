@@ -677,8 +677,9 @@ fn tool_of(programs: &[PathBuf]) -> Option<&'static str> {
 /// inserts fail (for listening tools, hand-overs), `download` makes
 /// attachment downloads fail, `slow-upload` holds each upload 55 seconds,
 /// `file-wait` keeps files to send from opening, `lose-ack` drops each
-/// delivery's first ack and `short-stay` counts a Codex session as online
-/// for 10 seconds after its last call (tests of the fallbacks).
+/// delivery's first ack, `short-stay` counts a Codex session as online
+/// for 10 seconds after its last call and `app-gone` looks for the App every
+/// second (tests of the fallbacks).
 pub fn fault(tool: &str) -> bool {
     std::env::var("IMBO_FAULT_INJECT")
         .map(|v| v.split(',').any(|t| t.trim() == tool))

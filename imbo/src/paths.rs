@@ -113,6 +113,15 @@ impl Home {
         self.dir.join("state")
     }
 
+    /// Where the App is that brought this program (FLOW-BUNDLE).
+    pub fn brought_path(&self) -> PathBuf {
+        self.state().join("app.json")
+    }
+    /// There while Imbo is stopped because that App was deleted.
+    pub fn left_path(&self) -> PathBuf {
+        self.state().join("app-gone")
+    }
+
     /// The tools the last setup connected (ADR-026): `imbo update` reconnects
     /// these, and the server is told them.
     pub fn tools_path(&self) -> PathBuf {

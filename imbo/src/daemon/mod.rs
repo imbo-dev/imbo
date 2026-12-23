@@ -467,6 +467,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(jobs::watch(daemon.clone()));
     tokio::spawn(asks::watch(daemon.clone()));
     tokio::spawn(activity::watch(daemon.clone()));
+    tokio::spawn(crate::bundle::watch(home.clone()));
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
