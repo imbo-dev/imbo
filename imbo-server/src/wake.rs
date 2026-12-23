@@ -1,6 +1,6 @@
 //! FLOW-WAKE: a message from me in the App or on the web opens my closed
-//! Claude Code session on its computer. Tries are kept in memory only
-//! (ADR-049).
+//! Claude Code or Codex session on its computer. Tries are kept in memory
+//! only (ADR-049).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::state::St;
 
-/// Computers on older versions ignore `wake`.
+/// Computers on older versions ignore `wake`. For tools besides Claude Code
+/// a computer says in `hello` which ones it opens.
 const MIN_CLIENT: (u32, u32, u32) = (0, 2, 14);
 /// A try with no answer after this long counts as failed.
 const ANSWER_SECS: i64 = 60;
@@ -75,8 +76,17 @@ fn unanswered(t: &Try) -> bool {
     t.error.is_none() && (Utc::now() - t.at).num_seconds() > ANSWER_SECS
 }
 
-/// Whether a computer on `version` can open sessions (API-014 `wakeable`).
-pub fn supports(version: Option<&str>) -> bool {
+/// Whether `device`, on `version`, opens closed sessions of `tool` (API-014
+/// `wakeable`).
+pub fn opens(st: &St, device: Uuid, tool: &str, version: Option<&str>) -> bool {
+    if tool == imbo_proto::TOOL_CLAUDE {
+        st.hub.connected(device) && supports(version)
+    } else {
+        st.hub.wakes(device, tool)
+    }
+}
+
+fn supports(version: Option<&str>) -> bool {
     let Some(v) = version else { return false };
     let mut parts = v.split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
     let v = (
@@ -88,8 +98,8 @@ pub fn supports(version: Option<&str>) -> bool {
 }
 
 /// After I send one of my sessions a message from the App or the web: if it
-/// is a closed Claude Code session on a connected computer, and no try is
-/// under way, ask that computer to open it.
+/// is closed, its computer can open it, and no try is under way, ask that
+/// computer to.
 pub async fn request(st: &St, account_id: i32, agent: Uuid) -> Result<(), sqlx::Error> {
     let row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT a.device_id, a.tool, a.session_id, d.client_version FROM agents a
@@ -103,8 +113,7 @@ pub async fn request(st: &St, account_id: i32, agent: Uuid) -> Result<(), sqlx::
     let Some((device, tool, session_id, version)) = row else {
         return Ok(());
     };
-    if tool != imbo_proto::TOOL_CLAUDE || !st.hub.connected(device) || !supports(version.as_deref())
-    {
+    if !opens(st, device, &tool, version.as_deref()) {
         return Ok(());
     }
     {
@@ -134,6 +143,30 @@ pub async fn request(st: &St, account_id: i32, agent: Uuid) -> Result<(), sqlx::
         st.wakes.0.lock().unwrap().remove(&agent);
     }
     tracing::info!(%agent, %device, "wake");
+    Ok(())
+}
+
+/// Codex unloads a session up to 5 seconds before its computer says it is
+/// offline. What I sent from the App or the web in between came back
+/// undelivered with nothing to open the session; now it does.
+pub async fn just_missed(st: &St, device: Uuid) -> Result<(), sqlx::Error> {
+    let missed: Vec<(i32, Uuid)> = sqlx::query_as(
+        "SELECT a.account_id, a.id FROM agents a
+         WHERE a.device_id = $1 AND a.tool = $2 AND NOT a.online
+           AND a.last_online_at > now() - interval '5 seconds'
+           AND EXISTS (SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
+                       WHERE d.agent_id = a.id AND d.state IN ('pending', 'pushed')
+                         AND m.to_agent_id = a.id AND m.from_account = a.account_id
+                         AND m.from_via <> 'terminal'
+                         AND m.created_at > now() - interval '10 seconds')",
+    )
+    .bind(device)
+    .bind(imbo_proto::TOOL_CODEX)
+    .fetch_all(&st.db)
+    .await?;
+    for (account_id, agent) in missed {
+        request(st, account_id, agent).await?;
+    }
     Ok(())
 }
 

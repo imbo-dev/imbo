@@ -135,12 +135,13 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             api,
             sessions,
             spawn,
+            wakes,
             tools,
             programs,
             jobs,
             asks,
         } => {
-            st.hub.set_spawn(caller.device_id, spawn);
+            st.hub.set_spawn(caller.device_id, spawn, wakes);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, api = $3, tools = $4, last_seen_at = now()
                  WHERE id = $1",
@@ -199,6 +200,9 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             let online = apply_presence(st, caller, &sessions).await?;
             st.wakes.online(&online);
             delivery::kick(st, online);
+            if sessions.iter().any(|s| !s.online) {
+                crate::wake::just_missed(st, caller.device_id).await?;
+            }
         }
         ClientFrame::Ack {
             message_id,
