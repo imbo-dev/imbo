@@ -424,7 +424,8 @@ def case_badge():
     people("alice", "bob", "carol")
     Phone("alice", "new")
     mine = session("alice", "00002", "deploy")
-    n = lambda marker: [x["badge"] for x in got(marker) if x["account"] == A["alice"]]
+    # By the body alone: a session's ID can have `b-7` in it.
+    n = lambda marker: [x["badge"] for x in got(marker) if x["account"] == A["alice"] and marker in x["body"]]
     say("bob", A["alice"], "b-1")
     say("bob", A["alice"], "b-2")
     ok("私聊两条没读", n("b-2") == [2], n("b-2"))
