@@ -367,7 +367,7 @@ fn reconnect(home: &Home) -> bool {
 }
 
 /// "A", "A and B", "A, B and C".
-fn and_list(names: &[&str]) -> String {
+pub(super) fn and_list(names: &[&str]) -> String {
     match names.split_last() {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
