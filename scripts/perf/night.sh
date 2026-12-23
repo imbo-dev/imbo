@@ -98,6 +98,8 @@ if ./build.sh >> $log 2>&1; then
   if ./lab in sh /rel/v2.0.0-alpha.1/deploy/install.sh v2.0.0-alpha.1 >> $log 2>&1; then
     one "" mix fix-10x $many $long --plan plan-new.json
     one "" burst fix-burst $crowd --plan plan-new.json
+    # 积分用完以后够不够，要看改后那版。
+    CPUS=0.2 one "" mix fix-10x-0.2core $many $less --plan plan-new.json
   else say "× 改后那版没装上"; fi
   ./lab down >/dev/null 2>&1
 else say "× 改后那版没编出来"; fi

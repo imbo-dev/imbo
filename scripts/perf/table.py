@@ -102,9 +102,10 @@ def main():
             ratio = f"{f['p95'] / b['p95']:.2f}" if b and b["p95"] else "—"
             print(f"| {label} | {cell(n)} |" + (f" {cell(b)} |" if base else "") +
                   f" {cell(f)} | {'过' if f['p95'] < GOAL else '**没过**'} |" + (f" {ratio} |" if base else ""))
-    one = load("new-10x-0.2core")
-    if one:
-        print("\n### 只给 0.2 个核的十倍量（照线上积分用完以后的份额）\n")
+    for one, who in ((load("new-10x-0.2core"), "alpha.1"), (load("fix-10x-0.2core"), "改后")):
+        if not one:
+            continue
+        print(f"\n### 只给 0.2 个核的十倍量，{who}（照线上积分用完以后的份额）\n")
         print("| 请求 | p50 / p95 |")
         print("| --- | --- |")
         for k, label in NAME.items():
@@ -112,7 +113,7 @@ def main():
             if s:
                 print(f"| {label} | {cell(s)} |")
     cost(["old-1x", "new-1x", "old-10x", "new-10x", "old-burst", "new-burst",
-          "new-10x-0.2core", "old-idle", "new-idle", "base-10x", "fix-10x", "base-burst", "fix-burst"])
+          "new-10x-0.2core", "old-idle", "new-idle", "base-10x", "fix-10x", "base-burst", "fix-burst", "fix-10x-0.2core"])
 
 
 if __name__ == "__main__":

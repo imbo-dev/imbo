@@ -25,7 +25,7 @@ bad=0
 for want in "安静：" "六轮和空转都跑完" "图标数字量完" "编好了，装上" "全部跑完"; do
   grep -q "$want" out/try.log || { echo "× 没走到「${want}」"; bad=1; }
 done
-for n in old-1x new-1x old-10x new-10x old-burst new-burst new-10x-0.2core fix-10x fix-burst; do
+for n in old-1x new-1x old-10x new-10x old-burst new-burst new-10x-0.2core fix-10x fix-burst fix-10x-0.2core; do
   for k in json watch.json slow.json; do [ -s "try/out/$n.$k" ] || { echo "× 没有 $n.$k"; bad=1; }; done
 done
 (cd try && python3 table.py > out/table.txt 2>&1) || { echo "× 表格没拼出来"; tail -3 try/out/table.txt; bad=1; }
