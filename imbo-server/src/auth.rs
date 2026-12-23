@@ -633,13 +633,23 @@ pub async fn common(req: Request, next: Next) -> Response {
     res
 }
 
-/// Cross-origin access for the web app only, with cookies (DESIGN §8).
+/// Where a group link opens. A page there reads what the link shows.
+const SITE_ORIGIN: &str = "https://imbo.dev";
+
+/// Cross-origin access with cookies: all of it for the web app, and for the
+/// site only what a group link shows (DESIGN §8).
 pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
+    let link = req.method() == Method::GET
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/v1/links/")
+            .is_some_and(|code| !code.contains('/'));
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o))
+        .filter(|o| st.cfg.web_origin.as_deref() == Some(*o) || (link && *o == SITE_ORIGIN))
         .and_then(|o| HeaderValue::from_str(o).ok());
     let Some(origin) = origin else {
         return next.run(req).await;

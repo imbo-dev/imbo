@@ -5,7 +5,7 @@
 # ///
 """What someone new meets first: the mail with the link to Imbo for their
 computer, the tools each computer has, and the note and the sessions online a
-group link shows.
+group link shows, in the App and on the site.
 
     . crates/scripts/local-env.sh
     crates/scripts/onboarding-tests.py <RUN-ID> [case ...]
@@ -230,7 +230,37 @@ def notes():
     ok("the group is dissolved: neither", closed(k, "revoked"), look(k))
 
 
-CASES = [tools, setup, notes, download]
+def site():
+    """The page on imbo.dev that a link opens."""
+    g, _ = C.group("site", "bob")
+    link = do("POST", f"/v1/groups/{g}/links", "alice")["link"]["code"]
+    web = {w: P.web_cookie(f"{w}@imbo.test") for w in ("bob", "dave")}
+
+    def get(path, origin, cookie=None, method="GET"):
+        c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+        c.request(method, path, None, {"origin": origin} | ({"cookie": cookie} if cookie else {}))
+        r = c.getresponse()
+        raw = r.read()
+        return r.status, (json.loads(raw) if raw else None), r.getheader("access-control-allow-origin"), r.getheader("access-control-allow-credentials")
+
+    at, here = f"/v1/links/{link}", "https://imbo.dev"
+    r = get(at, here)
+    ok("it reads what the link shows", r[0] == 200 and r[2:] == (here, "true") and "member" not in r[1], r)
+    r = get("/v1/links/nope", here)
+    ok("and why one doesn't open", r[0] == 404 and r[2] == here, r)
+    r = get(at, here, web["bob"])
+    ok("someone in the group already is told so", r[0] == 200 and r[1].get("member") is True, r)
+    r = [get(at, here, web["dave"]), get(at, here, "imbo_session=gone")]
+    ok("not someone who isn't, nor a sign-in that ended", all(x[0] == 200 and "member" not in x[1] for x in r), r)
+    s, r = ask("GET", at, "bob")
+    ok("the App is told too", s == 200 and r.get("member") is True, r)
+    r = [get(p, here, web["bob"], m) for m, p in (("GET", "/v1/me"), ("GET", "/v1/groups"), ("POST", at + "/join"), ("OPTIONS", at))]
+    ok("nothing else is open to it", all(x[2] is None for x in r), r)
+    r = get(at, "https://imbo.dev.example.com", web["bob"])
+    ok("nor the link to another site", r[2] is None, r)
+
+
+CASES = [tools, setup, notes, site, download]
 
 
 def main():
