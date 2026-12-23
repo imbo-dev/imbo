@@ -9,16 +9,12 @@ say yes. [bot.py](bot.py) is all of it, plain Python.
 [sample](sample) stands in for your repository, `try.py` for GitHub's webhook
 and `fake-gh` for the `gh` command, so nothing is posted anywhere.
 
-Open Claude Code once in `sample`, say yes when it asks whether you trust the
-folder, and leave again. Then:
+Do the [three steps](../README.md#before-the-first-one) all examples share, then:
 
 ```sh
-cd examples/github-issues
-(cd sample && claude)
+cd github-issues
 imbo program add "Issues" --folder sample
-
-export IMBO_KEY=imbojob_…
-export GITHUB_SECRET=anything REPO=acme/shop GH="$PWD/fake-gh"
+export IMBO_KEY=imbojob_… GITHUB_SECRET=anything REPO=acme/shop GH="$PWD/fake-gh"
 python3 bot.py
 ```
 
@@ -28,7 +24,44 @@ In another terminal with the same `GITHUB_SECRET` and `REPO`, open an issue:
 python3 try.py
 ```
 
-OUTPUT
+About twenty seconds later Imbo asks you, on your phone, in the web app and
+in the desktop app:
+
+> Post this comment on issue #12 ("SAVE10 takes too much off", from mara-k) in
+> acme/shop?
+>
+> ---
+> Thanks for the report. I can reproduce this: a 24.00 order with SAVE10 comes
+> to 14.00 instead of 21.60.
+>
+> The cause is `percent()` in `coupons.py`. It takes at least 10.00 off (never
+> more than the order total), so every order under 100.00 gets too large a
+> discount. An order of 10.00 or less becomes free. From 100.00 up, the result
+> is a correct 10%. `checkout.py` only subtracts what it is given.
+>
+> A code comment says the minimum is deliberate ("so that a coupon is worth
+> using"), so I'm not sure whether it's a mistake or an intended rule that
+> isn't explained to customers.
+>
+> Next step: decide whether the minimum should stay. If not, remove it from
+> `percent()` and add a test for small orders.
+
+Say yes, and what `gh` would have posted is in `comments.log`. Then open
+another issue with `python3 try.py 13` and say no: nothing is posted. The bot
+hears of the answers once it has an address Imbo can reach; until then
+`imbo program jobs` shows how each job went. With one, it prints this:
+
+```text
+Issues of acme/shop on http://127.0.0.1:8787/github
+#12 handed to an agent, job 01a2a138-5c8d-756a-8168-65ab6d6e69ef
+#12 waiting for your answer on your phone
+#12 bug, comment posted
+#13 handed to an agent, job 01a2a139-16e5-71f9-9f24-1099b7d433cc
+#13 waiting for your answer on your phone
+#13 bug, comment not posted
+```
+
+This is from a real run with Claude Code; yours will be worded differently.
 
 ## With your repository
 

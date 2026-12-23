@@ -7,7 +7,8 @@ they do with what comes back, and what they turn away.
 
 The computer is played by job-tests.py's, so no tool is needed. Each example
 runs from a copy, on a free port. Writes docs/test-runs/<run>-examples-<case>.txt;
-exits 1 when any step failed. Under a minute in all.
+exits 1 when any step failed. Two minutes one after the other; side by side,
+each case with an IMBO_TEST_HOME and IMBO_TEST_PORT of its own, half a minute.
 """
 
 import base64

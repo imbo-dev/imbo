@@ -188,7 +188,8 @@ imbo program add "Error monitor"    # prints a key for the program, once
 ```
 
 Before a job sends files out, deletes, spends money or changes production, it
-asks you on your phone. [docs/programs.md](docs/programs.md) has the API.
+asks you on your phone. [docs/programs.md](docs/programs.md) has the API, and
+[examples](examples) three programs to start from.
 
 ## Pricing
 

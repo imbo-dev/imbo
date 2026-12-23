@@ -6,15 +6,13 @@ code. [monitor.mjs](monitor.mjs) is the part to copy;
 
 ## Run it
 
-Open Claude Code once in this folder, say yes when it asks whether you trust
-it, and leave again. Then let the monitor hand jobs to it, and start the shop
-with the key you get:
+Do the [three steps](../README.md#before-the-first-one) all examples share, then
+let the monitor hand jobs to this folder and start the shop with the key you
+get:
 
 ```sh
-cd examples/error-monitor
-claude
+cd error-monitor
 imbo program add "Error monitor"
-
 export IMBO_KEY=imbojob_…
 node shop.mjs
 ```
@@ -27,7 +25,36 @@ curl -X POST http://127.0.0.1:8787/carts/7/items/mug
 curl -X DELETE http://127.0.0.1:8787/carts/7/items/mug
 ```
 
-OUTPUT
+The last one answers `{"error":"Something went wrong."}`, and the shop's terminal
+says who is on it. Half a minute later it has the cause:
+
+```text
+Shop on http://127.0.0.1:8787
+[monitor] Cannot read properties of undefined (reading 'cents'): handed to an agent, job
+01a2a138-5f75-713c-bcfa-a5f359ac879d
+[monitor] cart.mjs:14 remove() (cart.mjs:10) deliberately replaces a removed item with the
+placeholder { sku, removed: true }, which has no price, so the page can offer to put it back.
+total() doesn't account for these placeholders and reads item.price.cents on every entry, so it
+throws once an item has been removed.
+[monitor] findings/dev-6adf654f437c.md
+```
+
+The file has the rest:
+
+```text
+## Fix
+
+Skip removed items in total():
+return cart.reduce((sum, item) => item.removed ? sum : sum + item.price.cents, 0) / 100;
+
+## Note
+
+Reproduced by adding and then removing "mug" with the functions in cart.mjs; the fix itself was
+not run, and no files were changed. The placeholder stays in the cart, so every later request
+for that cart fails too, not just the DELETE. […]
+```
+
+This is from a real run with Claude Code; yours will be worded differently.
 
 ## In your own program
 

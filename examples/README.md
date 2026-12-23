@@ -14,6 +14,14 @@ Python 3.9. [docs/programs.md](../docs/programs.md) has the whole API.
 
 1. [Install Imbo](../README.md#install) on the computer that will do the
    work, and connect Claude Code when it asks.
-2. To answer a job's questions, sign in with the same email in the iPhone or
-   the desktop app.
-3. `git clone https://github.com/imbo-dev/imbo && cd imbo/examples`
+2. To answer a job's questions, sign in with the same email on your phone, in
+   the web app or in the desktop app.
+3. Get the examples and open Claude Code in them once. Say yes when it asks
+   whether you trust the folder, and leave with `/exit`. That covers all
+   three.
+
+   ```sh
+   git clone https://github.com/imbo-dev/imbo
+   cd imbo/examples
+   claude
+   ```
