@@ -63,7 +63,9 @@ pub struct Caller {
     pub app: Option<Uuid>,
     /// It is the person: signed in with a code from their email, from their
     /// phone, or on the web. Not a computer's own sign-in or what is made of
-    /// it: every program and session on that computer can read those.
+    /// it: every program and session on that computer can read those. A server
+    /// without the apps can count its terminals too (`IMBO_TRUST_TERMINAL`), but
+    /// never an App sign-in made there, nor a session that says it is one.
     pub confirmed: bool,
     /// The client knows channels; the others see each group as one
     /// conversation, its main channel.
@@ -286,6 +288,8 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: None,
         app: Some(app),
+        // Never with IMBO_TRUST_TERMINAL either: an App sign-in can change the
+        // email and delete the account, and any program there can make one.
         confirmed: !from_computer,
         channels: false,
     })
@@ -357,10 +361,10 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         account_id,
         name,
         device_id,
+        confirmed: actor.is_none() && st.cfg.trust_terminal,
         actor,
         web: None,
         app: None,
-        confirmed: false,
         channels: false,
     })
 }
@@ -417,6 +421,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PUT, "/v1/messages/{id}/like"),
     (Method::DELETE, "/v1/messages/{id}/like"),
     (Method::GET, "/v1/messages/{id}/receipts"),
+    (Method::GET, "/v1/messages/{id}/forward"),
+    (Method::POST, "/v1/forwards"),
     (Method::GET, "/v1/billing"),
     (Method::POST, "/v1/billing/checkout"),
     (Method::POST, "/v1/billing/portal"),
@@ -439,6 +445,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::POST, "/v1/me/download-link"),
+    (Method::GET, "/v1/me/alerts"),
+    (Method::PATCH, "/v1/me/alerts"),
     (Method::GET, "/v1/events"),
     (Method::GET, "/v1/programs"),
     (Method::POST, "/v1/programs/off"),
@@ -474,6 +482,9 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PATCH, "/v1/topics/{id}"),
     (Method::POST, "/v1/topics/{id}/close"),
     (Method::POST, "/v1/topics/{id}/reopen"),
+    (Method::GET, "/v1/topics/{id}/draft"),
+    (Method::POST, "/v1/topics/{id}/draft"),
+    (Method::DELETE, "/v1/topics/{id}/draft"),
     (Method::POST, "/v1/temps"),
     (Method::POST, "/v1/temps/{id}/channel"),
     (Method::POST, "/v1/links/{code}/join"),
@@ -488,6 +499,8 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::POST, "/v1/me/download-link"),
+    (Method::GET, "/v1/me/alerts"),
+    (Method::PATCH, "/v1/me/alerts"),
     (Method::POST, "/v1/devices/{id}/sessions"),
     (Method::POST, "/v1/devices/{id}/folders"),
     (Method::GET, "/v1/spawns/{id}"),

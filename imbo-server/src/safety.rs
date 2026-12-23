@@ -11,7 +11,6 @@ use uuid::Uuid;
 use crate::billing;
 use crate::config::Config;
 use crate::error::{ApiResult, err};
-use crate::mail::Mailer;
 use crate::pay::{self, Ctx};
 
 /// Postgres channel a ban done outside the server is announced on, so the
@@ -245,15 +244,13 @@ pub async fn ban_tx(tx: &mut PgConnection, target: i32, by: Option<i32>) -> ApiR
 }
 
 /// After a ban commits: stop the subscriptions the server can stop, logging
-/// a failure; the ban stands either way (ADR-041). A first ban of an account
-/// with a renewing subscription only it can stop, an App Store one, mails it
-/// how to cancel that (API-066). Returns whether the server's stops went
-/// through, and whether there is such a subscription.
+/// a failure; the ban stands either way (ADR-041). Returns whether those
+/// stops went through, and whether the account has a renewing subscription
+/// only it can stop, an App Store one.
 pub async fn after_ban(
     db: &PgPool,
     cfg: &Config,
     http: &reqwest::Client,
-    mailer: &Mailer,
     account: i32,
     newly: bool,
 ) -> (bool, bool) {
@@ -272,20 +269,6 @@ pub async fn after_ban(
             false
         }
     };
-    if app_store && newly {
-        let email: Result<String, _> =
-            sqlx::query_scalar("SELECT email FROM accounts WHERE id = $1")
-                .bind(account)
-                .fetch_one(db)
-                .await;
-        let sent = match email {
-            Ok(email) => mailer.send_suspension(&email, account).await,
-            Err(e) => Err(e.into()),
-        };
-        if let Err(e) = sent {
-            warn!(account_id = account, error = %e, "ban: App Store letter not sent");
-        }
-    }
     info!(
         event = "account_banned",
         account_id = account,

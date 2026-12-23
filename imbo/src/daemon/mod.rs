@@ -5,6 +5,7 @@ mod activity;
 mod asks;
 mod consult;
 mod dedupe;
+mod draft;
 mod end;
 mod files;
 mod folders;
@@ -66,6 +67,7 @@ pub struct Daemon {
     jobs: Mutex<jobs::Jobs>,
     asks: Mutex<asks::Asks>,
     spawns: Mutex<spawn::Spawns>,
+    drafts: Mutex<draft::Drafts>,
     /// The credentials changed.
     pub reload: watch::Sender<()>,
     pub presence_dirty: Notify,
@@ -90,6 +92,7 @@ impl Daemon {
         if moved {
             self.asks.lock().unwrap().drop_all();
             self.spawns.lock().unwrap().drop_asks();
+            self.drafts.lock().unwrap().drop_all();
         }
         self.uploads.lock().unwrap().clear();
         {
@@ -325,7 +328,7 @@ impl Daemon {
 
     /// Attachments first, so the message can name local paths (ADR-012).
     async fn download(self: &Arc<Self>, d: &Delivery) -> Vec<imbo_proto::local::LocalFile> {
-        if d.message.files.is_empty() {
+        if !crate::files::has_files(&d.message) {
             return vec![];
         }
         files::fetch(self, &d.message, None).await
@@ -350,6 +353,10 @@ impl Daemon {
     async fn worker(self: Arc<Self>, key: Key, mut rx: mpsc::UnboundedReceiver<Delivery>) {
         while let Some(d) = rx.recv().await {
             if self.settled(&d) {
+                continue;
+            }
+            if spawn::is_said(&self, &key, &d.message) {
+                self.ack(&d, "inject");
                 continue;
             }
             let entry = self.sessions.lock().unwrap().get(&key).cloned();
@@ -470,6 +477,7 @@ pub async fn run() -> anyhow::Result<()> {
         jobs: Mutex::new(jobs::Jobs::load(&home)),
         asks: Mutex::default(),
         spawns: Mutex::default(),
+        drafts: Mutex::default(),
         reload: watch::Sender::new(()),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),

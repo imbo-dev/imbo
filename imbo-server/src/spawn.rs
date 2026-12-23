@@ -188,6 +188,7 @@ pub async fn open(
         by: c.via().into(),
         from,
         body: draft.body.clone(),
+        files: !draft.files.is_empty(),
         client_msg_id: draft.client_msg_id.clone(),
     };
     let id = order.spawn_id;

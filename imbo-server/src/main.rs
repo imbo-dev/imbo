@@ -10,8 +10,10 @@ mod config;
 mod db;
 mod delivery;
 mod dev;
+mod drafts;
 mod error;
 mod events;
+mod forwards;
 mod hub;
 mod jobs;
 mod limits;
@@ -21,6 +23,7 @@ mod notify;
 mod pay;
 mod push;
 mod qr;
+mod quiet;
 mod rooms;
 mod routes;
 mod safety;
@@ -160,6 +163,7 @@ async fn serve() -> anyhow::Result<()> {
     delivery::spawn_tasks(state.clone());
     safety::spawn_ban_listener(state.clone());
     events::spawn_listener(state.clone());
+    quiet::spawn_sweeper(state.clone());
     jobs::spawn_worker(state.clone());
     let app = routes::router(state.clone());
 
@@ -324,12 +328,10 @@ async fn account_cmd(cmd: AccountCmd) -> anyhow::Result<()> {
                     .await
                     .map_err(|e| anyhow::anyhow!("{}", e.0.detail))?;
                 tx.commit().await?;
-                let mailer = mail::Mailer::new(&cfg)?;
                 let (canceled, app_store) = safety::after_ban(
                     pool,
                     &cfg,
                     &pay::http_client(),
-                    &mailer,
                     account_id,
                     b.newly,
                 )

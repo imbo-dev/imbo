@@ -41,6 +41,7 @@ spec = importlib.util.spec_from_file_location("bundle", os.path.join(HERE, "bund
 B = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(B)
 P, L, until = B.P, B.L, B.until
+SIGNED = P.gateway()
 CLAUDE = os.path.realpath(shutil.which("claude"))
 
 
@@ -59,7 +60,7 @@ class Desk(B.Mac):
                  **{f"XDG_{n}_HOME": f"{self.user}/{n.lower()}" for n in ("CONFIG", "CACHE", "DATA", "STATE")}}
         self.terminal |= extra
         self.finder |= extra
-        self.signed = {k: os.environ[f"KEEP_{k}"] for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}
+        self.signed = SIGNED
         json.dump({"hasCompletedOnboarding": True, "theme": "dark", "bypassPermissionsModeAccepted": True, "officialMarketplaceAutoInstallAttempted": True,
                    "officialMarketplaceAutoInstalled": True, "projects": {self.work: {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True}}},
                   open(f"{config}/.claude.json", "w"))

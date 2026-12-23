@@ -103,6 +103,8 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         jobs: d.jobs.lock().unwrap().ids(),
         asks: d.asks.lock().unwrap().ids(),
         spawning: d.spawns.lock().unwrap().ids(),
+        drafts: Some(super::draft::offer(&d.home)),
+        drafting: d.drafts.lock().unwrap().ids(),
     };
     if sink
         .send(Message::Text(
@@ -124,6 +126,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     super::jobs::connected(d);
     super::asks::connected(d);
     super::spawn::connected(d);
+    super::draft::connected(d);
     // Connected while the hello went out, before `out` was there to tell.
     let now = tools(d);
     if now != told {
@@ -276,6 +279,16 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(ask = %ask_id, allow, always, "ask answer");
             super::asks::answered(d, ask_id, allow, always);
         }
+        ServerFrame::Draft {
+            draft_id,
+            conversation,
+            tool,
+            session_id,
+        } => {
+            info!(%draft_id, conversation, %tool, session = %session_id, "draft");
+            super::draft::begin(d, draft_id, conversation, tool, session_id);
+        }
+        ServerFrame::DraftStop { draft_id } => super::draft::stop(d, draft_id),
     }
     true
 }

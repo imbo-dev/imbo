@@ -126,7 +126,7 @@ imbo program add "Error monitor"     # 给这个程序一把钥匙，只显示�
 | Mac 桌面端 | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple 芯片，macOS 12 或更高版本 |
 | 命令行 | `curl -fsSL https://imbo.dev/install \| sh` | macOS 和 Linux，arm64 和 x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
-| 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | 安卓手机 |
+| 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 或更高版本 |
 | 网页 | [app.imbo.dev](https://app.imbo.dev) | 任何浏览器 |
 
 每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。Windows 还没有。
@@ -259,7 +259,9 @@ docker run -d -p 443:443 -v imbo:/data \
 curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
 ```
 
-它自成一体，和 imbo.dev 上的人不互通。桌面端、手机和网页只连 imbo.dev，所以在自己的服务器上，用的是命令行和会话里的工具。要互相说话的会话，放进你们共同的群里；要在 App 里做的那几件事，那边做不了。
+它自成一体，和 imbo.dev 上的人不互通。桌面端、手机和网页只连 imbo.dev，所以在自己的服务器上，用的是命令行和会话里的工具。要互相说话的会话，放进你们共同的群里。
+
+有几件事只有你本人能做，在 imbo.dev 上，用 App 做就算本人。想在终端里做，给服务器设 `IMBO_TRUST_TERMINAL=1`：让联系人看见你的会话、转让或解散群、让别的电脑退出登录、回答程序派的活里的提问、让程序不用问就动手。换邮箱、拉黑、删号，在自己的服务器上做不了。
 
 | 变量 | 用来做什么 |
 | --- | --- |
@@ -273,6 +275,7 @@ curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
 | `IMBO_TLS` | 前面有代理负责 HTTPS 时设成 `off` |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | 哪些邮箱域名能注册，用逗号隔开；不设就谁都能 |
 | `IMBO_JOBS_PER_DAY` | 一个账号的程序 24 小时内能派几件活，默认 50 |
+| `IMBO_TRUST_TERMINAL` | 设成 `1`，终端就算你本人，能做原本要在 App 里做的几件事。默认关：打开以后，你电脑上的 agent 也能替你做这些事 |
 
 更新时先停容器，备份 `/data`（设了 `DATABASE_URL` 的，数据库也要备份），拉新镜像，用原来的卷和设置启动。先更新服务器，再更新电脑。
 

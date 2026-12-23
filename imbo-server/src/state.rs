@@ -38,6 +38,8 @@ pub struct AppState {
     /// Codes on screen that sign the other side in (FLOW-QR).
     pub codes: crate::qr::Codes,
     pub jobs: crate::jobs::Jobs,
+    /// Who is at a computer, so that their phones hold still (FLOW-QUIET).
+    pub quiet: crate::quiet::Quiet,
 }
 
 pub type St = Arc<AppState>;
@@ -62,6 +64,7 @@ impl AppState {
             calls: Default::default(),
             codes: Default::default(),
             jobs: Default::default(),
+            quiet: Default::default(),
         })
     }
 

@@ -4,11 +4,21 @@
 
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{FolderLook, JobReport, SpawnTool};
 use crate::problem::Problem;
+
+/// Items `from` to `to`, from 1, of forwarded chat: the message's own when
+/// `within` is empty, or the one inside that item (`3`, `3.1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardPart {
+    pub within: String,
+    pub from: usize,
+    pub to: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -59,6 +69,9 @@ pub enum LocalRequest {
         message_id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_id: Option<uuid::Uuid>,
+        /// Those of the chat it forwards, for these items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward: Option<ForwardPart>,
     },
     /// API-LOCAL-010: a listener waits for the session's next messages. The
     /// connection stays open; the daemon answers with one `WaitReply` line
@@ -107,6 +120,24 @@ pub enum LocalRequest {
         helper: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript: Option<PathBuf>,
+        /// The tool's own prompt is open beside the card: the asker says how
+        /// it ended with one `AskEnd` line, after the answer when it got one.
+        #[serde(default)]
+        beside: bool,
+        /// With `beside`, the folder the session was opened in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+        /// The one it is in now, when it has moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<PathBuf>,
+    },
+    /// What a session is at (FLOW-ACTIVITY), from Imbo's extension in its
+    /// tool.
+    At {
+        tool: String,
+        session_id: String,
+        #[serde(flatten)]
+        at: At,
     },
     /// Ask before everything in this folder again.
     AskAgain {
@@ -242,6 +273,42 @@ pub struct ListenerStatus {
 pub struct AskReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<bool>,
+}
+
+/// How an ask with the tool's own prompt beside it ended: with neither,
+/// nobody can answer it any more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskEnd {
+    /// The tool took the owner's answer.
+    #[serde(default)]
+    pub heard: bool,
+    /// What was answered at the tool's prompt.
+    #[serde(default)]
+    pub allow: Option<bool>,
+}
+
+/// What a session is at, all of it each time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct At {
+    pub busy: bool,
+    /// Since when it is, or isn't.
+    pub since: DateTime<Utc>,
+    /// The turn waits for the person at the computer.
+    #[serde(default)]
+    pub waits: bool,
+    /// The newest one of the turn.
+    #[serde(default)]
+    pub step: Option<AtStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtStep {
+    /// The tool's own name for it, and what it is given.
+    pub name: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub ended: Option<DateTime<Utc>>,
 }
 
 /// A tool installed on this computer.

@@ -8,7 +8,7 @@ use imbo_proto::local::{FolderAsk, LocalRequest};
 
 use super::Reported;
 use super::login::reload_daemon;
-use super::setup::daemon_status;
+use super::setup::{and_list, daemon_status};
 use crate::adapters;
 use crate::daemon::spawn;
 use crate::local::{Local, env_actor};
@@ -127,10 +127,15 @@ async fn show(home: &Home) -> anyhow::Result<()> {
             "  They open in Herdr Core terminals  {}",
             ui::dim(tilde(&p))
         ),
-        None => println!(
-            "  Without Herdr Core only Claude Code and Codex can open, in the background  {}",
-            ui::dim("https://herdr.dev/core")
-        ),
+        None => {
+            let quiet = adapters::all().iter().filter(|a| a.opens_quietly());
+            let quiet: Vec<&str> = quiet.map(|a| a.name()).collect();
+            println!(
+                "  Without Herdr Core only {} can open, in the background  {}",
+                and_list(&quiet),
+                ui::dim("https://herdr.dev/core")
+            )
+        }
     }
     if !spawn::wakes(home).is_empty() {
         println!("  A closed Codex session opens again when you write to it there");

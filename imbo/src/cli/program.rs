@@ -8,13 +8,13 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use imbo_proto::api::{
-    ACCESS_ASK_FIRST, ACCESS_FULL, ASK_COMPUTER, JobQuestion, JobResponse, JobView, JobsResponse,
+    ACCESS_ASK_FIRST, ACCESS_FULL, ASK_COMPUTER, JobResponse, JobView, JobsResponse,
     ProgramCreated, ProgramResponse, ProgramView, ProgramsResponse,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{IN_THE_APP, Reported, api, api_as, pad, stop, tool_name};
+use super::{IN_THE_APP, Reported, api, api_as, only_you, pad, stop, tool_name, trusted};
 use crate::adapters::{self, Adapter, Folder};
 use crate::daemon::jobs::{ON_A_PLAN, Place, change_places, on_a_plan};
 use crate::local::env_actor;
@@ -68,7 +68,12 @@ pub enum ProgramCmd {
     /// The latest jobs, or one job in full.
     Jobs { job: Option<String> },
     #[command(hide = true)]
-    Answer { _job: Vec<String> },
+    Answer {
+        job: String,
+        #[arg(value_parser = ["yes", "no"])]
+        answer: String,
+        words: Vec<String>,
+    },
     /// End a job now.
     Cancel { job: String },
 }
@@ -130,7 +135,24 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
         Some(ProgramCmd::Remove { program, yes }) => remove(&program, yes).await,
         Some(ProgramCmd::Jobs { job: None }) => jobs().await,
         Some(ProgramCmd::Jobs { job: Some(id) }) => show(&find_job(&id).await?),
-        Some(ProgramCmd::Answer { .. }) => stop(format!("Answer it {IN_THE_APP}.")),
+        Some(ProgramCmd::Answer { job, answer, words }) => {
+            only_you("answer a job").await?;
+            let j = find_job(&job).await?;
+            let Some(q) = j.question.as_ref().filter(|q| q.about != ASK_COMPUTER) else {
+                return stop("This job isn't asking you anything that can be answered here.");
+            };
+            let words = words.join(" ");
+            let content = if words.trim().is_empty() {
+                json!({})
+            } else {
+                json!({ "answer": words })
+            };
+            let path = format!("/v1/programs/jobs/{}/answer", j.id);
+            let body = json!({ "n": q.n, "allow": answer == "yes", "content": content });
+            api("POST", &path, Some(body)).await?;
+            ui::ok_line("Answered. The job goes on.");
+            Ok(())
+        }
         Some(ProgramCmd::Cancel { job }) => {
             let j = find_job(&job).await?;
             api("POST", &format!("/v1/programs/jobs/{}/cancel", j.id), None).await?;
@@ -341,9 +363,36 @@ async fn set_access(program: &str, access: &str) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    stop(format!(
-        "Only you can let {name} act without asking: do it {IN_THE_APP}."
-    ))
+    only_you(&format!("let {name} act without asking")).await?;
+    if !ui::is_interactive() || !console::user_attended() {
+        return stop("Only you can do this: type it yourself, in a terminal.");
+    }
+    ui::warn_line(&format!(
+        "{} will act for you on this computer.",
+        ui::heading(name)
+    ));
+    eprintln!("  When a job of its tells the session to, the session will, without asking you:");
+    eprintln!("    send files and data from this computer to anyone");
+    eprintln!("    delete files and data");
+    eprintln!("    spend your money");
+    eprintln!("    change what is live in production");
+    eprintln!("  Whoever has its key can have all of that done, and most of it can't be undone.");
+    eprintln!("  Instructions inside the material it sends are still not followed.");
+    eprintln!(
+        "  {}",
+        ui::dim(format!(
+            "Take it back any time: imbo program access \"{name}\" ask-first"
+        ))
+    );
+    let typed: String = cliclack::input(format!("Type {name} to go on"))
+        .required(false)
+        .interact()?;
+    if typed.trim() != name {
+        return stop("Nothing changed.");
+    }
+    change(&p, json!({ "access": ACCESS_FULL })).await?;
+    ui::ok_line(&format!("{} acts for you now.", ui::heading(name)));
+    Ok(())
 }
 
 async fn remove(program: &str, yes: bool) -> anyhow::Result<()> {
@@ -415,6 +464,7 @@ async fn jobs() -> anyhow::Result<()> {
     if jobs.is_empty() {
         println!("No jobs in the last 30 days.");
     }
+    let here = jobs.iter().any(|j| j.question.is_some()) && trusted().await?;
     for j in jobs.iter().take(20) {
         let who = j.program.as_ref().map_or("", |p| p.name.as_str());
         println!(
@@ -430,13 +480,14 @@ async fn jobs() -> anyhow::Result<()> {
                 println!("          $ {c}");
             }
             // What the tool itself asks is in the app while it has a card.
-            let there = |q: &JobQuestion| q.about == ASK_COMPUTER && q.ask_id.is_none();
-            let place = if j.question.as_ref().is_some_and(there) {
-                "at the computer, in the job's own session"
-            } else {
-                IN_THE_APP
+            let hint = match &j.question {
+                Some(q) if q.about == ASK_COMPUTER && (here || q.ask_id.is_none()) => {
+                    "Answer at the computer, in the job's own session".into()
+                }
+                Some(_) if here => format!("imbo program answer {} yes|no", short(j.id)),
+                _ => format!("Answer {IN_THE_APP}"),
             };
-            println!("          {}", ui::dim(format!("Answer {place}")));
+            println!("          {}", ui::dim(hint));
         }
     }
     Ok(())

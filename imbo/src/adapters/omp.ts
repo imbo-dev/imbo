@@ -1,9 +1,12 @@
 // Imbo for Oh My Pi: written by `imbo setup`, removed by `imbo uninstall`.
 // Gives each session Imbo's tools, and puts messages from other sessions
 // into it through a socket only Imbo's background daemon knows the token of.
+// Its owner sees elsewhere what the session is at and what it asks for, and
+// can say yes or no there.
 
 __INBOX__
 __MCP__
+__OWNER__
 const IMBO = __IMBO__;
 const ENV = __ENV__;
 const NOTE = __NOTE__;
@@ -16,12 +19,76 @@ export default function (pi: any) {
 	let session: string | undefined;
 	let inbox: any;
 	let imbo: ImboTools | undefined;
+	let at: any;
 	const offered = new Set<string>();
 
+	// What each call that runs is given: a prompt shows only some of it.
+	const calls = new Map<string, any>();
+	// The prompts that are open, by approval, and how to end their cards.
+	const asks = new Map<string, { approval: any; end?: (allow?: boolean) => void }>();
+	let unwatch = () => {};
+
+	const ask = (ctx: any, { approvalId, toolCallId, toolName, reason, prompt }: any) => {
+		const of = { tool: ENV.IMBO_HOST, session_id: session };
+		const cwd = ctx.sessionManager.getCwd();
+		const input = { arguments: calls.get(toolCallId), command: prompt.shellCommand, prompt: prompt.full, reason, cwd };
+		return askOwner(
+			{ ...of, messaging_socket: inbox.socket, messaging_token: inbox.token, pid: process.pid },
+			{ ...of, name: toolName, input, folder: ctx.sessionManager.getRecordedCwd(), now: cwd },
+			async (allow: boolean) => ctx.resolveToolApproval(approvalId, allow ? "once" : "deny"),
+		);
+	};
+
+	// The answer given at omp's own prompt, which its journal keeps; none when
+	// the turn was stopped instead.
+	const answered = (ctx: any, { toolCallId, signal }: any) => {
+		if (signal?.aborted) return;
+		const is = (e: any) => e.customType === "tool_approval_resolved" && e.data.toolCallId === toolCallId;
+		return ctx.sessionManager.getEntries().findLast(is)?.data.approved;
+	};
+
+	const look = (ctx: any) => {
+		const open = new Map<string, any>(ctx.getPendingToolApprovals().map((a: any) => [a.approvalId, a]));
+		for (const [id, approval] of open) {
+			const known = asks.get(id);
+			// Seen for the first time, something else may still answer it at once.
+			if (!known) asks.set(id, { approval });
+			else if (!known.end) {
+				known.end = ask(ctx, approval);
+				at.waits(id, true);
+			}
+		}
+		for (const [id, { approval, end }] of asks) {
+			if (open.has(id)) continue;
+			asks.delete(id);
+			at.waits(id, false);
+			end?.(answered(ctx, approval));
+		}
+	};
+
+	// omp has an event for approvals, but starts subagents later for everyone
+	// once an extension listens to it: the open ones are looked at instead.
+	const work = (ctx: any) => {
+		if (!at) return;
+		at.busy(true);
+		unwatch();
+		const timer = ctx.setInterval(() => look(ctx), 500);
+		unwatch = () => ctx.clearTimer(timer);
+	};
+
+	const rest = () => {
+		unwatch();
+		for (const { end } of asks.values()) end?.();
+		asks.clear();
+		calls.clear();
+		at?.busy(false);
+	};
+
 	const close = () => {
+		rest();
 		inbox?.close();
 		imbo?.close();
-		inbox = imbo = session = undefined;
+		inbox = imbo = session = at = undefined;
 	};
 
 	// Idle, the session starts a turn; busy, it takes the message after the
@@ -53,13 +120,18 @@ export default function (pi: any) {
 	const open = async (_event: any, ctx: any) => {
 		const id = ctx.sessionManager.getSessionId();
 		// A subagent has its own session, but the main one talks to people.
-		if (ctx.agent.kind === "sub" || id === session) return;
+		if (ctx.agent.kind === "sub") return;
+		// Opening the same one again stops its turn without a word.
+		if (id === session) return rest();
 		close();
 		session = id;
 		// `omp -p` ends with its answer: a message put in then would be lost,
 		// so it waits until the session is opened again.
 		if (ctx.mode !== "print" && ctx.mode !== "json") {
 			inbox = await openInbox("omp", (text: string) => deliver(ctx, text), () => title(ctx));
+			at = tellOwner(ENV.IMBO_HOST, id);
+			// omp may load extensions after the first turn began.
+			if (!ctx.isIdle()) work(ctx);
 		}
 		imbo = new ImboTools(IMBO, {
 			...ENV,
@@ -91,6 +163,30 @@ export default function (pi: any) {
 	pi.on("session_switch", open);
 	pi.on("session_branch", open);
 	pi.on("session_shutdown", close);
+
+	pi.on("agent_start", (_event: any, ctx: any) => work(ctx));
+	pi.on("agent_end", (event: any) => {
+		if (!event.willContinue) rest();
+	});
+	pi.on("tool_execution_start", ({ toolCallId, toolName, args }: any) => {
+		calls.set(toolCallId, args);
+		at?.begins(toolCallId, toolName, args);
+		if (toolName === "ask") at?.waits(toolCallId, true);
+	});
+	pi.on("tool_execution_end", ({ toolCallId }: any) => {
+		calls.delete(toolCallId);
+		at?.ended(toolCallId);
+		at?.waits(toolCallId, false);
+	});
+	// omp stops the turn to have its plan looked at.
+	pi.on("plan_review_requested", ({ reviewId }: any) => {
+		at?.busy(true);
+		at?.waits(reviewId, true);
+	});
+	pi.on("plan_review_resolved", ({ reviewId }: any, ctx: any) => {
+		at?.waits(reviewId, false);
+		if (ctx.isIdle()) at?.busy(false);
+	});
 
 	// Without this, models take a message from another session for a prompt
 	// injection and refuse it.

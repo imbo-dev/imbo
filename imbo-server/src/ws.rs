@@ -22,6 +22,7 @@ use crate::asks;
 use crate::auth::Caller;
 use crate::calls::Answer;
 use crate::delivery;
+use crate::drafts;
 use crate::hub::Outbound;
 use crate::jobs;
 use crate::state::St;
@@ -146,6 +147,8 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             jobs,
             asks,
             spawning,
+            drafts,
+            drafting,
         } => {
             st.hub.set_spawn(caller.device_id, spawn, wakes);
             st.activities.gone(caller.device_id);
@@ -193,6 +196,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             delivery::kick(st, online);
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
             asks::hello(st, caller, &asks).await?;
+            drafts::hello(st, caller, drafts, &drafting).await?;
             // A computer without open sessions is news too.
             st.events.send(caller.account_id, "agents");
             st.events.send(caller.account_id, "devices");
@@ -312,6 +316,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
         ClientFrame::AskOver { ask_id, allow } => {
             asks::over(st, caller, ask_id, allow).await?;
         }
+        ClientFrame::Drafted(d) => drafts::drafted(st, caller, d).await?,
     }
     Ok(())
 }

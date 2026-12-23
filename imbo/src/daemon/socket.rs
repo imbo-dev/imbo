@@ -69,6 +69,9 @@ async fn conn(d: D, stream: UnixStream) {
                 input,
                 helper,
                 transcript,
+                beside,
+                folder,
+                now,
             }) => {
                 let ask = super::asks::Asked {
                     id,
@@ -79,7 +82,13 @@ async fn conn(d: D, stream: UnixStream) {
                     helper,
                     transcript,
                 };
-                return super::asks::serve(&d, ask, lines, w).await;
+                return match folder {
+                    Some(opened) if beside => {
+                        let now = now.unwrap_or_else(|| opened.clone());
+                        super::asks::beside(&d, ask, opened, now, lines, w).await
+                    }
+                    _ => super::asks::serve(&d, ask, lines, w).await,
+                };
             }
             Ok(req) => match for_the_owner(&req, peer).await {
                 Some(no) => no,
@@ -214,7 +223,8 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
         LocalRequest::FetchFiles {
             message_id,
             file_id,
-        } => super::files::fetch_request(d, message_id, file_id).await,
+            forward,
+        } => super::files::fetch_request(d, message_id, file_id, forward).await,
         LocalRequest::HookPrompt {
             tool,
             session_id,
@@ -237,6 +247,16 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             session_id,
             report,
         } => super::jobs::report(d, &tool, &session_id, report).await,
+        LocalRequest::At {
+            tool,
+            session_id,
+            at,
+        } => {
+            if let Some(a) = adapters::get(&tool) {
+                a.at(&session_id, at);
+            }
+            LocalResponse::ok(200, Value::Null, None)
+        }
         LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
         LocalRequest::AllowPhone { on } => super::spawn::allow(d, on),
         LocalRequest::OpenHere { client_msg_id } => super::spawn::open_here(d, client_msg_id),
@@ -563,7 +583,7 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
     let mut files = std::collections::HashMap::new();
     let pending: Vec<_> = messages
         .iter()
-        .filter(|m| !m.files.is_empty())
+        .filter(|m| crate::files::has_files(m))
         .map(|m| {
             let (d, m) = (d.clone(), m.clone());
             tokio::spawn(async move {

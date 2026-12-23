@@ -310,14 +310,18 @@ struct Readable {
 }
 
 /// The file `raw` names, for its uploader or anyone who can see the message
-/// (same rule as API-024); its cover goes to the same people (INV-011).
+/// or one that forwards it, however deep (same rule as API-024); its cover
+/// goes to the same people (INV-011).
 async fn readable(st: &St, raw: &str, account: i32) -> ApiResult<Readable> {
     let id = Uuid::parse_str(raw).map_err(|_| no_such_file())?;
     let row: Option<(String, i64, Vec<u8>, String, bool)> = sqlx::query_as(
-        "SELECT f.name, f.size, f.sha256, f.state, f.cover_width IS NOT NULL FROM files f
+        "WITH RECURSIVE cards (id) AS (
+           SELECT forward_id FROM forward_files WHERE file_id = $1
+           UNION SELECT i.forward_id FROM forward_items i JOIN cards ON i.inner_id = cards.id)
+         SELECT f.name, f.size, f.sha256, f.state, f.cover_width IS NOT NULL FROM files f
          WHERE f.id = $1 AND (f.account_id = $2 OR EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-           WHERE m.id = f.message_id AND (
+           WHERE (m.id = f.message_id OR m.forward_id IN (SELECT id FROM cards)) AND (
              m.from_account = $2 OR imbo_reads(cv, $2)
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2))))",
     )

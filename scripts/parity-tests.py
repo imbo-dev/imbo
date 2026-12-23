@@ -34,6 +34,18 @@ FAILS = 0
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\(B")
 
 
+def gateway():
+    """What real Claude Code sessions sign in with, kept from the caller. With
+    no address they would go to api.anthropic.com, past the gateway the token
+    is for, so without both nothing starts."""
+    kept = {k: os.environ.get(f"KEEP_{k}", "").strip() for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}
+    wrong = [w for w, bad in (("KEEP_ANTHROPIC_BASE_URL isn't an http(s) address", not re.match(r"https?://[^/\s]", kept["ANTHROPIC_BASE_URL"])),
+                              ("KEEP_ANTHROPIC_AUTH_TOKEN is empty", not kept["ANTHROPIC_AUTH_TOKEN"])) if bad]
+    if wrong:
+        sys.exit(f"Nothing was started: {', '.join(wrong)}. Set both from the names without KEEP_ before local-env.sh, which clears those.")
+    return kept
+
+
 def call(method, path, body=None, bearer=None, cookie=None, origin=True):
     h = {"content-type": "application/json"}
     if bearer:

@@ -196,6 +196,8 @@ pub fn extension(source: &str, home: &Home, tool: &str) -> String {
     source
         .replace("__INBOX__", include_str!("inbox.js"))
         .replace("__MCP__", include_str!("mcp.js"))
+        .replace("__OWNER__", include_str!("owner.js"))
+        .replace("__DAEMON__", &lit(json!(home.socket().to_string_lossy())))
         .replace("__IMBO__", &lit(json!(exe().to_string_lossy())))
         .replace(
             "__ENV__",

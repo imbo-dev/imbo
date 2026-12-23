@@ -47,6 +47,7 @@ T = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(T)
 P, L = T.P, T.L
 HOW = sys.argv[1] if len(sys.argv) > 1 else ""
+SIGNED = P.gateway() if HOW == "claude" else {}
 CODEX = os.environ["CODEX_HOME"]
 AUTH = os.path.expanduser(os.environ.get("CODEX_AUTH") or "~/.codex/auth.json")
 ASK = "@web 登录失败时页面一律写「网络错误」，其实接口给了原因。你就这条开个话题，把 bob 的 api 会话拉进来，你们两个对清楚每种失败该显示什么字，定下来以后收尾，结论写给没跟着看的人。先只定文案，不改代码。"
@@ -97,7 +98,7 @@ def claude_home():
     # DISABLE_AUTOUPDATER: without it Claude Code installs itself over the one in use.
     ENV.update({"HOME": f"{L}/home", "IMBO_HOME": f"{L}/bob", "CLAUDE_CONFIG_DIR": d, "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "TERM": "xterm-256color", **{f"XDG_{n}_HOME": f"{L}/home/{n.lower()}" for n in ("CONFIG", "CACHE", "DATA", "STATE")},
-                **{k: os.environ[f"KEEP_{k}"] for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}})
+                **SIGNED})
     json.dump({"hasCompletedOnboarding": True, "theme": "dark", "bypassPermissionsModeAccepted": True, "officialMarketplaceAutoInstallAttempted": True,
                "officialMarketplaceAutoInstalled": True, "projects": {work(n): {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True} for n in NAMES}},
               open(f"{d}/.claude.json", "w"))

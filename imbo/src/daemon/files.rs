@@ -2,12 +2,12 @@
 //! into `~/.imbo/files/<message_id>/` (API-LOCAL-009, FLOW-DELIVER S3).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use imbo_proto::api::{FileView, MessageResponse, MessageView, UploadResponse};
-use imbo_proto::local::{FetchResponse, LocalFile, LocalResponse};
+use imbo_proto::api::{FileView, ForwardResponse, MessageResponse, MessageView, UploadResponse};
+use imbo_proto::local::{FetchResponse, ForwardPart, LocalFile, LocalResponse};
 use imbo_proto::text::clean_file_name;
 use imbo_proto::{ErrorCode, MAX_MESSAGE_FILE_BYTES, Problem};
 use serde_json::json;
@@ -16,7 +16,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::D;
-use crate::files::{check_file, disk_free_bytes, local_paths, sha256_file};
+use crate::files::{
+    check_file, disk_free_bytes, forward_path, of_items, sha256_file, with_message,
+};
 use crate::net;
 use crate::paths::Credentials;
 
@@ -208,21 +210,29 @@ fn local(f: &FileView, path: Option<&Path>, error: Option<String>) -> LocalFile 
 /// Download a message's attachments (or just `only`). One message at a
 /// time per computer, so two sessions getting it share one download.
 pub async fn fetch(d: &D, m: &MessageView, only: Option<Uuid>) -> Vec<LocalFile> {
+    fetch_to(d, m.id, with_message(&d.home, m), only).await
+}
+
+async fn fetch_to(
+    d: &D,
+    message: i64,
+    files: Vec<(FileView, PathBuf)>,
+    only: Option<Uuid>,
+) -> Vec<LocalFile> {
     let lock = {
         let mut locks = d.fetch_locks.lock().unwrap();
         locks.retain(|_, l| Arc::strong_count(l) > 1);
-        locks.entry(m.id).or_default().clone()
+        locks.entry(message).or_default().clone()
     };
     let _guard = lock.lock().await;
-    let paths = local_paths(&d.home, m.id, &m.files);
     let mut out = vec![];
-    for (f, path) in m.files.iter().zip(&paths) {
+    for (f, path) in &files {
         if only.is_some_and(|id| id != f.id) {
             continue;
         }
         let error = fetch_one(d, f, path).await.err();
         if let Some(e) = &error {
-            warn!(msg = m.id, file = %f.id, error = %e, "attachment not downloaded");
+            warn!(msg = message, file = %f.id, error = %e, "attachment not downloaded");
         }
         out.push(local(f, error.is_none().then_some(path.as_path()), error));
     }
@@ -237,10 +247,8 @@ pub async fn fetch_within(d: &D, m: &MessageView, budget: Duration) -> Vec<Local
     if let Ok(Ok(files)) = tokio::time::timeout(budget, &mut task).await {
         return files;
     }
-    let paths = local_paths(&d.home, m.id, &m.files);
-    m.files
+    with_message(&d.home, m)
         .iter()
-        .zip(&paths)
         .map(|(f, p)| {
             let done = std::fs::metadata(p).is_ok_and(|x| x.len() == f.size);
             if done {
@@ -304,31 +312,49 @@ async fn fetch_one(d: &D, f: &FileView, path: &Path) -> Result<(), String> {
 }
 
 /// API-LOCAL-009 from the socket: look the message up, then download.
-pub async fn fetch_request(d: &D, message_id: i64, only: Option<Uuid>) -> LocalResponse {
-    let creds = match signed_in(d) {
-        Ok(c) => c,
-        Err(p) => return LocalResponse::err(p),
+pub async fn fetch_request(
+    d: &D,
+    message_id: i64,
+    only: Option<Uuid>,
+    forward: Option<ForwardPart>,
+) -> LocalResponse {
+    match look_up(d, message_id, forward).await {
+        Ok(files) => {
+            let files = fetch_to(d, message_id, files, only).await;
+            LocalResponse::ok(200, json!(FetchResponse { files }), None)
+        }
+        Err(p) => LocalResponse::err(p),
+    }
+}
+
+async fn look_up(
+    d: &D,
+    message_id: i64,
+    forward: Option<ForwardPart>,
+) -> Result<Vec<(FileView, PathBuf)>, Problem> {
+    let Some(part) = forward else {
+        let r: MessageResponse = get(d, &format!("/v1/messages/{message_id}")).await?;
+        return Ok(with_message(&d.home, &r.message));
     };
-    let r = net::request(
-        &creds.server,
-        "GET",
-        &format!("/v1/messages/{message_id}"),
-        Some(&creds.token),
-        None,
-        None,
-    )
-    .await;
-    let m = match r.map(|r| serde_json::from_value::<MessageResponse>(r.body)) {
-        Ok(Ok(r)) => r.message,
-        Ok(Err(_)) => {
-            return LocalResponse::err(Problem::new(
+    let path = forward_path(message_id, &part.within);
+    let r: ForwardResponse = get(d, &path).await?;
+    let items = r.forward.items;
+    let to = part.to.min(items.len());
+    let from = part.from.clamp(1, to + 1);
+    let its = &items[from - 1..to];
+    Ok(of_items(&d.home, message_id, &part.within, from, its))
+}
+
+async fn get<T: serde::de::DeserializeOwned>(d: &D, path: &str) -> Result<T, Problem> {
+    let creds = signed_in(d)?;
+    match net::request(&creds.server, "GET", path, Some(&creds.token), None, None).await {
+        Ok(r) => serde_json::from_value(r.body).map_err(|_| {
+            Problem::new(
                 ErrorCode::Unavailable,
                 "The server's reply was not understood; run `imbo setup` to update.",
-            ));
-        }
-        Err(p) if p.is(ErrorCode::Unauthorized) => return LocalResponse::err(revoked(d)),
-        Err(p) => return LocalResponse::err(p),
-    };
-    let files = fetch(d, &m, only).await;
-    LocalResponse::ok(200, json!(FetchResponse { files }), None)
+            )
+        }),
+        Err(p) if p.is(ErrorCode::Unauthorized) => Err(revoked(d)),
+        Err(p) => Err(p),
+    }
 }
