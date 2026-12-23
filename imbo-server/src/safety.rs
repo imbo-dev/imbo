@@ -21,15 +21,25 @@ pub const BAN_CHANNEL: &str = "imbo_account_banned";
 /// Accounts that can't receive new messages: banned (RULE-014), or with
 /// billing on, trial over and no subscription (RULE-008).
 pub async fn inactive(db: &PgPool, cfg: &Config, ids: &[i32]) -> Result<HashSet<i32>, sqlx::Error> {
+    inactive_in(&mut *db.acquire().await?, cfg, ids).await
+}
+
+/// In a transaction that holds a lock, on its own connection: one that
+/// waited for another from the pool could wait for those waiting for it.
+pub async fn inactive_in(
+    db: &mut PgConnection,
+    cfg: &Config,
+    ids: &[i32],
+) -> Result<HashSet<i32>, sqlx::Error> {
     let mut out: HashSet<i32> =
         sqlx::query_scalar("SELECT id FROM accounts WHERE id = ANY($1) AND banned_at IS NOT NULL")
             .bind(ids)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?
             .into_iter()
             .collect();
     if cfg.billing_on() {
-        let access = billing::access_many(db, cfg, ids).await?;
+        let access = billing::access_in(db, cfg, ids).await?;
         out.extend(
             access
                 .into_iter()

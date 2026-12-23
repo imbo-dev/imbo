@@ -86,7 +86,7 @@ impl SubRow {
 /// These accounts' subscriptions in the server's current mode, newest first.
 /// In live mode the review account's test subscriptions count too (RULE-007).
 pub async fn subscriptions(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     cfg: &Config,
     accounts: &[i32],
 ) -> Result<Vec<SubRow>, sqlx::Error> {
@@ -139,15 +139,23 @@ pub async fn access_many(
     cfg: &Config,
     accounts: &[i32],
 ) -> Result<HashMap<i32, Access>, sqlx::Error> {
+    access_in(&mut *db.acquire().await?, cfg, accounts).await
+}
+
+pub async fn access_in(
+    db: &mut PgConnection,
+    cfg: &Config,
+    accounts: &[i32],
+) -> Result<HashMap<i32, Access>, sqlx::Error> {
     if !cfg.billing_on() {
         return Ok(accounts.iter().map(|a| (*a, Access::Free)).collect());
     }
     let rows: Vec<(i32, DateTime<Utc>)> =
         sqlx::query_as("SELECT id, created_at FROM accounts WHERE id = ANY($1)")
             .bind(accounts)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?;
-    let subs = subscriptions(db, cfg, accounts).await?;
+    let subs = subscriptions(&mut *db, cfg, accounts).await?;
     let now = Utc::now();
     Ok(rows
         .into_iter()
