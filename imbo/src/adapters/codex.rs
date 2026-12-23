@@ -5,6 +5,7 @@
 //! `codex queue`.
 
 mod asks;
+mod turn;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{Activity, MessageView};
 use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
@@ -36,16 +37,29 @@ const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
 /// processes report every 15 seconds.
 const HOME_TTL: Duration = Duration::from_secs(2 * 60);
 
+/// What a thread says word by word, which comes whole at the end.
+const PIECES: [&str; 6] = [
+    "item/agentMessage/delta",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/plan/delta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+];
+
 pub static CODEX: Codex = Codex {
     state: Mutex::new(State {
         adopted: BTreeMap::new(),
         loaded: BTreeMap::new(),
         homes: BTreeMap::new(),
     }),
+    turns: Mutex::new(BTreeMap::new()),
 };
 
 pub struct Codex {
     state: Mutex<State>,
+    /// By thread; those of the app-servers it listens to.
+    turns: Mutex<BTreeMap<String, turn::Turn>>,
 }
 
 struct State {
@@ -363,7 +377,11 @@ impl Adapter for Codex {
     }
 
     fn asks(&'static self, to: mpsc::UnboundedSender<Ask>) -> BoxFuture<'static, ()> {
-        Box::pin(asks::watch(|| self.homes(), to))
+        Box::pin(asks::watch(|| self.homes(), to, &self.turns))
+    }
+
+    fn activity(&self, session_id: &str) -> Option<Activity> {
+        Some(self.turns.lock().unwrap().get(session_id)?.activity())
     }
 
     fn endpoints(&self, folder: &Folder) -> Vec<String> {
@@ -608,7 +626,14 @@ impl Rpc {
         let mut rpc = Rpc { ws, next: 1 };
         rpc.call(
             "initialize",
-            json!({ "clientInfo": { "name": "imbo", "version": crate::VERSION } }),
+            json!({
+                "clientInfo": { "name": "imbo", "version": crate::VERSION },
+                "capabilities": {
+                    "experimentalApi": false,
+                    "requestAttestation": false,
+                    "optOutNotificationMethods": PIECES,
+                },
+            }),
         )
         .await?;
         rpc.notify("initialized").await?;
@@ -929,6 +954,7 @@ mod tests {
                 loaded: BTreeMap::new(),
                 homes: BTreeMap::new(),
             }),
+            turns: Mutex::default(),
         };
         assert!(c.register(reg("", Some(&home))).is_none());
         c.register(reg("", Some(&link)));

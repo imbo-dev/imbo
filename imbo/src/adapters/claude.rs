@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures::future::BoxFuture;
-use imbo_proto::api::{AskContent, MessageView};
+use imbo_proto::api::{Activity, AskContent, MessageView};
 use imbo_proto::local::{LocalFile, LocalRequest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -26,9 +26,12 @@ use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::{render, ui};
 
+mod turn;
+
 pub static CLAUDE: Claude = Claude {
     sessions: Mutex::new(BTreeMap::new()),
     moved: Mutex::new(BTreeMap::new()),
+    turns: Mutex::new(BTreeMap::new()),
 };
 
 /// Inserts that may fail in a row before a session falls back to the
@@ -43,6 +46,7 @@ pub struct Claude {
     /// /branch, to the one each has open now: the window's tool process
     /// keeps the ID it started with.
     moved: Mutex<BTreeMap<String, String>>,
+    turns: Mutex<BTreeMap<String, turn::Turn>>,
 }
 
 /// What the session's tool process registered: its Claude Code process,
@@ -408,6 +412,23 @@ impl Adapter for Claude {
         ))
     }
 
+    fn activity(&self, session_id: &str) -> Option<Activity> {
+        let (pid, dir) = {
+            let map = self.sessions.lock().unwrap();
+            let s = map.get(session_id)?;
+            self.turns
+                .lock()
+                .unwrap()
+                .retain(|id, _| map.contains_key(id));
+            (s.pid, s.dir.clone())
+        };
+        let f = read(&dir.join("sessions").join(format!("{pid}.json")))
+            .filter(|f| f.session_id.as_deref() == Some(session_id))?;
+        let mut turns = self.turns.lock().unwrap();
+        let turn = turns.entry(session_id.into()).or_default();
+        turn.activity(&f, session_id, &dir)
+    }
+
     fn asked(
         &self,
         name: &str,
@@ -547,6 +568,8 @@ struct SessionFile {
     /// `busy`, `idle` or `waiting`.
     status: Option<String>,
     waiting_for: Option<String>,
+    /// When `status` last changed, in milliseconds.
+    status_updated_at: Option<i64>,
     /// The background service's name for the session.
     job_id: Option<String>,
 }
@@ -1329,7 +1352,7 @@ fn refused(transcript: &Path, name: &str, input: &Value) -> bool {
 }
 
 /// The last lines of a transcript, the newest first.
-fn last_lines(transcript: &Path) -> Vec<Value> {
+fn last_lines(transcript: &Path) -> impl Iterator<Item = Value> {
     use std::io::{Seek, SeekFrom};
     const TAIL: i64 = 1024 * 1024;
     let read = || {
@@ -1341,11 +1364,14 @@ fn last_lines(transcript: &Path) -> Vec<Value> {
         f.read_to_end(&mut bytes)?;
         std::io::Result::Ok(bytes)
     };
-    read()
-        .unwrap_or_default()
-        .rsplit(|b| *b == b'\n')
-        .filter_map(|l| serde_json::from_slice(l).ok())
-        .collect()
+    let bytes = read().unwrap_or_default();
+    let mut end = Some(bytes.len());
+    std::iter::from_fn(move || {
+        let before = end?;
+        end = bytes[..before].iter().rposition(|b| *b == b'\n');
+        Some(serde_json::from_slice(&bytes[end.map_or(0, |n| n + 1)..before]).ok())
+    })
+    .flatten()
 }
 
 /// Claude Code's own hook, `None` when another tool runs it or for a run

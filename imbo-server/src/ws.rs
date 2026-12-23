@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::activity;
 use crate::asks;
 use crate::auth::Caller;
 use crate::delivery;
@@ -95,6 +96,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     writer.abort();
     if st.hub.unregister(device, conn_id) {
         // Connection gone: every session reported by this device is offline.
+        st.activities.gone(device);
         let _ = sqlx::query(
             "UPDATE agents SET online = false, last_online_at = now() WHERE device_id = $1 AND online",
         )
@@ -131,6 +133,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             asks,
         } => {
             st.hub.set_spawn(caller.device_id, spawn);
+            st.activities.gone(caller.device_id);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, api = $3, last_seen_at = now() WHERE id = $1",
             )
@@ -180,6 +183,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             st.wakes.online(&online);
             delivery::kick(st, online);
         }
+        ClientFrame::Activity { sessions } => activity::told(st, caller, sessions).await?,
         ClientFrame::Ack {
             message_id,
             agent_id,
@@ -311,6 +315,8 @@ async fn apply_presence(
         .await?;
         if item.online {
             online.push(id);
+        } else {
+            st.activities.closed(id);
         }
     }
     Ok(online)

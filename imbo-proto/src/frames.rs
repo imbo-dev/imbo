@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, JobContent, MessageId, MessageView, Project, QuestionContent, RequestId, SpawnTool,
+    Account, Activity, JobContent, MessageId, MessageView, Project, QuestionContent, RequestId,
+    SpawnTool,
 };
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
@@ -36,6 +37,14 @@ pub struct PresenceItem {
     pub project: Option<Project>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityItem {
+    pub tool: String,
+    pub session_id: String,
+    #[serde(flatten)]
+    pub activity: Activity,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -60,6 +69,10 @@ pub enum ClientFrame {
     },
     Presence {
         sessions: Vec<PresenceItem>,
+    },
+    /// What some of the sessions reported before are at now (FLOW-ACTIVITY).
+    Activity {
+        sessions: Vec<ActivityItem>,
     },
     Ack {
         message_id: MessageId,

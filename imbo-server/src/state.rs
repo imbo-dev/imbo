@@ -27,6 +27,8 @@ pub struct AppState {
     push_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// The last API-074 count and when it was taken.
     pub stats: Mutex<Option<(Instant, i64)>>,
+    /// What open sessions are at (FLOW-ACTIVITY).
+    pub activities: crate::activity::Activities,
     /// Closed sessions being opened on their computers (FLOW-WAKE).
     pub wakes: crate::wake::Wakes,
     /// New sessions being opened on their computers (FLOW-SPAWN).
@@ -52,6 +54,7 @@ impl AppState {
             webhook_errors: Mutex::new(VecDeque::new()),
             push_locks: Mutex::new(HashMap::new()),
             stats: Mutex::new(None),
+            activities: Default::default(),
             wakes: Default::default(),
             spawns: Default::default(),
             codes: Default::default(),

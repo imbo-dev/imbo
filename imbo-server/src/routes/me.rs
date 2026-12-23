@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
 use imbo_proto::MAX_TITLE_CHARS;
 use imbo_proto::api::{
-    Account, AccountResponse, Agent, AgentResponse, AgentsResponse, AvatarBody, Device, DeviceRef,
-    DevicesResponse, JobRef, MeResponse, RenameRequest,
+    Account, AccountResponse, Activity, Agent, AgentResponse, AgentsResponse, AvatarBody, Device,
+    DeviceRef, DevicesResponse, JobRef, MeResponse, OPENING, RenameRequest, WakeView,
 };
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
 use imbo_proto::text::{strip_control, validate_name};
@@ -285,7 +285,8 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                 && r.tool == imbo_proto::TOOL_CLAUDE
                 && r.device_id.is_some_and(|d| st.hub.connected(d))
                 && crate::wake::supports(r.client_version.as_deref()),
-            wake: if r.online { None } else { st.wakes.view(r.id) },
+            activity: activity(st, &r),
+            wake: wake(st, &r),
             id: r.id,
             short_id: r.short_id,
             session_id: r.session_id,
@@ -307,6 +308,22 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
             last: None,
         })
         .collect())
+}
+
+fn wake(st: &St, r: &AgentRow) -> Option<WakeView> {
+    (!r.online).then(|| st.wakes.view(r.id))?
+}
+
+fn activity(st: &St, r: &AgentRow) -> Activity {
+    if r.online {
+        return st.activities.view(r.id);
+    }
+    let opening = wake(st, r).filter(|w| w.state == "waking");
+    opening.map_or_else(Activity::default, |w| Activity {
+        state: Some(OPENING.into()),
+        state_at: Some(w.at),
+        ..Default::default()
+    })
 }
 
 #[derive(serde::Deserialize)]

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use imbo_proto::api::Project;
-use imbo_proto::frames::PresenceItem;
+use imbo_proto::api::{Activity, Project};
+use imbo_proto::frames::{ActivityItem, PresenceItem};
 use imbo_proto::local::LocalSession;
 use imbo_proto::text::{clean_title, short_id};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,8 @@ impl From<&PresenceItem> for Told {
 pub struct Sessions {
     pub map: HashMap<Key, Entry>,
     reported: HashMap<Key, Told>,
+    /// What the server was last told they are at.
+    at: HashMap<Key, Activity>,
     /// [`crate::paths::Home::folders_key`].
     key: String,
 }
@@ -200,6 +202,7 @@ impl Sessions {
     /// Everything online but `hidden`, for `hello`. Marks it all as reported.
     pub fn hello(&mut self, hidden: &[Key]) -> Vec<PresenceItem> {
         self.reported.clear();
+        self.at.clear();
         let mut items = vec![];
         for (k, e) in &self.map {
             if e.online && !is_one(hidden, k) {
@@ -231,8 +234,11 @@ impl Sessions {
             }
         }
         for p in &items {
-            self.reported
-                .insert((p.tool.clone(), p.session_id.clone()), Told::from(p));
+            let key = (p.tool.clone(), p.session_id.clone());
+            if !p.online {
+                self.at.remove(&key);
+            }
+            self.reported.insert(key, Told::from(p));
         }
         let stale: Vec<Key> = self
             .map
@@ -243,6 +249,31 @@ impl Sessions {
         for k in stale {
             self.map.remove(&k);
             self.reported.remove(&k);
+        }
+        items
+    }
+
+    /// Sessions the server knows to be open.
+    pub fn told(&self) -> Vec<Key> {
+        let open = self.reported.iter().filter(|(_, told)| told.online);
+        open.map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Those of `now` that are at something else than the server was told.
+    /// Marks it all as told.
+    pub fn at_now(&mut self, now: Vec<ActivityItem>) -> Vec<ActivityItem> {
+        let mut items = vec![];
+        for i in now {
+            let key = (i.tool.clone(), i.session_id.clone());
+            // It may have closed since.
+            if !self.reported.get(&key).is_some_and(|told| told.online) {
+                continue;
+            }
+            let at = self.at.entry(key).or_default();
+            if *at != i.activity {
+                *at = i.activity.clone();
+                items.push(i);
+            }
         }
         items
     }
@@ -283,6 +314,41 @@ mod tests {
             online: true,
             folder: None,
         }
+    }
+
+    #[test]
+    fn what_a_session_is_at_is_told_once() {
+        let mut s = Sessions::default();
+        let key = ("claude-code".to_string(), "a".to_string());
+        let at = |state: Option<&str>| {
+            vec![ActivityItem {
+                tool: key.0.clone(),
+                session_id: key.1.clone(),
+                activity: Activity {
+                    state: state.map(String::from),
+                    ..Default::default()
+                },
+            }]
+        };
+        s.put(&key.0, found("a", "t"));
+        // The server doesn't know it yet.
+        assert!(s.told().is_empty() && s.at_now(at(Some("busy"))).is_empty());
+        s.changes(&[]);
+        assert_eq!(s.told(), std::slice::from_ref(&key));
+        assert!(s.at_now(at(None)).is_empty());
+        assert_eq!(s.at_now(at(Some("busy"))).len(), 1);
+        assert!(s.at_now(at(Some("busy"))).is_empty());
+        assert_eq!(s.at_now(at(None)).len(), 1);
+        s.at_now(at(Some("busy")));
+        // A new connection hears it again, and so does a session that comes back.
+        s.hello(&[]);
+        assert_eq!(s.at_now(at(Some("busy"))).len(), 1);
+        s.map.get_mut(&key).unwrap().online = false;
+        s.changes(&[]);
+        assert!(s.at_now(at(Some("busy"))).is_empty());
+        s.put(&key.0, found("a", "t"));
+        s.changes(&[]);
+        assert_eq!(s.at_now(at(Some("busy"))).len(), 1);
     }
 
     #[test]

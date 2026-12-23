@@ -12,9 +12,11 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
+use imbo_proto::api::Activity;
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED};
 use tokio::sync::mpsc;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::auth::{Caller, ENDED};
 use crate::state::St;
@@ -47,10 +49,17 @@ const PING: Duration = Duration::from_secs(30);
 /// What changed: the area, and which conversation or group when it names one.
 type Change = (&'static str, Option<i64>);
 
+#[derive(Debug, PartialEq)]
+enum News {
+    Changed(Change),
+    /// The whole frame: what a session is at now, to nobody but its owner.
+    Activity(String),
+}
+
 struct Conn {
     account: i32,
     channels: bool,
-    tx: mpsc::UnboundedSender<Change>,
+    tx: mpsc::UnboundedSender<News>,
 }
 
 #[derive(Default)]
@@ -60,7 +69,7 @@ pub struct Events {
 }
 
 impl Events {
-    fn register(&self, account: i32, channels: bool) -> (u64, mpsc::UnboundedReceiver<Change>) {
+    fn register(&self, account: i32, channels: bool) -> (u64, mpsc::UnboundedReceiver<News>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let conn = Conn {
@@ -85,19 +94,31 @@ impl Events {
         });
     }
 
+    /// Only to clients that know channels; the others never heard of it.
+    pub fn activity(&self, account_id: i32, agent: Uuid, a: &Activity) {
+        let mut v = serde_json::json!(a);
+        v["type"] = "activity".into();
+        v["agent_id"] = agent.to_string().into();
+        for c in self.conns.lock().unwrap().values() {
+            if c.account == account_id && c.channels {
+                let _ = c.tx.send(News::Activity(v.to_string()));
+            }
+        }
+    }
+
     fn pass(&self, n: Notice) {
         for c in self.conns.lock().unwrap().values() {
             if c.account == n.account
                 && let Some(about) = n.reaches(c.channels)
             {
-                let _ = c.tx.send((n.area, about));
+                let _ = c.tx.send(News::Changed((n.area, about)));
             }
         }
     }
 
     fn send_all(&self, area: &'static str) {
         for c in self.conns.lock().unwrap().values() {
-            let _ = c.tx.send((area, None));
+            let _ = c.tx.send(News::Changed((area, None)));
         }
     }
 }
@@ -202,9 +223,13 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
     loop {
         tokio::select! {
-            change = rx.recv() => {
-                let Some(change) = change else { break };
-                if sink.send(Message::Text(frame(change).into())).await.is_err() { break; }
+            news = rx.recv() => {
+                let text = match news {
+                    Some(News::Changed(change)) => frame(change),
+                    Some(News::Activity(text)) => text,
+                    None => break,
+                };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
             }
             msg = stream.next() => match msg {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -278,14 +303,37 @@ mod tests {
         let (_, mut r2) = e.register(1, true);
         let (_, mut r3) = e.register(2, false);
         e.send(1, "agents");
-        assert_eq!(r1.try_recv().ok(), Some(("agents", None)));
-        assert_eq!(r2.try_recv().ok(), Some(("agents", None)));
+        assert_eq!(r1.try_recv().ok(), Some(News::Changed(("agents", None))));
+        assert_eq!(r2.try_recv().ok(), Some(News::Changed(("agents", None))));
         assert!(r3.try_recv().is_err());
         e.unregister(a1);
         e.send_all(ALL);
         assert!(r1.try_recv().is_err());
-        assert_eq!(r2.try_recv().ok(), Some((ALL, None)));
-        assert_eq!(r3.try_recv().ok(), Some((ALL, None)));
+        assert_eq!(r2.try_recv().ok(), Some(News::Changed((ALL, None))));
+        assert_eq!(r3.try_recv().ok(), Some(News::Changed((ALL, None))));
+    }
+
+    #[test]
+    fn what_a_session_is_at_goes_to_its_owner_whole() {
+        let e = Events::default();
+        let (_, mut old) = e.register(1, false);
+        let (_, mut new) = e.register(1, true);
+        let (_, mut other) = e.register(2, true);
+        let a = Activity {
+            state: Some("busy".into()),
+            ..Default::default()
+        };
+        e.activity(1, Uuid::nil(), &a);
+        let Some(News::Activity(text)) = new.try_recv().ok() else {
+            panic!()
+        };
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id = Uuid::nil().to_string();
+        assert_eq!(
+            v,
+            serde_json::json!({ "type": "activity", "agent_id": id, "state": "busy" })
+        );
+        assert!(old.try_recv().is_err() && other.try_recv().is_err());
     }
 
     #[test]
@@ -305,8 +353,12 @@ mod tests {
         ] {
             e.pass(Notice::parse(p).unwrap());
         }
-        let drain = |rx: &mut mpsc::UnboundedReceiver<Change>| {
-            std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>()
+        let drain = |rx: &mut mpsc::UnboundedReceiver<News>| {
+            let next = || match rx.try_recv().ok()? {
+                News::Changed(change) => Some(change),
+                News::Activity(text) => panic!("{text}"),
+            };
+            std::iter::from_fn(next).collect::<Vec<_>>()
         };
         assert_eq!(
             drain(&mut old),

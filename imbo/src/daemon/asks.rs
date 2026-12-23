@@ -126,6 +126,11 @@ impl Asks {
         self.open.keys().copied().chain(ended).collect()
     }
 
+    /// Whether a card of this session's waits for an answer.
+    pub fn waits(&self, key: &Key) -> bool {
+        self.open.values().any(|o| o.key == *key)
+    }
+
     /// Another account, or none, is signed in here now.
     pub fn drop_all(&mut self) {
         self.open.clear();
