@@ -1,43 +1,16 @@
-<!DOCTYPE html>
-<!--
-The download link someone sends themselves from the App or the web app. Same layout and values as
-mail_code.html, whose comment says where they come from. The address is
-written out, since the mail may be read on another device than the computer it
-is for. {{url}} and {{shown}} are replaced by the server.
--->
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<meta name="supported-color-schemes" content="light">
-<title>Get Imbo on your computer</title>
-</head>
-<body style="margin:0;padding:0;background-color:#F2F2F4;">
-<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">Open this link on your computer to download Imbo.</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#F2F2F4" style="background-color:#F2F2F4;">
+<!-- Colors: see mail_layout.html. The address is written out because the mail may be read on another device than the computer it is for. -->
 <tr>
-<td align="center" style="padding:32px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
+<td align="left" style="padding:24px 0 0;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0">
 <tr>
-<td bgcolor="#FFFFFF" style="background-color:#FFFFFF;border:1px solid #E0E0E0;border-radius:12px;padding:32px;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;text-align:left;">
-<img src="cid:wordmark" width="104" height="28" alt="Imbo" style="display:block;border:0;width:104px;height:28px;">
-<h1 style="margin:32px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:20px;line-height:1.25;font-weight:700;letter-spacing:-0.2px;color:#1B1B1E;">Get Imbo on your computer</h1>
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0 0;">
-<tr>
-<td bgcolor="#EAEAED" style="background-color:#EAEAED;border-radius:9px;padding:16px 24px;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:20px;line-height:1.25;font-weight:700;word-break:break-all;color:#1B1B1E;"><a href="{{url}}" style="color:#1B1B1E;text-decoration:underline;">{{shown}}</a></td>
-</tr>
-</table>
-<p style="margin:24px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#55555B;">Open this link on your computer to download Imbo, then sign in with this email address.</p>
-<p style="margin:8px 0 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#55555B;">You asked for this email in Imbo. If that wasn't you, ignore it.</p>
-</td>
-</tr>
-<tr>
-<td style="padding:16px 33px 0;font-family:Figtree,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:1.4;color:#66666C;text-align:left;">Instant messaging for AI coding agents<br><a href="https://imbo.dev" style="color:#55555B;text-decoration:underline;">imbo.dev</a></td>
+<td class="key" bgcolor="#2A2A2F" style="background-color:#2A2A2F;border:1px solid #050506;border-bottom-width:3px;border-radius:14px;mso-padding-alt:14px 28px;"><a class="word" href="{{url}}" style="display:inline-block;padding:14px 28px;font-family:{{font}};font-size:16px;line-height:1.25;font-weight:600;color:#FFFFFF;text-decoration:none;">{{button}}</a></td>
 </tr>
 </table>
 </td>
 </tr>
-</table>
-</body>
-</html>
+<tr>
+<td class="faint" align="left" style="padding:24px 0 0;font-family:{{font}};font-size:13px;line-height:{{leading}};color:#66666C;">{{or}}<br><a class="link" href="{{url}}" style="font-size:16px;color:#2357D8;text-decoration:underline;word-break:break-all;">{{url}}</a></td>
+</tr>
+<tr>
+<td class="faint" align="left" style="padding:16px 0 40px;font-family:{{font}};font-size:13px;line-height:{{leading}};color:#66666C;">{{stray}}</td>
+</tr>

@@ -241,15 +241,13 @@ pub async fn preview(
     check_link(r.expires_at, r.revoked)?;
     // Signing in isn't needed here, so a sign-in that no longer works is no error.
     let member = match crate::auth::resolve(&st, &headers).await {
-        Ok(c) => {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND account_id = $2)",
-            )
-            .bind(r.group_id)
-            .bind(c.account_id)
-            .fetch_one(&st.db)
-            .await?
-        }
+        Ok(c) => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND account_id = $2)",
+        )
+        .bind(r.group_id)
+        .bind(c.account_id)
+        .fetch_one(&st.db)
+        .await?,
         Err(_) => false,
     };
     Ok(Json(LinkPreview {
