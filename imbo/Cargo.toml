@@ -11,7 +11,7 @@ homepage.workspace = true
 imbo-proto = { workspace = true, features = ["fit"] }
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
