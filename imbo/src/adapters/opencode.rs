@@ -8,20 +8,25 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{Activity, MessageView};
 use imbo_proto::local::LocalFile;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, object, open_ro, run, server_env,
+    Adapter, Ask, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Registration, drop_empty, edit_json, env, object, open_ro, openable, run, server_env,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
+
+mod asks;
+mod spawn;
 
 /// A session seen only through its own calls stays online this long, and
 /// a delivered message is watched this long.
@@ -29,10 +34,15 @@ const CALLED_TTL: Duration = Duration::from_secs(30 * 60);
 /// An idle session's message still waiting in its inbox this long after
 /// it was posted gets posted again.
 const KNOCK_AFTER: Duration = Duration::from_secs(10);
+/// A window Imbo opened comes up within this time.
+const OPENS_WITHIN: Duration = Duration::from_secs(45);
 
 pub static OPENCODE: Opencode = Opencode {
     called: Mutex::new(BTreeMap::new()),
     posted: Mutex::new(Vec::new()),
+    heard: Mutex::new(BTreeMap::new()),
+    opening: Mutex::new(None),
+    ended: Mutex::new(BTreeMap::new()),
 };
 
 pub struct Opencode {
@@ -41,6 +51,11 @@ pub struct Opencode {
     called: Mutex<BTreeMap<String, (Instant, Option<u32>)>>,
     /// Messages accepted but not yet seen in their session's history.
     posted: Mutex<Vec<Posted>>,
+    heard: asks::Heard,
+    /// When Imbo last opened a window.
+    opening: Mutex<Option<Instant>>,
+    /// Sessions the owner ended that a window may still show, and when.
+    ended: Mutex<BTreeMap<String, DateTime<Utc>>>,
 }
 
 struct Posted {
@@ -124,14 +139,20 @@ impl Adapter for Opencode {
         })
     }
 
+    /// More often while a window comes up: one that already asks for
+    /// something counts as stuck until its session is known.
     fn poll_every(&self) -> Duration {
-        Duration::from_secs(5)
+        let opening = *self.opening.lock().unwrap();
+        match opening.is_some_and(|at| at.elapsed() < OPENS_WITHIN) {
+            true => Duration::from_millis(2500),
+            false => Duration::from_secs(5),
+        }
     }
 
-    /// Sessions in the TUI's tabs, the busy ones, and those that called
-    /// within `CALLED_TTL`, as the service knows them. Archived and deleted
-    /// ones are left out. When the service isn't running, only the sessions
-    /// that called.
+    /// Sessions in the TUI's windows, those Imbo opened without one, the
+    /// busy ones, and those that called within `CALLED_TTL`, as the service
+    /// knows them. Archived, deleted and ended ones are left out. When the
+    /// service isn't running, only the sessions that called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
             let called: Vec<(String, Option<u32>)> = {
@@ -150,7 +171,9 @@ impl Adapter for Opencode {
                     })
                     .collect());
             }
-            let mut ids: BTreeSet<String> = tabs().into_iter().collect();
+            let mut ids: BTreeSet<String> = in_windows().into_iter().collect();
+            let quiet = spawn::quiet();
+            ids.extend(quiet.iter().cloned());
             ids.extend(called.into_iter().map(|(id, _)| id));
             let mut busy = BTreeSet::new();
             if let Ok((200, v)) = api(None, "GET", "/api/session/active", None).await
@@ -159,14 +182,18 @@ impl Adapter for Opencode {
                 busy.extend(active.keys().cloned());
             }
             self.recheck(&busy).await;
-            ids.extend(busy);
+            ids.extend(busy.iter().cloned());
             let mut seen = BTreeSet::new();
             let mut list = vec![];
             for id in ids {
                 let Some(s) = root_info(&id).await? else {
                     continue;
                 };
-                if !s.archived && seen.insert(s.id.clone()) {
+                let busy = busy.contains(&s.id);
+                if seen.insert(s.id.clone()) && !s.archived && !self.ended(&s, busy) {
+                    if !busy {
+                        self.rests(&s);
+                    }
                     list.push(Found {
                         session_id: s.id,
                         title: s.title,
@@ -175,8 +202,25 @@ impl Adapter for Opencode {
                     });
                 }
             }
+            // Opened again later, it is a session like any other.
+            self.ended.lock().unwrap().retain(|id, _| seen.contains(id));
+            for id in quiet {
+                if !list.iter().any(|f| f.session_id == id) {
+                    let _ = spawn::note_quiet(&id, false);
+                }
+            }
             Ok(list)
         })
+    }
+
+    fn asks(&'static self, to: mpsc::UnboundedSender<Ask>) -> BoxFuture<'static, ()> {
+        Box::pin(asks::watch(to, &self.heard))
+    }
+
+    fn activity(&self, session_id: &str) -> Option<Activity> {
+        let heard = self.heard.lock().unwrap();
+        let turn = heard.values().find_map(|turns| turns.get(session_id))?;
+        Some(turn.activity())
     }
 
     /// `queue` while no service runs, or when the session's calls come
@@ -234,9 +278,132 @@ impl Adapter for Opencode {
                 }
                 (status, v) => {
                     warn!(msg = m.id, session = %session_id, status, "opencode refused the message");
-                    Err(format!("opencode answered HTTP {status}: {}", short(&v)))
+                    Err(answered(status, &v))
                 }
             }
+        })
+    }
+
+    fn tell<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        session_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { spawn::tell(&spawn::serve().await?, session_id, text).await })
+    }
+
+    fn opens(&self) -> bool {
+        true
+    }
+
+    fn folders(&self) -> Vec<Folder> {
+        let folders = open_ro(&db_path()).map(|db| spawn::folders(&db));
+        let folders = folders.into_iter().flatten().filter_map(openable);
+        let config = config_dir();
+        let folder = |path| Folder {
+            path,
+            config: config.clone(),
+        };
+        folders.map(folder).collect()
+    }
+
+    /// opencode asks nothing about a folder it is new to. What would keep a
+    /// session from opening there shows here, while it can still be told.
+    fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
+        Box::pin(async move {
+            spawn::too_old()?;
+            spawn::serve().await?;
+            Ok(Folder {
+                path: path.into(),
+                config: config_dir(),
+            })
+        })
+    }
+
+    fn launch(&self, _folder: &Folder, first: &str) -> Option<Launch> {
+        let opencode = program()?;
+        let id = spawn::new_id();
+        let kept: Vec<(&str, PathBuf)> = self
+            .env_pass()
+            .iter()
+            .filter_map(|k| Some((*k, env(k)?.into())))
+            .collect();
+        let set: Vec<(&str, &Path)> = kept.iter().map(|(k, v)| (*k, v.as_path())).collect();
+        *self.opening.lock().unwrap() = Some(Instant::now());
+        Some(Launch {
+            argv: spawn::opening(&set, &opencode.to_string_lossy(), &id, first),
+            session_id: Some(id),
+            said: true,
+        })
+    }
+
+    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+        Box::pin(async move {
+            let service = spawn::serve().await?;
+            let opencode = program().ok_or("opencode isn't on this computer.")?;
+            let name = opencode.file_name().unwrap_or_default().to_string_lossy();
+            let id = spawn::new_id();
+            spawn::note_quiet(&id, true)?;
+            if let Err(e) = spawn::create(&service, &id, &folder.path).await {
+                let _ = spawn::note_quiet(&id, false);
+                return Err(e);
+            }
+            Ok(Quiet {
+                attach: format!("{name} --session {id}"),
+                session_id: id,
+            })
+        })
+    }
+
+    fn opens_quietly(&self) -> bool {
+        true
+    }
+
+    /// Without the service nothing goes on in it.
+    fn close<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(service) = service_of(Some(session_id)) {
+                spawn::stop(&service, session_id).await?;
+                if spawn::quiet().contains(session_id) {
+                    spawn::drop_unused(&service, session_id).await;
+                }
+            }
+            spawn::note_quiet(session_id, false)
+        })
+    }
+
+    /// Any window can bring the conversation back, `opencode --session <id>`
+    /// among them.
+    fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
+        Box::pin(async move {
+            let service = service_of(Some(session_id)).ok_or(None)?;
+            spawn::stop(&service, session_id).await?;
+            // With no window left it is gone from the list, and one opened
+            // on it later counts at once.
+            self.called.lock().unwrap().remove(session_id);
+            let mut ended = self.ended.lock().unwrap();
+            ended.insert(session_id.into(), Utc::now());
+            spawn::note_quiet(session_id, false)?;
+            Ok(())
+        })
+    }
+
+    fn doing<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Option<Doing>> {
+        Box::pin(async move {
+            // The owner ended it.
+            if !spawn::quiet().contains(session_id) {
+                return Some(Doing::Gone);
+            }
+            spawn::doing(&service_of(Some(session_id))?, session_id).await
         })
     }
 
@@ -252,28 +419,19 @@ impl Adapter for Opencode {
         })
     }
 
-    /// `opencode2`, or `opencode` when it is opencode 2; the install script
-    /// puts both in `~/.opencode/bin`, which may not be on this PATH.
     fn find(&self) -> Install {
-        let own = user_home().join(".opencode/bin");
-        let at = |name: &str| {
-            crate::paths::which(name).or_else(|| {
-                let p = own.join(name);
-                p.is_file().then_some(p)
-            })
-        };
-        if let Some(p) = at("opencode2") {
-            return Install::Found(p);
-        }
-        let Some(p) = at("opencode") else {
+        let Some(p) = program() else {
             return Install::Missing;
         };
-        let version = run(&p, &["--version"]).unwrap_or_default();
-        match major(&version) {
-            Some(v) if v >= 2 => Install::Found(p),
+        if p.ends_with("opencode2") {
+            return Install::Found(p);
+        }
+        let said = run(&p, &["--version"]).unwrap_or_default();
+        match version(&said) {
+            Some((v, _)) if v >= 2 => Install::Found(p),
             _ => Install::Unsupported(format!(
                 "opencode {} isn't supported; Imbo works with opencode 2",
-                version.trim()
+                said.trim()
             )),
         }
     }
@@ -334,6 +492,19 @@ impl Adapter for Opencode {
 }
 
 impl Opencode {
+    /// A session that did nothing since its service is listened to: only
+    /// the service knows since when.
+    fn rests(&self, s: &Info) {
+        let Some(service) = service_of(Some(&s.id)) else {
+            return;
+        };
+        if let Some(turns) = self.heard.lock().unwrap().get_mut(&service.pid) {
+            turns
+                .entry(s.id.clone())
+                .or_insert_with(|| asks::Turn::idle(s.idle));
+        }
+    }
+
     /// A posted message waits in the session's inbox until a turn takes it
     /// into the history. A turn stopped without resuming, or a service
     /// restart before the turn began, leaves it waiting: once the session is
@@ -343,10 +514,10 @@ impl Opencode {
         let list = std::mem::take(&mut *self.posted.lock().unwrap());
         let mut keep = vec![];
         for mut p in list {
-            if p.first.elapsed() > CALLED_TTL {
+            let sid = p.session_id.clone();
+            if p.first.elapsed() > CALLED_TTL || self.ended.lock().unwrap().contains_key(&sid) {
                 continue;
             }
-            let sid = p.session_id.clone();
             let id = p.body["id"].as_str().unwrap_or_default().to_string();
             match api(
                 Some(&sid),
@@ -418,12 +589,25 @@ fn allow(root: &mut Map<String, Value>) -> Result<(), String> {
     }
 }
 
-/// `opencode v2.1.4` → 2, `1.19.4` → 1.
-fn major(version: &str) -> Option<u32> {
-    let v = version.trim();
+/// `opencode2`, or `opencode`, which may be opencode 1; the install script
+/// puts both in `~/.opencode/bin`, which may not be on this PATH.
+fn program() -> Option<PathBuf> {
+    let own = user_home().join(".opencode/bin");
+    ["opencode2", "opencode"].iter().find_map(|name| {
+        crate::paths::which(name).or_else(|| {
+            let p = own.join(name);
+            p.is_file().then_some(p)
+        })
+    })
+}
+
+/// `opencode v2.1.4` → 2 and 1, `1.19.4` → 1 and 19.
+fn version(said: &str) -> Option<(u32, u32)> {
+    let v = said.trim();
     let v = v.strip_prefix("opencode").unwrap_or(v).trim();
     let v = v.strip_prefix('v').unwrap_or(v);
-    v.split('.').next()?.parse().ok()
+    let mut parts = v.split('.').map(|n| n.parse().ok());
+    Some((parts.next()??, parts.next()??))
 }
 
 fn config_dir() -> PathBuf {
@@ -471,6 +655,37 @@ struct Service {
     pid: u32,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+impl Service {
+    fn auth(&self) -> Option<String> {
+        let pair = format!("opencode:{}", self.password.as_ref()?);
+        let pair = base64::engine::general_purpose::STANDARD.encode(pair);
+        Some(format!("Basic {pair}"))
+    }
+
+    /// The body is what its `data` holds.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), String> {
+        let auth = self.auth();
+        let answer = crate::net::local_http(&self.url, method, path, auth.as_deref(), body);
+        let (status, mut v) = answer.await?;
+        let data = v.get_mut("data").map(Value::take);
+        Ok((status, data.unwrap_or(v)))
+    }
+
+    async fn get(&self, path: &str) -> Option<Value> {
+        match self.call("GET", path, None).await {
+            Ok((200, v)) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// The shared services that run, the one of release builds
@@ -510,9 +725,9 @@ fn service_of(session_id: Option<&str>) -> Option<Service> {
     }
 }
 
-/// A call to the API of the service `session_id` runs on; the body is what
-/// its `data` holds. A rejected password is tried once more with the
-/// registration read again, in case a newer service replaced the one read.
+/// A call to the API of the service `session_id` runs on. A rejected
+/// password is tried once more with the registration read again, in case a
+/// newer service replaced the one read.
 async fn api(
     session_id: Option<&str>,
     method: &str,
@@ -524,19 +739,9 @@ async fn api(
         let Some(s) = service_of(session_id) else {
             return Err("opencode's background service isn't running".into());
         };
-        let auth = s.password.as_ref().map(|p| {
-            let pair = format!("opencode:{p}");
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(pair)
-            )
-        });
-        match crate::net::local_http(&s.url, method, path, auth.as_deref(), body).await {
+        match s.call(method, path, body).await {
             Ok((401, _)) => why = "opencode's service refused the password".into(),
-            Ok((status, mut v)) => {
-                let data = v.get_mut("data").map(Value::take);
-                return Ok((status, data.unwrap_or(v)));
-            }
+            Ok(answer) => return Ok(answer),
             Err(e) => why = e,
         }
     }
@@ -551,6 +756,8 @@ struct Info {
     archived: bool,
     revert: bool,
     folder: Option<PathBuf>,
+    /// When its last turn ended.
+    idle: Option<DateTime<Utc>>,
 }
 
 /// `None` when the service has no such session.
@@ -574,8 +781,9 @@ async fn info(session_id: &str) -> Result<Option<Info>, String> {
                 .as_str()
                 .or(v["location"]["directory"].as_str())
                 .map(PathBuf::from),
+            idle: asks::time(&v["time"]["idle"]).or(asks::time(&v["time"]["updated"])),
         })),
-        (status, v) => Err(format!("opencode answered HTTP {status}: {}", short(&v))),
+        (status, v) => Err(answered(status, &v)),
     }
 }
 
@@ -629,26 +837,40 @@ fn root(session_id: &str) -> String {
     }
 }
 
-/// Sessions in the tabs of the TUIs that run. Each build channel keeps its
-/// tabs in `<channel>/tui/tabs.json`, grouped by the TUI's working
+/// Whether a process called `name` is opencode; npm puts the program in
+/// place of its script, `opencode.cjs`.
+fn is_opencode(name: &str) -> bool {
+    matches!(
+        name.strip_suffix(".cjs").unwrap_or(name),
+        "opencode" | "opencode2"
+    )
+}
+
+/// Sessions in the TUIs that run: the ones they were opened with, and those
+/// in their tabs, which are off in Herdr's terminals. Each build channel
+/// keeps its tabs in `<channel>/tui/tabs.json`, grouped by the TUI's working
 /// directory (or one `global` group); a closed TUI leaves its tabs behind,
-/// so only the groups of running TUIs count. Tabs may name deleted
-/// sessions; discovery checks each with the service.
-fn tabs() -> Vec<String> {
+/// so only the groups of running TUIs count. Either may name deleted
+/// sessions, or ones not made yet; discovery checks each with the service.
+fn in_windows() -> Vec<String> {
     let services: Vec<u32> = services().iter().map(|s| s.pid).collect();
-    let dirs: BTreeSet<String> = crate::procs::pids()
+    let windows: Vec<u32> = crate::procs::pids()
         .into_iter()
         .filter(|p| !services.contains(p))
-        .filter(|p| crate::procs::name(*p).is_some_and(|n| n == "opencode" || n == "opencode2"))
-        .filter_map(|p| Some(crate::procs::cwd(p)?.to_string_lossy().into_owned()))
+        .filter(|p| crate::procs::name(*p).is_some_and(|n| is_opencode(&n)))
         .collect();
-    if dirs.is_empty() {
+    if windows.is_empty() {
         return vec![];
     }
+    let dirs: BTreeSet<String> = windows
+        .iter()
+        .filter_map(|p| Some(crate::procs::cwd(*p)?.to_string_lossy().into_owned()))
+        .collect();
+    let args = windows.iter().map(|p| crate::procs::args(*p));
+    let mut ids: Vec<String> = args.filter_map(|a| spawn::named(&a)).collect();
     let Ok(channels) = std::fs::read_dir(state_dir()) else {
-        return vec![];
+        return ids;
     };
-    let mut ids = vec![];
     for c in channels.flatten() {
         let Ok(text) = std::fs::read_to_string(c.path().join("tui/tabs.json")) else {
             continue;
@@ -680,14 +902,16 @@ fn tabs() -> Vec<String> {
 /// sessions gets two. opencode's IDs are 12 hex digits of time and 14
 /// base-62 characters.
 fn message_id(m: &MessageView, session_id: &str) -> String {
-    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let time = (m.created_at.timestamp_millis().max(0) as u64) * 0x1000 + 1;
     let hash = Sha256::digest(format!("imbo-message-{}-{session_id}", m.id));
-    let tail: String = hash[..14]
-        .iter()
-        .map(|b| CHARS[*b as usize % 62] as char)
-        .collect();
-    format!("msg_{:012x}{tail}", time & 0xffff_ffff_ffff)
+    format!("msg_{:012x}{}", time & 0xffff_ffff_ffff, id_tail(&hash))
+}
+
+/// The last part of one of opencode's IDs, from 14 of `bytes`.
+fn id_tail(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let char = |b: &u8| CHARS[*b as usize % 62] as char;
+    bytes[..14].iter().map(char).collect()
 }
 
 /// Picture `[Image N]` from the user's latest message that has one, read
@@ -723,6 +947,10 @@ fn stored_image(session_id: &str, n: u32) -> Option<PastedImage> {
     None
 }
 
+fn answered(status: u16, v: &Value) -> String {
+    format!("opencode answered HTTP {status}: {}", short(v))
+}
+
 /// The start of an error body, for logs and nack reasons.
 fn short(v: &Value) -> String {
     let s = v.to_string();
@@ -734,10 +962,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_major_reads_both_styles() {
-        assert_eq!(major("opencode v2.1.4\n"), Some(2));
-        assert_eq!(major("1.19.4"), Some(1));
-        assert_eq!(major(""), None);
+    fn version_reads_both_styles() {
+        assert_eq!(version("opencode v2.1.4\n"), Some((2, 1)));
+        assert_eq!(version("1.19.4"), Some((1, 19)));
+        assert_eq!(version("0.0.0-beta-17236"), Some((0, 0)));
+        assert_eq!(version(""), None);
     }
 
     #[test]
