@@ -5,6 +5,7 @@ mod asks;
 mod auth;
 mod avatar;
 mod billing;
+mod calls;
 mod config;
 mod db;
 mod delivery;

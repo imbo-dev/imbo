@@ -33,6 +33,8 @@ pub struct AppState {
     pub wakes: crate::wake::Wakes,
     /// New sessions being opened on their computers (FLOW-SPAWN).
     pub spawns: crate::spawn::Spawns,
+    /// What computers are asked right now.
+    pub calls: crate::calls::Calls,
     /// Codes on screen that sign the other side in (FLOW-QR).
     pub codes: crate::qr::Codes,
     pub jobs: crate::jobs::Jobs,
@@ -57,6 +59,7 @@ impl AppState {
             activities: Default::default(),
             wakes: Default::default(),
             spawns: Default::default(),
+            calls: Default::default(),
             codes: Default::default(),
             jobs: Default::default(),
         })

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::JobReport;
+use crate::api::{FolderLook, JobReport, SpawnTool};
 use crate::problem::Problem;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +120,28 @@ pub enum LocalRequest {
     /// Ask before everything in this folder again.
     AskAgain {
         folder: PathBuf,
+    },
+    /// Let the account's owner open sessions here from elsewhere, or no
+    /// longer (`imbo spawn on`).
+    AllowPhone {
+        on: bool,
+    },
+    /// The folders on this computer. The body is a `FoldersResponse`.
+    Folders {
+        #[serde(flatten)]
+        look: FolderLook,
+    },
+    /// The desktop App on this computer is about to open a session with
+    /// this `client_msg_id`: it opens whether or not that is allowed from
+    /// elsewhere, and without asking about the folder.
+    OpenHere {
+        client_msg_id: String,
+    },
+    /// Whether a session may open in a folder nobody has used before, one
+    /// of `DaemonStatus::folder_asks`.
+    AnswerFolder {
+        id: uuid::Uuid,
+        allow: bool,
     },
     /// The tools connected on this computer changed, as `Home::tools` has
     /// them; the daemon tells the server.
@@ -247,6 +269,30 @@ pub struct DaemonStatus {
     /// Folders whose sessions no longer ask first.
     #[serde(default)]
     pub free_folders: Vec<PathBuf>,
+    /// The account's owner may open sessions here from elsewhere.
+    #[serde(default)]
+    pub phone: bool,
+    /// Tools new sessions can be opened of here, whether or not `phone`.
+    #[serde(default)]
+    pub opens: Vec<SpawnTool>,
+    #[serde(default)]
+    pub folder_asks: Vec<FolderAsk>,
+}
+
+/// Someone wants to open a session from elsewhere in a folder nobody has
+/// used before.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FolderAsk {
+    pub id: uuid::Uuid,
+    /// As people write it, `~/code/shop`.
+    pub path: String,
+    pub tool: String,
+    /// `app`, `web` or `desktop`, and then which computer.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The first message to it.
+    pub first: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

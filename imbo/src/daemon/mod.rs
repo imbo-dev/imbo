@@ -5,7 +5,9 @@ mod activity;
 mod asks;
 mod consult;
 mod dedupe;
+mod end;
 mod files;
+mod folders;
 pub mod jobs;
 mod link;
 pub mod listen;
@@ -62,6 +64,7 @@ pub struct Daemon {
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<jobs::Jobs>,
     asks: Mutex<asks::Asks>,
+    spawns: Mutex<spawn::Spawns>,
     /// The credentials changed.
     pub reload: watch::Sender<()>,
     pub presence_dirty: Notify,
@@ -85,6 +88,7 @@ impl Daemon {
         };
         if moved {
             self.asks.lock().unwrap().drop_all();
+            self.spawns.lock().unwrap().drop_asks();
         }
         self.uploads.lock().unwrap().clear();
         {
@@ -189,15 +193,25 @@ impl Daemon {
         if self.out.lock().unwrap().is_none() {
             return;
         }
-        let hidden = self.jobs.lock().unwrap().not_begun();
-        let mut sessions = self.sessions.lock().unwrap();
-        let changes = sessions.changes(&hidden);
-        if !changes.is_empty() {
-            for c in &changes {
-                info!(tool = %c.tool, session = %c.session_id, title = %c.title, online = c.online, "presence");
+        self.told(|sessions, hidden| {
+            let changes = sessions.changes(hidden);
+            if !changes.is_empty() {
+                for c in &changes {
+                    info!(tool = %c.tool, session = %c.session_id, title = %c.title, online = c.online, "presence");
+                }
+                self.send_frame(ClientFrame::Presence { sessions: changes });
             }
-            self.send_frame(ClientFrame::Presence { sessions: changes });
-        }
+        });
+    }
+
+    /// What `list` makes of the sessions, given those the server doesn't
+    /// hear of yet.
+    fn told<T>(&self, list: impl FnOnce(&mut Sessions, &[Key]) -> T) -> T {
+        let mut hidden = self.jobs.lock().unwrap().not_begun();
+        let spawns = self.spawns.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        hidden.extend(spawns.unknown(&sessions));
+        list(&mut sessions, &hidden)
     }
 
     /// FLOW-WAKE: open a closed session in the background, wait for it to
@@ -440,7 +454,7 @@ pub async fn run() -> anyhow::Result<()> {
         creds: RwLock::new(home.credentials()),
         dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
         home: home.clone(),
-        sessions: Mutex::new(Sessions::new(home.folders_key())),
+        sessions: Mutex::new(Sessions::new(home.folders_key(), folders::loose(&home))),
         out: Mutex::new(None),
         link: Mutex::new(LinkState::default()),
         notices: Mutex::new(VecDeque::new()),
@@ -454,6 +468,7 @@ pub async fn run() -> anyhow::Result<()> {
         upload_locks: Mutex::new(HashMap::new()),
         jobs: Mutex::new(jobs::Jobs::load(&home)),
         asks: Mutex::default(),
+        spawns: Mutex::default(),
         reload: watch::Sender::new(()),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),

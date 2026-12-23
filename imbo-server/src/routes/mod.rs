@@ -36,7 +36,12 @@ pub fn router(st: St) -> Router {
         .route("/v1/devices", get(me::list_devices))
         .route("/v1/devices/{id}", delete(me::revoke_device))
         .route("/v1/devices/{id}/sessions", post(crate::spawn::open))
-        .route("/v1/spawns/{id}", get(crate::spawn::get))
+        .route("/v1/devices/{id}/folders", post(crate::calls::folders))
+        .route(
+            "/v1/spawns/{id}",
+            get(crate::spawn::get).delete(crate::spawn::cancel),
+        )
+        .route("/v1/agents/{id}/end", post(crate::calls::end))
         .route("/v1/contacts/requests", post(contacts::request_contact))
         .route("/v1/accounts/find", get(contacts::find))
         .route("/v1/contacts", get(contacts::list_contacts))

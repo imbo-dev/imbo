@@ -91,6 +91,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 MODEL = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+MODEL.handle_error = lambda *_: None  # a turn that was stopped hangs up
 threading.Thread(target=MODEL.serve_forever, daemon=True).start()
 
 
