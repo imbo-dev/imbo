@@ -438,6 +438,14 @@ def topics():
     s, r = topic(None, said("bob", c, "root 4"), "from a session", "hello", actor="b2")
     ok("a session opens one, for its owner and itself", s == 201 and [p["name"] for p in r["conversation"]["people"]] == ["bob"] and [x["title"] for x in r["conversation"]["sessions"]] == ["b2"], r)
 
+    # Only from what is said in a channel.
+    h = temp("alice", "a huddle", "in a huddle", accounts=[A["bob"]])[1]
+    count = lambda: sql("SELECT count(*) FROM conversations WHERE kind = 'topic'")[0][0]
+    was = count()
+    r = {what: code(topic("bob", x)) for what, x in (("direct", said("alice", str(A["bob"]), "between us")), ("topic", said("alice", lone, "in a topic")), ("huddle", h["message_id"]))}
+    ok("none from a direct message, another topic or a huddle, though bob reads them all", set(r.values()) == {(404, "not-found")} and count() == was
+       and [ask("GET", f"/v1/conversations/{x}/messages", "bob")[0] for x in (lone, h["conversation"]["id"])] == [200] * 2, r)
+
 
 def at_once():
     """More at the same moment than the server has connections to its
