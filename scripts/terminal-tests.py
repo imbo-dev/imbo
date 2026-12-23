@@ -144,8 +144,25 @@ def both():
     ok("有网页端的服务器打开它：不启动，说明为什么", r.returncode != 0 and "IMBO_TRUST_TERMINAL" in r.stderr + r.stdout and not os.path.exists(f"{L}/never"), P.ANSI.sub("", r.stderr + r.stdout)[-300:])
 
 
+def apart():
+    """Go on as a process of no other's: `imbo program` refuses whatever an
+    agent session started, and this script may be. The one it was waits for
+    the exit code on the pipe this returns."""
+    r, w = os.pipe()
+    if (child := os.fork()) == 0:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        os.close(r)
+        return w
+    os.close(w)
+    os.waitpid(child, 0)
+    sys.exit((os.read(r, 1) or b"\1")[0])
+
+
 def main():
     run = sys.argv[1]
+    done = apart()
     try:
         off()
         on()
@@ -156,7 +173,8 @@ def main():
     if os.path.isdir(where):
         head = os.environ.get("RUN_HEADER")
         open(os.path.join(where, f"{run}-terminal.txt"), "w").write("\n".join(([head] if head else []) + P.OUT) + "\n")
-    sys.exit(P.FAILS > 0)
+    sys.stdout.flush()
+    os.write(done, bytes([P.FAILS > 0]))
 
 
 if __name__ == "__main__":
