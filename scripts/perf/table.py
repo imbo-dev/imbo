@@ -60,17 +60,16 @@ def compare(tag, old, new):
 
 def cost(names):
     print("\n### 机器吃掉多少\n")
-    print("| 轮次 | 容器内存峰值 | 服务端 | Postgres | 交换区 | 数据库连接 | 处理器秒（服务端 / pg） | 当时机器负载 | 标定 |")
+    print("| 轮次 | 内存峰值（不算文件缓存） | 其中服务端 | 交换区 | 数据库连接 | 平均占几个核（服务端 + Postgres） | 处理器秒（服务端 / Postgres） | 当时机器负载 | 标定 |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for n in names:
         w = load(f"{n}.watch")
         if not w:
             continue
-        p, c = w["peak"], w.get("cpu_s", {})
-        print(f"| {n} | {p['cg_mb']} MB | {p['server_mb']} MB | {p['pg_mb']} MB | {p['swap_mb']} MB | {p['conns']} | "
-              f"{c.get('server', '—')} / {c.get('pg', '—')} | {w.get('load', '—')} | {w.get('speed_ms', '—')} 毫秒 |")
-    print("\n容器内存峰值是 cgroup 记的那一个数，服务端和 Postgres 两列各算各的常驻内存，"
-          "Postgres 那一列把共享内存重复算进了每个后台进程，所以两列加起来会超过容器那一个数。")
+        p, c = w["peak"], w["cpu_s"]
+        print(f"| {n} | {p['used_mb']} MB | {p['server_mb']} MB | {p['swap_mb']} MB | {p['conns']} | {w['cores']} | "
+              f"{c['server']} / {c['pg']}（{w['secs']} 秒里） | {w.get('load', '—')} | {w.get('speed_ms', '—')} 毫秒 |")
+    print("\n容器里没有操作系统自己和 SSM 那些常驻程序，线上要另外加上。")
 
 
 def main():

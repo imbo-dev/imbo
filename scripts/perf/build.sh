@@ -9,7 +9,7 @@ export PATH=/opt/homebrew/bin:$PATH DOCKER_CONTEXT=colima-imbo-perf
 tag=v2.0.0-alpha.1      # install.sh 要求它和程序自己报的版本号一致
 rust() {
   docker run --rm -v "$PWD/src":/src:ro -v imbo-pf-cargo:/usr/local/cargo/registry -v imbo-pf-target:/target \
-    -v "$PWD/rel-fix":/rel -e CARGO_TARGET_DIR=/target -w /src rust:1-bookworm "$@"
+    -v "$PWD/rel-fix":/rel -e CARGO_TARGET_DIR=/target -e CARGO_HTTP_MULTIPLEXING=false -e CARGO_NET_RETRY=5 -w /src rust:1-bookworm "$@"
 }
 mkdir -p rel-fix/$tag
 if [ "${1:-}" = fetch ]; then rust cargo fetch --locked --target aarch64-unknown-linux-gnu; exit; fi

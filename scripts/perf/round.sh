@@ -24,10 +24,13 @@ for i in $(seq 1 60); do
 done
 ./lab in python3 /lab/watch.py slow /out/$name.warm.json >/dev/null
 speed=$(./lab in python3 /lab/watch.py speed)
+rm -f out/$name.watch.json.stop
 ./lab in python3 /lab/watch.py sample $secs /out/$name.watch.json >/dev/null &
-watcher=$!
-./lab side python3 /lab/load.py "$mode" "$n" ${minutes:-} --name "$name" "$@"
+watcher=$! bad=
+./lab side python3 /lab/load.py "$mode" "$n" ${minutes:-} --name "$name" "$@" || bad=1
+touch out/$name.watch.json.stop       # 跑完就收，不等满
 wait $watcher || true
+rm -f out/$name.watch.json.stop
 ./lab in python3 /lab/watch.py slow /out/$name.slow.json
 python3 - "$name" "$load" "$speed" <<'P'
 import json, sys
@@ -37,3 +40,4 @@ w["load"], w["speed_ms"] = float(load), speed
 json.dump(w, open(f"out/{name}.watch.json", "w"))
 print(f"{name}：负载 {load}，标定 {speed} 毫秒，峰值 {w['peak']}")
 P
+[ -z "$bad" ]

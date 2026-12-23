@@ -135,11 +135,19 @@ class Run:
         while not self.stop:
             try:
                 async with self.http.ws_connect(U + "/v1/ws", headers={"authorization": "Bearer " + t["pc"]},
-                                                timeout=60, heartbeat=None) as ws:
+                                                timeout=60, heartbeat=None, autoping=False) as ws:
+                    # 服务端一帧处理完才读下一帧，而 welcome 在登记会话之前就回了，所以跟一个
+                    # ping：pong 回来才是这台电脑的会话都登记上了。
                     await ws.send_json(hello)
-                    if not ready.done():
-                        ready.set_result(time.perf_counter())
+                    await ws.ping()
                     async for m in ws:
+                        if m.type == aiohttp.WSMsgType.PONG:
+                            if not ready.done():
+                                ready.set_result(time.perf_counter())
+                            continue
+                        if m.type == aiohttp.WSMsgType.PING:
+                            await ws.pong(m.data)
+                            continue
                         if m.type != aiohttp.WSMsgType.TEXT:
                             break
                         f = json.loads(m.data)
