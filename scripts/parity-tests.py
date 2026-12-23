@@ -267,7 +267,7 @@ def tc370():
     want = "Only the account owner can do this, from a terminal outside any agent session."
     check(370, 5, "会话里改名", rc == 1 and want in out and seen == "core370",
           f"退出码 {rc};{out!r};bob 看到 {seen}")
-    imbo("alice", "group", "transfer", "core370", str(C), "--yes")
+    call("PUT", f"/v1/groups/{g}/owner", {"account_id": C}, bearer=a)
     s, r, _ = call("PATCH", f"/v1/groups/{g}", {"name": "web370"}, cookie=c)
     grp = (r or {}).get("group") or {}
     check(370, 6, "网页改名", s == 200 and grp.get("name") == "web370" and (grp.get("owner") or {}).get("id") == C,

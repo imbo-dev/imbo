@@ -639,6 +639,10 @@ pub struct Sender {
     /// `app` or `web` (ADR-056); absent on older messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// It came from this computer to a session on another one, and nobody
+    /// confirmed that the person wrote it: the computer's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<String>,
 }
 
 impl Sender {
@@ -675,7 +679,8 @@ pub struct MessageView {
     /// The receiving session of a direct message; `terminal` for the terminal inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<AgentRef>,
-    /// The reader sent it themselves, not from a session (RULE-012).
+    /// The reader sent it themselves, not from a session (RULE-012). A
+    /// session never gets it on an `unconfirmed` one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_me: bool,
     /// Delivery state, on what the person sent their own session (API-036,

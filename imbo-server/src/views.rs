@@ -48,6 +48,7 @@ struct MessageRow {
     from_name: String,
     from_agent_id: Option<Uuid>,
     from_via: Option<String>,
+    unconfirmed: Option<String>,
     agent_short_id: Option<String>,
     agent_title: Option<String>,
     agent_tool: Option<String>,
@@ -77,6 +78,14 @@ struct FileRow {
     cover_height: Option<i32>,
 }
 
+/// What a session is told: one nobody confirmed isn't its user's own words
+/// (RULE-012), to sessions of older versions of Imbo too.
+pub fn for_a_session(messages: &mut [MessageView]) {
+    for m in messages {
+        m.from_me &= m.from.unconfirmed.is_none();
+    }
+}
+
 /// Message views by id, in id order. `viewer` decides which side of a direct
 /// conversation is the "peer". `channels` is whether they are for a client
 /// that knows channels; the others see a group's main channel as the group,
@@ -95,6 +104,7 @@ pub async fn messages(
         "SELECT m.id, m.body, m.created_at, m.conversation_id, c.kind, c.in_group AS group_id, g.name AS group_name,
                 c.name AS room_name, c.channel_id, c.title AS room_title, m.closes, t.title AS closes_title,
                 m.from_account, fa.name AS from_name, m.from_agent_id, m.from_via,
+                CASE WHEN m.from_device IS NOT NULL THEN coalesce(fd.name, '') END AS unconfirmed,
                 ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
                 c.account_lo, c.account_hi,
                 m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool, ta.avatar AS to_avatar,
@@ -106,6 +116,7 @@ pub async fn messages(
          JOIN accounts fa ON fa.id = m.from_account
          LEFT JOIN agents ag ON ag.id = m.from_agent_id
          LEFT JOIN agents ta ON ta.id = m.to_agent_id
+         LEFT JOIN devices fd ON fd.id = m.from_device
          WHERE m.id = ANY($1)
          ORDER BY m.id",
     )
@@ -265,6 +276,7 @@ pub async fn messages(
                     name: r.from_name,
                     agent,
                     via: r.from_via,
+                    unconfirmed: r.unconfirmed,
                 },
                 conversation: ConversationRef {
                     kind: kind_for(&r.kind, channels).into(),
@@ -509,6 +521,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                     name: r.by_name,
                     agent,
                     via: None,
+                    unconfirmed: None,
                 },
                 body: String::new(),
                 created_at: r.created_at,

@@ -284,6 +284,7 @@ def tc493():
     i = P.ids()
     fake("bob", "493001", "t493a")
     fake("bob", "493002", "t493b")
+    sessions_of("alice", "bob", ["493001", "493002"])
     _, mine = call("GET", "/v1/agents", bearer=tok("bob"))[:2]
     a1 = next(a["id"] for a in mine["agents"] if a["short_id"] == "493001")
     bob_app, alice_app = P.app_token("bob@imbo.test"), P.app_token("alice@imbo.test")

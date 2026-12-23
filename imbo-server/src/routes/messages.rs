@@ -813,8 +813,9 @@ pub async fn write(
         check_reply(tx, to.conversation.id, c.account_id, q, room).await?;
     }
     let message_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, from_device)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 (SELECT $11::uuid FROM agents WHERE id = $5 AND account_id = $2 AND tool <> $12 AND device_id <> $11))
          ON CONFLICT (from_account, client_msg_id) DO NOTHING RETURNING id",
     )
     .bind(to.conversation.id)
@@ -827,6 +828,8 @@ pub async fn write(
     .bind(draft.quote.as_ref().map(|q| q.id))
     .bind(draft.quote.as_ref().and_then(|q| q.text.as_deref()))
     .bind(draft.closes)
+    .bind((from_agent.is_none() && !c.confirmed).then_some(c.device_id))
+    .bind(TOOL_TERMINAL)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(message_id) = message_id else {
@@ -1610,6 +1613,7 @@ pub async fn pull(
     let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
+        views::for_a_session(&mut messages);
     }
     Ok(Json(PullResponse { messages }))
 }
@@ -1635,11 +1639,11 @@ pub async fn get_message(
     if !visible {
         return Err(not_found());
     }
-    let message = views::messages(&st, &[id], c.account_id, c.channels)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(not_found)?;
+    let mut messages = views::messages(&st, &[id], c.account_id, c.channels).await?;
+    if c.actor.is_some() {
+        views::for_a_session(&mut messages);
+    }
+    let message = messages.into_iter().next().ok_or_else(not_found)?;
     Ok(Json(MessageResponse { message }))
 }
 
