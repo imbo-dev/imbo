@@ -36,11 +36,14 @@ L, OUT, check, imbo, typ = P.L, P.OUT, P.check, P.imbo, P.typ
 ENV = os.path.join(HERE, "local-env.sh")
 
 
-def api(who, method, path, body=None, session=None):
-    """`who`'s computer token, or one of their sessions with `session`: (status, body)."""
+def api(who, method, path, body=None, session=None, new=False):
+    """`who`'s computer token, or one of their sessions with `session`; `new` as
+    a client of 2.0: (status, body)."""
     h = {"content-type": "application/json", "authorization": f"Bearer {P.computer_token(f'{L}/{who}')}"}
     if session:
         h["imbo-actor-session"] = f"claude-code:{session}"
+    if new:
+        h["imbo-api"] = "2"
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
     r = c.getresponse()
@@ -187,6 +190,15 @@ def tc610():
 
     s, b = api("alice", "PATCH", f"/v1/groups/{g}", {})
     check(610, 12, "an empty change is refused", s == 400 and typ(b) == "/errors/invalid-request", f"{s} {typ(b)}")
+
+    asked = "/v1/requests?direction=out&include=join"
+    new = joins(api("carol", "GET", asked, new=True)[1])
+    old = joins(api("carol", "GET", asked)[1])
+    owner = joins(api("alice", "GET", "/v1/requests?include=join", new=True)[1])
+    check(610, 13, "to a client of 2.0 the asker's says who owns the group; not to an older one, nor what the owner sees",
+          [(r.get("member_count"), r.get("group_owner")) for r in new] == [(2, {"id": A, "name": "alice"})]
+          and len(old) == 1 and "group_owner" not in old[0] and len(owner) == 1 and "group_owner" not in owner[0],
+          f"2.0: {new}; older: {old}; the owner: {owner}")
 
 
 def tc629():

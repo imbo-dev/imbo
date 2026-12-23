@@ -305,6 +305,9 @@ pub struct RequestItem {
     pub group_avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_count: Option<i64>,
+    /// And whose group it is, while mine to join it waits for an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_owner: Option<AccountRef>,
 }
 
 /// An account someone is about to add, looked up by its ID or email; no
