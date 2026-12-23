@@ -1,6 +1,7 @@
 //! FLOW-SPAWN on the computer: the account's owner opens a new session here
 //! from the App or the web. Off until `imbo spawn on`; the switch is kept on
-//! this computer, so nothing the server sends can turn it on.
+//! this computer, so nothing the server sends can turn it on. It also decides
+//! whether closed Codex sessions open again (FLOW-WAKE).
 
 use std::io::Write;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use crate::adapters::{self, Adapter, Folder};
 use crate::hc;
 use crate::paths::Home;
 
+pub const OFF: &str = "Opening sessions is off on this computer.";
 /// A new session has this long to come online.
 const ONLINE_WITHIN: Duration = Duration::from_secs(45);
 /// Folders offered per tool, the latest used first.
@@ -49,6 +51,17 @@ pub fn offer(home: &Home) -> Vec<SpawnTool> {
             })
         })
         .collect()
+}
+
+/// Tools besides Claude Code whose closed sessions the owner can open again
+/// here; empty while it is off.
+pub fn wakes(home: &Home) -> Vec<String> {
+    let codex = &adapters::codex::CODEX;
+    if allowed(home) && matches!(codex.find(), adapters::Install::Found(_)) {
+        vec![codex.id().into()]
+    } else {
+        vec![]
+    }
 }
 
 pub fn log_path(home: &Home) -> std::path::PathBuf {
@@ -91,7 +104,7 @@ pub fn begin(d: D, spawn_id: Uuid, tool: String, folder: String, by: String) {
 /// The new session and the command that joins it in a terminal.
 async fn open(d: &D, spawn_id: Uuid, tool: &str, folder: &str) -> Result<(String, String), String> {
     if !allowed(&d.home) {
-        return Err("Opening sessions is off on this computer.".into());
+        return Err(OFF.into());
     }
     let a = adapters::get(tool).ok_or("Imbo doesn't know this tool.")?;
     let folder = a

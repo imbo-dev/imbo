@@ -43,7 +43,7 @@ def text(m):
 
 
 def reply(items):
-    """What the model does next: a call of the job tool, or words."""
+    """What the model does next: a call of the job tool, or of the one `tool` names, or words."""
     said = [(i, text(m)) for i, m in enumerate(items) if m.get("type") == "message" and m.get("role") == "user"]
     at, last = next(((i, t) for i, t in reversed(said) if "[Imbo]" in t), (0, ""))
     if any(m.get("type") == "function_call_output" for m in items[at:]):
@@ -63,9 +63,10 @@ class Model(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
         call, words = reply(req.get("input") or [])
         if call:
+            tool = call.pop("tool", "job")
             name, space = next(((u["name"], t.get("name") if t.get("tools") else None)
                                 for t in req.get("tools", []) for u in t.get("tools") or [t]
-                                if (u.get("name") or "").endswith("job")), ("missing", None))
+                                if (u.get("name") or "").endswith(tool)), ("missing", None))
             item = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex, "call_id": "call_" + uuid.uuid4().hex,
                     "name": name, "arguments": json.dumps(call), **({"namespace": space} if space else {})}
         else:

@@ -58,6 +58,11 @@ pub enum ClientFrame {
         /// empty while that is off (FLOW-SPAWN).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spawn: Vec<SpawnTool>,
+        /// Tools besides Claude Code whose closed sessions open again when
+        /// the owner writes to them from the App or the web; empty while
+        /// `spawn` is off (FLOW-WAKE).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wakes: Vec<String>,
         /// Tools on this computer; daemons from before don't say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<DeviceTool>>,

@@ -232,13 +232,19 @@ impl Daemon {
         if online() {
             return Ok(());
         }
-        if key.0 != imbo_proto::TOOL_CLAUDE {
-            return Err("Only Claude Code sessions can be opened from the App or the web.".into());
+        match key.0.as_str() {
+            imbo_proto::TOOL_CLAUDE => {
+                let id = key.1.clone();
+                tokio::task::spawn_blocking(move || adapters::claude::wake(&id))
+                    .await
+                    .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
+            }
+            imbo_proto::TOOL_CODEX if spawn::allowed(&self.home) => {
+                adapters::codex::CODEX.wake(&key.1).await?;
+            }
+            imbo_proto::TOOL_CODEX => return Err(spawn::OFF.into()),
+            _ => return Err("Imbo can't open this tool's sessions.".into()),
         }
-        let id = key.1.clone();
-        tokio::task::spawn_blocking(move || adapters::claude::wake(&id))
-            .await
-            .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !online() {
             if tokio::time::Instant::now() > deadline {

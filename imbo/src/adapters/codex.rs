@@ -7,7 +7,7 @@
 mod asks;
 mod turn;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -37,6 +37,10 @@ const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
 /// A reported `CODEX_HOME` is watched this long after its last report; tool
 /// processes report every 15 seconds.
 const HOME_TTL: Duration = Duration::from_secs(2 * 60);
+/// How Codex answers `thread/read` for a thread it has no record of.
+const NO_RECORD: &str = "thread not loaded";
+/// The `CODEX_HOME` each session was seen in.
+const HOMES: &str = "codex-homes";
 
 /// What a thread says word by word, which comes whole at the end.
 const PIECES: [&str; 6] = [
@@ -53,6 +57,7 @@ pub static CODEX: Codex = Codex {
         adopted: BTreeMap::new(),
         loaded: BTreeMap::new(),
         homes: BTreeMap::new(),
+        noted: BTreeSet::new(),
     }),
     turns: Mutex::new(BTreeMap::new()),
 };
@@ -72,6 +77,8 @@ struct State {
     loaded: BTreeMap<String, PathBuf>,
     /// `CODEX_HOME`s tool processes reported, and when they last did.
     homes: BTreeMap<PathBuf, Instant>,
+    /// Threads whose `CODEX_HOME` is on disk in `HOMES`.
+    noted: BTreeSet<String>,
 }
 
 struct Adopted {
@@ -184,11 +191,23 @@ impl Adapter for Codex {
             };
             let before = std::mem::replace(&mut st.loaded, loaded);
             let State {
-                adopted, loaded, ..
+                adopted,
+                loaded,
+                noted,
+                ..
             } = &mut *st;
             adopted.retain(|id, a| {
                 a.at.elapsed() < ttl && (loaded.contains_key(id) || !before.contains_key(id))
             });
+            let called = adopted
+                .iter()
+                .filter_map(|(id, a)| Some((id, a.home.as_ref()?)));
+            let open = threads.iter().map(|t| (&t.id, &loaded[&t.id]));
+            for (id, home) in open.chain(called) {
+                if noted.insert(id.clone()) {
+                    super::remember_dir(HOMES, id, home);
+                }
+            }
             let mut list: Vec<Found> = adopted
                 .keys()
                 .filter(|id| !threads.iter().any(|t| t.id == **id))
@@ -356,12 +375,10 @@ impl Adapter for Codex {
             rpc.close().await;
             let r = match r {
                 Ok(r) => r,
-                // How Codex answers for a thread it has no record of.
-                Err(e) if e.contains("thread not loaded") => return Some(Doing::Gone),
+                Err(e) if e.contains(NO_RECORD) => return Some(Doing::Gone),
                 Err(_) => return None,
             };
-            let path = Path::new(r["thread"]["path"].as_str().unwrap_or_default());
-            if path.parent().and_then(Path::file_name) == Some("archived_sessions".as_ref()) {
+            if archived(&r["thread"]) {
                 return Some(Doing::Gone);
             }
             let status = &r["thread"]["status"];
@@ -455,6 +472,28 @@ impl Codex {
             }
         }
         out
+    }
+
+    /// FLOW-WAKE: load a closed session in the app-server of its
+    /// `CODEX_HOME`, with the model and permissions it had (ADR-049). Nobody
+    /// has it open there, so Codex unloads it a minute after its last turn.
+    pub async fn wake(&self, session_id: &str) -> Result<(), String> {
+        let home = super::remembered_dirs(HOMES)
+            .lines()
+            .rev()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(id, _)| *id == session_id)
+            .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home));
+        let mut rpc = serve(&home).await?;
+        let r = load(&mut rpc, session_id).await;
+        rpc.close().await;
+        r?;
+        self.state
+            .lock()
+            .unwrap()
+            .homes
+            .insert(home, Instant::now());
+        Ok(())
     }
 
     /// Where a thread is: the app-server it was loaded in at the last
@@ -861,6 +900,38 @@ async fn inject(rpc: &mut Rpc, thread: &str, text: &str) -> Result<&'static str,
         .map(|_| "start")
 }
 
+/// Load a closed thread; the error is the reason to show.
+async fn load(rpc: &mut Rpc, thread: &str) -> Result<(), String> {
+    let id = json!({ "threadId": thread });
+    let r = match rpc.call("thread/read", id.clone()).await {
+        Err(e) if e.contains(NO_RECORD) => {
+            return Err("No record of this session on this computer.".into());
+        }
+        r => r?,
+    };
+    let cwd = r["thread"]["cwd"].as_str().unwrap_or_default();
+    if !Path::new(cwd).is_dir() {
+        return Err(format!("Its folder {cwd} is gone."));
+    }
+    if archived(&r["thread"]) {
+        rpc.call("thread/unarchive", id).await?;
+    }
+    let resume = json!({ "threadId": thread, "excludeTurns": true });
+    match rpc.call("thread/resume", resume).await {
+        // A Codex running without its server has it open.
+        Err(e) if e.contains("active writer") => {
+            Err("It's open in a window that isn't connected to Imbo.".into())
+        }
+        r => r.map(|_| ()),
+    }
+}
+
+/// Whether a thread from `thread/read` is archived.
+fn archived(thread: &Value) -> bool {
+    let path = Path::new(thread["path"].as_str().unwrap_or_default());
+    path.parent().and_then(Path::file_name) == Some("archived_sessions".as_ref())
+}
+
 /// Connect to the app-server of `home`, started if it isn't running.
 async fn serve(home: &Path) -> Result<Rpc, String> {
     let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
@@ -969,6 +1040,7 @@ mod tests {
                 adopted: BTreeMap::new(),
                 loaded: BTreeMap::new(),
                 homes: BTreeMap::new(),
+                noted: BTreeSet::new(),
             }),
             turns: Mutex::default(),
         };

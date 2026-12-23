@@ -167,7 +167,7 @@ impl Adapter for Claude {
         };
         let f = found(&r.session_id, session.pid, &session.dir);
         if map.get(&r.session_id).map(|s| &s.dir) != Some(&session.dir) {
-            remember_dir(&r.session_id, &session.dir);
+            super::remember_dir(DIRS, &r.session_id, &session.dir);
         }
         map.insert(r.session_id, session);
         Some(f)
@@ -652,22 +652,8 @@ fn pid_for(session_id: &str) -> Option<u32> {
         .filter(|pid| alive(*pid))
 }
 
-/// The config directory each session registered from, one `<session id>
-/// <dir>` line each, so a closed session's record can be found again
-/// (FLOW-WAKE).
-fn dirs_file() -> PathBuf {
-    crate::paths::Home::resolve().state().join("claude-dirs")
-}
-
-fn remember_dir(session_id: &str, dir: &Path) {
-    let path = dirs_file();
-    let known = std::fs::read_to_string(&path).unwrap_or_default();
-    let line = format!("{session_id} {}", dir.to_string_lossy());
-    if !known.lines().any(|l| l == line) {
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-        let _ = std::fs::write(&path, format!("{known}{line}\n"));
-    }
-}
+/// The config directory each session registered from.
+const DIRS: &str = "claude-dirs";
 
 /// `~/.claude`, where Claude Code keeps its files when `CLAUDE_CONFIG_DIR`
 /// isn't set.
@@ -695,7 +681,7 @@ fn search_dirs(session_id: &str, known: &str, default: PathBuf, own: PathBuf) ->
 
 /// The config directory and transcript of a session, closed or not.
 fn find_transcript(session_id: &str) -> Option<(PathBuf, PathBuf)> {
-    let known = std::fs::read_to_string(dirs_file()).unwrap_or_default();
+    let known = super::remembered_dirs(DIRS);
     let dirs = search_dirs(session_id, &known, default_dir(), config_dir());
     let name = format!("{session_id}.jsonl");
     let mut seen = std::collections::HashSet::new();
@@ -839,7 +825,7 @@ fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
 /// record of it changed last. The format of `.claude.json` is not in Claude
 /// Code's public docs (risk in DESIGN §28).
 fn trusted_folders() -> Vec<Folder> {
-    let known = std::fs::read_to_string(dirs_file()).unwrap_or_default();
+    let known = super::remembered_dirs(DIRS);
     let mut found: BTreeMap<PathBuf, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
     for dir in search_dirs("", &known, default_dir(), config_dir())

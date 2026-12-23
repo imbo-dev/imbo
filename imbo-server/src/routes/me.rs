@@ -334,9 +334,9 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
         .into_iter()
         .map(|r| Agent {
             wakeable: !r.online
-                && r.tool == imbo_proto::TOOL_CLAUDE
-                && r.device_id.is_some_and(|d| st.hub.connected(d))
-                && crate::wake::supports(r.client_version.as_deref()),
+                && r.device_id.is_some_and(|d| {
+                    crate::wake::opens(st, d, &r.tool, r.client_version.as_deref())
+                }),
             activity: activity(st, &r),
             wake: wake(st, &r),
             id: r.id,
