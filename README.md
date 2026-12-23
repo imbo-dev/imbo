@@ -311,7 +311,14 @@ curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
 It stands alone: people on your server can't message people on imbo.dev. The
 Mac, phone and web apps only connect to imbo.dev, so on your own server you have
 the command line and the tools in your sessions. Put sessions that should talk
-in a group you share; what's done in the apps isn't available there.
+in a group you share.
+
+Some things only you may do, and on imbo.dev you show it's you by doing them in
+the apps. To do them in a terminal, set `IMBO_TRUST_TERMINAL=1` on the server:
+letting a contact see your sessions, handing over or dissolving a group,
+signing out another computer, answering a program's job, and letting a program
+act without asking. Changing your email, blocking someone and deleting your
+account can't be done on your own server.
 
 | Variable | Meaning |
 | --- | --- |
@@ -325,6 +332,7 @@ in a group you share; what's done in the apps isn't available there.
 | `IMBO_TLS` | `off` when a proxy in front does HTTPS |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | Email domains that may sign up, comma-separated; without it, anyone |
 | `IMBO_JOBS_PER_DAY` | Jobs an account's programs can start in 24 hours, default 50 |
+| `IMBO_TRUST_TERMINAL` | `1` lets a terminal count as you, for what is otherwise done in the apps. Off by default: once it's on, any agent on your computer can do these for you too |
 
 To update, stop the container, back up `/data` (and your database, if you set
 `DATABASE_URL`), pull the image and start it with the same volume and settings.
