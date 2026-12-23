@@ -19,5 +19,12 @@ if [ "${1:-}" = fetch ]; then rust cargo fetch --locked --target aarch64-unknown
 find "$src" -name '*.rs' -exec touch {} +
 rust timeout 2400 cargo build --release --locked --offline -p imbo-server
 rust sh -c "tar -czf /rel/$tag/imbo-server-linux-arm64.tar.gz -C /target/release imbo-server"
+# 迁移是编进程序里的，只加迁移文件时 cargo 不一定重编：逐个对一遍，少一个就算没编出来。
+python3 - "$src/imbo-server/migrations" "$pkg/$tag/imbo-server-linux-arm64.tar.gz" <<'PY'
+import pathlib, sys, tarfile
+program = tarfile.open(sys.argv[2]).extractfile("imbo-server").read()
+gone = [f.name for f in sorted(pathlib.Path(sys.argv[1]).glob("*.sql")) if f.read_bytes() not in program]
+sys.exit("程序里没有这几个迁移：" + " ".join(gone) if gone else 0)
+PY
 rm -rf "$pkg/$tag/deploy"; cp -R "$src/deploy" "$pkg/$tag/deploy"
 (cd "$pkg/$tag" && shasum -a 256 imbo-server-linux-arm64.tar.gz > checksums.txt && ls -la)
