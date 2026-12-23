@@ -15,6 +15,9 @@ const LASTS: TimeDelta = TimeDelta::seconds(30);
 const WORDS: usize = 3;
 /// A longer word is likelier a key than something to read.
 const WORD: usize = 32;
+/// Next to one of these, whatever the case and as an option too, even a
+/// short word may be a secret.
+const SECRET: [&str; 6] = ["auth", "login", "passwd", "password", "secret", "token"];
 
 /// A session's newest step, and when it was over.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +46,23 @@ pub fn step(about: &str, text: Option<&str>) -> Step {
         about: about.into(),
         text: line.filter(|t| !t.is_empty()),
     }
+}
+
+/// Looking for `text`, up to what may be a key.
+pub fn search(text: Option<&str>) -> Step {
+    let key = |c: char| c.is_ascii_alphanumeric() || "_-+/=.~".contains(c);
+    let text = text.map(|t| {
+        let mut run = 0;
+        for (at, c) in t.char_indices() {
+            run = if key(c) { run + 1 } else { 0 };
+            if run > WORD {
+                // All of them take one byte.
+                return &t[..at + 1 - run];
+            }
+        }
+        t
+    });
+    step("search", text)
 }
 
 /// A step on the file at `path`.
@@ -115,7 +135,19 @@ fn brief(line: &str) -> Option<String> {
             break;
         }
     }
+    if line.split_whitespace().any(by_secret) {
+        words.truncate(1);
+    }
     (!words.is_empty()).then(|| words.join(" "))
+}
+
+fn by_secret(word: &str) -> bool {
+    let option = word.trim_start_matches('-');
+    let name = match option.split_once('=') {
+        Some((name, _)) if option != word => name,
+        _ => option,
+    };
+    SECRET.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
 fn plain(word: &str) -> bool {
@@ -176,9 +208,27 @@ mod tests {
             ("curl https://a.dev/hook/T0/B0/xyz", Some("curl")),
             ("login 0123456789abcdef0123456789abcdef0", Some("login")),
             ("psql postgres://u:p@h/db", Some("psql")),
+            ("redis-cli AUTH hunter2", Some("redis-cli")),
+            ("docker login bob hunter2", Some("docker")),
+            ("openssl passwd hunter2", Some("openssl")),
+            ("tool bob hunter2 --password", Some("tool")),
+            ("tool hunter2 --Password=x", Some("tool")),
+            ("cargo test tokens", Some("cargo test tokens")),
         ] {
             assert_eq!(brief(line).as_deref(), short, "{line}");
         }
+        let key = "sk-0123456789abcdef0123456789abcdef";
+        let long = format!("谁还在用 {key} 这把钥匙");
+        for (text, short) in [
+            ("AddressForm", Some("AddressForm")),
+            ("**/checkout/*.tsx", Some("**/checkout/*.tsx")),
+            (key, None),
+            (long.as_str(), Some("谁还在用")),
+        ] {
+            assert_eq!(search(Some(text)).text.as_deref(), short, "{text}");
+        }
+        let words = "很长的一句话中间没有空格也不是钥匙所以整句都留着给人看清楚它到底在找什么东西";
+        assert_eq!(search(Some(words)).text.as_deref(), Some(words));
     }
 
     #[test]
@@ -191,10 +241,10 @@ mod tests {
             "docs.rs:443"
         );
         assert_eq!(text(page(Some("docs.rs"))), None);
-        assert_eq!(text(step("search", Some("a\n  b\u{7}"))).unwrap(), "a b");
-        let long = text(step("search", Some(&"字".repeat(200)))).unwrap();
+        assert_eq!(text(search(Some("a\n  b\u{7}"))).unwrap(), "a b");
+        let long = text(search(Some(&"字".repeat(200)))).unwrap();
         assert_eq!(long.chars().count(), MAX_STEP_CHARS);
-        assert_eq!(text(step("search", Some(" \n"))), None);
+        assert_eq!(text(search(Some(" \n"))), None);
     }
 
     #[test]
