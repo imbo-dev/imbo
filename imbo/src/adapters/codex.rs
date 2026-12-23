@@ -612,7 +612,11 @@ impl Rpc {
         let mut rpc = Rpc { ws, next: 1 };
         rpc.call(
             "initialize",
-            json!({ "clientInfo": { "name": "imbo", "version": crate::VERSION } }),
+            json!({
+                "clientInfo": { "name": "imbo", "version": crate::VERSION },
+                // Without it an approval doesn't say what else it allows.
+                "capabilities": { "experimentalApi": true },
+            }),
         )
         .await?;
         rpc.notify("initialized").await?;
