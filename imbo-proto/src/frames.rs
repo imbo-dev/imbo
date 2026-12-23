@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, Activity, JobContent, MessageId, MessageView, Project, QuestionContent, RequestId,
-    SpawnTool,
+    Account, Activity, DeviceTool, JobContent, MessageId, MessageView, Project, QuestionContent,
+    RequestId, SpawnTool,
 };
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
@@ -58,6 +58,9 @@ pub enum ClientFrame {
         /// empty while that is off (FLOW-SPAWN).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spawn: Vec<SpawnTool>,
+        /// Tools on this computer; daemons from before don't say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<DeviceTool>>,
         /// Programs set up on this computer, and the jobs it has open.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         programs: Vec<Uuid>,
@@ -73,6 +76,10 @@ pub enum ClientFrame {
     /// What some of the sessions reported before are at now (FLOW-ACTIVITY).
     Activity {
         sessions: Vec<ActivityItem>,
+    },
+    /// The tools on this computer changed; all of them.
+    Tools {
+        tools: Vec<DeviceTool>,
     },
     Ack {
         message_id: MessageId,

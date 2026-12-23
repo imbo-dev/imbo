@@ -519,6 +519,10 @@ fn command_asked(p: &Value, at: Option<&Path>, now: &Path) -> Option<Asked> {
     if !p["kind"].is_null() && p["kind"] != "command" {
         return None;
     }
+    // A yes would allow more than its text says.
+    if !p["additionalPermissions"].is_null() {
+        return None;
+    }
     let text = p["command"].as_str().map(script);
     if let Some(host) = p["networkApprovalContext"]["host"].as_str() {
         let given = json!({
@@ -666,6 +670,11 @@ mod tests {
         );
         let typed = json!({ "kind": "writeStdin", "command": "y" });
         assert!(command_asked(&typed, None, Path::new("/w")).is_none());
+        let wider = json!({
+            "kind": "command", "command": "ls",
+            "additionalPermissions": { "network": { "enabled": true }, "fileSystem": null },
+        });
+        assert!(command_asked(&wider, None, Path::new("/w")).is_none());
     }
 
     #[test]

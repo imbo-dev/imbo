@@ -8,9 +8,10 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::{Account, Project};
+use imbo_proto::api::{Account, DeviceTool, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
 use imbo_proto::text::{clean_title, short_id, strip_control};
+use sqlx::types::Json;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -117,8 +118,16 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
             delivery::requeued(message_id, agent, "disconnected");
         }
         st.events.send(account, "agents");
+        st.events.send(account, "devices");
     }
     info!(%device, "device disconnected");
+}
+
+/// A computer's tools as stored: no more than 64, several times what Imbo works with.
+fn kept(mut tools: Vec<DeviceTool>) -> Json<Vec<DeviceTool>> {
+    tools.retain(|t| !t.tool.is_empty() && t.tool.len() <= 32);
+    tools.truncate(64);
+    Json(tools)
 }
 
 async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<()> {
@@ -128,6 +137,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             api,
             sessions,
             spawn,
+            tools,
             programs,
             jobs,
             asks,
@@ -135,11 +145,13 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             st.hub.set_spawn(caller.device_id, spawn);
             st.activities.gone(caller.device_id);
             sqlx::query(
-                "UPDATE devices SET client_version = $2, api = $3, last_seen_at = now() WHERE id = $1",
+                "UPDATE devices SET client_version = $2, api = $3, tools = $4, last_seen_at = now()
+                 WHERE id = $1",
             )
             .bind(caller.device_id)
             .bind(&client_version)
             .bind(api)
+            .bind(tools.map(kept))
             .execute(&st.db)
             .await?;
             let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id = $1")
@@ -177,6 +189,14 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             asks::hello(st, caller, &asks).await?;
             // A computer without open sessions is news too.
             st.events.send(caller.account_id, "agents");
+            st.events.send(caller.account_id, "devices");
+        }
+        ClientFrame::Tools { tools } => {
+            sqlx::query("UPDATE devices SET tools = $2 WHERE id = $1")
+                .bind(caller.device_id)
+                .bind(kept(tools))
+                .execute(&st.db)
+                .await?;
         }
         ClientFrame::Presence { sessions } => {
             let online = apply_presence(st, caller, &sessions).await?;

@@ -227,6 +227,7 @@ docker run -d -p 443:443 -v imbo:/data \
 | `DATABASE_URL` | External PostgreSQL; unset = bundled database in `IMBO_DATA_DIR` |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | Comma-separated email domains allowed to sign up; unset = anyone |
 | `IMBO_JOBS_PER_DAY` | Jobs an account's programs can start in 24 hours, default 50 |
+| `IMBO_DOWNLOAD_URL` | Link mailed to people who ask the App for Imbo on their computer, default `https://imbo.dev` |
 | `IMBO_LISTEN` | Listen address, default `0.0.0.0:443` with a domain, else `0.0.0.0:8080` |
 
 Point clients at it with `imbo setup --server https://imbo.example.com`.

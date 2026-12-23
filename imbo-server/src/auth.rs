@@ -416,6 +416,7 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/reports"),
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
+    (Method::POST, "/v1/me/download-link"),
     (Method::GET, "/v1/events"),
     (Method::GET, "/v1/programs"),
     (Method::POST, "/v1/programs/off"),
@@ -464,6 +465,7 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
 const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
+    (Method::POST, "/v1/me/download-link"),
     (Method::POST, "/v1/devices/{id}/sessions"),
     (Method::GET, "/v1/spawns/{id}"),
     (Method::PUT, "/v1/me/avatar"),

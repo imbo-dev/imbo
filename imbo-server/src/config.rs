@@ -20,9 +20,10 @@ pub struct Config {
     pub smtp_url: Option<String>,
     pub mail_from: String,
     pub mail_log_only: bool,
-    /// Code requests skip the one-a-minute and 20-an-hour limits
-    /// (`IMBO_SKIP_CODE_WAIT`), for local tests; only with `mail_log_only`,
-    /// so a server that really sends mail always keeps them.
+    /// Code requests skip the one-a-minute and 20-an-hour limits, and the
+    /// download link its one-a-minute one (`IMBO_SKIP_CODE_WAIT`), for local
+    /// tests; only with `mail_log_only`, so a server that really sends mail
+    /// always keeps them.
     pub skip_code_wait: bool,
     /// Lower-case email domains allowed to sign up; empty = everyone.
     pub signup_domains: Vec<String>,
@@ -50,6 +51,8 @@ pub struct Config {
     pub admin_emails: Vec<String>,
     /// Where new reports are announced; unset means only the log (API-061).
     pub report_email: Option<String>,
+    /// Where someone gets Imbo for their computer, as mailed to them.
+    pub download_url: String,
     /// The store reviewers' address and its fixed code (API-001).
     pub review: Option<Review>,
     /// Most jobs an account's programs start in 24 hours, all together.
@@ -423,6 +426,14 @@ fn der_item(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     (t == tag && rest.len() >= len).then(|| rest.split_at(len))
 }
 
+fn download_url(set: Option<String>) -> anyhow::Result<String> {
+    let url = set.unwrap_or_else(|| "https://imbo.dev".into());
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("IMBO_DOWNLOAD_URL must start with https:// or http://");
+    }
+    Ok(url)
+}
+
 /// Both IMBO_REVIEW_EMAIL and IMBO_REVIEW_CODE, or no review sign-in.
 fn review_from_env() -> anyhow::Result<Option<Review>> {
     let (Some(email), Some(code)) = (var("IMBO_REVIEW_EMAIL"), var("IMBO_REVIEW_CODE")) else {
@@ -536,6 +547,7 @@ impl Config {
                 })
                 .unwrap_or_default(),
             report_email: var("IMBO_REPORT_EMAIL"),
+            download_url: download_url(var("IMBO_DOWNLOAD_URL"))?,
             review: review_from_env()?,
             jobs_per_day: match var("IMBO_JOBS_PER_DAY") {
                 Some(n) => n
@@ -587,6 +599,14 @@ mod tests {
         let (n, rest) = der_item(key, 0x02)?;
         let (e, _) = der_item(rest, 0x02)?;
         Some((n, e))
+    }
+
+    #[test]
+    fn download_url_is_a_web_address() {
+        assert_eq!(download_url(None).unwrap(), "https://imbo.dev");
+        let get = "https://imbo.dev/download?from=app";
+        assert_eq!(download_url(Some(get.into())).unwrap(), get);
+        assert!(download_url(Some("imbo.dev".into())).is_err());
     }
 
     #[test]

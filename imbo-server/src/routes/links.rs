@@ -3,15 +3,17 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
-    AccountRef, GroupLink, GroupLinkResponse, GroupLinksResponse, GroupRef, GroupResponse,
-    LinkPreview, Profile,
+    AccountRef, GroupLink, GroupLinkRequest, GroupLinkResponse, GroupLinksResponse, GroupRef,
+    GroupResponse, LinkPreview, Profile,
 };
+use imbo_proto::text::validate_link_note;
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use uuid::Uuid;
@@ -35,6 +37,7 @@ struct LinkRow {
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     joined: i64,
+    note: Option<String>,
 }
 
 impl LinkRow {
@@ -50,6 +53,7 @@ impl LinkRow {
             created_at: self.created_at,
             expires_at: self.expires_at,
             joined: self.joined,
+            note: self.note,
         }
     }
 }
@@ -58,8 +62,17 @@ pub async fn create(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
     Path(raw): Path<String>,
+    body: Bytes,
 ) -> ApiResult<(StatusCode, Json<GroupLinkResponse>)> {
     c.require_person()?;
+    let bad = |detail: String| err(ErrorCode::InvalidRequest, detail);
+    // Everything in it may be left out, and so may the body.
+    let req: GroupLinkRequest = if body.is_empty() {
+        GroupLinkRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| bad(format!("Invalid JSON body: {e}")))?
+    };
+    let note = validate_link_note(&req.note.unwrap_or_default()).map_err(|e| bad(e.to_string()))?;
     let g = require_member(&st, &c, &raw).await?;
     crate::billing::require_active(&st, c.account_id, "links").await?;
     if let Err(wait) = st.limiter.hit(
@@ -83,14 +96,15 @@ pub async fn create(
     // Leaving revokes my links: not one made while I left.
     lock_group(&mut tx, g.id).await?;
     let row: Option<LinkRow> = sqlx::query_as(
-        "INSERT INTO group_links (group_id, code, created_by)
-         SELECT group_id, $2, account_id FROM group_members WHERE group_id = $1 AND account_id = $3
-         RETURNING id, code, created_by AS by_id, $4 AS by_name, created_at, expires_at, 0::bigint AS joined",
+        "INSERT INTO group_links (group_id, code, created_by, note)
+         SELECT group_id, $2, account_id, $5 FROM group_members WHERE group_id = $1 AND account_id = $3
+         RETURNING id, code, created_by AS by_id, $4 AS by_name, created_at, expires_at, 0::bigint AS joined, note",
     )
     .bind(g.id)
     .bind(&code)
     .bind(c.account_id)
     .bind(&c.name)
+    .bind(note)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -115,7 +129,7 @@ pub async fn list(
     c.require_person()?;
     let g = require_member(&st, &c, &raw).await?;
     let rows: Vec<LinkRow> = sqlx::query_as(
-        "SELECT l.id, l.code, a.id AS by_id, a.name AS by_name, l.created_at, l.expires_at,
+        "SELECT l.id, l.code, a.id AS by_id, a.name AS by_name, l.created_at, l.expires_at, l.note,
                 (SELECT count(*) FROM group_link_uses u WHERE u.link_id = l.id) AS joined
          FROM group_links l JOIN accounts a ON a.id = l.created_by
          WHERE l.group_id = $1 AND l.revoked_at IS NULL AND l.expires_at > now()
@@ -179,11 +193,13 @@ struct PreviewRow {
     group_name: String,
     group_avatar: Option<Uuid>,
     member_count: i64,
+    sessions_online: i64,
     by_id: i32,
     by_name: String,
     by_avatar: Option<Uuid>,
     expires_at: DateTime<Utc>,
     revoked: bool,
+    note: Option<String>,
 }
 
 /// What the page a link opens shows, to anyone who has it.
@@ -208,8 +224,13 @@ pub async fn preview(
     let row: Option<PreviewRow> = sqlx::query_as(
         "SELECT g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar,
                 (SELECT count(*) FROM group_members m WHERE m.group_id = g.id) AS member_count,
+                (SELECT count(DISTINCT s.agent_id)
+                 FROM conversation_sessions s JOIN conversations c ON c.id = s.conversation_id
+                 JOIN agents o ON o.id = s.agent_id
+                 WHERE c.in_group = g.id AND c.kind IN ('group', 'channel') AND o.online) AS sessions_online,
                 a.id AS by_id, a.name AS by_name, a.avatar_id AS by_avatar, l.expires_at,
-                l.revoked_at IS NOT NULL OR g.dissolved_at IS NOT NULL AS revoked
+                l.revoked_at IS NOT NULL OR g.dissolved_at IS NOT NULL AS revoked,
+                CASE WHEN a.banned_at IS NULL THEN l.note END AS note
          FROM group_links l JOIN chat_groups g ON g.id = l.group_id JOIN accounts a ON a.id = l.created_by
          WHERE l.code = $1",
     )
@@ -225,12 +246,14 @@ pub async fn preview(
             avatar_url: avatar::url_of(&st.cfg, r.group_avatar),
         },
         member_count: r.member_count,
+        sessions_online: r.sessions_online,
         by: Profile {
             id: r.by_id,
             name: r.by_name,
             avatar_url: avatar::url_of(&st.cfg, r.by_avatar),
         },
         expires_at: r.expires_at,
+        note: r.note,
     }))
 }
 

@@ -1,4 +1,4 @@
-//! Sending login codes over SMTP, or to the log in development.
+//! Sending mail over SMTP, or to the log in development.
 
 use std::time::Duration;
 
@@ -40,6 +40,19 @@ impl Mailer {
         let msg = code_message(self.from.clone(), to, code)?;
         smtp.send(msg).await.context("smtp send")?;
         info!(email, "login code sent");
+        Ok(())
+    }
+
+    /// Someone's own request for the link to Imbo for their computer.
+    pub async fn send_download(&self, email: &str, url: &str) -> anyhow::Result<()> {
+        let Some(smtp) = &self.smtp else {
+            info!("mail-log-only download={url} email={email}");
+            return Ok(());
+        };
+        let to: Mailbox = email.parse().context("recipient")?;
+        let msg = download_message(self.from.clone(), to, url)?;
+        smtp.send(msg).await.context("smtp send")?;
+        info!(email, "download link sent");
         Ok(())
     }
 
@@ -133,12 +146,43 @@ fn code_message(from: Mailbox, to: Mailbox, code: &str) -> anyhow::Result<Messag
          https://imbo.dev\n"
     );
     let html = CODE_HTML.replace("{{code}}", code);
+    with_logo(from, to, format!("Imbo code: {code}"), text, html)
+}
+
+const DOWNLOAD_HTML: &str = include_str!("mail_download.html");
+
+fn download_message(from: Mailbox, to: Mailbox, url: &str) -> anyhow::Result<Message> {
+    let text = format!(
+        "Get Imbo on your computer: {url}\n\n\
+         Open this link on your computer to download Imbo, then sign in with this email address.\n\n\
+         You asked for this email in Imbo. If that wasn't you, ignore it.\n\n\
+         --\n\
+         Imbo: instant messaging for AI coding agents\n\
+         https://imbo.dev\n"
+    );
+    let href = url.replace('&', "&amp;");
+    let shown = href.trim_start_matches("https://");
+    let html = DOWNLOAD_HTML
+        .replace("{{url}}", &href)
+        .replace("{{shown}}", shown);
+    let subject = "Get Imbo on your computer".into();
+    with_logo(from, to, subject, text, html)
+}
+
+/// A mail as text, and as HTML with the wordmark attached inline.
+fn with_logo(
+    from: Mailbox,
+    to: Mailbox,
+    subject: String,
+    text: String,
+    html: String,
+) -> anyhow::Result<Message> {
     let logo = Attachment::new_inline("wordmark".into())
         .body(WORDMARK.to_vec(), ContentType::parse("image/png")?);
     Ok(Message::builder()
         .from(from)
         .to(to)
-        .subject(format!("Imbo code: {code}"))
+        .subject(subject)
         .multipart(
             MultiPart::alternative()
                 .singlepart(SinglePart::plain(text))
@@ -188,5 +232,27 @@ mod tests {
         let html = CODE_HTML.replace("{{code}}", "123456");
         assert!(html.contains(">123456</td>"));
         assert!(!html.contains("{{code}}"));
+    }
+
+    #[test]
+    fn download_email_has_the_link_in_both_parts() {
+        let msg = download_message(
+            "Imbo <login@imbo.dev>".parse().unwrap(),
+            "a@example.com".parse().unwrap(),
+            "https://imbo.dev/get?from=app&v=2",
+        )
+        .unwrap();
+        // Long lines are folded with a `=` at the end.
+        let raw = String::from_utf8(msg.formatted())
+            .unwrap()
+            .replace("=\r\n", "")
+            .replace("=3D", "=");
+        assert!(raw.contains("Subject: Get Imbo on your computer"));
+        assert!(raw.contains("To: a@example.com"));
+        assert!(raw.contains("your computer: https://imbo.dev/get?from=app&v=2"));
+        assert!(raw.contains("href=\"https://imbo.dev/get?from=app&amp;v=2\""));
+        assert!(raw.contains(">imbo.dev/get?from=app&amp;v=2</a>"));
+        assert!(raw.contains("Content-ID: <wordmark>"));
+        assert!(!raw.contains("{{"));
     }
 }

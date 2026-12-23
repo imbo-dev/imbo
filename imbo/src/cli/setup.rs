@@ -197,7 +197,8 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             Err(e) => sp.fail(format!("{}: {e}", a.name())),
         }
     }
-    save_tools(&home, &connected);
+    home.save_tools(&connected);
+    let _ = Local::new().send(&LocalRequest::ToolsChanged).await;
     if !connected.is_empty() {
         cliclack::log::remark(ui::dim(
             "Sessions that were already open pick Imbo up after a restart.",
@@ -277,7 +278,7 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     }
     service::uninstall(&home);
     let _ = std::fs::remove_file(home.socket());
-    let _ = std::fs::remove_file(tools_path(&home));
+    let _ = std::fs::remove_file(home.tools_path());
     ui::ok_line("Background daemon stopped and removed");
     let bin = exe();
     eprintln!(
@@ -294,28 +295,6 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
 /// Said of a tool whose `consent` was not given.
 const NEEDS_YES: &str = "Imbo needs that setting; run `imbo setup` again to turn it on";
 
-/// The tools the last setup connected (ADR-026): `imbo update` reconnects these.
-fn tools_path(home: &Home) -> PathBuf {
-    home.state().join("tools")
-}
-
-fn save_tools(home: &Home, ids: &[&str]) {
-    let _ = std::fs::write(
-        tools_path(home),
-        ids.iter().map(|i| format!("{i}\n")).collect::<String>(),
-    );
-}
-
-fn saved_tools(home: &Home) -> Vec<String> {
-    std::fs::read_to_string(tools_path(home))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 /// `imbo setup --refresh`, run by the new program after `imbo update`.
 async fn refresh(home: &Home) -> anyhow::Result<()> {
     if home.credentials().is_none() {
@@ -331,7 +310,7 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
     };
     ui::ok_line(&format!("Background daemon restarted  {}", ui::dim(how)));
     let mut reconnected = false;
-    for id in saved_tools(home) {
+    for id in home.tools() {
         let Some(a) = adapters::get(&id) else {
             continue;
         };

@@ -1,6 +1,6 @@
 //! Validators and small text helpers used on both sides.
 
-use crate::{MAX_GROUP_NAME_CHARS, MAX_NAME_CHARS, MAX_TITLE_CHARS};
+use crate::{MAX_GROUP_NAME_CHARS, MAX_NAME_CHARS, MAX_NOTE_CHARS, MAX_TITLE_CHARS};
 
 /// Last 6 characters of the session ID with dashes removed, lowercase.
 /// The end, not the start: Codex thread IDs are UUIDv7, whose leading
@@ -57,6 +57,23 @@ pub fn validate_group_name(raw: &str) -> Result<String, &'static str> {
         );
     }
     Ok(name.to_string())
+}
+
+/// The note on a group link, which anyone who has the link reads without
+/// signing in: one line of text that reads the way it is written, `None`
+/// when empty.
+pub fn validate_link_note(raw: &str) -> Result<Option<String>, &'static str> {
+    let note = raw.trim();
+    if note.chars().count() > MAX_NOTE_CHARS {
+        return Err("The note can be at most 200 characters.");
+    }
+    let turns = |c| matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    if note.chars().any(|c| c.is_control() || turns(c)) {
+        return Err(
+            "The note must be one line, without control characters or ones that change the direction of text.",
+        );
+    }
+    Ok((!note.is_empty()).then(|| note.to_string()))
 }
 
 /// Session title as stored: control chars removed, at most 200 chars, short ID when empty.
@@ -301,6 +318,29 @@ mod tests {
         assert!(!valid_email("not-an-email"));
         assert!(!valid_email("a@b"));
         assert!(!valid_email("a b@c.com"));
+    }
+
+    #[test]
+    fn link_notes() {
+        let ok = |s: &str| validate_link_note(s).unwrap();
+        assert_eq!(
+            ok("  来看看我们的 API 😀 👩‍💻 "),
+            Some("来看看我们的 API 😀 👩‍💻".into())
+        );
+        assert_eq!(ok("<b>hi</b> שלום"), Some("<b>hi</b> שלום".into()));
+        assert_eq!(ok(" \n\t "), None);
+        assert_eq!(
+            ok(&format!(" {} ", "字".repeat(200))),
+            Some("字".repeat(200))
+        );
+        assert!(validate_link_note(&"字".repeat(201)).is_err());
+        for c in [
+            '\0', '\n', '\r', '\t', '\u{1B}', '\u{7F}', '\u{85}', '\u{61C}', '\u{200E}',
+            '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+        ] {
+            assert!(validate_link_note(&format!("a{c}b")).is_err(), "{c:?}");
+        }
+        assert!(validate_link_note("abc\u{202E}").is_err());
     }
 
     /// Sessions as small numbers, members as their account ID.

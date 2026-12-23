@@ -1,5 +1,7 @@
 //! API-003 logout, API-004/005 me, API-006/007 devices, API-014 agents.
 
+use std::time::Duration;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -8,17 +10,20 @@ use imbo_proto::ErrorCode;
 use imbo_proto::MAX_TITLE_CHARS;
 use imbo_proto::api::{
     Account, AccountResponse, Activity, Agent, AgentResponse, AgentsResponse, AvatarBody, Device,
-    DeviceRef, DevicesResponse, JobRef, MeResponse, OPENING, RenameRequest, WakeView,
+    DeviceRef, DeviceTool, DevicesResponse, JobRef, MeResponse, OPENING, RenameRequest, WakeView,
 };
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
 use imbo_proto::text::{strip_control, validate_name};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::Body;
 use crate::auth::Caller;
-use crate::error::{ApiResult, err};
+use crate::error::{ApiResult, err, rate_limited};
 use crate::state::St;
 use crate::views;
+
+const DOWNLOAD_LINKS_PER_DAY: usize = 10;
 
 pub(super) async fn revoke(st: &St, account_id: i32, device: Uuid) -> ApiResult<bool> {
     let r = sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL")
@@ -118,6 +123,51 @@ pub async fn rename(
     }))
 }
 
+/// Mails the caller the link to Imbo for their computer, at their own address.
+pub async fn send_download_link(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<StatusCode> {
+    let limit = |key: &str, max, window, detail: &str| {
+        let key = format!("download-{key}:{}", c.account_id);
+        st.limiter
+            .hit(&key, max, Duration::from_secs(window))
+            .map_err(|wait| rate_limited("download-link", Some(c.account_id), detail, wait))
+    };
+    if !st.cfg.skip_code_wait {
+        limit(
+            "minute",
+            1,
+            60,
+            "The link was just sent. Wait a minute before asking again.",
+        )?;
+    }
+    limit(
+        "day",
+        DOWNLOAD_LINKS_PER_DAY,
+        24 * 3600,
+        "The link was sent several times today. Look for it in your mailbox, or try again tomorrow.",
+    )?;
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id = $1")
+        .bind(c.account_id)
+        .fetch_one(&st.db)
+        .await?;
+    // The store reviewers' address gets no mail.
+    if st.cfg.review_code(&email).is_none() {
+        st.mailer
+            .send_download(&email, &st.cfg.download_url)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "send download link failed");
+                err(
+                    ErrorCode::EmailSendFailed,
+                    "The link could not be emailed. Try again in a minute.",
+                )
+            })?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn list_devices(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -130,9 +180,10 @@ pub async fn list_devices(
         DateTime<Utc>,
         Option<DateTime<Utc>>,
         Option<String>,
+        Option<sqlx::types::Json<Vec<DeviceTool>>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, name, platform, created_at, last_seen_at, os FROM devices
+        "SELECT id, name, platform, created_at, last_seen_at, os, tools FROM devices
          WHERE account_id = $1 AND revoked_at IS NULL ORDER BY created_at",
     )
     .bind(c.account_id)
@@ -141,7 +192,7 @@ pub async fn list_devices(
     let devices = rows
         .into_iter()
         .map(
-            |(id, name, platform, created_at, last_seen_at, os)| Device {
+            |(id, name, platform, created_at, last_seen_at, os, tools)| Device {
                 current: id == c.device_id,
                 online: c.channels.then(|| st.hub.connected(id)),
                 os: os.filter(|_| c.channels),
@@ -150,6 +201,7 @@ pub async fn list_devices(
                 } else {
                     vec![]
                 },
+                tools: tools.filter(|_| c.channels).map(|t| t.0),
                 id,
                 name,
                 platform,

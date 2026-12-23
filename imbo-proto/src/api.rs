@@ -140,6 +140,17 @@ pub struct Device {
     /// it is offline or doesn't allow it (FLOW-SPAWN).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawn: Vec<SpawnTool>,
+    /// Tools on this computer, to clients that know channels; absent when
+    /// its daemon is too old to say, empty when none is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<DeviceTool>>,
+}
+
+/// A tool on a computer, and whether Imbo is connected to it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceTool {
+    pub tool: String,
+    pub connected: bool,
 }
 
 /// A tool a computer can open new sessions of, and the folders it may open
@@ -1188,6 +1199,16 @@ pub struct GroupLink {
     pub expires_at: DateTime<Utc>,
     /// How many people came in with it.
     pub joined: i64,
+    /// What whoever made it says to those who open it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupLinkRequest {
+    /// Plain text of one line, see [`crate::text::validate_link_note`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1205,8 +1226,12 @@ pub struct GroupLinksResponse {
 pub struct LinkPreview {
     pub group: Profile,
     pub member_count: i64,
+    /// Sessions that get some channel's messages in the group and are online.
+    pub sessions_online: i64,
     pub by: Profile,
     pub expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// API-091 likeMessage, API-092 unlikeMessage: who has a 👍 on the message

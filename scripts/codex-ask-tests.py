@@ -453,6 +453,22 @@ def case_away():
     ok("退出登录，终端里照样能答", t.ended() == "completed" and there("w5.txt"), "")
 
 
+def case_wider():
+    """A command that wants more than the sandbox gives, which its text doesn't say."""
+    app = up(PLAYED + "features.exec_permission_approvals = true\n")
+    t = Terminal()
+    t.says(run(f"touch {L}/work/m.txt"))
+    A.answer(app, A.card(app)["id"], True)
+    ok("普通的命令出卡片", t.ended() == "completed" and there("m.txt"), "")
+    more = {"network": {"enabled": True}, "file_system": {"write": [os.path.realpath(THERE)]}}
+    t.says(run(f"touch {THERE}/n.txt", sandbox_permissions="with_additional_permissions", additional_permissions=more))
+    asked = t.prompt()
+    time.sleep(3)
+    ok("还要别的权限的，只在终端问", asked and not any(map(is_open, A.asks(app))), (asked, A.asks(app)[:1]))
+    t.answers({"decision": "accept"})
+    ok("在终端点头后跑了", t.ended() == "completed" and there("there/n.txt"), t.ended(0))
+
+
 def walk(real):
     """Yes, no, nobody, an edit and "always", with the words a person would use."""
     if real:
