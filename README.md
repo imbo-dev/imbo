@@ -192,9 +192,8 @@ asks you on your phone. [docs/programs.md](docs/programs.md) has the API.
 
 ## Pricing
 
-The central server at imbo.dev is free for 30 days, then $2 a month or $20 a
-year; subscribe at [app.imbo.dev](https://app.imbo.dev). Jobs from programs are
-included, 50 a day. Self-hosting is free.
+Imbo is free, on the central server at imbo.dev and on your own. Jobs from
+programs are included, 50 a day on imbo.dev.
 
 ## Update
 
