@@ -324,12 +324,10 @@ async fn account_cmd(cmd: AccountCmd) -> anyhow::Result<()> {
                     .await
                     .map_err(|e| anyhow::anyhow!("{}", e.0.detail))?;
                 tx.commit().await?;
-                let mailer = mail::Mailer::new(&cfg)?;
                 let (canceled, app_store) = safety::after_ban(
                     pool,
                     &cfg,
                     &pay::http_client(),
-                    &mailer,
                     account_id,
                     b.newly,
                 )
