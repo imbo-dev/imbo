@@ -22,7 +22,9 @@ def sql(q):
 
 
 def rss_and_cpu(pattern):
-    """(resident KB, processor seconds) of every process whose command matches."""
+    """(resident KB, processor seconds) of every process whose command matches.
+    Postgres's shared memory is counted once per process, so `pg_mb` only says
+    which way it is going; what the machine really holds is `cg_mb`."""
     out = subprocess.run(["ps", "-eo", "rss=,time=,args="], capture_output=True, text=True).stdout
     kb = secs = 0
     for line in out.splitlines():

@@ -11,7 +11,7 @@ set -eu
 cd "$(dirname "$0")"
 mode=$1 name=$2 n=$3; shift 3
 secs=90
-if [ "$mode" = mix ]; then minutes=$1; shift; secs=$(( ${minutes%%.*} * 60 + 25 )); fi
+if [ "$mode" = mix ]; then minutes=$1; shift; secs=$(( ${minutes%%.*} * 60 + 150 )); fi
 load=$(uptime | sed 's/.*averages*: //' | cut -d' ' -f1 | tr -d ,)
 CPUS=${CPUS:-2} ./lab up prod
 ./lab in systemctl start imbo-server

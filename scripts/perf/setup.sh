@@ -19,7 +19,12 @@ su postgres -c "psql -d imbo -q -c ANALYZE"
 if [ -n "$2" ]; then tar xf "$2" -C /var/lib/imbo; chown -R imbo:imbo /var/lib/imbo/files; du -sh /var/lib/imbo/files; fi
 EOS
 ./lab in systemctl start imbo-server
-until ./lab in curl -fsS --max-time 2 http://127.0.0.1:8080/v1/health >/dev/null 2>&1; do sleep 0.5; done
+# 冷起来的第一次查健康要几秒（它要算近 1 小时送达的 95 分位），所以等得久一点。
+for i in $(seq 1 60); do
+  ./lab in curl -fsS --max-time 20 http://127.0.0.1:8080/v1/health >/dev/null 2>&1 && break
+  [ $i = 60 ] && { echo "服务端没起来，看 /var/log/imbo-server.log"; exit 1; }
+  sleep 2
+done
 ./lab in bash -s <<'EOS'
 su postgres -c "psql -d imbo -Atc \"SELECT (SELECT count(*) FROM accounts) || ' 个账号，' ||
   (SELECT count(*) FROM messages) || ' 条消息，' || (SELECT count(*) FROM conversations) || ' 个会话，' ||

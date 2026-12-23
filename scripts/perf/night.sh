@@ -16,7 +16,10 @@ say() { echo "$(date '+%m-%d %H:%M:%S') $*" >> $log; echo "$(date +%H:%M:%S) $*"
 hold_for() { [ -d "$(dirname "$hold")" ] && echo $(( $(date +%s) + ${1:-1800} )) > "$hold"; }
 # 换入的页数是开机以来的总数，两次相减才是这一分钟换了多少。
 swapins() { vm_stat | awk '/Swapins/ {gsub(/[^0-9]/, "", $NF); print $NF}'; }
-trap 'rm -f "$hold"; say "放开编译"' EXIT INT TERM
+# 上一次还没跑完就让它跑，别把它的 hold 删了。
+if [ -f out/night.pid ] && kill -0 "$(cat out/night.pid)" 2>/dev/null; then say "第 $try 次：上一次还在跑，跳过"; exit 0; fi
+echo $$ > out/night.pid
+trap 'rm -f "$hold" out/night.pid; say "放开编译"' EXIT INT TERM
 
 # 第一次跑成了，第二次就别再跑一遍。
 if grep -q "六轮和空转都跑完" $log 2>/dev/null; then say "第 $try 次：已经跑完过了，跳过"; exit 0; fi
@@ -34,29 +37,62 @@ done
 say "等了 $mins 分钟，负载 $load，换入 $din 页/分钟，交换区 $(sysctl -n vm.swapusage)，安静：$quiet"
 if [ $quiet = no ] && [ "$try" = 1 ]; then say "这次不跑，留给 05:30"; exit 3; fi
 
-colima start imbo-perf >/dev/null 2>&1 || say "× 虚拟机没起来"
+colima start imbo-perf >/dev/null 2>&1 || true
+if ! DOCKER_CONTEXT=colima-imbo-perf docker info >/dev/null 2>&1; then say "× 虚拟机没起来，这次不跑"; exit 4; fi
 # one <哪台（old 或空）> <其余照 round.sh>
 one() {
   v=$1; shift
-  hold_for 1800
+  hold_for 2700
   say "开始 ${v:-new} $*"
   V=$v ./round.sh "$@" >> $log 2>&1 || say "× $2 出错，接着跑下一轮"
 }
 # 一轮旧一轮新地跑，机器慢下来也落在两边身上。空转两分钟单量一次：没人用时它自己烧多少。
-for pair in "mix 1x 22 6" "mix 10x 220 6" "burst burst 440"; do
+for pair in "mix 1x 22 6" "mix 10x 220 6" "burst burst 280"; do
   set -- $pair
   mode=$1 nm=$2; shift 2
   one old "$mode" "old-$nm" "$@" --old --plan plan-old.json
   one "" "$mode" "new-$nm" "$@" --plan plan-new.json
 done
+# 线上那台是按积分限速的：t4g.micro 的持续份额只有 2 个 vCPU 的 10%，积分用完
+# 就只剩这么多。单量一轮十倍量，看掉到什么样。
+# 0.2 个核上冷起来的第一次查健康要等很久，挡得比别的轮次久一点。
+hold_for 3000
+say "开始 new 十倍量、只给 0.2 个核"
+CPUS=0.2 ./round.sh mix new-10x-0.2core 220 3 --plan plan-new.json >> $log 2>&1 || say "× 0.2 核那轮出错"
+
 for v in old ""; do
   hold_for 600
   V=$v ./lab up prod >/dev/null 2>&1
   V=$v ./lab in systemctl start imbo-server
-  sleep 20
+  # 空转量的是「没人用时它自己烧多少」，所以先等冷起来的那阵忙完再开始。
+  for i in $(seq 1 30); do
+    V=$v ./lab in curl -fsS --max-time 20 http://127.0.0.1:8080/v1/health >/dev/null 2>&1 && break
+    sleep 2
+  done
+  sleep 10
   V=$v ./lab in python3 /lab/watch.py sample 120 /out/${v:-new}-idle.watch.json >> $log 2>&1 || say "× ${v:-new} 空转没量上"
   say "空转量完 ${v:-new}"
 done
-./lab down >/dev/null 2>&1
-colima stop imbo-perf >/dev/null 2>&1
 say "六轮和空转都跑完，负载 $load，安静：$quiet"
+
+# App 图标上的数字一次多久（push.rs 的 badge()）：在一份副本里造大账号和 100 人的群。
+hold_for 1200
+./lab in systemctl stop imbo-server
+./lab in su postgres -c "python3 /lab/badge.py" >> $log 2>&1 && say "图标数字量完" || say "× 图标数字没量上"
+./lab down >/dev/null 2>&1
+
+# 改后那版：现编一份正式包，装到同一份库上（顺带跑新的迁移），十倍量和一拥而上各一轮。
+hold_for 3600
+say "开始编改后那版"
+if ./build.sh >> $log 2>&1; then
+  say "编好了，装上"
+  export REL=$PWD/rel-fix
+  ./lab up prod >/dev/null 2>&1
+  if ./lab in sh /rel/v2.0.0-alpha.1/deploy/install.sh v2.0.0-alpha.1 >> $log 2>&1; then
+    one "" mix fix-10x 220 6 --plan plan-new.json
+    one "" burst fix-burst 280 --plan plan-new.json
+  else say "× 改后那版没装上"; fi
+  ./lab down >/dev/null 2>&1
+else say "× 改后那版没编出来"; fi
+colima stop imbo-perf >/dev/null 2>&1
+say "全部跑完"
