@@ -253,7 +253,7 @@ fn asked(name: &str, input: &Value) -> Option<(&'static str, AskContent)> {
             };
             ("edit", content)
         }
-        None if name == "bash" => command(input["command"].as_str()?, None),
+        None if name == "bash" => ran(args, input["command"].as_str()?),
         None => {
             // omp's prompt shows only some of it, so without the arguments,
             // as for a call made by the code `eval` runs, there is no card.
@@ -263,6 +263,20 @@ fn asked(name: &str, input: &Value) -> Option<(&'static str, AskContent)> {
     };
     content.why = input["reason"].as_str().map(visible);
     Some((about, content))
+}
+
+/// A shell command, which omp runs in the session's folder. With more to it,
+/// such as the name of a service that stays up, all of it is shown: as a
+/// command it would go through unasked once its owner no longer wants to be
+/// asked in the folder.
+fn ran(args: &Value, text: &str) -> (&'static str, AskContent) {
+    const PLAIN: [&str; 4] = ["command", "timeout", "pty", "notify"];
+    let given = args.as_object().into_iter().flatten();
+    let mut more = given.filter(|(k, v)| !PLAIN.contains(&k.as_str()) && !v.is_null() && **v != "");
+    match more.next() {
+        None => command(text, None),
+        Some(_) => other("bash", args),
+    }
 }
 
 fn wrote(args: &Value, cwd: &Path) -> Option<Vec<AskFile>> {
@@ -468,6 +482,20 @@ mod tests {
         assert_eq!(card("bash", &input), Some(("command", "make all".into())));
         input["command"] = json!("x".repeat(super::super::SHOWN + 7));
         assert_eq!(asked("bash", &input).unwrap().1.more, Some(7));
+        let mut with = |arguments| {
+            input["arguments"] = arguments;
+            input["command"] = input["arguments"]["command"].clone();
+            card("bash", &input).unwrap()
+        };
+        let plain = with(json!({ "command": "cd /etc && ls", "timeout": 9, "name": "" }));
+        assert_eq!(plain, ("command", "cd /etc && ls".into()));
+        let service = with(json!({ "command": "make serve", "name": "web" }));
+        assert_eq!(
+            service,
+            ("other", "bash\ncommand: make serve\nname: web".into())
+        );
+        let away = with(json!({ "command": "ls", "cwd": "/etc" }));
+        assert_eq!(away, ("other", "bash\ncommand: ls\ncwd: /etc".into()));
         input["cwd"] = json!(dir.join("gone"));
         assert_eq!(asked("bash", &input), None);
         std::fs::remove_dir_all(dir).unwrap();
