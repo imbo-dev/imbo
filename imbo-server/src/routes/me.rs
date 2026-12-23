@@ -157,7 +157,7 @@ pub async fn send_download_link(
     // The store reviewers' address gets no mail.
     if st.cfg.review_code(&email).is_none() {
         st.mailer
-            .send_download(&email, &st.cfg.download_url, Lang::of(&headers))
+            .send_download(&email, st.cfg.download_url.as_deref(), Lang::of(&headers))
             .await
             .map_err(|e| {
                 warn!(error = %e, "send download link failed");

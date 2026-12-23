@@ -91,8 +91,18 @@ impl Mailer {
         Ok(())
     }
 
-    /// Someone's own request for the link to Imbo for their computer.
-    pub async fn send_download(&self, email: &str, url: &str, lang: Lang) -> anyhow::Result<()> {
+    /// Someone's own request for the link to Imbo for their computer: `url`,
+    /// or the download page in the language of the mail.
+    pub async fn send_download(
+        &self,
+        email: &str,
+        url: Option<&str>,
+        lang: Lang,
+    ) -> anyhow::Result<()> {
+        let url = url.unwrap_or(match lang {
+            Lang::En => "https://imbo.dev/download",
+            Lang::Zh => "https://imbo.dev/zh/download",
+        });
         let Some(smtp) = &self.smtp else {
             info!("mail-log-only download={url} email={email}");
             return Ok(());

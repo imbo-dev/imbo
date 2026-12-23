@@ -51,8 +51,9 @@ pub struct Config {
     pub admin_emails: Vec<String>,
     /// Where new reports are announced; unset means only the log (API-061).
     pub report_email: Option<String>,
-    /// Where someone gets Imbo for their computer, as mailed to them.
-    pub download_url: String,
+    /// Where someone gets Imbo for their computer, as mailed to them, when it
+    /// isn't the download page of imbo.dev in the language of the mail.
+    pub download_url: Option<String>,
     /// The store reviewers' address and its fixed code (API-001).
     pub review: Option<Review>,
     /// Most jobs an account's programs start in 24 hours, all together.
@@ -426,12 +427,13 @@ fn der_item(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     (t == tag && rest.len() >= len).then(|| rest.split_at(len))
 }
 
-fn download_url(set: Option<String>) -> anyhow::Result<String> {
-    let url = set.unwrap_or_else(|| "https://imbo.dev".into());
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+fn download_url(set: Option<String>) -> anyhow::Result<Option<String>> {
+    if let Some(url) = &set
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
         bail!("IMBO_DOWNLOAD_URL must start with https:// or http://");
     }
-    Ok(url)
+    Ok(set)
 }
 
 /// Both IMBO_REVIEW_EMAIL and IMBO_REVIEW_CODE, or no review sign-in.
@@ -603,9 +605,9 @@ mod tests {
 
     #[test]
     fn download_url_is_a_web_address() {
-        assert_eq!(download_url(None).unwrap(), "https://imbo.dev");
-        let get = "https://imbo.dev/download?from=app";
-        assert_eq!(download_url(Some(get.into())).unwrap(), get);
+        assert_eq!(download_url(None).unwrap(), None);
+        let get = Some("https://imbo.example/download?from=app".to_string());
+        assert_eq!(download_url(get.clone()).unwrap(), get);
         assert!(download_url(Some("imbo.dev".into())).is_err());
     }
 
