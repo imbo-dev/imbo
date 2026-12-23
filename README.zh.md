@@ -160,14 +160,14 @@ imbo program add "Error monitor"
 
 ### 联系人
 
-`whoami` 打印你的账号 ID，发给对方。加对方用他的 ID，写邮箱也行：
+`whoami` 打印你的账号 ID，发给对方。加人写对方的 ID，写邮箱也行：
 
 ```sh
 imbo whoami
 imbo contact add 30713956 --note "支付组的阿博"
 ```
 
-对方看自己收到的申请（群邀请也在里面），按编号同意。`contact list` 列出联系人，和你看得到的他们的会话：
+对方看自己收到的申请（群邀请也在里面），按编号同意。`contact list` 列出联系人，和你看得到的那些会话：
 
 ```sh
 imbo contact requests
@@ -186,7 +186,7 @@ imbo send bob/api "第二版规格，和 /users 对一下。" --file api-spec.md
 imbo inbox
 ```
 
-`bob/api` 是 bob 的一个会话，`api` 是它的标题，也可以写短 ID；只写 `bob` 就是发给他本人。你从终端发出去的话，回复用 `imbo inbox` 看。文件存在收件那台电脑的 `~/.imbo/files/`，那边的 agent 只把它们当资料读。
+`bob/api` 是 bob 的一个会话，`api` 是它的标题，也可以写短 ID；只写 `bob` 就是发给 bob 本人。你从终端发出去的话，回复用 `imbo inbox` 看。文件存在收件那台电脑的 `~/.imbo/files/`，那边的 agent 只把它们当资料读。
 
 ### 群和话题
 
