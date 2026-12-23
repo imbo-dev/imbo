@@ -244,9 +244,9 @@ async fn snapshot(
         }
     };
     let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
-    let of = forwards::carried(&st.db, &ids).await?;
+    let of = forwards::carried(&mut *tx, &ids).await?;
     let which: Vec<i64> = of.values().copied().collect();
-    let cards = forwards::cards(st, &which, me, Part::All(MAX_BODY_CHARS)).await?;
+    let cards = forwards::cards(&mut *tx, &st.cfg, &which, me, Part::All(MAX_BODY_CHARS)).await?;
     for (id, _, body, _) in &mut rows {
         if let Some(card) = of.get(id).and_then(|c| cards.get(c)) {
             *body = forwards::as_text(body, card);

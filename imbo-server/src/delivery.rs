@@ -88,9 +88,9 @@ async fn requeue(st: &St) -> Result<(), sqlx::Error> {
     let rows: Vec<(i64, Uuid, f64, i64)> = sqlx::query_as(
         "SELECT d.message_id, d.agent_id, extract(epoch FROM now() - d.pushed_at)::float8,
                 (coalesce((SELECT sum(f.size) FROM files f WHERE f.message_id = d.message_id), 0)
-                 + coalesce((SELECT least(sum(f.size), $1) FROM messages m
-                             JOIN forward_files ff ON ff.forward_id = m.forward_id JOIN files f ON f.id = ff.file_id
-                             WHERE m.id = d.message_id), 0))::bigint
+                 + (SELECT least(coalesce(sum(f.size), 0), $1) FROM messages m
+                    JOIN forward_files ff ON ff.forward_id = m.forward_id JOIN files f ON f.id = ff.file_id
+                    WHERE m.id = d.message_id))::bigint
          FROM deliveries d WHERE d.state = 'pushed' AND d.pushed_at < now() - interval '30 seconds'",
     )
     .bind(imbo_proto::MAX_MESSAGE_FILE_BYTES as i64)
