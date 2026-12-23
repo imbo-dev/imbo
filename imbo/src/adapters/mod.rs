@@ -26,7 +26,7 @@ pub mod zcode;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -309,6 +309,35 @@ impl PastedImage {
 pub struct Folder {
     pub path: PathBuf,
     pub config: PathBuf,
+}
+
+/// Runs a tool once, with the sign-in of a session of its and unknown to
+/// that session (FLOW-DRAFT).
+pub trait Drafter: Send + Sync {
+    /// The folder of the session, open or closed, and the tool's own
+    /// directory it runs with.
+    fn folder(&self, session_id: &str) -> Option<Folder>;
+
+    /// The command, which is given what to read on stdin and works by
+    /// `rules`. `scratch` is an empty folder, where it runs.
+    fn command(&self, folder: &Folder, rules: &str, scratch: &Path) -> Result<Command, String>;
+
+    /// What it wrote.
+    fn read(&self, out: &Output) -> Result<String, NoDraft>;
+}
+
+/// Why there is no draft: one of the `DRAFT_` constants, and the tool's own
+/// words.
+#[derive(Debug, PartialEq)]
+pub struct NoDraft(pub &'static str, pub String);
+
+/// What a tool that failed says outside of its own format.
+fn complaint(out: &Output) -> String {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    [text(&out.stderr), text(&out.stdout), out.status.to_string()]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or_default()
 }
 
 /// The command that opens a new session in a terminal (FLOW-SPAWN).
@@ -652,6 +681,12 @@ pub trait Adapter: Send + Sync {
     /// besides its own maker's.
     fn endpoints(&self, _folder: &Folder) -> Vec<String> {
         vec![]
+    }
+
+    /// Writes a text with this tool, for one that can do it with nothing
+    /// else of the tool on: what it reads is from other people.
+    fn drafter(&self) -> Option<&dyn Drafter> {
+        None
     }
 
     fn paste(&self) -> Paste;

@@ -59,6 +59,8 @@ pub const MAX_QUOTE_TEXT_CHARS: usize = 500;
 pub const MAX_FORWARD_MESSAGES: usize = 50;
 pub const MAX_FORWARD_TO: usize = 10;
 pub const MAX_FORWARD_CHARS: usize = 200_000;
+/// A draft of what came of a topic.
+pub const MAX_DRAFT_CHARS: usize = 4_000;
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;

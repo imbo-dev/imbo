@@ -24,6 +24,9 @@ struct Conn {
     wakes: Vec<String>,
     /// It has said which jobs it has, and can be given more.
     takes_jobs: bool,
+    /// Tools it drafts what came of a topic with (FLOW-DRAFT); `None` from
+    /// daemons that don't know how.
+    drafts: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -51,6 +54,7 @@ impl Hub {
                 spawn: vec![],
                 wakes: vec![],
                 takes_jobs: false,
+                drafts: None,
             },
         );
         if let Some(old) = old {
@@ -96,6 +100,16 @@ impl Hub {
         if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
             c.takes_jobs = true;
         }
+    }
+
+    pub fn set_drafts(&self, device: Uuid, tools: Option<Vec<String>>) {
+        if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
+            c.drafts = tools;
+        }
+    }
+
+    pub fn drafts(&self, device: Uuid) -> Option<Vec<String>> {
+        self.conns.lock().unwrap().get(&device)?.drafts.clone()
     }
 
     pub fn takes_jobs(&self, device: Uuid) -> bool {
