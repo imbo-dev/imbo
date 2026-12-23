@@ -6,6 +6,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::jobs::with_session;
 use crate::quiet::{self, Kind, Thing};
 use crate::rooms::{self, COUNT, PICK, WAITING};
 use crate::routes::contacts::HANDLES_JOIN;
@@ -266,9 +267,11 @@ fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
 
 /// The number on the App's icon, counted as the clients do: sessions that
 /// want them, what is unread in their direct conversations and huddles, and
-/// in their groups what each channel is set to, jobs that wait, and requests
-/// waiting for an answer (API-012), muted groups' among them.
+/// in their groups what each channel is set to, jobs that wait, but for those
+/// whose session counts for the same, and requests waiting for an answer
+/// (API-012), muted groups' among them.
 async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
+    let with_session = with_session("$3");
     let sql = format!(
         "WITH c AS MATERIALIZED (
            {PICK} WHERE c.id IN (
@@ -299,7 +302,7 @@ async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
                     WHERE a.account_id = $1 AND a.tool <> 'terminal'
                       AND (a.online OR a.last_online_at > now() - interval '7 days'))
                  + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
-                    WHERE p.account_id = $1 AND j.state = 'waiting')
+                    WHERE p.account_id = $1 AND j.state = 'waiting' AND NOT {with_session})
                  + (SELECT count(*) FROM requests r WHERE r.status = 'pending'
                     AND (r.to_account = $1 OR (r.kind = 'join' AND {HANDLES_JOIN}))))::bigint"
     );

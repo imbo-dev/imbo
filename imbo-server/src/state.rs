@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -13,6 +14,8 @@ use crate::mail::Mailer;
 
 pub struct AppState {
     pub cfg: Config,
+    /// When this server came up.
+    pub started: DateTime<Utc>,
     pub db: PgPool,
     pub hub: Hub,
     /// The web app's and the App's live-update connections (FLOW-LIVE).
@@ -49,6 +52,7 @@ impl AppState {
         let mailer = Mailer::new(&cfg)?;
         Ok(Self {
             cfg,
+            started: Utc::now(),
             db,
             hub: Hub::default(),
             events: Default::default(),

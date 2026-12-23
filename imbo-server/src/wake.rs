@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use imbo_proto::api::WakeView;
 use imbo_proto::frames::ServerFrame;
 use uuid::Uuid;
@@ -17,6 +18,8 @@ use crate::state::St;
 const MIN_CLIENT: (u32, u32, u32) = (0, 2, 14);
 /// A try with no answer after this long counts as failed.
 const ANSWER_SECS: i64 = 60;
+/// How long after a restart computers coming back are asked again.
+const AGAIN_SECS: i64 = 120;
 const NO_ANSWER: &str = "The computer didn't answer.";
 
 struct Try {
@@ -61,6 +64,12 @@ impl Wakes {
                 }
             }
         }
+    }
+
+    /// Whether the try begun `at` got no answer and none came after it.
+    fn gave_up(&self, agent: Uuid, at: DateTime<Utc>) -> bool {
+        let map = self.0.lock().unwrap();
+        map.get(&agent).is_some_and(|t| t.at == at && unanswered(t))
     }
 
     /// Sessions that came online are done waking.
@@ -123,6 +132,7 @@ pub async fn request(
     if !opens(st, device, &tool, version.as_deref()) {
         return Ok(());
     }
+    let at = Utc::now();
     {
         let mut map = st.wakes.0.lock().unwrap();
         if map
@@ -135,7 +145,7 @@ pub async fn request(
             agent,
             Try {
                 account_id,
-                at: Utc::now(),
+                at,
                 error: None,
             },
         );
@@ -150,6 +160,39 @@ pub async fn request(
         st.wakes.0.lock().unwrap().remove(&agent);
     }
     tracing::info!(%agent, %device, "wake");
+    // Nobody is told by the computer when it doesn't answer.
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(ANSWER_SECS as u64 + 1)).await;
+        if st.wakes.gave_up(agent, at) {
+            st.events.send(account_id, "agents");
+        }
+    });
+    Ok(())
+}
+
+/// Tries under way are lost when the server restarts. A computer that is
+/// back soon after is asked again to open what I wrote to just before.
+pub async fn again(st: &St, account_id: i32, device: Uuid) -> Result<(), sqlx::Error> {
+    if Utc::now() - st.started > TimeDelta::seconds(AGAIN_SECS) {
+        return Ok(());
+    }
+    let lost: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM messages m
+         JOIN deliveries d ON d.message_id = m.id AND d.agent_id = m.to_agent_id
+         JOIN agents a ON a.id = m.to_agent_id
+         WHERE m.from_account = $1 AND m.created_at BETWEEN $3 AND $4 AND m.from_via <> 'terminal'
+           AND m.from_device IS NULL AND d.state IN ('pending', 'pushed') AND a.device_id = $2 AND NOT a.online",
+    )
+    .bind(account_id)
+    .bind(device)
+    .bind(st.started - TimeDelta::seconds(ANSWER_SECS))
+    .bind(st.started)
+    .fetch_all(&st.db)
+    .await?;
+    for agent in lost {
+        request(st, account_id, agent, Some(device)).await?;
+    }
     Ok(())
 }
 

@@ -464,6 +464,97 @@ def case_badge():
     do("POST", f"/v1/conversations/{d}/read", WEB["alice"], {"up_to": last})
     say("bob", A["alice"], "b-12")
     ok("答掉一条就少一条", n("b-12") == [1 + 1 + 2], n("b-12"))
+    pc = J.Computer("extra/dave")
+    _, key, _ = J.add(pc)
+    phone = Phone("dave", "his")
+    n = lambda id, **k: [x["badge"] for x in got(id, **k) if id in x["data"].values()]
+    waits = lambda: [(p["questions"], p.get("on_cards", 0)) for p in do("GET", "/v1/programs", phone.token)["programs"]]
+    (a, who), (b, his), (c, hers) = (J.begin(pc, key) for _ in range(3))
+    card = str(uuid.uuid4())
+    pc.send({"type": "ask", "ask_id": card, "tool": "claude-code", "session_id": who.split(":")[1], "about": "command",
+             "content": {"command": "make"}, "partial": False})
+    pc.send({"type": "job_stuck", "job_id": a, "content": {"question": "Claude Code: approve Bash: make"}, "ask_id": card})
+    ok("活停在会话的点头卡片上，只算会话那一个", n(card, wait=20) == [1] and waits() == [(1, 1)], [n(card), waits()])
+    pc.report(b, his, "ask", "delete", question="Delete?")
+    ok("另一件活自己来问，照算", n(b) == [2] and waits() == [(2, 1)], [n(b), waits()])
+    do("POST", f"/v1/asks/{card}/answer", phone.token, {"allow": True})
+    do("POST", f"/v1/programs/jobs/{b}/answer", phone.token, {"n": 1, "allow": True})
+    J.until(key, b, lambda j: j["state"] == "working")
+    done = waits()
+    pc.report(c, hers, "ask", "spend", question="Buy?")
+    ok("卡片答了、活也答了都归 0，再来一件活自己问的是 1", done == [(0, 0)] and n(c) == [1] and waits() == [(1, 0)], [done, n(c), waits()])
+    do("POST", f"/v1/programs/jobs/{c}/answer", phone.token, {"n": 1, "allow": True})
+    for id, actor in ((a, who), (b, his), (c, hers)):
+        assert pc.report(id, actor, "done", result=1)[0] < 300
+    counted(pc, key)
+
+
+def counted(pc, key):
+    """A tool that waits at the computer is one thing, whether its session or
+    the job of it says so first, and to an App that only reads what it is
+    told has changed."""
+    me = do("GET", "/v1/me", WEB["dave"])["account"]["id"]
+    do("POST", "/v1/contacts/requests", WEB["dave"], {"account_id": A["bob"]})
+    asked = do("GET", "/v1/requests?direction=incoming", WEB["bob"])["requests"]
+    do("POST", f"/v1/requests/{next(r['id'] for r in asked if r['from']['id'] == me)}/accept", WEB["bob"])
+    phone = E.Conn(**{"Authorization": f"Bearer {WEB['dave']}", "imbo-api": "2"})
+    programs = lambda: sum(p["questions"] - p.get("on_cards", 0) for p in do("GET", "/v1/programs", WEB["dave"])["programs"])
+    pokes, had = [0], [programs()]
+
+    def icon():
+        pokes[0] += 1
+        say("bob", me, f"k-{pokes[0]}.")
+        return next(x["badge"] for x in got(f"k-{pokes[0]}.") if x["account"] == me) - pokes[0]
+
+    def app():
+        """Sessions and jobs as the App adds them up, reading its programs
+        again only when it hears of them."""
+        if "programs" in phone.areas(0.8):
+            had[0] = programs()
+        asks = {q["agent_id"] for q in do("GET", "/v1/asks", WEB["dave"])["asks"] if not q.get("answered_at") and not q.get("ended_at")}
+        return len(asks | {s["id"] for s in do("GET", "/v1/agents", WEB["dave"])["agents"] if s.get("state") == "stuck"}) + had[0]
+    both = lambda: (icon(), app())
+
+    def tool(state, id=None, actor=None, **more):
+        """What the computer says of the session, or with `id` of its job."""
+        if id:
+            return pc.send({"type": "job_stuck", "job_id": id, "content": {"question": "Claude Code: approve Bash: make"} if state else {}, **more})
+        pc.send({"type": "activity", "sessions": [{"tool": "claude-code", "session_id": actor.split(":")[1], "state": state, **more}]})
+
+    def goes_on(id, actor):
+        tool("busy", actor=actor), tool(None, id)
+        J.until(key, id, lambda j: j["state"] == "working")
+        return both()
+    session = lambda actor: tool("stuck", actor=actor, stuck_on="other")
+    ok("都没有的时候是 0", (n := both()) == (0, 0), n)
+    id, actor = J.begin(pc, key)
+    tool("stuck", id)
+    first = both()
+    session(actor)
+    ok("活先说、会话后说：一直是 1，答完是 0", (n := [first, both(), goes_on(id, actor)]) == [(1, 1), (1, 1), (0, 0)], n)
+    session(actor)
+    first = both()
+    tool("stuck", id)
+    ok("会话先说、活后说：也是", (n := [first, both(), goes_on(id, actor)]) == [(1, 1), (1, 1), (0, 0)], n)
+    card = str(uuid.uuid4())
+    tool("stuck", id)
+    pc.send({"type": "ask", "ask_id": card, "tool": "claude-code", "session_id": actor.split(":")[1], "about": "command",
+             "content": {"command": "make"}, "partial": False})
+    late = both()
+    tool("stuck", id, ask_id=card)
+    n = [late, both()]
+    pc.send({"type": "ask_over", "ask_id": card})
+    n += [both()]
+    session(actor), tool("stuck", id)
+    ok("卡片晚到、收走、改在终端里问，每一步都是 1，答完是 0", (n := n + [both(), goes_on(id, actor)]) == [(1, 1)] * 4 + [(0, 0)], n)
+    session(actor), tool("stuck", id)
+    n = [both()]
+    pc.leave()
+    n += [both()]
+    pc.connect()
+    n += [both()]
+    session(actor)
+    ok("电脑断开、又连上，都是 1，答完是 0", (n := n + [both(), goes_on(id, actor)]) == [(1, 1)] * 4 + [(0, 0)], n)
 
 
 def main():

@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
-use imbo_proto::api::{JobContent, JobQuestion, JobSession, JobView, ProgramRef, QuestionContent};
+use imbo_proto::api::{
+    ASK_COMPUTER, JobContent, JobQuestion, JobSession, JobView, ProgramRef, QuestionContent,
+};
 use imbo_proto::frames::{JobOrder, ServerFrame};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -443,6 +445,42 @@ fn say(st: &St, jobs: &[Job]) {
     if !jobs.is_empty() {
         st.jobs.work.notify_one();
     }
+}
+
+/// Whether what the job `j` waits for is at its session, which counts by
+/// itself: a card of its is open, or it is one of `stuck`, a parameter with
+/// [`crate::activity::Activities::stuck`]. As in the badge, a session that
+/// is long gone or whose computer is signed out doesn't.
+pub fn with_session(stuck: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM job_questions q JOIN agents s ON s.id = j.agent_id
+           WHERE q.job_id = j.id AND q.answered_at IS NULL AND q.about = '{ASK_COMPUTER}'
+             AND (s.online OR s.last_online_at > now() - interval '7 days')
+             AND (s.id = ANY ({stuck}::uuid[])
+                  OR EXISTS (SELECT 1 FROM asks card JOIN devices d ON d.id = card.device_id
+                             WHERE card.agent_id = s.id AND card.answered_at IS NULL AND card.ended_at IS NULL
+                               AND d.revoked_at IS NULL)))"
+    )
+}
+
+/// These sessions wait for their owner now, or no longer do. Where a job
+/// waits for the same, whether it counts too changed with it.
+pub async fn session_waits(st: &St, account_id: i32, agents: &[Uuid]) -> Result<(), sqlx::Error> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let any: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs j JOIN job_questions q ON q.job_id = j.id
+           WHERE j.agent_id = ANY($1) AND j.state = 'waiting' AND q.answered_at IS NULL AND q.about = $2)",
+    )
+    .bind(agents)
+    .bind(ASK_COMPUTER)
+    .fetch_one(&st.db)
+    .await?;
+    if any {
+        st.events.send(account_id, "programs");
+    }
+    Ok(())
 }
 
 // ---- The worker ----

@@ -101,7 +101,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     writer.abort();
     if st.hub.unregister(device, conn_id) {
         // Connection gone: every session reported by this device is offline.
-        st.activities.gone(device);
+        let stuck = st.activities.gone(device);
         st.calls.gone(device);
         let _ = sqlx::query(
             "UPDATE agents SET online = false, last_online_at = now() WHERE device_id = $1 AND online",
@@ -125,6 +125,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         }
         st.events.send(account, "agents");
         st.events.send(account, "devices");
+        let _ = jobs::session_waits(&st, account, &stuck).await;
     }
     info!(%device, "device disconnected");
 }
@@ -162,7 +163,8 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             drafting,
         } => {
             st.hub.set_spawn(caller.device_id, spawn, wakes);
-            st.activities.gone(caller.device_id);
+            let stuck = st.activities.gone(caller.device_id);
+            jobs::session_waits(st, caller.account_id, &stuck).await?;
             crate::spawn::hello(st, caller, &spawning);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, api = $3, tools = $4, last_seen_at = now()
@@ -205,6 +207,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             .await?;
             st.wakes.online(&online);
             delivery::kick(st, online);
+            crate::wake::again(st, caller.account_id, caller.device_id).await?;
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
             asks::hello(st, caller, &asks).await?;
             drafts::hello(st, caller, drafts, &drafting).await?;
@@ -352,6 +355,7 @@ async fn apply_presence(
     items: &[PresenceItem],
 ) -> anyhow::Result<Vec<Uuid>> {
     let mut online = vec![];
+    let mut stuck = vec![];
     let mut seen = HashSet::new();
     for item in items {
         if item.session_id.is_empty()
@@ -400,9 +404,10 @@ async fn apply_presence(
         .await?;
         if item.online {
             online.push(id);
-        } else {
-            st.activities.closed(id);
+        } else if st.activities.closed(id) {
+            stuck.push(id);
         }
     }
+    jobs::session_waits(st, caller.account_id, &stuck).await?;
     Ok(online)
 }
