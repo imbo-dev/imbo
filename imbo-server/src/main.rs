@@ -12,6 +12,7 @@ mod delivery;
 mod dev;
 mod error;
 mod events;
+mod forwards;
 mod hub;
 mod jobs;
 mod limits;

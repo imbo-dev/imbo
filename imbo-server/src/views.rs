@@ -7,10 +7,12 @@ use imbo_proto::api::{
     AccountRef, AgentRef, ChatEvent, ConversationRef, Cover, FileView, GroupRef, Mention,
     MessageView, Project, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard, TopicRef,
 };
+use imbo_proto::{MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::avatar;
+use crate::forwards::{self, FORWARDED, Part};
 use crate::state::St;
 
 /// A session's picture as the apps name it.
@@ -62,11 +64,18 @@ struct MessageRow {
     to_avatar: Option<i16>,
     quote: Option<i64>,
     quote_text: Option<String>,
+    forward_id: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
-struct FileRow {
+struct SentFile {
     message_id: i64,
+    #[sqlx(flatten)]
+    file: FileRow,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct FileRow {
     id: Uuid,
     name: String,
     size: i64,
@@ -78,16 +87,37 @@ struct FileRow {
     cover_height: Option<i32>,
 }
 
+impl From<FileRow> for FileView {
+    fn from(f: FileRow) -> Self {
+        // A picture's size and a video's cover, where there is one (ADR-077).
+        let side = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok());
+        let picture = side(f.width).zip(side(f.height));
+        let cover = side(f.cover_width).zip(side(f.cover_height));
+        FileView {
+            id: f.id,
+            name: f.name,
+            size: f.size.max(0) as u64,
+            sha256: hex::encode(f.sha256),
+            expires_at: f.expires_at,
+            width: picture.map(|(w, _)| w),
+            height: picture.map(|(_, h)| h),
+            cover: cover.map(|(width, height)| Cover { width, height }),
+        }
+    }
+}
+
 /// What a session on `device` is told: one nobody confirmed isn't its user's
 /// own words (RULE-012). Imbo 1.x doesn't know `unconfirmed`, and has its
 /// sessions do what a contact asks without asking first; of what their user
 /// wrote they ask about the four kinds, so there it stays that. A computer
 /// is 1.x unless its daemon said otherwise when it connected.
 pub async fn for_a_session(
-    db: &PgPool,
+    st: &St,
     messages: &mut [MessageView],
+    viewer: i32,
     device: Uuid,
 ) -> Result<(), sqlx::Error> {
+    forwards::for_a_session(st, messages, viewer).await?;
     if messages.iter().all(|m| m.from.unconfirmed.is_none()) {
         return Ok(());
     }
@@ -95,7 +125,7 @@ pub async fn for_a_session(
         sqlx::query_scalar("SELECT coalesce(api, 1) >= $2 FROM devices WHERE id = $1")
             .bind(device)
             .bind(imbo_proto::API_CHANNELS)
-            .fetch_optional(db)
+            .fetch_optional(&st.db)
             .await?;
     if knows == Some(true) {
         for m in messages {
@@ -127,7 +157,7 @@ pub async fn messages(
                 ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
                 c.account_lo, c.account_hi,
                 m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool, ta.avatar AS to_avatar,
-                m.quote, m.quote_text
+                m.quote, m.quote_text, m.forward_id
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
          LEFT JOIN chat_groups g ON g.id = c.in_group
@@ -165,7 +195,7 @@ pub async fn messages(
     };
 
     // Attachments, in upload order.
-    let file_rows: Vec<FileRow> = sqlx::query_as(
+    let file_rows: Vec<SentFile> = sqlx::query_as(
         "SELECT message_id, id, name, size, sha256, expires_at,
                 width, height, cover_width, cover_height
          FROM files WHERE message_id = ANY($1) ORDER BY created_at, id",
@@ -175,20 +205,7 @@ pub async fn messages(
     .await?;
     let mut files: HashMap<i64, Vec<FileView>> = HashMap::new();
     for f in file_rows {
-        // A picture's size and a video's cover, where there is one (ADR-077).
-        let side = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok());
-        let picture = side(f.width).zip(side(f.height));
-        let cover = side(f.cover_width).zip(side(f.cover_height));
-        files.entry(f.message_id).or_default().push(FileView {
-            id: f.id,
-            name: f.name,
-            size: f.size.max(0) as u64,
-            sha256: hex::encode(f.sha256),
-            expires_at: f.expires_at,
-            width: picture.map(|(w, _)| w),
-            height: picture.map(|(_, h)| h),
-            cover: cover.map(|(width, height)| Cover { width, height }),
-        });
+        files.entry(f.message_id).or_default().push(f.file.into());
     }
 
     // What replies show of the messages they answer (API-024): the number
@@ -196,12 +213,13 @@ pub async fn messages(
     let mut originals: Vec<i64> = rows.iter().filter_map(|r| r.quote).collect();
     originals.sort_unstable();
     originals.dedup();
-    let replied: HashMap<i64, (String, String)> = if originals.is_empty() {
+    let replied: HashMap<i64, (String, String, Option<u32>)> = if originals.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (i64, String, String, Option<String>)>(
+        sqlx::query_as::<_, (i64, String, String, Option<String>, i64)>(
             "SELECT m.id, a.name, m.body,
-                    (SELECT f.name FROM files f WHERE f.message_id = m.id ORDER BY f.created_at, f.id LIMIT 1)
+                    (SELECT f.name FROM files f WHERE f.message_id = m.id ORDER BY f.created_at, f.id LIMIT 1),
+                    (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id)
              FROM messages m
              JOIN accounts a ON a.id = m.from_account
              JOIN conversations c ON c.id = m.conversation_id
@@ -214,8 +232,25 @@ pub async fn messages(
         .fetch_all(db)
         .await?
         .into_iter()
-        .map(|(id, name, body, file)| (id, (name, preview(&body, file))))
+        .map(|(id, name, body, file, forwarded)| {
+            let forward = (forwarded > 0).then_some(forwarded as u32);
+            // Clients from before 2.0 have only the words to go by.
+            let file = file.or_else(|| (forward.is_some() && !channels).then(|| FORWARDED.into()));
+            (id, (name, preview(&body, file), forward))
+        })
         .collect()
+    };
+
+    let which: Vec<i64> = rows.iter().filter_map(|r| r.forward_id).collect();
+    let part = if channels {
+        Part::Shown
+    } else {
+        Part::All(MAX_BODY_CHARS)
+    };
+    let cards = if which.is_empty() {
+        HashMap::new()
+    } else {
+        forwards::cards(&mut *db.acquire().await?, &st.cfg, &which, viewer, part).await?
     };
 
     let (mut mentions, mut topics) = if channels {
@@ -264,6 +299,23 @@ pub async fn messages(
                 (None, Some(a)) => format!("{}/{}", r.from_account, a.short_id),
                 (None, None) => r.from_account.to_string(),
             };
+            let mut body = r.body;
+            let mut files = files.remove(&r.id).unwrap_or_default();
+            let mut forward = r.forward_id.and_then(|id| cards.get(&id)).cloned();
+            if !channels && let Some(card) = forward.take() {
+                body = forwards::as_text(&body, &card);
+                // No more than one message brings, or its sessions wait for
+                // them all.
+                let mut left = MAX_MESSAGE_FILE_BYTES;
+                let its = card.items.into_iter().flat_map(|i| i.files);
+                files = its
+                    .map_while(|f| {
+                        left = left.checked_sub(f.size)?;
+                        Some(f)
+                    })
+                    .take(MAX_FILES)
+                    .collect();
+            }
             let to = match (r.to_agent_id, r.to_short_id, r.to_title, r.to_tool) {
                 (Some(id), Some(short_id), Some(title), Some(tool)) => Some(AgentRef {
                     id,
@@ -284,6 +336,7 @@ pub async fn messages(
                     .map(|(id, title)| TopicRef { id, title }),
                 event: None,
                 enc: None,
+                forward,
                 from_me: r.from_account == viewer && r.from_agent_id.is_none(),
                 state: None,
                 siblings: vec![],
@@ -306,23 +359,25 @@ pub async fn messages(
                     channel: r.channel_id,
                     title: r.room_title,
                 },
-                body: r.body,
+                body,
                 created_at: r.created_at,
                 reply_to,
-                files: files.remove(&r.id).unwrap_or_default(),
+                files,
                 to,
                 quote: r.quote.map(|id| match replied.get(&id) {
-                    Some((name, preview)) => ReplyRef {
+                    Some((name, preview, forward)) => ReplyRef {
                         id,
                         from_name: Some(name.clone()),
                         preview: Some(preview.clone()),
                         text: r.quote_text.as_deref().map(one_line),
+                        forward: *forward,
                     },
                     None => ReplyRef {
                         id,
                         from_name: None,
                         preview: None,
                         text: None,
+                        forward: None,
                     },
                 }),
             }
@@ -555,6 +610,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                 topic: None,
                 closes: None,
                 enc: None,
+                forward: None,
                 event: Some(ChatEvent {
                     // Nobody moved the old groups over.
                     by: (r.kind != "migrated").then_some(by),

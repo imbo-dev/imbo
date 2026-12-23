@@ -325,7 +325,7 @@ impl Daemon {
 
     /// Attachments first, so the message can name local paths (ADR-012).
     async fn download(self: &Arc<Self>, d: &Delivery) -> Vec<imbo_proto::local::LocalFile> {
-        if d.message.files.is_empty() {
+        if !crate::files::has_files(&d.message) {
             return vec![];
         }
         files::fetch(self, &d.message, None).await

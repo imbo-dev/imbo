@@ -7,6 +7,7 @@ mod channels;
 mod contacts;
 mod conversations;
 mod files;
+mod forwards;
 mod groups;
 mod health;
 mod links;
@@ -67,6 +68,8 @@ pub fn router(st: St) -> Router {
             put(messages::like).delete(messages::unlike),
         )
         .route("/v1/messages/{id}/receipts", get(messages::receipts))
+        .route("/v1/messages/{id}/forward", get(forwards::get))
+        .route("/v1/forwards", post(forwards::forward))
         .route("/v1/inbox", get(messages::list_inbox))
         .route("/v1/inbox/pull", post(messages::pull))
         .route("/v1/files", post(files::upload))

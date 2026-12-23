@@ -54,6 +54,11 @@ pub const INJECT_TRUNCATE_CHARS: usize = 4_000;
 pub const MAX_NOTE_CHARS: usize = 200;
 /// Longest passage of a message a reply can pick (API-015 `quote_text`).
 pub const MAX_QUOTE_TEXT_CHARS: usize = 500;
+/// One forward: this many messages, to this many conversations, this much
+/// text in all of them together.
+pub const MAX_FORWARD_MESSAGES: usize = 50;
+pub const MAX_FORWARD_TO: usize = 10;
+pub const MAX_FORWARD_CHARS: usize = 200_000;
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;

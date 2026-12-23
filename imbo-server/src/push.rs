@@ -32,6 +32,8 @@ struct Recipient {
     from_name: String,
     from_avatar: Option<Uuid>,
     body: String,
+    /// How many messages it forwards.
+    forwarded: i64,
     conversation_id: i64,
     message_id: i64,
     kind: String,
@@ -64,6 +66,7 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
     let recipients: Vec<Recipient> = sqlx::query_as(
         "SELECT r.account_id, m.from_account, fa.name AS from_name,
                 fa.avatar_id AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
+                (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id) AS forwarded,
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
@@ -111,10 +114,11 @@ async fn message(st: &St, id: i64) -> Result<(), sqlx::Error> {
         // An App from before channels knows only these two.
         let channels = !matches!(r.kind.as_str(), "direct" | "group");
         let phones = phones(st, r.account_id, channels.then_some(true)).await?;
-        // Only a mention adds words of our own, in each App's language.
+        // Only a mention or a forward adds words of our own, in each App's
+        // language.
         let mut by_locale: Vec<(Option<String>, Vec<(Uuid, String)>)> = vec![];
         for (app, token, locale) in phones {
-            let locale = locale.filter(|_| r.mention);
+            let locale = locale.filter(|_| r.mention || r.forwarded > 0);
             match by_locale.iter_mut().find(|(l, _)| *l == locale) {
                 Some((_, v)) => v.push((app, token)),
                 None => by_locale.push((locale, vec![(app, token)])),
@@ -304,11 +308,20 @@ fn who(cfg: &Config, id: i64, name: &str, avatar: Option<Uuid>) -> Value {
 /// `locale` is the App's language (API-050), for a mention's words. `data`
 /// carries where a reply typed on the notification goes (ADR-064).
 fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> Note {
-    let body = if r.body.trim().is_empty() {
+    let mut body = if r.body.trim().is_empty() {
         files.join(", ")
     } else {
         r.body.chars().take(PREVIEW_CHARS).collect()
     };
+    if r.forwarded > 0 {
+        let n = r.forwarded;
+        let what = match locale {
+            Some("zh-Hans") => format!("[转发] {n} 条聊天记录"),
+            _ if n == 1 => "[Forwarded] 1 message".into(),
+            _ => format!("[Forwarded] {n} messages"),
+        };
+        body = format!("{body} {what}").trim_start().into();
+    }
     let mut data = json!({
         "conversation_id": r.conversation_id,
         "message_id": r.message_id,
@@ -469,6 +482,7 @@ mod tests {
             from_name: "bob".into(),
             from_avatar: None,
             body: body.into(),
+            forwarded: 0,
             conversation_id: 7,
             message_id: 70,
             kind: "direct".into(),
