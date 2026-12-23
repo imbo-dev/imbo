@@ -128,6 +128,12 @@ def case_blocked():
     live.areas(0.5), own.areas(0.5)
     do("POST", "/v1/blocks", WEB["alice"], {"account_id": A["bob"]})
     ok("屏蔽那一下，两边开着的都去重取联系人", "contacts" in live.areas() and "contacts" in own.areas(0.5))
+
+    def again(method, path, *body):
+        live.areas(0.5), own.areas(0.5)
+        return req(method, path, WEB["alice"], *body)[0], live.areas(), own.areas(0.5)
+    heard = again("POST", "/v1/blocks", {"account_id": A["bob"]})
+    ok("已经屏蔽了再屏蔽，两边都不发", heard == (200, [], []), heard)
     now = [of("bob", "alice"), of("bob", "alice", api=2)]
     ok("一个会话都看不到，1.x、2.0 一样", now == [[], []], now)
     rc, out = P.imbo("bob", "contact", "list")
@@ -150,6 +156,8 @@ def case_blocked():
     live.areas(0.5)
     do("DELETE", f"/v1/blocks/{A['bob']}", WEB["alice"])
     ok("解除就恢复，当场通知", "contacts" in live.areas() and of("bob", "alice") == ["换个名字"], of("bob", "alice"))
+    heard = again("DELETE", f"/v1/blocks/{A['bob']}")
+    ok("没屏蔽却解除，两边都不发", heard == (404, [], []), heard)
 
 
 def case_role():
