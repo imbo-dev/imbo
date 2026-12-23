@@ -9,6 +9,7 @@ pub mod hook;
 pub mod login;
 mod messages;
 pub mod program;
+mod resume;
 pub mod setup;
 pub mod spawn;
 mod status;
@@ -73,6 +74,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
             | Cmd::Status
             | Cmd::Wait
             | Cmd::Start
+            | Cmd::Resume { .. }
             | Cmd::Dev(_)
     );
     let r = match cmd {
@@ -101,6 +103,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Update => crate::update::update().await,
         Cmd::Wait => wait::wait().await,
         Cmd::Start => setup::start().await,
+        Cmd::Resume { ticket } => resume::resume(ticket).await,
         Cmd::Dev(c) => dev::run(c).await,
         Cmd::Daemon | Cmd::Mcp | Cmd::Fit | Cmd::Hook { .. } => unreachable!("handled in main"),
     };

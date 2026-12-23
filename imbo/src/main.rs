@@ -110,6 +110,10 @@ enum Cmd {
     /// desktop App).
     #[command(hide = true)]
     Start,
+    /// Go on with a closed session in this terminal window (run by the file
+    /// the daemon opens it with).
+    #[command(hide = true)]
+    Resume { ticket: uuid::Uuid },
     /// Run the MCP server for one agent session (started by the tool).
     #[command(hide = true)]
     Mcp,

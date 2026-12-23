@@ -11,7 +11,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, MessageView};
-use imbo_proto::local::LocalFile;
+use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,8 @@ use tracing::{info, warn};
 
 use super::{
     Adapter, Ask, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage,
-    Quiet, Registration, drop_empty, edit_json, env, object, open_ro, openable, run, server_env,
+    Quiet, Registration, drop_empty, edit_json, env, in_a_window, no_record, object,
+    open_elsewhere, open_ro, openable, run, server_env,
 };
 use crate::paths::{Home, exe, user_home};
 use crate::render;
@@ -393,6 +394,31 @@ impl Adapter for Opencode {
         })
     }
 
+    fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
+        program().ok_or_else(no_program)?;
+        Ok(Folder {
+            path: folder_of(&db_path(), session_id).ok_or_else(no_record)?,
+            config: config_dir(),
+        })
+    }
+
+    fn resume(&self, folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
+        let opencode = program().ok_or_else(no_program)?;
+        // One with a server of its own isn't among `in_windows`.
+        let shows = |p: &u32| {
+            crate::procs::name(*p).is_some_and(|n| is_opencode(&n))
+                && crate::procs::args(*p)
+                    .iter()
+                    .any(|a| a.strip_prefix("--session=").unwrap_or(a) == session_id)
+        };
+        if in_windows().iter().any(|id| id == session_id) || crate::procs::pids().iter().any(shows)
+        {
+            return Err(open_elsewhere());
+        }
+        let kept: Vec<_> = self.env_pass().iter().map(|k| (*k, env(k))).collect();
+        Ok(resuming(&opencode, folder, session_id, &kept))
+    }
+
     fn doing<'a>(
         &'a self,
         _folder: &'a Folder,
@@ -599,6 +625,40 @@ fn program() -> Option<PathBuf> {
             p.is_file().then_some(p)
         })
     })
+}
+
+fn no_program() -> NoResume {
+    NoResume::new("program", "opencode isn't on this computer.")
+}
+
+/// The command that goes on with a session, which is looked for where the
+/// daemon found it: with its `kept` variables, and without those it has not.
+fn resuming(
+    opencode: &Path,
+    folder: &Folder,
+    session_id: &str,
+    kept: &[(&str, Option<String>)],
+) -> ResumeCommand {
+    let set: Vec<(&str, &Path)> = kept
+        .iter()
+        .filter_map(|(k, v)| Some((*k, Path::new(v.as_deref()?))))
+        .collect();
+    let unset: Vec<&str> = kept
+        .iter()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| *k)
+        .collect();
+    let argv = [&*opencode.to_string_lossy(), "--session", session_id];
+    in_a_window(folder, &set, &unset, &argv)
+}
+
+/// The folder a session is in now.
+fn folder_of(db: &Path, session_id: &str) -> Option<PathBuf> {
+    let sql = "SELECT directory FROM session_v2 WHERE id = ?1";
+    let folder: String = open_ro(db)?
+        .query_row(sql, [session_id], |r| r.get(0))
+        .ok()?;
+    Some(asks::place("/", &folder))
 }
 
 /// `opencode v2.1.4` → 2 and 1, `1.19.4` → 1 and 19.
@@ -960,6 +1020,39 @@ fn short(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_session_goes_on_in_its_folder() {
+        let db = std::env::temp_dir().join(format!("imbo-opencode-{}.db", uuid::Uuid::new_v4()));
+        assert_eq!(folder_of(&db, "ses_1"), None);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT, directory TEXT);
+                 INSERT INTO session_v2 VALUES ('ses_1', '/w/my work''s 项目');",
+            )
+            .unwrap();
+        let path = PathBuf::from("/w/my work's 项目");
+        assert_eq!(folder_of(&db, "ses_1").as_ref(), Some(&path));
+        assert_eq!(folder_of(&db, "ses_2"), None);
+        std::fs::remove_file(&db).unwrap();
+
+        let folder = Folder {
+            path,
+            config: "/c".into(),
+        };
+        let kept = [
+            ("OPENCODE_DB", Some("/d/my db".into())),
+            ("XDG_DATA_HOME", None),
+        ];
+        let c = resuming(Path::new("/b/opencode2"), &folder, "ses_1", &kept);
+        assert_eq!(c.argv, ["/b/opencode2", "--session", "ses_1"]);
+        assert_eq!(c.folder, folder.path);
+        assert_eq!(c.set, [("OPENCODE_DB".to_string(), "/d/my db".into())]);
+        for k in ["OPENCODE_SESSION_ID", "XDG_DATA_HOME"] {
+            assert!(c.unset.iter().any(|u| u == k), "{k}");
+        }
+    }
 
     #[test]
     fn version_reads_both_styles() {

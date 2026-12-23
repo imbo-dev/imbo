@@ -165,6 +165,26 @@ pub enum LocalRequest {
         id: uuid::Uuid,
         allow: bool,
     },
+    /// Which of these sessions, closed now, can go on in a terminal window
+    /// here. The body is a list of `CanResume`, in the same order.
+    CanResume {
+        sessions: Vec<ResumeKey>,
+    },
+    /// Go on with a closed session in a terminal window, in the folder it
+    /// was opened in. Nothing else opens it from here on until it is online,
+    /// its tool has ended, or nobody has come with the window's ticket for
+    /// two minutes. Refused with the `reason` and `detail` of a `NoResume`.
+    Resume {
+        tool: String,
+        session_id: String,
+    },
+    /// The window is up: what to become in it. A ticket is good for once;
+    /// `pid` stays the tool's. The body is a `ResumeCommand`; refused as
+    /// `Resume` is.
+    TakeResume {
+        ticket: uuid::Uuid,
+        pid: u32,
+    },
     /// The tools installed on this computer, looked for anew. The body is a
     /// list of `LocalTool`.
     FindTools,
@@ -309,6 +329,62 @@ pub struct AtStep {
     pub input: Value,
     #[serde(default)]
     pub ended: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResumeKey {
+    pub tool: String,
+    pub session_id: String,
+}
+
+/// Whether a closed session can go on in a terminal window: when `no` is
+/// left out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CanResume {
+    pub tool: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no: Option<NoResume>,
+}
+
+/// Why a session can't go on in a terminal window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoResume {
+    /// One of [`NO_RESUME`].
+    pub reason: String,
+    pub why: String,
+}
+
+/// `system`: this computer isn't a Mac. `tool`: Imbo can't do it for this
+/// tool. `program`: the tool isn't installed. `record`: the tool has no
+/// record of the session here. `folder`: its folder is gone. `online`: it is
+/// open and connected to Imbo. `window`: it is open somewhere that isn't.
+/// `waking`: Imbo is opening it in the background. `opening`: a terminal
+/// window is coming up for it, or its tool is starting there. `ticket`: the
+/// window came too late, or a second time. `other`: see `why`.
+pub const NO_RESUME: [&str; 11] = [
+    "system", "tool", "program", "record", "folder", "online", "window", "waking", "opening",
+    "ticket", "other",
+];
+
+impl NoResume {
+    pub fn new(reason: &str, why: impl Into<String>) -> Self {
+        debug_assert!(NO_RESUME.contains(&reason), "{reason}");
+        Self {
+            reason: reason.into(),
+            why: why.into(),
+        }
+    }
+}
+
+/// What goes on with a session, run in `folder`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResumeCommand {
+    pub argv: Vec<String>,
+    pub folder: PathBuf,
+    /// Environment to add, and to take out.
+    pub set: Vec<(String, PathBuf)>,
+    pub unset: Vec<String>,
 }
 
 /// A tool installed on this computer.
