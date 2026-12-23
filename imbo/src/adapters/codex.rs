@@ -4,6 +4,8 @@
 //! `turn/steer`, idle ones `turn/start`; sessions on none of them get
 //! `codex queue`.
 
+mod asks;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,12 +17,13 @@ use imbo_proto::api::MessageView;
 use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
+use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Adapter, Ask, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
     Registration, clean_argv, env, on_path, run,
 };
 use crate::paths::{Home, exe, tilde, user_home};
@@ -357,6 +360,10 @@ impl Adapter for Codex {
                 _ => Doing::Idle,
             })
         })
+    }
+
+    fn asks(&'static self, to: mpsc::UnboundedSender<Ask>) -> BoxFuture<'static, ()> {
+        Box::pin(asks::watch(|| self.homes(), to))
     }
 
     fn endpoints(&self, folder: &Folder) -> Vec<String> {

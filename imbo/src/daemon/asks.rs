@@ -2,7 +2,8 @@
 //! changes files, and its owner may answer from the App, the web or the
 //! desktop App. The tool's own prompt is there the whole time, or comes
 //! back when someone sits down at the computer, so no session gets stuck
-//! here.
+//! here. A tool asks through its hook ([`serve`]), or the daemon hears it
+//! from the tool's own server ([`watch`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,12 +17,13 @@ use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::D;
 use super::sessions::Key;
-use crate::adapters::{self, Adapter, Doing};
+use crate::adapters::{self, Adapter, Doing, Over};
 use crate::paths::{Home, write_private};
 use crate::person;
 
@@ -33,6 +35,11 @@ const HIDDEN_AFTER: u32 = 12;
 const PERSON_EVERY: u32 = 8;
 /// What a folder can stop asking about; tools of other services always ask.
 const FREE: [&str; 2] = ["command", "edit"];
+/// A session that asks and still isn't known after this long is none of
+/// ours.
+const FOUND: Duration = Duration::from_secs(12);
+/// How long the tool's server takes at most to say it got the answer.
+const HEARD: Duration = Duration::from_secs(5);
 /// Ones that ended, told again after a reconnect in case the server missed
 /// it.
 const KEEP_ENDED: usize = 50;
@@ -54,9 +61,34 @@ pub struct Asks {
     ended: VecDeque<(Uuid, ClientFrame)>,
 }
 
+/// Something a session asks, on its way to a card.
+struct Card {
+    id: Uuid,
+    key: Key,
+    about: &'static str,
+    content: AskContent,
+    /// The folder the session was opened in, and the one it is in now.
+    opened: Option<PathBuf>,
+    now: Option<PathBuf>,
+    /// It is done in a folder outside `opened`.
+    elsewhere: bool,
+    prompt: Prompt,
+}
+
+/// The tool's own prompt for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Prompt {
+    /// There beside the card, one at a time in a session.
+    One,
+    /// There beside the card, as many as the session asks at once.
+    Each,
+    /// Only after the card is given up.
+    Held,
+}
+
 struct Open {
     key: Key,
-    helper: bool,
+    prompt: Prompt,
     /// The one it was opened in, while it is there.
     folder: Option<PathBuf>,
     about: &'static str,
@@ -202,7 +234,7 @@ pub async fn serve(
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
 ) {
-    let (a, key, mut rx) = match take(d, &ask) {
+    let (a, key, mut rx) = match hooked(d, &ask) {
         Ok(held) => held,
         Err(allow) => {
             reply(&mut w, allow).await;
@@ -211,7 +243,7 @@ pub async fn serve(
     };
     let end = wait(d, a, &key, &ask, &mut rx, &mut lines).await;
     d.asks.lock().unwrap().open.remove(&ask.id);
-    let over = |allow: Option<bool>, by: &str| ClientFrame::AskOver {
+    let ended = |allow: Option<bool>, by: &str| ClientFrame::AskOver {
         ask_id: ask.id,
         allow,
         by: by.into(),
@@ -224,31 +256,27 @@ pub async fn serve(
         End::Afar(allow) if reply(&mut w, Some(allow)).await => {
             ClientFrame::AskHeard { ask_id: ask.id }
         }
-        End::Here(allow) if reply(&mut w, Some(allow)).await => over(Some(allow), "desktop"),
+        End::Here(allow) if reply(&mut w, Some(allow)).await => ended(Some(allow), "desktop"),
         End::Terminal => {
             reply(&mut w, None).await;
             // The tool writes a no down a moment later.
             tokio::time::sleep(Duration::from_millis(300)).await;
-            over(Some(!refused()), "terminal")
+            ended(Some(!refused()), "terminal")
         }
         End::Afar(_) | End::Here(_) | End::Left => {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            over(refused().then_some(false), "terminal")
+            ended(refused().then_some(false), "terminal")
         }
         End::Nobody => {
             reply(&mut w, None).await;
-            over(None, "terminal")
+            ended(None, "terminal")
         }
         End::SignedOut => {
             reply(&mut w, None).await;
             return;
         }
     };
-    info!(ask = %ask.id, session = %key.1, end = %serde_json::to_string(&frame).unwrap_or_default(), "ask over");
-    let mut asks = d.asks.lock().unwrap();
-    d.send_frame(frame.clone());
-    asks.ended.push_front((ask.id, frame));
-    asks.ended.truncate(KEEP_ENDED);
+    over(d, ask.id, frame);
 }
 
 async fn reply(w: &mut OwnedWriteHalf, allow: Option<bool>) -> bool {
@@ -259,16 +287,9 @@ async fn reply(w: &mut OwnedWriteHalf, allow: Option<bool>) -> bool {
 
 type Held = (&'static dyn Adapter, Key, mpsc::UnboundedReceiver<Said>);
 
-/// Keep the ask and tell the server; `Err` is an answer for right now.
-fn take(d: &D, ask: &Asked) -> Result<Held, Option<bool>> {
+/// Keep what the hook asks; `Err` is an answer for right now.
+fn hooked(d: &D, ask: &Asked) -> Result<Held, Option<bool>> {
     let a = adapters::get(&ask.tool).ok_or(None)?;
-    let signed_in = d.creds().is_some() && {
-        let l = d.link.lock().unwrap();
-        !l.revoked && l.outdated.is_none()
-    };
-    if !signed_in {
-        return Err(None);
-    }
     let session = a.current_id(&ask.session_id);
     let key = (
         ask.tool.clone(),
@@ -284,52 +305,178 @@ fn take(d: &D, ask: &Asked) -> Result<Held, Option<bool>> {
             .and_then(adapters::openable)
     };
     let (about, content) = a.asked(&ask.name, &ask.input, now.as_deref()).ok_or(None)?;
+    let card = Card {
+        id: ask.id,
+        key: key.clone(),
+        about,
+        content,
+        opened: ask.transcript.as_deref().and_then(|t| a.opened_in(t)),
+        now,
+        elsewhere: false,
+        prompt: if ask.helper {
+            Prompt::Held
+        } else {
+            Prompt::One
+        },
+    };
+    Ok((a, key, take(d, card)?))
+}
+
+/// Keep the ask and tell the server; `Err` is an answer for right now.
+fn take(d: &D, card: Card) -> Result<mpsc::UnboundedReceiver<Said>, Option<bool>> {
+    let signed_in = d.creds().is_some() && {
+        let l = d.link.lock().unwrap();
+        !l.revoked && l.outdated.is_none()
+    };
+    if !signed_in {
+        return Err(None);
+    }
+    let Card { id, key, about, .. } = card;
     // An agent can take its session to another folder, so what counts is the
     // one the person opened it in.
-    let opened = ask.transcript.as_deref().and_then(|t| a.opened_in(t));
-    let folder = opened
+    let folder = card
+        .opened
         .and_then(adapters::openable)
-        .filter(|f| now.as_ref().is_some_and(|n| n.starts_with(f)));
-    if folder.as_ref().is_some_and(|f| free(&d.home).contains(f)) && covered(about, &content) {
-        info!(ask = %ask.id, session = %key.1, about, "allowed: this folder no longer asks");
+        .filter(|f| card.now.as_ref().is_some_and(|n| n.starts_with(f)));
+    let free = folder.as_ref().is_some_and(|f| free(&d.home).contains(f));
+    if free && !card.elsewhere && covered(about, &card.content) {
+        info!(ask = %id, session = %key.1, about, "allowed: this folder no longer asks");
         return Err(Some(true));
     }
-    if ask.helper && person::is_here() {
+    if card.prompt == Prompt::Held && person::is_here() {
         return Err(None);
     }
     d.flush_presence();
-    let partial = content.more.is_some();
+    let partial = card.content.more.is_some();
     let frame = ClientFrame::Ask {
-        ask_id: ask.id,
+        ask_id: id,
         tool: key.0.clone(),
         session_id: key.1.clone(),
         about: about.into(),
-        content: serde_json::to_value(&content).unwrap_or_default(),
+        content: serde_json::to_value(&card.content).unwrap_or_default(),
         partial,
     };
-    info!(ask = %ask.id, session = %key.1, about, partial, helper = ask.helper, "ask");
+    info!(ask = %id, tool = key.0, session = %key.1, about, partial, "ask");
     let (tx, rx) = mpsc::unbounded_channel();
     let mut asks = d.asks.lock().unwrap();
-    if !ask.helper {
-        // A session shows one prompt at a time.
-        for o in asks.open.values().filter(|o| !o.helper && o.key == key) {
+    if card.prompt == Prompt::One {
+        let before = asks.open.values();
+        for o in before.filter(|o| o.prompt == Prompt::One && o.key == key) {
             let _ = o.tx.send(Said::Past);
         }
     }
     d.send_frame(frame.clone());
     asks.open.insert(
-        ask.id,
+        id,
         Open {
-            key: key.clone(),
-            helper: ask.helper,
-            folder: folder.filter(|f| now.as_ref() == Some(f)),
+            key,
+            prompt: card.prompt,
+            folder: folder.filter(|f| card.now.as_ref() == Some(f)),
             about,
             partial,
             frame,
             tx,
         },
     );
-    Ok((a, key, rx))
+    Ok(rx)
+}
+
+/// Tell the server how it ended.
+fn over(d: &D, id: Uuid, frame: ClientFrame) {
+    info!(ask = %id, end = %serde_json::to_string(&frame).unwrap_or_default(), "ask over");
+    let mut asks = d.asks.lock().unwrap();
+    d.send_frame(frame.clone());
+    asks.ended.push_front((id, frame));
+    asks.ended.truncate(KEEP_ENDED);
+}
+
+/// What the tools that need no hook ask, as long as the daemon runs.
+pub async fn watch(d: D) {
+    let (tx, mut asked) = mpsc::unbounded_channel();
+    for a in adapters::all() {
+        tokio::spawn(a.asks(tx.clone()));
+    }
+    drop(tx);
+    while let Some(ask) = asked.recv().await {
+        tokio::spawn(follow(d.clone(), ask));
+    }
+}
+
+/// One of them, to its end. Leaving early gives it back to the tool's own
+/// prompt, which was there all along.
+async fn follow(d: D, mut ask: adapters::Ask) {
+    let id = ask.id;
+    let key = (ask.tool.to_string(), ask.session_id);
+    // One that asks as soon as it is opened is found a moment later.
+    let found = async {
+        while !d
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|e| e.online)
+        {
+            tokio::time::sleep(LOOK).await;
+        }
+    };
+    if timeout(FOUND, found).await.is_err() {
+        return;
+    }
+    let card = Card {
+        id,
+        key,
+        about: ask.about,
+        content: ask.content,
+        opened: Some(ask.opened),
+        now: adapters::openable(ask.now),
+        elsewhere: ask.elsewhere,
+        prompt: Prompt::Each,
+    };
+    let mut rx = match take(&d, card) {
+        Ok(rx) => rx,
+        Err(allow) => {
+            if let Some(allow) = allow {
+                let _ = ask.answer.send(allow);
+            }
+            return;
+        }
+    };
+    let (allow, by) = tokio::select! {
+        said = rx.recv() => match said {
+            Some(Said::Afar(allow)) => (allow, None),
+            Some(Said::Here(allow)) => (allow, Some("desktop")),
+            Some(Said::Past) | None => return,
+        },
+        end = &mut ask.over => {
+            d.asks.lock().unwrap().open.remove(&id);
+            return over(&d, id, there(id, end.ok()));
+        }
+    };
+    d.asks.lock().unwrap().open.remove(&id);
+    let _ = ask.answer.send(allow);
+    let end = timeout(HEARD, ask.over).await.ok().and_then(Result::ok);
+    let frame = match (end, by) {
+        (Some(Over::Heard), None) => ClientFrame::AskHeard { ask_id: id },
+        (Some(Over::Heard), Some(by)) => ClientFrame::AskOver {
+            ask_id: id,
+            allow: Some(allow),
+            by: by.into(),
+        },
+        (end, _) => there(id, end),
+    };
+    over(&d, id, frame);
+}
+
+/// It ended at the tool's own prompt.
+fn there(ask_id: Uuid, end: Option<Over>) -> ClientFrame {
+    ClientFrame::AskOver {
+        ask_id,
+        allow: match end {
+            Some(Over::There(allow)) => Some(allow),
+            _ => None,
+        },
+        by: "terminal".into(),
+    }
 }
 
 /// Whether a folder that no longer asks lets this pass. Files elsewhere are

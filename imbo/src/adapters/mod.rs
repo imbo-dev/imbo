@@ -32,6 +32,8 @@ use imbo_proto::api::{AskContent, AskFile, MessageView};
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 use crate::local::Local;
 use crate::paths::Home;
@@ -310,6 +312,35 @@ pub enum Doing {
     Waiting(String),
 }
 
+/// Something a session waits for a yes or no to, from a tool whose own
+/// prompt is open the whole time (FLOW-ASK).
+pub struct Ask {
+    pub id: Uuid,
+    pub tool: &'static str,
+    pub session_id: String,
+    /// One of [`imbo_proto::api::ASKS`].
+    pub about: &'static str,
+    pub content: AskContent,
+    /// The folder the session was opened in, and the one it is in now.
+    pub opened: PathBuf,
+    pub now: PathBuf,
+    /// A command that runs outside `opened`.
+    pub elsewhere: bool,
+    /// Dropped when it is left to the tool's prompt.
+    pub answer: oneshot::Sender<bool>,
+    /// Dropped when nobody can answer any more.
+    pub over: oneshot::Receiver<Over>,
+}
+
+/// How an [`Ask`] ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Over {
+    /// The tool took the answer.
+    Heard,
+    /// It was answered at the tool's own prompt.
+    There(bool),
+}
+
 pub trait Adapter: Send + Sync {
     /// Tool ID, the part before `:` in an actor.
     fn id(&self) -> &'static str;
@@ -526,6 +557,12 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Pass on what its sessions ask, for a tool that says so by itself
+    /// rather than through a hook, as long as the daemon runs.
+    fn asks(&'static self, _to: mpsc::UnboundedSender<Ask>) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// The folder the session with this record was opened in. Its process
     /// may have moved on since: the agent can take it to another worktree.
     fn opened_in(&self, _transcript: &Path) -> Option<PathBuf> {
@@ -729,6 +766,16 @@ fn unseen(c: char) -> bool {
 
 /// A changed file and its lines, `path` as people write it from `folder`.
 fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> AskFile {
+    let (removed, added) = lines_changed(before, after);
+    AskFile {
+        path: written(path, folder),
+        added,
+        removed,
+    }
+}
+
+/// `path` as people write it from `folder`.
+fn written(path: &Path, folder: Option<&Path>) -> String {
     // Only a file that is already there has a real path of its own.
     let real = std::fs::canonicalize(path).or_else(|_| {
         let (dir, name) = (path.parent(), path.file_name());
@@ -736,16 +783,38 @@ fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> Ask
         std::io::Result::Ok(dir.join(name.unwrap_or_default()))
     });
     let real = real.unwrap_or_else(|_| path.into());
-    let (removed, added) = lines_changed(before, after);
-    let path = match folder.and_then(|f| real.strip_prefix(f).ok()) {
+    visible(&match folder.and_then(|f| real.strip_prefix(f).ok()) {
         Some(inside) => inside.display().to_string(),
         None => crate::paths::tilde(&real),
+    })
+}
+
+/// A command and why it is run.
+fn command(text: &str, why: Option<&str>) -> (&'static str, AskContent) {
+    let (command, more) = shown(text);
+    let content = AskContent {
+        command: Some(command),
+        why: why.map(visible),
+        more,
+        ..Default::default()
     };
-    AskFile {
-        path: visible(&path),
-        added,
-        removed,
-    }
+    ("command", content)
+}
+
+/// Another tool and what it is given.
+fn other(name: &str, given: &Value) -> (&'static str, AskContent) {
+    let given = given.as_object().into_iter().flatten();
+    let given = given.map(|(k, v)| match v.as_str() {
+        Some(s) => format!("\n{k}: {s}"),
+        None => format!("\n{k}: {v}"),
+    });
+    let (text, more) = shown(&format!("{name}{}", given.collect::<String>()));
+    let content = AskContent {
+        text: Some(text),
+        more,
+        ..Default::default()
+    };
+    ("other", content)
 }
 
 /// Lines taken out of and put into `before` to make `after`, but for those

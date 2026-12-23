@@ -431,7 +431,10 @@ fn say(st: &St, jobs: &[Job]) {
             st.events.send(j.account_id, "programs");
         }
     }
-    st.jobs.work.notify_one();
+    // The worker says what it did too: for nothing it would wake itself.
+    if !jobs.is_empty() {
+        st.jobs.work.notify_one();
+    }
 }
 
 // ---- The worker ----
