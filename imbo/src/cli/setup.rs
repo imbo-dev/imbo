@@ -198,7 +198,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     let mut connected = vec![];
     for (a, bin, more) in &chosen {
         let sp = Step::start(format!("Connecting {}", a.name()));
-        match a.connect(&home, bin) {
+        match adapters::connect(&home, *a, bin) {
             Ok(done) => {
                 connected.push(a.id());
                 sp.done(format!("{} connected  {}", a.name(), ui::dim(done.detail)));
@@ -365,7 +365,7 @@ fn reconnect(home: &Home) -> bool {
             Install::Found(_) if a.more(home).is_some_and(|m| !m.optional) => {
                 ui::warn_line(&format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))
             }
-            Install::Found(bin) => match a.connect(home, &bin) {
+            Install::Found(bin) => match adapters::connect(home, a, &bin) {
                 Ok(done) => {
                     reconnected = true;
                     ui::ok_line(&format!(

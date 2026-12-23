@@ -163,7 +163,9 @@ def case_asks():
     ok("说不改：跳过，照旧没动", r == {"state": "skipped"} and files() == n and not told(app), r)
     r = connect("copilot-cli", True)
     ok("说改：接上，他原来的设置还在", r == {"state": "connected"} and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
-    ok("再接一次就不问了", connect("copilot-cli") == {"state": "connected"})
+    kept = f"{HOME}/state/before/copilot-cli/settings.json"
+    ok("改之前的那份留着，只有本人读得到", json.load(open(kept)) == {"theme": "dark"} and os.stat(kept).st_mode & 0o777 == 0o600, oct(os.stat(kept).st_mode))
+    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == {"state": "connected"} and json.load(open(kept)) == {"theme": "dark"})
 
     config = lambda: open(f"{H}/.kimi-code/config.toml").read()
     r = connect("kimi-code")
@@ -208,10 +210,13 @@ def case_open():
     try:
         got = until(lambda: (n := found()["kimi-code"]["sessions"]) == 2 and n)
         ok("两个终端窗口算两个，它们自己起的帮手不另算，不在终端里的不算", got == 2, found()["kimi-code"])
-        connect("kimi-code")
+        r = connect("kimi-code", False)
+        ok("它们 Imbo 看不见，说要重开", r == {"state": "connected", "reopen": True}, r)
         for i in range(3):
             A.local(op="fake_session", tool="kimi-code", session_id=f"s{i}", title=f"会话{i}")
         ok("接上以后有后台里的会话，算多的那个数", found()["kimi-code"]["sessions"] == 3, found()["kimi-code"])
+        r = connect("kimi-code", False)
+        ok("都看得见了，就不用重开", r == {"state": "connected"}, r)
     finally:
         for pid, fd in kids:
             os.killpg(pid, signal.SIGKILL)

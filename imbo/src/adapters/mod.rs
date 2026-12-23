@@ -253,6 +253,30 @@ pub enum Paste {
     Path(&'static str),
 }
 
+/// Connect Imbo to `a`. The files this changes are kept as they were, in
+/// `~/.imbo/state/before/<tool>/`.
+pub fn connect(home: &Home, a: &dyn Adapter, bin: &Path) -> Result<Connected, String> {
+    let files = a.changes().into_iter();
+    let before: Vec<_> = files
+        .filter_map(|(path, _)| Some((std::fs::read(&path).ok()?, path)))
+        .collect();
+    let done = a.connect(home, bin);
+    let dir = home.state().join("before").join(a.id());
+    for (was, path) in before {
+        if std::fs::read(&path).ok().as_ref() != Some(&was)
+            && let Some(name) = path.file_name()
+        {
+            let kept = std::fs::create_dir_all(&dir)
+                .map_err(Into::into)
+                .and_then(|()| crate::paths::write_private(&dir.join(name), &was));
+            if let Err(e) = kept {
+                tracing::warn!(file = %path.display(), error = %e, "couldn't keep a copy");
+            }
+        }
+    }
+    done
+}
+
 /// What `imbo setup` shows once a tool is connected.
 pub struct Connected {
     /// Shown after "<tool> connected".

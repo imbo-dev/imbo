@@ -286,6 +286,10 @@ pub enum ToolConnected {
         /// Still to be asked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         more: Option<MoreChange>,
+        /// Sessions are open that Imbo doesn't see until they are opened
+        /// again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reopen: bool,
     },
     /// Not connected before there is an answer to this.
     Asks {

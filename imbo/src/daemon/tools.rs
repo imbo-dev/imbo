@@ -16,12 +16,7 @@ use crate::adapters::{self, Adapter, Change, Install, More};
 use crate::paths::{Home, tilde};
 
 pub async fn find(d: &D) -> Vec<LocalTool> {
-    let mut open: HashMap<String, u32> = HashMap::new();
-    let sessions = d.sessions.lock().unwrap().list();
-    for s in sessions.into_iter().filter(|s| s.online) {
-        *open.entry(s.tool).or_default() += 1;
-    }
-    let home = d.home.clone();
+    let (home, open) = (d.home.clone(), known(d));
     let found = spawn_blocking(move || {
         learn_folders(&home);
         installed(&home, &open)
@@ -35,8 +30,15 @@ pub async fn connect(d: &D, a: &'static dyn Adapter, more: Option<bool>) -> Tool
     // Some of them change the same file.
     static ONE: Mutex<()> = Mutex::const_new(());
     let _one = ONE.lock().await;
-    let home = d.home.clone();
-    let how = spawn_blocking(move || connect_one(&home, a, more)).await;
+    let (home, open) = (d.home.clone(), known(d));
+    let how = spawn_blocking(move || {
+        let mut how = connect_one(&home, a, more);
+        if let ToolConnected::Connected { reopen, .. } = &mut how {
+            *reopen = adapters::windows().get(a.id()) > open.get(a.id());
+        }
+        how
+    })
+    .await;
     let how = how.unwrap_or_else(|e| ToolConnected::Failed { why: e.to_string() });
     match &how {
         ToolConnected::Failed { why } => warn!(tool = a.id(), %why, "couldn't connect"),
@@ -49,6 +51,16 @@ pub async fn connect(d: &D, a: &'static dyn Adapter, more: Option<bool>) -> Tool
         _ => {}
     }
     how
+}
+
+/// How many sessions of each tool Imbo knows to be open.
+fn known(d: &D) -> HashMap<String, u32> {
+    let mut open = HashMap::new();
+    let sessions = d.sessions.lock().unwrap().list();
+    for s in sessions.into_iter().filter(|s| s.online) {
+        *open.entry(s.tool).or_default() += 1;
+    }
+    open
 }
 
 /// The tools installed here, `open` being the sessions Imbo knows of. All are
@@ -101,7 +113,7 @@ fn connect_one(home: &Home, a: &dyn Adapter, more: Option<bool>) -> ToolConnecte
             Some(true) => {}
         }
     }
-    let mut warning = match a.connect(home, &bin) {
+    let mut warning = match adapters::connect(home, a, &bin) {
         Ok(done) => done.warning,
         Err(why) => return ToolConnected::Failed { why },
     };
@@ -116,6 +128,7 @@ fn connect_one(home: &Home, a: &dyn Adapter, more: Option<bool>) -> ToolConnecte
     ToolConnected::Connected {
         warning,
         more: ask.filter(|_| more.is_none()).as_ref().map(told),
+        reopen: false,
     }
 }
 
