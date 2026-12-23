@@ -9,6 +9,7 @@ use imbo_proto::api::{
 };
 use imbo_proto::{MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES};
 use sqlx::PgPool;
+use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::avatar;
@@ -65,6 +66,8 @@ struct MessageRow {
     quote: Option<i64>,
     quote_text: Option<String>,
     forward_id: Option<i64>,
+    /// People in it by number alone.
+    event: Option<Json<ChatEvent>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -157,7 +160,7 @@ pub async fn messages(
                 ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
                 c.account_lo, c.account_hi,
                 m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool, ta.avatar AS to_avatar,
-                m.quote, m.quote_text, m.forward_id
+                m.quote, m.quote_text, m.forward_id, CASE WHEN $2 THEN m.event END AS event
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
          LEFT JOIN chat_groups g ON g.id = c.in_group
@@ -170,10 +173,12 @@ pub async fn messages(
          ORDER BY m.id",
     )
     .bind(ids)
+    .bind(channels)
     .fetch_all(db)
     .await?;
 
-    // Names of the "other side" of direct conversations.
+    // Names of the "other side" of direct conversations, and of both in
+    // what happened there.
     let mut peer_ids: Vec<i32> = rows
         .iter()
         .filter_map(|r| match (r.account_lo, r.account_hi) {
@@ -181,6 +186,9 @@ pub async fn messages(
             _ => None,
         })
         .collect();
+    if rows.iter().any(|r| r.event.is_some()) {
+        peer_ids.push(viewer);
+    }
     peer_ids.sort_unstable();
     peer_ids.dedup();
     let names: HashMap<i32, String> = if peer_ids.is_empty() {
@@ -334,7 +342,12 @@ pub async fn messages(
                     .zip(r.closes_title)
                     .filter(|_| channels)
                     .map(|(id, title)| TopicRef { id, title }),
-                event: None,
+                event: r.event.map(|Json(mut e)| {
+                    for who in e.by.iter_mut().chain(&mut e.accounts) {
+                        who.name = who.account.and_then(|id| names.get(&id)).cloned();
+                    }
+                    e
+                }),
                 enc: None,
                 forward,
                 from_me: r.from_account == viewer && r.from_agent_id.is_none(),
@@ -638,6 +651,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                             })
                         })
                         .collect(),
+                    group: None,
                 }),
             }
         })
@@ -788,13 +802,14 @@ const COUNTED: &str = "d.state <> 'canceled' AND CASE WHEN m.from_account = $2
            AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))))";
 
 /// Fill `receipts` for `viewer` (API-031, API-036). A message with nothing
-/// to count keeps none.
+/// to count keeps none, as does one nobody said.
 pub async fn with_receipts(
     db: &PgPool,
     messages: &mut [MessageView],
     viewer: i32,
 ) -> Result<(), sqlx::Error> {
-    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let said = messages.iter().filter(|m| m.event.is_none());
+    let ids: Vec<i64> = said.map(|m| m.id).collect();
     let sql = format!(
         "SELECT d.message_id, count(*) FILTER (WHERE d.state = 'delivered'), count(*)
          FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN agents a ON a.id = d.agent_id

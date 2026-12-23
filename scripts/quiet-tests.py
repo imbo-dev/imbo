@@ -448,6 +448,21 @@ def case_badge():
     do("POST", f"/v1/conversations/{d}/read", WEB["alice"], {"up_to": say("bob", A["alice"], "b-8")})
     say("bob", A["alice"], "b-9")
     ok("读过的不算", n("b-9") == [2], n("b-9"))
+    P.extra("dave")
+    WEB["dave"] = P.app_token("dave@imbo.test")
+    do("POST", "/v1/contacts/requests", WEB["dave"], {"account_id": A["alice"]})
+    his = do("POST", "/v1/groups", WEB["bob"], {"name": "bob 的"})["group"]["id"]
+    do("POST", f"/v1/groups/{his}/invites", WEB["bob"], {"account_id": A["alice"]})
+    do("PATCH", f"/v1/groups/{g['id']}", WEB["alice"], {"discoverable": True})
+    do("POST", f"/v1/groups/{g['id']}/join-requests", WEB["dave"], {})
+    do("POST", f"/v1/conversations/{d}/read", WEB["alice"], {"up_to": say("bob", A["alice"], "b-10")})
+    last = say("bob", A["alice"], "b-11")
+    ok("加联系人、请我进群、想进我管的群各算一条，群静音了也算", n("b-11") == [1 + 1 + 3], n("b-11"))
+    asked = do("GET", "/v1/requests?include=join", WEB["alice"])["requests"]
+    do("POST", f"/v1/requests/{asked[0]['id']}/decline", WEB["alice"])
+    do("POST", f"/v1/conversations/{d}/read", WEB["alice"], {"up_to": last})
+    say("bob", A["alice"], "b-12")
+    ok("答掉一条就少一条", n("b-12") == [1 + 1 + 2], n("b-12"))
 
 
 def main():

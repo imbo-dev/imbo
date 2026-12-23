@@ -323,7 +323,8 @@ pub struct RequestsQuery {
 
 /// The owner and admins of a group, in person, see and handle its join
 /// requests (RULE-024).
-const HANDLES_JOIN: &str = "EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = r.group_id
+pub(crate) const HANDLES_JOIN: &str =
+    "EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = r.group_id
         AND m.account_id = $1 AND m.role IN ('owner', 'admin'))";
 
 pub async fn list_requests(

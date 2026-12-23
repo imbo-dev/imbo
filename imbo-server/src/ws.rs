@@ -12,6 +12,7 @@ use imbo_proto::api::{Account, DeviceTool, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
 use imbo_proto::text::{clean_title, short_id, strip_control};
 use imbo_proto::{ErrorCode, Problem};
+use sqlx::PgPool;
 use sqlx::types::Json;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -108,6 +109,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         .bind(device)
         .execute(&st.db)
         .await;
+        let _ = seen(&st.db, &[device]).await;
         // Anything in flight comes back immediately for the next connection.
         let back: Vec<(i64, Uuid)> = sqlx::query_as(
             "UPDATE deliveries d SET state = 'pending', next_push_at = now()
@@ -125,6 +127,15 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         st.events.send(account, "devices");
     }
     info!(%device, "device disconnected");
+}
+
+/// These computers were there until now.
+pub async fn seen(db: &PgPool, devices: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE devices SET last_seen_at = now() WHERE id = ANY($1)")
+        .bind(devices)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// A computer's tools as stored: no more than 64, several times what Imbo works with.

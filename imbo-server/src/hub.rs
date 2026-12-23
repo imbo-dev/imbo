@@ -89,6 +89,10 @@ impl Hub {
         self.conns.lock().unwrap().contains_key(&device)
     }
 
+    pub fn devices(&self) -> Vec<Uuid> {
+        self.conns.lock().unwrap().keys().copied().collect()
+    }
+
     pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>, wakes: Vec<String>) {
         if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
             c.spawn = tools;

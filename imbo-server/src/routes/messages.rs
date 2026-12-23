@@ -354,11 +354,16 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
                     peer,
                     agent: (*one).clone(),
                 }),
-                [] => Err(err(
-                    ErrorCode::SessionNotFound,
-                    format!("{} has no session called \"{session}\".", peer.name),
-                )
-                .candidates(session_candidates(&peer, &agents))),
+                [] => {
+                    // None of theirs is there for someone they block.
+                    safety::check_blocks(&mut *db.acquire().await?, me.id, peer.id, &peer.name)
+                        .await?;
+                    Err(err(
+                        ErrorCode::SessionNotFound,
+                        format!("{} has no session called \"{session}\".", peer.name),
+                    )
+                    .candidates(session_candidates(&peer, &agents)))
+                }
                 many => {
                     let rows: Vec<AgentRow> = many.iter().map(|a| (*a).clone()).collect();
                     let mut c = session_candidates(&peer, &rows);

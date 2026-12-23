@@ -208,6 +208,8 @@ async fn serve() -> anyhow::Result<()> {
         info!(%listen, "listening (plain HTTP)");
         axum_server::bind(listen).handle(shutdown).serve(make).await
     };
+    // All of them at once: their connections end with this process.
+    let _ = ws::seen(&database.pool, &state.hub.devices()).await;
     result.context("server")?;
     database.close().await;
     Ok(())

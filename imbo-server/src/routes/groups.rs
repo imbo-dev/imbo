@@ -7,9 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use imbo_proto::api::{
-    AccountRef, AgentRef, CreateGroupBody, GroupHit, GroupRef, GroupResponse, GroupSearchResponse,
-    GroupView, GroupsResponse, InviteBody, MemberRef, MySessionsResponse, RequestItem,
-    RequestResponse, SessionsBody,
+    AccountRef, AgentRef, ChatEvent, CreateGroupBody, GroupHit, GroupRef, GroupResponse,
+    GroupSearchResponse, GroupView, GroupsResponse, InviteBody, MemberRef, Mention,
+    MySessionsResponse, RequestItem, RequestResponse, SessionsBody,
 };
 use imbo_proto::text::validate_group_name;
 use imbo_proto::{ErrorCode, MAX_NOTE_CHARS, TOOL_TERMINAL};
@@ -190,15 +190,38 @@ pub(super) async fn close_requests(tx: &mut PgConnection, gid: i32) -> Result<()
     Ok(())
 }
 
+/// `who` was removed from a group, or without it the group was dissolved: by
+/// someone, or with its owner's account.
+pub(super) fn ended(group: GroupRef, by: Option<i32>, who: Option<i32>) -> ChatEvent {
+    let person = |id| Mention {
+        account: Some(id),
+        ..Default::default()
+    };
+    ChatEvent {
+        kind: if who.is_some() {
+            "removed"
+        } else {
+            "dissolved"
+        }
+        .into(),
+        by: by.map(person),
+        accounts: who.map(person).into_iter().collect(),
+        sessions: vec![],
+        group: Some(group),
+    }
+}
+
 /// A notice from the owner into `to`'s inbox, in the two accounts' direct
 /// conversation (ADR-028); `via` is where the owner did it, if they did.
-/// Returns the inbox agent and the message.
+/// Clients that know events are told `event`, the others `body`. Returns the
+/// inbox agent and the message.
 pub(super) async fn post_notice(
     tx: &mut PgConnection,
     from: i32,
     via: Option<&str>,
     to: i32,
     body: String,
+    event: &ChatEvent,
 ) -> ApiResult<(Uuid, i64)> {
     let (lo, hi) = (from.min(to), from.max(to));
     sqlx::query(
@@ -228,8 +251,8 @@ pub(super) async fn post_notice(
     .fetch_one(&mut *tx)
     .await?;
     let message: i64 = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_via, to_agent_id, body, client_msg_id)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        "INSERT INTO messages (conversation_id, from_account, from_via, to_agent_id, body, client_msg_id, event)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(conversation)
     .bind(from)
@@ -237,6 +260,7 @@ pub(super) async fn post_notice(
     .bind(inbox)
     .bind(body)
     .bind(format!("group-notice-{}", Uuid::now_v7()))
+    .bind(sqlx::types::Json(event))
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO deliveries (message_id, agent_id, account_id) VALUES ($1, $2, $3)")
@@ -730,7 +754,9 @@ pub async fn remove(
             "You were removed from group {} (#{}) by {}.",
             g.name, g.id, c.name
         );
-        notices.push(post_notice(&mut tx, c.account_id, Some(c.via()), target, body).await?);
+        let event = ended(g, Some(c.account_id), Some(target));
+        let via = Some(c.via());
+        notices.push(post_notice(&mut tx, c.account_id, via, target, body, &event).await?);
     }
     tx.commit().await?;
     delivery::notify_canceled(&st, canceled).await;
@@ -875,12 +901,14 @@ pub async fn dissolve(
     // RULE-008, RULE-014: inactive members get no notice (INV-014).
     let inactive = safety::inactive_in(&mut tx, &st.cfg, &others).await?;
     let mut notices = vec![];
+    let body = format!("Group {} (#{}) was dissolved by {}.", g.name, g.id, c.name);
+    let event = ended(g, Some(c.account_id), None);
     for to in others {
         if inactive.contains(&to) {
             continue;
         }
-        let body = format!("Group {} (#{}) was dissolved by {}.", g.name, g.id, c.name);
-        notices.push(post_notice(&mut tx, c.account_id, Some(c.via()), to, body).await?);
+        let (via, body) = (Some(c.via()), body.clone());
+        notices.push(post_notice(&mut tx, c.account_id, via, to, body, &event).await?);
     }
     tx.commit().await?;
     delivery::notify_canceled(&st, canceled).await;

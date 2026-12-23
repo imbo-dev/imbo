@@ -718,7 +718,8 @@ pub struct MessageView {
     /// The topic it is the outcome of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes: Option<TopicRef>,
-    /// Nobody said it: something that happened here, with an empty `body`.
+    /// Nobody said it: something that happened here. `body` is empty, or for
+    /// one with a `group` the words a client without events shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<ChatEvent>,
     /// How the body is encrypted; missing for plain text. Nothing sends it
@@ -858,7 +859,7 @@ pub struct TopicCard {
 
 /// Something that happened in a conversation. `kind` is `migrated`,
 /// `joined`, `left`, `removed`, `created`, `archived`, `restored`, `pulled`,
-/// `reopened` or `moved`.
+/// `reopened` or `moved`, or `dissolved` in a direct one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatEvent {
     pub kind: String,
@@ -868,6 +869,11 @@ pub struct ChatEvent {
     pub accounts: Vec<Mention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<Mention>,
+    /// In a direct conversation: the group someone was `removed` from or that
+    /// was `dissolved`, as it was called then. Without `by` it went with its
+    /// owner's account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupRef>,
 }
 
 /// A message's read mark: `read` of the `total` places it went to have
