@@ -2204,3 +2204,68 @@ pub struct AsksResponse {
 pub struct AskResponse {
     pub ask: AskView,
 }
+
+// ---- drafts of what came of a topic (FLOW-DRAFT) ----
+
+/// The computer went away or its daemon started again.
+pub const DRAFT_LOST: &str = "lost";
+/// Not done in time.
+pub const DRAFT_SLOW: &str = "slow";
+/// The sign-in is out of usage for now.
+pub const DRAFT_QUOTA: &str = "quota";
+pub const DRAFT_SIGNED_OUT: &str = "signed_out";
+/// The sign-in's terms don't allow use by programs.
+pub const DRAFT_PLAN: &str = "plan";
+pub const DRAFT_OTHER: &str = "other";
+
+/// What a session of mine would write as a topic's close, for me to change
+/// and post. Only I see it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicDraft {
+    pub id: Uuid,
+    /// `writing`, `ready` or `failed`.
+    pub state: String,
+    pub session: AgentRef,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// With `failed`, one of the `DRAFT_` constants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What the tool said about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The newest message it was written from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to: Option<MessageId>,
+    /// How many messages it was written from, and how many older ones didn't
+    /// fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<i32>,
+    /// Messages in the topic since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// A session of mine in the topic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftSession {
+    #[serde(flatten)]
+    pub agent: AgentRef,
+    /// Why it can't write one now: `offline`, its computer is away;
+    /// `outdated`, that computer has an older Imbo; `tool`, its tool can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<TopicDraft>,
+    /// The first one writes it unless another is named.
+    pub sessions: Vec<DraftSession>,
+}

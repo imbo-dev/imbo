@@ -10,6 +10,7 @@ mod config;
 mod db;
 mod delivery;
 mod dev;
+mod drafts;
 mod error;
 mod events;
 mod forwards;

@@ -35,6 +35,7 @@ const AREAS: &[&str] = &[
     "receipts",
     "asks",
     "devices",
+    "drafts",
 ];
 /// Areas whose two-part notice says less than the three-part one that comes
 /// with it (migration 0023).
@@ -92,6 +93,15 @@ impl Events {
             account: account_id,
             area,
             about: None,
+        });
+    }
+
+    /// About one conversation, to the clients that know channels.
+    pub fn about(&self, account_id: i32, area: &'static str, conversation: i64) {
+        self.pass(Notice {
+            account: account_id,
+            area,
+            about: Some(conversation),
         });
     }
 
@@ -160,8 +170,8 @@ impl Notice {
     }
 }
 
-/// The frame for a change; `messages`, `receipts` and `likes` are about a
-/// conversation, `channels` about a group.
+/// The frame for a change; `messages`, `receipts`, `likes` and `drafts` are
+/// about a conversation, `channels` about a group.
 fn frame((area, about): Change) -> String {
     let mut v = serde_json::json!({ "type": "changed", "area": area });
     if let Some(n) = about {

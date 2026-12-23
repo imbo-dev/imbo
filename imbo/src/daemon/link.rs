@@ -103,6 +103,8 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         jobs: d.jobs.lock().unwrap().ids(),
         asks: d.asks.lock().unwrap().ids(),
         spawning: d.spawns.lock().unwrap().ids(),
+        drafts: None,
+        drafting: vec![],
     };
     if sink
         .send(Message::Text(
@@ -276,6 +278,7 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(ask = %ask_id, allow, always, "ask answer");
             super::asks::answered(d, ask_id, allow, always);
         }
+        ServerFrame::Draft { .. } | ServerFrame::DraftStop { .. } => {}
     }
     true
 }

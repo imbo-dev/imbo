@@ -3,7 +3,7 @@ mod app;
 pub(crate) mod auth;
 pub(crate) mod avatars;
 mod billing;
-mod channels;
+pub mod channels;
 mod contacts;
 mod conversations;
 mod files;
@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{asks, dev, events, jobs, qr, ws};
+use crate::{asks, dev, drafts, events, jobs, qr, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -121,6 +121,10 @@ pub fn router(st: St) -> Router {
         .route("/v1/topics/{id}", patch(channels::retitle))
         .route("/v1/topics/{id}/close", post(channels::close))
         .route("/v1/topics/{id}/reopen", post(channels::reopen))
+        .route(
+            "/v1/topics/{id}/draft",
+            get(drafts::get).post(drafts::ask).delete(drafts::discard),
+        )
         .route("/v1/temps", post(channels::open_temp))
         .route("/v1/temps/{id}/channel", post(channels::to_channel))
         .route("/v1/links/{code}/join", post(links::join))

@@ -32,6 +32,9 @@ pub fn spawn_tasks(st: St) {
                 if let Err(e) = push_due(&st).await {
                     warn!(error = %e, "delivery.push");
                 }
+                if let Err(e) = crate::drafts::lose(&st).await {
+                    warn!(error = %e, "draft.lose");
+                }
             }
         });
     }
@@ -54,6 +57,9 @@ pub fn spawn_tasks(st: St) {
             }
             if let Err(e) = crate::asks::sweep(&st).await {
                 warn!(error = %e, "ask.cleanup");
+            }
+            if let Err(e) = crate::drafts::sweep(&st).await {
+                warn!(error = %e, "draft.cleanup");
             }
             match crate::forwards::sweep(&st.db, None).await {
                 Ok(n) if n > 0 => info!(deleted = n, "forward.cleanup"),
