@@ -10,6 +10,7 @@ use imbo_proto::frames::ActivityItem;
 use uuid::Uuid;
 
 use crate::auth::Caller;
+use crate::jobs::session_waits;
 use crate::state::St;
 
 /// By session, with the computer that said so.
@@ -26,20 +27,30 @@ impl Activities {
     pub fn stuck(&self) -> Vec<Uuid> {
         let map = self.0.lock().unwrap();
         map.iter()
-            .filter(|(_, (_, a))| a.state.as_deref() == Some(STUCK))
+            .filter(|(_, (_, a))| is_stuck(a))
             .map(|(id, _)| *id)
             .collect()
     }
 
-    /// It closed.
-    pub fn closed(&self, agent: Uuid) {
-        self.0.lock().unwrap().remove(&agent);
+    /// It closed. Returns whether it was stuck.
+    pub fn closed(&self, agent: Uuid) -> bool {
+        let was = self.0.lock().unwrap().remove(&agent);
+        was.is_some_and(|(_, a)| is_stuck(&a))
     }
 
-    /// The computer went away, or begins to tell again.
-    pub fn gone(&self, device: Uuid) {
-        self.0.lock().unwrap().retain(|_, (d, _)| *d != device);
+    /// The computer went away, or begins to tell again. Returns which of its
+    /// sessions were stuck.
+    pub fn gone(&self, device: Uuid) -> Vec<Uuid> {
+        let mut map = self.0.lock().unwrap();
+        let was = map.extract_if(|_, (d, _)| *d == device);
+        was.filter(|(_, (_, a))| is_stuck(a))
+            .map(|(id, _)| id)
+            .collect()
     }
+}
+
+fn is_stuck(a: &Activity) -> bool {
+    a.state.as_deref() == Some(STUCK)
 }
 
 pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::Result<()> {
@@ -56,6 +67,7 @@ pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::R
     .bind(&sessions)
     .fetch_all(&st.db)
     .await?;
+    let mut turned = vec![];
     for i in items {
         let is = |(_, tool, session): &&(Uuid, String, String)| {
             *tool == i.tool && *session == i.session_id
@@ -65,11 +77,14 @@ pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::R
         };
         let a = clean(i.activity);
         let mut map = st.activities.0.lock().unwrap();
-        map.insert(*agent, (caller.device_id, a.clone()));
+        let was = map.insert(*agent, (caller.device_id, a.clone()));
         drop(map);
+        if was.is_some_and(|(_, was)| is_stuck(&was)) != is_stuck(&a) {
+            turned.push(*agent);
+        }
         st.events.activity(caller.account_id, *agent, &a);
     }
-    Ok(())
+    session_waits(st, caller.account_id, &turned).await
 }
 
 /// Only what a client can show; what the step says is passed on as it is.

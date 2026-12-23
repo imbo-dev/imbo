@@ -9,7 +9,7 @@ devices hear of my new name, what becomes of a session nobody opens
 (FLOW-WAKE), and two computers with one sign-in, against the local server.
 
     . crates/scripts/local-env.sh
-    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me unanswered again crowded]
+    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me gone unanswered again crowded]
 
 Run it directly so uv supplies psycopg. Each case starts its own server and
 seed the way parity-tests.py does and writes its lines to
@@ -203,6 +203,28 @@ def case_me():
     ok("换头像也收到，联系人照旧收到", "contacts" in got[0] and "contacts" in got[1], got)
     sql("UPDATE accounts SET email = 'alice2@imbo.test' WHERE id = %s", A["alice"])
     ok("别的改动不发", not (got := mac.areas(1)), got)
+
+
+def case_gone():
+    """A job waits at a session that no longer counts by itself."""
+    T.up()
+    pc = J.Computer(J.home())
+    _, key, _ = J.add(pc)
+    app = P.app_token("dave@imbo.test")
+    id, actor = J.begin(pc, key)
+    session = actor.split(":")[1]
+    pc.send({"type": "ask", "ask_id": str(uuid.uuid4()), "tool": "claude-code", "session_id": session, "about": "command",
+             "content": {"command": "make"}, "partial": False})
+    pc.send({"type": "job_stuck", "job_id": id, "content": {"question": "Claude Code: approve Bash: make"}})
+    J.until(key, id, lambda j: j["state"] == "waiting")
+    n = lambda: next((p["questions"], p["on_cards"]) for p in do("GET", "/v1/programs", app)["programs"])
+    ok("会话算了一份，活不另算", n() == (1, 1), n())
+    sql("UPDATE agents SET online = false, last_online_at = now() - interval '8 days' WHERE session_id = %s", session)
+    ok("会话离线超过 7 天，活自己算", n() == (1, 0), n())
+    sql("UPDATE agents SET last_online_at = now() WHERE session_id = %s", session)
+    back = n()
+    sql("UPDATE devices SET revoked_at = now() WHERE id = (SELECT device_id FROM agents WHERE session_id = %s)", session)
+    ok("电脑登出了，活自己算", back == (1, 1) and n() == (1, 0), [back, n()])
 
 
 def closed(pc, who, title):
