@@ -346,6 +346,11 @@ async fn wait(
     rx: &mut mpsc::UnboundedReceiver<Said>,
     lines: &mut Lines<BufReader<OwnedReadHalf>>,
 ) -> End {
+    // The tools that ask know their sessions without it.
+    let folder = adapters::Folder {
+        path: PathBuf::new(),
+        config: PathBuf::new(),
+    };
     let mut look = tokio::time::interval(LOOK);
     let (mut shown, mut looks) = (false, 0u32);
     loop {
@@ -369,7 +374,7 @@ async fn wait(
             return End::Nobody;
         }
         if !ask.helper {
-            match a.doing(&key.1).await {
+            match a.doing(&folder, &key.1).await {
                 Some(Doing::Waiting(_)) => shown = true,
                 Some(_) if shown => return End::Terminal,
                 _ => {}

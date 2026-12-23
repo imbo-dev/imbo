@@ -223,6 +223,10 @@ impl Adapter for Grok {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["grok", "gork", "agent-host", "/.grok/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Grok Build  {}  mcp_servers.imbo, {RULE} and the listener command in permission.allow; {}  SessionStart, SessionEnd and Stop hooks",

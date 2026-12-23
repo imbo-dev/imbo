@@ -392,7 +392,11 @@ impl Adapter for Claude {
     /// From the session's own file, and for what it waits for, the file of
     /// the background service. Neither format is in Claude Code's public
     /// docs (risk in DESIGN §28).
-    fn doing<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<Doing>> {
+    fn doing<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Option<Doing>> {
         let at = self
             .sessions
             .lock()
@@ -458,6 +462,10 @@ impl Adapter for Claude {
 
     fn find(&self) -> Install {
         on_path("claude")
+    }
+
+    fn processes(&self) -> &'static [&'static str] {
+        &["claude", "/@anthropic-ai/claude-code/", "/claude/versions/"]
     }
 
     fn changes(&self) -> String {

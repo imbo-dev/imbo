@@ -288,6 +288,10 @@ impl Adapter for Qwen {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["qwen", "/@qwen-code/qwen-code/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Qwen Code  {}  mcpServers.imbo; {RULE} in permissions.allow; if you say yes below, `qwen sessions controllers add --label {LABEL}`",

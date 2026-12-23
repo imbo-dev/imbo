@@ -872,7 +872,7 @@ pub async fn dissolve(
     let canceled = cancel_group(&mut tx, g.id, None, "group_dissolved").await?;
     let others: Vec<i32> = members.into_iter().filter(|a| *a != c.account_id).collect();
     // RULE-008, RULE-014: inactive members get no notice (INV-014).
-    let inactive = safety::inactive(&st.db, &st.cfg, &others).await?;
+    let inactive = safety::inactive_in(&mut tx, &st.cfg, &others).await?;
     let mut notices = vec![];
     for to in others {
         if inactive.contains(&to) {

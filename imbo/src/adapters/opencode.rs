@@ -278,6 +278,10 @@ impl Adapter for Opencode {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["opencode", "opencode2", ".opencode"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "opencode  {}  mcp.servers.imbo (codemode off); \"imbo_*\": \"allow\" in permission",

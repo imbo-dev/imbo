@@ -26,6 +26,8 @@ import time
 import zlib
 from urllib.parse import quote
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("parity", os.path.join(HERE, "parity-tests.py"))
 P = importlib.util.module_from_spec(spec)
@@ -39,7 +41,7 @@ def api(who, method, path, body=None, session=None):
     h = {"content-type": "application/json", "authorization": f"Bearer {P.computer_token(f'{L}/{who}')}"}
     if session:
         h["imbo-actor-session"] = f"claude-code:{session}"
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
     r = c.getresponse()
     raw = r.read()
@@ -101,7 +103,7 @@ def png(w, h):
 
 def picture(who, g, raw):
     """`who` puts `raw` as the group's picture (API-056): (status, body)."""
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request("PUT", f"/v1/groups/{g}/avatar", body=raw,
               headers={"content-type": "image/png", "authorization": f"Bearer {P.computer_token(f'{L}/{who}')}"})
     r = c.getresponse()

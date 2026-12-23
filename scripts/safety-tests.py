@@ -34,9 +34,11 @@ import urllib.error
 import urllib.request
 import zlib
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 L, IMBO, S, M = os.environ["L"], os.environ["IMBO"], os.environ["S"], os.environ["M"]
 HERE = os.path.dirname(os.path.abspath(__file__))
-U = "http://127.0.0.1:18080"
+U = f"http://127.0.0.1:{PORT}"
 WEB = "https://app.imbo.dev"
 REPORT_EMAIL = "reports@imbo.test"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))

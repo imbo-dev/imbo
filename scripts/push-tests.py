@@ -21,6 +21,8 @@ import subprocess
 import sys
 import time
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("parity", os.path.join(HERE, "parity-tests.py"))
 P = importlib.util.module_from_spec(spec)
@@ -58,7 +60,7 @@ def mcp(who, args, sid):
 
 
 def put_avatar(token):
-    c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     c.request("PUT", "/v1/me/avatar", body=open(PNG, "rb").read(),
               headers={"authorization": f"Bearer {token}", "content-type": "image/png"})
     r = c.getresponse()

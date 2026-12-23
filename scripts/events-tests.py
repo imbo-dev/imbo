@@ -22,6 +22,8 @@ import subprocess
 import sys
 import time
 
+PORT = int(os.environ.get("IMBO_TEST_PORT", 18080))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("parity", os.path.join(HERE, "parity-tests.py"))
 P = importlib.util.module_from_spec(spec)
@@ -36,9 +38,9 @@ class Conn:
     server's frames."""
 
     def __init__(self, **headers):
-        self.sock = socket.create_connection(("127.0.0.1", 18080), timeout=5)
+        self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=5)
         key = base64.b64encode(os.urandom(16)).decode()
-        lines = ["GET /v1/events HTTP/1.1", "Host: 127.0.0.1:18080", "Upgrade: websocket",
+        lines = ["GET /v1/events HTTP/1.1", f"Host: 127.0.0.1:{PORT}", "Upgrade: websocket",
                  "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13",
                  *(f"{k}: {v}" for k, v in headers.items())]
         self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())

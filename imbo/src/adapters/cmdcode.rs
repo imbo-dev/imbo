@@ -142,9 +142,9 @@ impl Adapter for CmdCode {
         }
     }
 
-    /// It names itself this, whichever of its commands started it.
+    /// It calls itself `command-code`; its command, `cmd`, could be anyone's.
     fn processes(&self) -> &'static [&'static str] {
-        &["command-code"]
+        &["command-code", "commandcode", "/command-code/"]
     }
 
     fn changes(&self) -> String {

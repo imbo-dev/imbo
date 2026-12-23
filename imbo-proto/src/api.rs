@@ -1100,6 +1100,8 @@ pub struct TopicsResponse {
 pub struct OpenedResponse {
     pub conversation: Chat,
     pub message_id: MessageId,
+    /// How many sessions that message went to.
+    pub recipients: u32,
     pub created: bool,
 }
 
