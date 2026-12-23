@@ -1,19 +1,21 @@
 //! GitHub Copilot CLI: an extension Imbo writes joins each open session,
-//! offers Imbo's tools and opens a socket that messages go through.
-//! Extensions only run in Copilot CLI's experimental mode.
+//! offers Imbo's tools, opens a socket that messages go through and says
+//! what the session is at and what it asks for. Extensions only run in Copilot CLI's experimental
+//! mode.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
-use imbo_proto::local::LocalFile;
+use imbo_proto::api::{Activity, AskContent, MessageView, Step};
+use imbo_proto::local::{At, LocalFile};
 use serde_json::{Map, Value, json};
 
 use super::sockets::{Sockets, extension};
+use super::told::Told;
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, edit_json, env, on_path,
-    read_json, run, write_text,
+    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, changed, command,
+    edit_json, env, now, on_path, other, read_json, run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
@@ -24,10 +26,13 @@ const EXTENSION: &str = "user:imbo";
 
 pub static COPILOT: Copilot = Copilot {
     sessions: Sockets::new(imbo_proto::TOOL_COPILOT),
+    told: Told::new(),
 };
 
 pub struct Copilot {
     sessions: Sockets,
+    /// What the extension says they are at.
+    told: Told,
 }
 
 impl Adapter for Copilot {
@@ -97,7 +102,31 @@ impl Adapter for Copilot {
     }
 
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
-        Box::pin(async { Ok(self.sessions.discover().await) })
+        Box::pin(async {
+            let found = self.sessions.discover().await;
+            self.told.forget(|id| self.sessions.adopt(id).is_none());
+            Ok(found)
+        })
+    }
+
+    fn at(&self, session_id: &str, at: At) {
+        self.told.heard(session_id, at, |at| {
+            let s = at.step.as_ref()?;
+            step(&s.name, &s.input)
+        });
+    }
+
+    fn activity(&self, session_id: &str) -> Option<Activity> {
+        self.told.activity(session_id)
+    }
+
+    fn asked(
+        &self,
+        name: &str,
+        input: &Value,
+        folder: Option<&Path>,
+    ) -> Option<(&'static str, AskContent)> {
+        asked(name, input, folder?)
     }
 
     fn channel(&self, session_id: &str) -> &'static str {
@@ -193,6 +222,92 @@ impl Adapter for Copilot {
     }
 }
 
+/// What the request `r` of this kind wants to do, for a session opened in
+/// `folder`: Copilot CLI's `permissionRequest`. A yes is for this one.
+fn asked(kind: &str, r: &Value, folder: &Path) -> Option<(&'static str, AskContent)> {
+    // An organization wants the first at the computer, and a yes to the
+    // second also takes away the sandbox.
+    if r["managedApprovalRequired"] == true || r["requestSandboxBypass"] == true {
+        return None;
+    }
+    let given = |k: &str| r[k].as_str();
+    let why = given("intention");
+    Some(match kind {
+        "shell" => {
+            let text = given("fullCommandText")?;
+            match given("resolvedWorkingDirectory") {
+                // As a command it would go through unasked once its owner no
+                // longer wants to be asked in the session's folder.
+                Some(at) if Path::new(at) != folder => {
+                    let at = tilde(Path::new(at));
+                    other("shell", &json!({ "command": text, "folder": at }))
+                }
+                _ => command(text, why),
+            }
+        }
+        "write" => {
+            // Left out when Copilot CLI has no whole view of the change.
+            let mut files = vec![];
+            for edit in r["fileEdits"].as_array()? {
+                let (before, after) = (&edit["before"], &edit["after"]);
+                let text = |v: &Value| v["content"].as_str().unwrap_or_default().to_string();
+                let (old, new) = (before["path"].as_str(), after["path"].as_str());
+                match (old, new) {
+                    (Some(old), Some(new)) if old != new => {
+                        files.push(changed(old.as_ref(), Some(folder), &text(before), ""));
+                        files.push(changed(new.as_ref(), Some(folder), "", &text(after)));
+                    }
+                    _ => files.push(changed(
+                        old.or(new)?.as_ref(),
+                        Some(folder),
+                        &text(before),
+                        &text(after),
+                    )),
+                }
+            }
+            let content = AskContent {
+                files,
+                why: why.map(super::visible),
+                ..Default::default()
+            };
+            (!content.files.is_empty()).then_some(("edit", content))?
+        }
+        "mcp" => {
+            let tool = format!("{} · {}", given("serverName")?, given("toolName")?);
+            other(&tool, &r["args"])
+        }
+        "custom-tool" => other(given("toolName")?, &r["args"]),
+        "url" => other("web_fetch", &json!({ "url": given("url")? })),
+        _ => return None,
+    })
+}
+
+/// What a call of the tool `name` does; the extension names a tool of an MCP
+/// server `server · tool`.
+fn step(name: &str, args: &Value) -> Option<Step> {
+    let given = |k: &str| args[k].as_str();
+    Some(match name {
+        "bash" => now::command(given("command")?),
+        "create" | "edit" => now::file("edit", given("path")),
+        "apply_patch" => {
+            // Models that take free text send the patch by itself.
+            let patch = args.as_str().or(given("input")).or(given("patch"))?;
+            let mut lines = patch.lines();
+            now::file(
+                "edit",
+                lines.find_map(|l| Some(l.strip_prefix("*** ")?.split_once(" File: ")?.1)),
+            )
+        }
+        "view" => now::file("read", given("path")),
+        "web_fetch" => now::page(given("url")),
+        "grep" | "rg" | "glob" => now::search(given("pattern")),
+        "web_search" => now::search(given("query")),
+        _ => name
+            .contains(" · ")
+            .then(|| now::step("other", Some(name)))?,
+    })
+}
+
 /// From `GitHub Copilot CLI 1.0.129.`
 fn version(text: &str) -> Option<[u32; 3]> {
     let v = text.trim().strip_prefix("GitHub Copilot CLI ")?;
@@ -278,6 +393,131 @@ mod tests {
         assert_eq!(version("GitHub Copilot CLI 1.0.129.\n"), Some([1, 0, 129]));
         assert_eq!(version("GitHub Copilot CLI 1.1.0-2"), Some([1, 1, 0]));
         assert_eq!(version("copilot version: v1.34.1"), None);
+    }
+
+    #[test]
+    fn steps_are_told_in_the_words_of_every_tool() {
+        let said = |name: &str, args: Value| step(name, &args).map(|s| (s.about, s.text));
+        let is = |about: &str, text: &str| Some((about.to_string(), Some(text.to_string())));
+        let run = json!({ "command": "cd /w && pnpm test --run", "description": "Run tests" });
+        assert_eq!(said("bash", run), is("command", "pnpm test"));
+        let edit = json!({ "path": "/w/src/a.rs", "old_str": "x", "new_str": "y" });
+        assert_eq!(said("edit", edit), is("edit", "a.rs"));
+        let create = json!({ "path": "/w/b.md", "file_text": "x" });
+        assert_eq!(said("create", create), is("edit", "b.md"));
+        let patch = "*** Begin Patch\n*** Update File: src/c.rs\n@@\n-x\n+y\n*** End Patch";
+        for args in [json!(patch), json!({ "input": patch })] {
+            assert_eq!(said("apply_patch", args), is("edit", "c.rs"));
+        }
+        let view = json!({ "path": "/w/d.ts", "view_range": [1, 20] });
+        assert_eq!(said("view", view), is("read", "d.ts"));
+        let find = json!({ "pattern": "useCoupon", "path": "/w" });
+        assert_eq!(said("grep", find), is("search", "useCoupon"));
+        let page = json!({ "url": "https://docs.rs/tokio?q=1" });
+        assert_eq!(said("web_fetch", page), is("read", "docs.rs"));
+        let refund = json!({ "order": 1 });
+        assert_eq!(said("shop · refund", refund), is("other", "shop · refund"));
+        assert_eq!(said("report_intent", json!({ "intent": "x" })), None);
+    }
+
+    #[test]
+    fn a_card_shows_all_a_yes_would_allow() {
+        let dir = std::env::temp_dir().join(format!("imbo-copilot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let shell = |at: &Path| {
+            json!({
+                "kind": "shell", "fullCommandText": "rm -rf dist && pnpm build",
+                "intention": "Rebuild", "possiblePaths": ["dist"], "resolvedWorkingDirectory": at
+            })
+        };
+        let (about, c) = asked("shell", &shell(&dir), &dir).unwrap();
+        assert_eq!(about, "command");
+        assert_eq!(c.command.as_deref(), Some("rm -rf dist && pnpm build"));
+        assert_eq!(c.why.as_deref(), Some("Rebuild"));
+        // Elsewhere, the folder is on the card and it isn't a plain command.
+        let (about, c) = asked("shell", &shell("/etc".as_ref()), &dir).unwrap();
+        assert_eq!(about, "other");
+        assert!(c.text.unwrap().contains("folder: /etc"));
+
+        let side = |p: &str, text: &str| json!({ "path": dir.join(p), "content": text });
+        let write = json!({
+            "kind": "write", "fileName": "a.rs", "diff": "", "intention": "Fix",
+            "fileEdits": [
+                { "before": side("a.rs", "x\ny\n"), "after": side("a.rs", "x\nz\nw\n") },
+                { "after": side("new.rs", "1\n2\n") },
+                { "before": side("old.rs", "1\n") },
+                { "before": side("from.rs", "1\n"), "after": { "path": "/etc/to.rs", "content": "1\n2\n" } }
+            ]
+        });
+        let (about, c) = asked("write", &write, &dir).unwrap();
+        let files = c
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.added, f.removed));
+        assert_eq!(about, "edit");
+        let etc = std::fs::canonicalize("/etc").unwrap().join("to.rs");
+        assert_eq!(
+            files.collect::<Vec<_>>(),
+            [
+                ("a.rs", 2, 1),
+                ("new.rs", 2, 0),
+                ("old.rs", 0, 1),
+                ("from.rs", 0, 1),
+                (etc.to_str().unwrap(), 2, 0),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mcp = json!({ "serverName": "shop", "toolName": "refund", "args": { "order": 7 } });
+        let (about, c) = asked("mcp", &mcp, &dir).unwrap();
+        assert_eq!(about, "other");
+        assert_eq!(c.text.as_deref(), Some("shop · refund\norder: 7"));
+    }
+
+    #[test]
+    fn what_a_card_cant_show_whole_or_answer_gets_none() {
+        let dir = Path::new("/w");
+        let run = json!({ "fullCommandText": "ls" });
+        assert!(asked("shell", &run, dir).is_some());
+        for more in ["managedApprovalRequired", "requestSandboxBypass"] {
+            let mut run = run.clone();
+            run[more] = json!(true);
+            assert!(asked("shell", &run, dir).is_none(), "{more}");
+        }
+        let half = json!({ "fileName": "a.bin", "diff": "@@", "intention": "Edit" });
+        assert!(asked("write", &half, dir).is_none());
+        assert!(asked("shell", &json!({ "intention": "x" }), dir).is_none());
+        for kind in ["hook", "memory", "read", "extension-launch"] {
+            assert!(asked(kind, &json!({ "path": "/w/a" }), dir).is_none());
+        }
+    }
+
+    #[test]
+    fn a_session_is_at_what_the_extension_said_last() {
+        let copilot = Copilot {
+            sessions: Sockets::new(imbo_proto::TOOL_COPILOT),
+            told: Told::new(),
+        };
+        assert!(copilot.activity("s").is_none());
+        // As `tellOwner` writes it.
+        let at = |busy: bool| {
+            serde_json::from_value(json!({
+                "busy": busy, "since": "2026-12-23T01:00:00.000Z",
+                "step": { "id": "call_1", "name": "view", "input": { "path": "/w/d.ts" } }
+            }))
+            .unwrap()
+        };
+        copilot.at("s", at(true));
+        let a = copilot.activity("s").unwrap();
+        assert_eq!(a.state.as_deref(), Some(imbo_proto::api::BUSY));
+        assert_eq!(a.doing.unwrap().text.as_deref(), Some("d.ts"));
+        copilot.at("s", at(false));
+        let a = copilot.activity("s").unwrap();
+        assert!(a.state.is_none() && a.doing.is_none() && a.state_at.is_some());
+        // Its process is gone.
+        futures::executor::block_on(copilot.discover()).unwrap();
+        assert!(copilot.activity("s").is_none());
     }
 
     #[test]
