@@ -36,6 +36,7 @@ P, E, L, A, APP, S = C.P, C.E, C.L, C.A, C.APP, C.S
 ok, ask, code, do, sql = C.ok, C.ask, C.code, C.do, C.sql
 ENV = os.path.join(HERE, "local-env.sh")
 LINK = "/v1/me/download-link"
+PAGE = "https://imbo.dev/download"
 REVIEW = "review@imbo.test"
 
 
@@ -58,12 +59,12 @@ def app(who):
 
 def download():
     r = send(**app("alice"))
-    ok("the App sends it, without a body or an answer", r == (204, None, 0) and mails() == [("https://imbo.dev", "alice@imbo.test")], (r, mails()))
+    ok("the App sends it, without a body or an answer", r == (204, None, 0) and mails() == [(PAGE, "alice@imbo.test")], (r, mails()))
     r = send({"email": "bob@imbo.test", "to": "bob@imbo.test"}, content_type="application/json", **app("alice"))
-    ok("always to one's own address, whatever is asked", r[0] == 204 and mails()[1:] == [("https://imbo.dev", "alice@imbo.test")], (r, mails()))
+    ok("always to one's own address, whatever is asked", r[0] == 204 and mails()[1:] == [(PAGE, "alice@imbo.test")], (r, mails()))
     ck = P.web_cookie("carol@imbo.test")
     r = [send(cookie=ck), send(cookie=ck, origin=P.ORIGIN)]
-    ok("so does the web app, from its own page only", [x[0] for x in r] == [403, 204] and mails()[2:] == [("https://imbo.dev", "carol@imbo.test")], (r, mails()))
+    ok("so does the web app, from its own page only", [x[0] for x in r] == [403, 204] and mails()[2:] == [(PAGE, "carol@imbo.test")], (r, mails()))
     token = {"authorization": f"Bearer {P.computer_token(f'{L}/alice')}"}
     r = [send(**token), send(imbo_actor_session=f"claude-code:{S['a1'][2]}", **token), send()]
     ok("not a computer's sign-in, a session, or nobody", [code(x) for x in r] == [(403, "forbidden")] * 2 + [(401, "unauthorized")] and len(mails()) == 3, r)
@@ -72,7 +73,7 @@ def download():
     ok("the store reviewers' address gets no mail", r[0] == 204 and len(mails()) == 3, (r, mails()))
     r = [send(**app("alice")) for _ in range(9)]
     ok("ten a day", [x[0] for x in r] == [204] * 8 + [429] and code(r[-1]) == (429, "rate-limited") and 86_300 < r[-1][2] <= 86_400 and len(mails()) == 11, r[-1])
-    ok("each on their own", send(**app("bob"))[0] == 204)
+    ok("each on their own, to the page in their language", send(accept_language="zh-CN,zh;q=0.9", **app("bob"))[0] == 204 and mails()[-1] == ("https://imbo.dev/zh/download", "bob@imbo.test"), mails()[-1])
     # The minute is only waited for without IMBO_SKIP_CODE_WAIT; the count of
     # the day starts afresh with the server.
     os.environ.update(IMBO_SKIP_CODE_WAIT="0", IMBO_DOWNLOAD_URL="https://imbo.dev/get?from=app&v=2")

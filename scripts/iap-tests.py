@@ -745,31 +745,6 @@ def tc267():
 
 # ---------- TC-268 ----------
 
-LETTER = (
-    "Your Imbo account (ID {id}) has been suspended. You can no longer sign in or send messages.\n\n"
-    "Your Imbo subscription is billed by Apple through the App Store, and we can't cancel it for you. "
-    "To stop future charges, open Settings on your iPhone, tap your name, tap Subscriptions, choose Imbo, "
-    "then tap Cancel Subscription.\n\n"
-    "To ask Apple for a refund, go to https://reportaproblem.apple.com.\n\n"
-    "If you think this is a mistake, write to support@imbo.dev."
-)
-
-
-def letters(email):
-    """Bodies of the suspension letters to `email` in the server log."""
-    out = []
-    dec = json.JSONDecoder()
-    for ln in log().splitlines():
-        m = re.search(r"mail-log-only to=(\S+) subject=", ln)
-        if not m or m.group(1) != email:
-            continue
-        subject, end = dec.raw_decode(ln, m.end())
-        body, _ = dec.raw_decode(ln, end + len(" body="))
-        if subject == "Your Imbo account has been suspended":
-            out.append(body)
-    return out
-
-
 def tc268():
     setup("alice:bob,alice:carol", "export IMBO_ADMIN_EMAILS=admin@imbo.test IMBO_REPORT_EMAIL=reports@imbo.test")
     A, B, C = ID["alice"], ID["bob"], ID["carol"]
@@ -783,18 +758,15 @@ def tc268():
 
     refused = log().count("waffo refused")
     r = ban(B)
-    got = letters("bob@imbo.test")
-    check(268, 1, r[0] == 200 and r[1]["app_store_subscription"] is True and got == [LETTER.format(id=B)]
-          and log().count("waffo refused") == refused,
-          "ban bob: 200, app_store_subscription true; one letter word for word; Waffo not called",
-          (brief(r) if r[0] != 200 else r[1].get("app_store_subscription"), got, log().count("waffo refused") - refused))
+    check(268, 1, r[0] == 200 and r[1]["app_store_subscription"] is True and log().count("waffo refused") == refused,
+          "ban bob: 200, app_store_subscription true; Waffo not called",
+          (brief(r) if r[0] != 200 else r[1].get("app_store_subscription"), log().count("waffo refused") - refused))
     r = ban(C)
-    check(268, 2, r[0] == 200 and r[1]["app_store_subscription"] is False and letters("carol@imbo.test") == [],
-          "ban carol: false, no letter", (r[0], r[1].get("app_store_subscription"), letters("carol@imbo.test")))
+    check(268, 2, r[0] == 200 and r[1]["app_store_subscription"] is False,
+          "ban carol: false", (r[0], r[1].get("app_store_subscription")))
     r = ban(B)
-    check(268, 3, r[0] == 200 and r[1]["app_store_subscription"] is True and len(letters("bob@imbo.test")) == 1,
-          "ban bob again: true, still one letter", (r[0], r[1].get("app_store_subscription"),
-                                                    len(letters("bob@imbo.test"))))
+    check(268, 3, r[0] == 200 and r[1]["app_store_subscription"] is True,
+          "ban bob again: still true", (r[0], r[1].get("app_store_subscription")))
     r = notify("DID_RENEW", 2000000331, "--expires", "+60d")
     rows = sql("SELECT paid_until FROM subscriptions WHERE id = '2000000331'")
     check(268, 4, r[0] == 200 and outcome() == "applied" and near(rows[0][0], 60 * DAY),
@@ -1100,11 +1072,10 @@ def tc293():
     r1 = live(C, 2000000454, "carol")
     r2 = notify("REFUND", 2000000454)
     r3 = call("POST", f"/v1/admin/accounts/{C}/ban", cookie=admin, origin=WEB)
-    got = letters("carol@imbo.test")
     check(293, 5, r1[0] == 200 and r2[0] == 200 and r3[0] == 200
-          and (r3[1] or {}).get("app_store_subscription") is False and got == [],
-          "ban carol, whose subscription was refunded: app_store_subscription false; no letter",
-          (brief(r1), r2, brief(r3) if r3[0] != 200 else r3[1].get("app_store_subscription"), got))
+          and (r3[1] or {}).get("app_store_subscription") is False,
+          "ban carol, whose subscription was refunded: app_store_subscription false",
+          (brief(r1), r2, brief(r3) if r3[0] != 200 else r3[1].get("app_store_subscription")))
     r1 = live(A, 2000000455, "alice")
     server(drop=[k for k in ENV if k.startswith("IMBO_APPLE_")])
     r2 = delete("alice")
