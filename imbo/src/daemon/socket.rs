@@ -116,7 +116,8 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         LocalRequest::AskAgain { .. }
         | LocalRequest::AllowPhone { .. }
         | LocalRequest::OpenHere { .. }
-        | LocalRequest::AnswerFolder { .. } => {}
+        | LocalRequest::AnswerFolder { .. }
+        | LocalRequest::ConnectTool { .. } => {}
         _ => return None,
     }
     let who = tokio::task::spawn_blocking(move || {
@@ -244,6 +245,17 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
         LocalRequest::Folders { look } => match super::folders::look(d, look).await {
             Ok(f) => LocalResponse::ok(200, serde_json::to_value(f).unwrap_or_default(), None),
             Err(p) => LocalResponse::err(p),
+        },
+        LocalRequest::FindTools => {
+            let found = super::tools::find(d).await;
+            LocalResponse::ok(200, serde_json::to_value(found).unwrap_or_default(), None)
+        }
+        LocalRequest::ConnectTool { tool, more } => match adapters::get(&tool) {
+            Some(a) => {
+                let how = super::tools::connect(d, a, more).await;
+                LocalResponse::ok(200, serde_json::to_value(how).unwrap_or_default(), None)
+            }
+            None => unknown_tool(&tool),
         },
         LocalRequest::FakeSession {
             tool,

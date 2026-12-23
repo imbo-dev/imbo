@@ -176,12 +176,12 @@ def until(key, id, test, wait=8):
         time.sleep(0.2)
 
 
-def begin(pc, key, **more):
+def begin(pc, token, **more):
     """A job under way: (id, actor)."""
-    id = start(key, **more)[1]["job"]["id"]
+    id = start(token, **more)[1]["job"]["id"]
     assert pc.got("job", id), "no order"
     actor = pc.open(id)
-    until(key, id, lambda j: j["state"] == "working")
+    until(token, id, lambda j: j["state"] == "working")
     return id, actor
 
 
@@ -243,6 +243,9 @@ def case_flow():
        and f["program"] == "Monitor" and f["access"] == "ask_first", json.dumps(f, ensure_ascii=False)[:200])
     s, b, _ = start(key, "Something else.", key="k1")
     ok("同一个 key 再派还是同一件，不另发", s == 202 and b["job"]["id"] == id and not pc.got("job", wait=1), f"{s}")
+    plain = start(key)[1]["job"]
+    ok("自己起的 key 跟着活回来，没起的就没有", b["job"].get("key") == job(key, id).get("key") == "k1" and "key" not in plain, f"{b['job'].get('key')} {plain.get('key')}")
+    req("POST", f"/v1/jobs/{plain['id']}/cancel", key)
     actor = pc.open(id)
     j = until(key, id, lambda j: j["state"] == "working")
     left = j.get("due_at", "")
@@ -273,7 +276,9 @@ def case_flow():
     c = b["job"]["content"]
     ok("本人在 App 里看得到全部", s == 200 and c["task"] == task and c["input"] == data and c["result"] == {"n": 1}
        and b["job"]["access"] == "ask_first" and b["job"]["session"]["title"] == "Monitor", f"{s} 会话名 {b['job'].get('session', {}).get('title')}")
+    shown = b["job"]
     s, b, _ = req("GET", "/v1/programs/jobs", app)
+    ok("key 是程序自己的，本人这边不出现", "key" not in shown and not any("key" in j for j in b["jobs"]), str(sorted(shown)))
     ok("列表里不带长的部分", s == 200 and "input" not in b["jobs"][0]["content"] and "result" not in b["jobs"][0]["content"],
        str(sorted(b["jobs"][0]["content"])))
     s, b, _ = pc.report(id, actor, "done", result=2)
@@ -602,6 +607,9 @@ def case_stop():
     start(kb)
     s, r, h = start(kb)
     ok("自己的上限到了", s == 429 and int(h.get("retry-after", 0)) > 80000, f"{s} retry-after={h.get('retry-after')}")
+    req("PATCH", f"/v1/programs/{b}", app, {"per_day": 1})
+    one = start(kb)[1]["detail"]
+    ok("上限是 1 时单复数也对", "start 2 jobs in" in r["detail"] and "start 1 job in" in one, one)
     req("PATCH", f"/v1/programs/{a}", app, {"on": True})
     start(ka)
     s, r, h = start(ka)
@@ -610,7 +618,7 @@ def case_stop():
     ok("调高不能超过账号的", s1 == 400, f"{s1}")
     req("PATCH", f"/v1/programs/{b}", app, {"per_day": 5, "name": "Bee"})
     ch = req("GET", f"/v1/programs/{b}", app)[1]["changes"]
-    ok("改动记录写着改成了什么", {(c["what"], c.get("to")) for c in ch} == {("per_day", "5"), ("renamed", "Bee"), ("created", None)}, str(ch)[:200])
+    ok("改动记录写着改成了什么", {(c["what"], c.get("to")) for c in ch} == {("per_day", "1"), ("per_day", "5"), ("renamed", "Bee"), ("created", None)}, str(ch)[:200])
     s, _, _ = req("DELETE", f"/v1/programs/{b}", app)
     s2, _, _ = req("GET", f"/v1/jobs/{first}", kb)
     state = req("GET", f"/v1/programs/jobs/{first}", app)[1]["job"]
@@ -634,8 +642,21 @@ def case_keys():
     paths = ["/v1/me", "/v1/contacts", "/v1/agents", "/v1/messages", "/v1/devices", "/v1/programs", "/v1/programs/jobs", f"/v1/programs/jobs/{id}", "/v1/groups"]
     st = {p: req("GET", p, key)[0] for p in paths}
     ok("程序的钥匙进不了别的接口", set(st.values()) <= {401, 404, 405}, str(st))
-    s = [req("POST", "/v1/jobs", t, {"content": {"task": "x"}})[0] for t in (pc.token, P.app_token("dave@imbo.test"), "imbojob_x", "")]
-    ok("电脑、App 的登录和乱写的钥匙都派不了活", s == [401] * 4, str(s))
+    r = [req("POST", "/v1/jobs", t, {"content": {"task": "x"}}) for t in (pc.token, P.app_token("dave@imbo.test"), "imbojob_x", "")]
+    ok("电脑、App 的登录和乱写的钥匙都派不了活，说的是钥匙不对", {(s, P.typ(b), b["title"]) for s, b, _ in r} == {(401, "/errors/key-invalid", "This key doesn't work")}, str(r[2][1]))
+    app = P.app_token("dave@imbo.test")
+    bad = [("GET", "/v1/jobs/12", key), ("POST", "/v1/jobs/12/cancel", key), ("GET", f"/v1/jobs/{id}?wait=soon", key), ("GET", f"/v1/jobs/{id}?rev=%ff", key),
+           ("GET", "/v1/programs/jobs/12", app), ("DELETE", "/v1/programs/12", app), ("POST", "/v1/asks/12/answer", app),
+           ("DELETE", "/v1/contacts/x", app), ("POST", "/v1/requests/x/accept", app), ("GET", "/v1/links/%ff", app), ("GET", "/v1/programs/jobs?limit=x", app)]
+    odd = []
+    for method, path, token in bad:
+        c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=10)
+        c.request(method, path, "{}", {"content-type": "application/json", "authorization": f"Bearer {token}"})
+        r = c.getresponse()
+        text = r.read().decode()
+        if (r.status, r.getheader("content-type")) != (400, "application/problem+json") or json.loads(text)["type"] != "/errors/invalid-request":
+            odd.append((path, r.status, text[:60]))
+    ok("编号、数字写得不对，回的也是同样的 JSON", not odd, str(odd or f"{len(bad)} 个地址"))
     s = req("GET", f"/v1/programs/jobs/{id}", P.app_token("erin@imbo.test"))[0]
     s2 = req("POST", f"/v1/programs/jobs/{id}/cancel", P.app_token("erin@imbo.test"))[0]
     ok("别的账号看不到、停不了", (s, s2) == (404, 404), f"{s} {s2}")
@@ -645,6 +666,30 @@ def case_keys():
     ok("查得太勤会被拦", 429 in s and s[0] == 200, f"第 {s.index(429) + 1 if 429 in s else '-'} 次")
 
 
+def case_folders():
+    """The folders `imbo program add` takes: those the person already lets the
+    tool work in. Inside an AI session it stops after that, at the daemon."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    h = os.path.realpath(L) + "/h"
+    for d in ("app/api", "app-2", "loose", ".codex"):
+        os.makedirs(f"{h}/{d}")
+    yes = {"hasTrustDialogAccepted": True}
+    known = json.dumps({"projects": {h: yes, f"{h}/app": yes}})
+    open(f"{h}/.claude.json", "w").write(known)
+    open(f"{h}/.codex/config.toml", "w").write(f'[projects."{h}/app"]\ntrust_level = "trusted"\n')
+
+    def takes(folder, tool="claude-code"):
+        out = P.imbo("alice", "program", "add", f"{tool} {folder}", "--tool", tool, "--folder", f"{h}/{folder}",
+                     env={"HOME": h, "CODEX_HOME": f"{h}/.codex"})[1]
+        return "You haven't used" not in out
+
+    ok("信任过的文件夹和它里面的都能加", takes("app") and takes("app/api"), "app、app/api")
+    ok("旁边名字开头一样的不算", not takes("app-2"), "app-2")
+    ok("主目录信任过也不算，它里面的也不算", not takes("") and not takes("loose"), "~、~/loose")
+    ok("Codex 的信任只管那一个文件夹", takes("app", "codex") and not takes("app/api", "codex"), "app 能，app/api 不能")
+    ok("不替人补写信任", open(f"{h}/.claude.json").read() == known, ".claude.json 没变")
+
+
 def case_address():
     """What a program's address is sent."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_CALLBACK_PRIVATE="1")
@@ -652,7 +697,7 @@ def case_address():
     at = Address()
     _, key, secret = add(pc, callback=at.url)
     at.answers = [500]
-    id, actor = begin(pc, key)
+    id, actor = begin(pc, key, key="error-8841")
     pc.report(id, actor, "done", result={"n": 1})
     kinds = at.wait(2)
     _, h, body = at.got[-1]
@@ -661,7 +706,8 @@ def case_address():
     signed = h["webhook-signature"] == "v1," + base64.b64encode(mac.digest()).decode()
     ok("地址断了会再送，同一个编号，签名对得上", kinds == ["job.done"] * 2 and signed
        and at.got[0][1].get("webhook-id") == at.got[1][1].get("webhook-id"), str(kinds))
-    ok("送的就是程序自己能查到的那份", json.loads(body)["data"] == job(key, id), "data == GET /v1/jobs/{id}")
+    data = json.loads(body)["data"]
+    ok("送的就是程序自己能查到的那份，带着它自己的 key", data == job(key, id) and data["key"] == "error-8841", "data == GET /v1/jobs/{id}")
     at.got.clear()
     at.answers = [302]
     id, actor = begin(pc, key)

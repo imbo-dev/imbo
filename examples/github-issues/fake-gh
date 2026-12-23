@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for gh while you try this out: what would be posted on GitHub is
+# added to comments.log next to this file. The comment's file comes last.
+for file; do :; done
+{ echo "gh $*"; cat "$file"; echo; } >> "$(dirname "$0")/comments.log"
+echo "Comment kept in comments.log"

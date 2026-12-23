@@ -17,10 +17,10 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, object, open_ro, run, server_env,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty,
+    edit_json, env, object, open_ro, run, server_env,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 use crate::render;
 
 /// A session seen only through its own calls stays online this long, and
@@ -282,11 +282,11 @@ impl Adapter for Opencode {
         &["opencode", "opencode2", ".opencode"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "opencode  {}  mcp.servers.imbo (codemode off); \"imbo_*\": \"allow\" in permission",
-            tilde(&config_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![(
+            config_file(),
+            "mcp.servers.imbo (codemode off); \"imbo_*\": \"allow\" in permission".into(),
+        )]
     }
 
     /// opencode picks up config changes by itself.

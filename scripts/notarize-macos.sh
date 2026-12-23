@@ -1,10 +1,11 @@
 #!/bin/sh
-# Have Apple's notary service check signed macOS binaries. A release goes out only when every one comes back
-# Accepted: Apple revokes the Developer ID certificate of signed software it hasn't accepted.
+# Have Apple's notary service check signed macOS binaries and app bundles. A release goes out only when every one comes
+# back Accepted: Apple revokes the Developer ID certificate of signed software it hasn't accepted. A bundle gets the
+# ticket stapled on, so it opens without asking Apple.
 #   IMBO_NOTARY_KEY=<App Store Connect API key, the .p8 text> IMBO_NOTARY_KEY_ID=<the key's ID> \
-#   IMBO_NOTARY_ISSUER_ID=<the team's issuer ID> scripts/notarize-macos.sh <binary>…
+#   IMBO_NOTARY_ISSUER_ID=<the team's issuer ID> scripts/notarize-macos.sh <binary or .app>…
 set -eu
-[ $# -gt 0 ] || { echo "usage: $0 <binary>…" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: $0 <binary or .app>…" >&2; exit 2; }
 : "${IMBO_NOTARY_KEY:?set it to the App Store Connect API key, the .p8 text}"
 : "${IMBO_NOTARY_KEY_ID:?set it to the ID of the key in IMBO_NOTARY_KEY}"
 : "${IMBO_NOTARY_ISSUER_ID:?set it to the issuer ID of the team}"
@@ -18,14 +19,18 @@ notary() {
 }
 
 for bin in "$@"; do
-  # The notary service takes an archive, not a bare binary.
+  # The notary service takes an archive, not a bare binary or a bundle.
   rm -f "$work/imbo.zip"
-  zip -qj "$work/imbo.zip" "$bin"
+  case "$bin" in
+    *.app) ditto -c -k --keepParent "$bin" "$work/imbo.zip" ;;
+    *) zip -qj "$work/imbo.zip" "$bin" ;;
+  esac
   notary submit "$work/imbo.zip" --wait --timeout 60m --output-format json > "$work/answer.json" || true
   # plutil prints its own errors on stdout, so a failed read must not count as an answer.
   id=$(plutil -extract id raw -o - "$work/answer.json" 2> /dev/null) || id=""
   status=$(plutil -extract status raw -o - "$work/answer.json" 2> /dev/null) || status=""
   if [ "$status" = Accepted ]; then
+    case "$bin" in *.app) xcrun stapler staple -q "$bin" ;; esac
     echo "notarized $bin"
     continue
   fi

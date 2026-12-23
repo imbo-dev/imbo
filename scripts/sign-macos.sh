@@ -1,16 +1,15 @@
 #!/bin/sh
-# Sign macOS binaries with the Developer ID certificate, so macOS knows every release as the same program
-# and keeps the folder permissions the user already gave it.
-#   IMBO_DEVELOPER_ID_KEY=<the certificate's private key, PEM> scripts/sign-macos.sh <binary>…
+# Sign macOS binaries and app bundles with the Developer ID certificate, so macOS knows every release as the same
+# program and keeps the folder permissions the user already gave it.
+#   IMBO_DEVELOPER_ID_KEY=<the certificate's private key, PEM> scripts/sign-macos.sh <binary or .app>…
+# A program inside a bundle goes before the bundle: Imbo.app/Contents/MacOS/imbo Imbo.app
 # scripts/developer-id.pem holds the certificate and Apple's intermediate; both are public.
 set -eu
-[ $# -gt 0 ] || { echo "usage: $0 <binary>…" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: $0 <binary or .app>…" >&2; exit 2; }
 : "${IMBO_DEVELOPER_ID_KEY:?set it to the private key of scripts/developer-id.pem}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CERTS="$ROOT/scripts/developer-id.pem"
 TEAM=4LFCZ9DT3W
-# macOS ties the permissions to this name and the team; a release signed under another name is asked again.
-IDENTIFIER=dev.imbo.cli
 
 # macOS kills what a revoked certificate signed, so a revoked one signs nothing.
 "$ROOT/scripts/cert-status.sh" "$CERTS" > /dev/null
@@ -41,8 +40,14 @@ eval "security list-keychains -d user -s \"$keychain\" $searched"
 
 identity=$(/usr/bin/openssl x509 -in "$CERTS" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
 for bin in "$@"; do
+  # macOS ties the permissions to this name and the team; a release signed under another name is asked again. The
+  # desktop app installs only updates signed as dev.imbo.desktop.
+  case "$bin" in
+    *.app) IDENTIFIER=dev.imbo.desktop ;;
+    *) IDENTIFIER=dev.imbo.cli ;;
+  esac
   codesign --force --sign "$identity" --identifier "$IDENTIFIER" --options runtime --timestamp "$bin"
-  codesign --verify --strict "$bin"
+  codesign --verify --deep --strict "$bin"
   requirement=$(codesign -d -r- "$bin" 2>&1)
   case "$requirement" in
     *"identifier \"$IDENTIFIER\""*"certificate leaf[subject.OU] = \"$TEAM\""*) echo "signed $bin" ;;

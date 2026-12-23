@@ -24,10 +24,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Ask, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, clean_argv, env, on_path, run,
+    Adapter, Ask, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage,
+    Quiet, Registration, clean_argv, env, on_path, run,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -484,12 +484,11 @@ impl Adapter for Codex {
         &["codex", "/@openai/codex/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Codex  {}  [mcp_servers.imbo] with {}",
-            tilde(&config_file()),
-            keys_text()
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![(
+            config_file(),
+            format!("[mcp_servers.imbo] with {}", keys_text()),
+        )]
     }
 
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
@@ -986,6 +985,7 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
     let started = tokio::process::Command::new(codex)
         .args(["app-server", "daemon", "start"])
         .env("CODEX_HOME", home)
+        .env("PATH", crate::paths::path())
         .stdin(std::process::Stdio::null())
         .output();
     tokio::time::timeout(Duration::from_secs(20), started)
@@ -1000,6 +1000,7 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
 async fn queue(thread: &str, text: &str, home: Option<&Path>) -> Result<&'static str, String> {
     let mut cmd = tokio::process::Command::new("codex");
     cmd.args(["queue", "--thread", thread, "--message", text])
+        .env("PATH", crate::paths::path())
         .kill_on_drop(true);
     if let Some(home) = home {
         cmd.env("CODEX_HOME", home);

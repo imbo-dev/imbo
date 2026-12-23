@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""The tools on a computer against the local server: the desktop App lists
+them, connects them one at a time and asks about what changes more than Imbo.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/tools-tests.py <RUN-ID> [case ...]
+
+The daemon is the real one, with a home folder of its own and tools played by
+programs of their names; the login shell is a script that knows one more
+folder. Each case starts its own server and seed and writes its lines to
+docs/test-runs/<run>-tools-<case>.txt; exits 1 when any step failed. About a
+minute in all.
+"""
+
+import importlib.util
+import json
+import os
+import pty
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("spawn", os.path.join(HERE, "spawn-tests.py"))
+S = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(S)
+A, P, L, OUT, HOME, H, until = S.A, S.P, S.L, S.OUT, S.HOME, S.H, S.until
+CASE, STEP = "", 0
+LATE = f"{H}/late folder"
+# What each says of itself; Claude Code does what it is told, or not.
+SAYS = {
+    "claude": '[ -e "$HOME/broken" ] && { echo "Fetching" >&2; echo "no such marketplace" >&2; exit 1; }; echo ok',
+    "copilot": 'echo "GitHub Copilot CLI 1.0.130."',
+    "cursor-agent": "echo 2026.12.01",
+    "kimi": 'case "$1" in open) "$0" helper & wait ;; helper) sleep 60 ;; *) echo 2.4.0 ;; esac',
+    "pi": "echo 0.9.1",
+}
+
+
+def ok(what, good, detail=""):
+    global STEP
+    STEP += 1
+    P.check(f"tools-{CASE}", STEP, what, bool(good), detail)
+
+
+def program(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(text)
+    os.chmod(path, 0o755)
+
+
+def begin():
+    P.up("alice:bob,alice:carol", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_PUSH_LOG_ONLY="1")
+    for name, does in SAYS.items():
+        program(f"{H}/bin/{name}", f"#!/bin/sh\necho {name} >> \"$HOME/ran\"\n{does}\n")
+    # Installed after Imbo, with what runs it in the same folder.
+    program(f"{LATE}/own-node", '#!/bin/sh\necho "qwen $(PATH=/bin:/usr/bin basename "$1")" >> "$HOME/ran"\necho 0.31.2\n')
+    program(f"{LATE}/qwen", "#!/usr/bin/env own-node\n")
+    program(f"{H}/login", f'#!/bin/sh\necho hello\nexport PATH="{LATE}:/nowhere:$PATH"\nexec /bin/sh -c "$2"\n')
+    restart()
+    return P.app_token("alice@imbo.test")
+
+
+def restart():
+    pid = int(open(f"{HOME}/daemon.pid").read())
+    before = S.connects()
+    os.kill(pid, signal.SIGTERM)
+    until(lambda: subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode, 10)
+    env = {k: v for k, v in os.environ.items() if k not in ("CURSOR_CONFIG_DIR", "XDG_CONFIG_HOME", "COPILOT_HOME", "KIMI_CODE_HOME", "QWEN_HOME")}
+    subprocess.run(["sh", P.ENV, "daemon", "alice"], check=True,
+                   env={**env, "HOME": H, "PATH": f"{H}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": f"{H}/login"})
+    until(lambda: S.connects() > before, 15)
+
+
+def desk(**req):
+    """As the desktop App, which waits longer than most."""
+    r = A.desktop(**req)
+    return r["body"] if r["ok"] else r
+
+
+def found():
+    return {t["tool"]: t for t in desk(op="find_tools")}
+
+
+def connect(tool, more=None):
+    return desk(op="connect_tool", tool=tool, **({} if more is None else {"more": more}))
+
+
+def read(path):
+    return json.load(open(f"{H}/{path}"))
+
+
+def files():
+    """Every file in the home folder, and what is in it."""
+    out = {}
+    for d, _, names in os.walk(H):
+        out |= {os.path.join(d, n): open(os.path.join(d, n), "rb").read() for n in names if n != "ran"}
+    return out
+
+
+def told(app):
+    """The tools its owner sees on this computer."""
+    return [t["tool"] for t in S.computer(app)["tools"] if t["connected"]]
+
+
+def case_find():
+    begin()
+    before = files()
+    t = found()
+    ok("找到装着的这几个，没装的不列", set(t) == {"claude-code", "copilot-cli", "cursor", "kimi-code", "pi", "qwen-code"}, sorted(t))
+    ok("都还没接", not any(x["connected"] for x in t.values()), t)
+    c = t["cursor"]
+    ok("改哪几个文件、各改什么，一个个列出来", [x["path"] for x in c["changes"]] == ["~/.cursor/mcp.json", "~/.cursor/hooks.json", "~/.cursor/cli-config.json"]
+       and all(x["what"] for y in t.values() for x in y["changes"]) and c["name"] == "Cursor", c)
+    ok("版本太旧的说明原因，别的不说", "0.9.1 is too old" in t["pi"].get("unsupported", "") and not any("unsupported" in x for k, x in t.items() if k != "pi"), t["pi"])
+    ok("只是看一遍，什么都没改", files() == before)
+    ok("装 Imbo 以后才有的文件夹，从登录 shell 里问来", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""], open(f"{HOME}/state/path").read())
+    found()
+    ok("再问一遍不重复记", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""])
+    os.remove(f"{H}/login")
+    restart()
+    ok("后台重启以后，不问也还找得到", "qwen-code" in found())
+    ok("会话也能看，只是接不了", A.inside(op="find_tools")["ok"])
+
+
+def case_connect():
+    app = begin()
+    r = connect("cursor")
+    ok("接上一个，没有别的要问", r == {"state": "connected"}, r)
+    ok("它的文件里有了 Imbo", read(".cursor/mcp.json")["mcpServers"]["imbo"]["args"] == ["mcp"] and "imbo" in json.dumps(read(".cursor/hooks.json")))
+    t = found()
+    ok("再看一遍，它接上了，别的没有", [k for k, x in t.items() if x["connected"]] == ["cursor"], t)
+    ok("手机上看得到这台电脑接了它", until(lambda: told(app) == ["cursor"]), S.computer(app))
+    r = connect("qwen-code")
+    ok("刚找到的文件夹里的也接得上", r["state"] == "connected" and "imbo" in read(".qwen/settings.json")["mcpServers"], r)
+    os.remove(f"{H}/bin/cursor-agent")
+    r = [connect("cursor"), connect("pi")]
+    ok("刚卸载的、版本太旧的，各说各的", r[0] == {"state": "missing"} and r[1]["state"] == "unsupported" and "too old" in r[1]["why"], r)
+    r = connect("no-such-tool")
+    ok("不认识的工具", r["problem"]["type"] == "/errors/invalid-request", r)
+    n = files()
+    r = A.inside(op="connect_tool", tool="kimi-code")
+    ok("会话接不了工具", r["problem"]["type"] == "/errors/forbidden" and files() == n, r)
+
+    both = {}
+    ts = [threading.Thread(target=lambda k=k: both.update({k: connect(k)})) for k in ("kimi-code", "claude-code")]
+    [x.start() for x in ts]
+    [x.join() for x in ts]
+    ok("两个一起接，都接上", {k: v["state"] for k, v in both.items()} == {"kimi-code": "connected", "claude-code": "connected"}, both)
+    ok("都记着", until(lambda: set(told(app)) == {"cursor", "qwen-code", "kimi-code", "claude-code"}), told(app))
+
+
+def case_asks():
+    app = begin()
+    os.makedirs(f"{H}/.copilot")
+    json.dump({"theme": "dark"}, open(f"{H}/.copilot/settings.json", "w"))
+    n = files()
+    r = connect("copilot-cli")
+    ok("非改不可的先问，问的时候还没动", r == {"state": "asks", "more": {"path": "~/.copilot/settings.json", "line": "experimental: true", "optional": False}} and files() == n, r)
+    r = connect("copilot-cli", False)
+    ok("说不改：跳过，照旧没动", r == {"state": "skipped"} and files() == n and not told(app), r)
+    r = connect("copilot-cli", True)
+    ok("说改：接上，他原来的设置还在", r == {"state": "connected"} and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
+    kept = f"{HOME}/state/before/copilot-cli/settings.json"
+    ok("改之前的那份留着，只有本人读得到", json.load(open(kept)) == {"theme": "dark"} and os.stat(kept).st_mode & 0o777 == 0o600, oct(os.stat(kept).st_mode))
+    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == {"state": "connected"} and json.load(open(kept)) == {"theme": "dark"})
+
+    config = lambda: open(f"{H}/.kimi-code/config.toml").read()
+    r = connect("kimi-code")
+    more = {"path": "~/.kimi-code/config.toml", "line": 'default_permission_mode = "yolo"', "optional": True}
+    ok("不改也能用的先接上，再问", r == {"state": "connected", "more": more} and "yolo" not in config() and "imbo" in config(), r)
+    ok("这时已经算接上", until(lambda: set(told(app)) == {"copilot-cli", "kimi-code"}), told(app))
+    r = connect("kimi-code", False)
+    ok("说不改：不再问，也没改", r == {"state": "connected"} and "yolo" not in config(), r)
+    r = connect("kimi-code", True)
+    ok("说改：改了那一行", r == {"state": "connected"} and more["line"] in config(), r)
+    ok("改过以后不再问", connect("kimi-code") == {"state": "connected"})
+
+
+def case_fails():
+    app = begin()
+    os.makedirs(f"{H}/.cursor")
+    open(f"{H}/.cursor/mcp.json", "w").write('{"mcpServers": {,}}')
+    r = connect("cursor")
+    ok("配置文件写坏了：说是哪个文件，不动它", r["state"] == "failed" and r["why"].startswith("Couldn't edit ~/.cursor/mcp.json (")
+       and open(f"{H}/.cursor/mcp.json").read() == '{"mcpServers": {,}}' and os.listdir(f"{H}/.cursor") == ["mcp.json"], r)
+    open(f"{H}/broken", "w")
+    r = connect("claude-code")
+    ok("工具自己的命令没成：给它说的那一句", r["state"] == "failed" and "no such marketplace" in r["why"], r)
+    ok("别的照样接得上", connect("kimi-code")["state"] == "connected")
+    ok("没接上的不算接上", until(lambda: told(app) == ["kimi-code"]) and not found()["cursor"]["connected"], told(app))
+    os.remove(f"{H}/broken")
+    os.remove(f"{H}/.cursor/mcp.json")
+    r = [connect("claude-code"), connect("cursor")]
+    ok("修好再接，就接上了", all(x["state"] == "connected" for x in r), r)
+
+
+def case_open():
+    begin()
+    ok("没开着", found()["kimi-code"]["sessions"] == 0)
+    kids = []
+    for _ in range(2):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execv(f"{H}/bin/kimi", ["kimi", "open"])
+        kids.append((pid, fd))
+    quiet = subprocess.Popen([f"{H}/bin/kimi", "open"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        got = until(lambda: (n := found()["kimi-code"]["sessions"]) == 2 and n)
+        ok("两个终端窗口算两个，它们自己起的帮手不另算，不在终端里的不算", got == 2, found()["kimi-code"])
+        r = connect("kimi-code", False)
+        ok("它们 Imbo 看不见，说要重开", r == {"state": "connected", "reopen": True}, r)
+        for i in range(3):
+            A.local(op="fake_session", tool="kimi-code", session_id=f"s{i}", title=f"会话{i}")
+        ok("接上以后有后台里的会话，算多的那个数", found()["kimi-code"]["sessions"] == 3, found()["kimi-code"])
+        r = connect("kimi-code", False)
+        ok("都看得见了，就不用重开", r == {"state": "connected"}, r)
+    finally:
+        for pid, fd in kids:
+            os.killpg(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(fd)
+        os.killpg(quiet.pid, signal.SIGKILL)
+        quiet.wait()
+
+
+def main():
+    global CASE, STEP
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        CASE, STEP = name, 0
+        OUT.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            line = e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {line}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-tools-{name}.txt"), "w").write("\n".join(([head] if head else []) + OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()

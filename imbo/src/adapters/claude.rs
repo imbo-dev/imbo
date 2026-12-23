@@ -20,7 +20,7 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Adapter, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
     Registration, changed, clean_argv, command, env, hook_command, on_path, other, run, server_env,
 };
 use crate::local::Local;
@@ -324,17 +324,23 @@ impl Adapter for Claude {
         trusted_folders()
     }
 
-    /// Trust covers the folders below.
+    /// Trust covers the folders below. In a Git repository Claude Code only
+    /// ever asks about, and notes down, its root.
+    fn trusted(&self, path: &Path) -> Option<Folder> {
+        covered(&trusted_folders(), path)
+    }
+
     fn trust<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {
         Box::pin(async move {
             let path = path.to_path_buf();
             let done = tokio::task::spawn_blocking(move || {
                 let folders = trusted_folders();
+                if let Some(f) = covered(&folders, &path) {
+                    return Ok(f);
+                }
                 let near = super::nearest(&folders, &path);
                 let config = near.map_or_else(default_dir, |f| f.config.clone());
-                if !near.is_some_and(|f| path.starts_with(&f.path)) {
-                    trust_in(&config, &path)?;
-                }
+                trust_in(&config, &path)?;
                 Ok(Folder { path, config })
             });
             done.await.map_err(|e| e.to_string())?
@@ -542,11 +548,14 @@ impl Adapter for Claude {
         &["claude", "/@anthropic-ai/claude-code/", "/claude/versions/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Claude Code  {}  plugin imbo; {CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it",
-            tilde(&settings())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (config_dir().join("plugins"), "plugin imbo".into()),
+            (
+                settings(),
+                format!("{CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it"),
+            ),
+        ]
     }
 
     /// The plugin brings the MCP server and the hooks; the allow rule
@@ -859,6 +868,7 @@ fn plugin_args() -> Vec<String> {
 
 /// Run `cmd` with the config directory `dir`, as no session.
 fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
+    cmd.env("PATH", crate::paths::path());
     if dir == default_dir() {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     } else {
@@ -900,6 +910,16 @@ fn trusted_folders() -> Vec<Folder> {
     list.into_iter()
         .map(|(path, (_, config))| Folder { path, config })
         .collect()
+}
+
+/// `path`, when it is one of `folders` or below one, with the config
+/// directory of the nearest.
+fn covered(folders: &[Folder], path: &Path) -> Option<Folder> {
+    let near = super::nearest(folders, path).filter(|f| path.starts_with(&f.path))?;
+    Some(Folder {
+        path: path.into(),
+        config: near.config.clone(),
+    })
 }
 
 /// Where Claude Code keeps what it knows of folders, for the config
@@ -1732,6 +1752,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(title(4242, &dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trust_covers_the_folders_below() {
+        let dir = std::env::temp_dir().join(format!("imbo-covered-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app/api/v2")).unwrap();
+        std::fs::create_dir_all(dir.join("app-2")).unwrap();
+        let at = std::fs::canonicalize(&dir).unwrap();
+        let home = std::fs::canonicalize(user_home()).unwrap();
+        // Two config directories: one knows app and the home folder, the
+        // other a folder in app.
+        let known = |config: &str, paths: &[PathBuf]| -> Vec<Folder> {
+            let config = at.join(config);
+            let yes = json!({ "hasTrustDialogAccepted": true });
+            let all = paths
+                .iter()
+                .map(|p| (p.to_string_lossy().into_owned(), yes.clone()));
+            let all: serde_json::Map<String, Value> = all.collect();
+            std::fs::create_dir_all(&config).unwrap();
+            let text = json!({ "projects": all }).to_string();
+            std::fs::write(config.join(".claude.json"), text).unwrap();
+            let found = trusted_in(&config).into_iter();
+            found
+                .map(|path| Folder {
+                    path,
+                    config: config.clone(),
+                })
+                .collect()
+        };
+        let mut folders = known("one", &[at.join("app"), home.clone(), "/".into()]);
+        folders.extend(known("two", &[at.join("app/api")]));
+        let config = |path: PathBuf| {
+            covered(&folders, &path).map(|f| {
+                assert_eq!(f.path, path);
+                f.config.file_name().unwrap().to_owned()
+            })
+        };
+        assert_eq!(config(at.join("app")), Some("one".into()));
+        assert_eq!(config(at.join("app/web")), Some("one".into()));
+        assert_eq!(config(at.join("app/api/v2")), Some("two".into()));
+        assert_eq!(config(at.join("app-2")), None);
+        assert_eq!(config(at.clone()), None);
+        assert_eq!(config(home.join("elsewhere")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path, open_ro,
-    run, server_env, socket_call,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path,
+    open_ro, run, server_env, socket_call,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::{render, ui};
@@ -232,11 +232,14 @@ impl Adapter for Hermes {
         &["hermes", "hermes-agent", "/.hermes/", "/hermes-agent/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Hermes Agent  {}  plugin imbo, enabled, allowed to insert messages",
-            tilde(&plugin_dir())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (plugin_dir(), "plugin imbo".into()),
+            (
+                hermes_home().join("config.yaml"),
+                "plugin imbo enabled, allowed to insert messages".into(),
+            ),
+        ]
     }
 
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
