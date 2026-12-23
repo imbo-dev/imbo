@@ -19,6 +19,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::auth::{Caller, ENDED};
+use crate::quiet;
 use crate::state::St;
 
 const CHANNEL: &str = "imbo_events";
@@ -35,13 +36,14 @@ const AREAS: &[&str] = &[
     "receipts",
     "asks",
     "devices",
+    "alerts",
     "drafts",
 ];
 /// Areas whose two-part notice says less than the three-part one that comes
 /// with it (migration 0023).
 const TWICE: &[&str] = &["conversations", "likes"];
 /// Areas clients from before channels don't have.
-const NEW: &[&str] = &["asks", "devices"];
+const NEW: &[&str] = &["asks", "devices", "alerts"];
 /// Sent when notifications may have been missed: fetch everything.
 const ALL: &str = "all";
 /// A ping keeps proxies from closing the connection; each one also checks
@@ -244,6 +246,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
             }
             msg = stream.next() => match msg {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Text(text))) => quiet::said(&st, &caller, id, &text),
                 Some(Ok(_)) => {}
             },
             _ = ping.tick() => {
@@ -259,6 +262,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         }
     }
     st.events.unregister(id);
+    quiet::dropped(&st, &caller, id);
 }
 
 /// Why the sign-in ended, `None` while it goes on. Signing out, a ban and

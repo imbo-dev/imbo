@@ -1,7 +1,7 @@
 //! `imbo setup` and `imbo uninstall` (FLOW-ONBOARD, REQ-001, REQ-027).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
@@ -12,6 +12,12 @@ use crate::adapters::{self, Adapter, Install};
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde};
 use crate::{service, ui};
+
+/// How long the daemon may take to start: on a Mac at a load of 130 it took
+/// longer than 5 s.
+const STARTS: Duration = Duration::from_secs(20);
+/// And to connect once it runs.
+const CONNECTS: Duration = Duration::from_secs(10);
 
 #[derive(Args)]
 pub struct SetupArgs {
@@ -120,14 +126,19 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         }
     };
     reload_daemon().await;
-    let mut st = None;
-    for _ in 0..40 {
-        st = daemon_status().await;
-        if st.as_ref().is_some_and(|s| s.connected) {
-            break;
+    let mut until = Instant::now() + STARTS;
+    let mut runs = false;
+    let st = loop {
+        let st = daemon_status().await;
+        if st.is_some() && !runs {
+            runs = true;
+            until = Instant::now() + CONNECTS;
+        }
+        if st.as_ref().is_some_and(|s| s.connected) || Instant::now() >= until {
+            break st;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    };
     match &st {
         Some(s) if s.connected => sp.done(format!(
             "Background daemon running  {}",
@@ -254,7 +265,8 @@ pub async fn start() -> anyhow::Result<()> {
         return Ok(());
     }
     service::install(&home)?;
-    for _ in 0..50 {
+    let since = Instant::now();
+    while since.elapsed() < STARTS {
         if tokio::net::UnixStream::connect(home.socket()).await.is_ok() {
             return Ok(());
         }

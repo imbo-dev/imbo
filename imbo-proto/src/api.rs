@@ -1162,6 +1162,66 @@ pub struct PushTokenRequest {
     /// writes into a notification (ADR-057).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Where the phone is, by its IANA name, for its nights (FLOW-QUIET).
+    /// One nobody knows counts as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+}
+
+/// Which news a person's phones and computers tell them of (FLOW-QUIET),
+/// one set for the whole account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alerts {
+    /// A session or a program waits for their yes or no.
+    pub ask: bool,
+    /// Their own session wrote back.
+    pub reply: bool,
+    pub mention: bool,
+    pub direct: bool,
+    /// Someone wants to add them, join their group or have them in one.
+    pub request: bool,
+    /// Phones hold still while they are at a computer.
+    pub here_first: bool,
+    /// From 23:00 to 8:00 only [`Alerts::ask`] makes a sound.
+    pub quiet_night: bool,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            ask: true,
+            reply: true,
+            mention: true,
+            direct: true,
+            request: true,
+            here_first: true,
+            quiet_night: true,
+        }
+    }
+}
+
+/// The ones to change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlertsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_night: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsResponse {
+    pub alerts: Alerts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

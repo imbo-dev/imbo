@@ -545,6 +545,7 @@ pub async fn invite(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    push::request(&st, id);
     notify::send(
         &st,
         target,
@@ -1049,6 +1050,7 @@ pub async fn apply(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    push::request(&st, id);
     for to in handlers {
         notify::send(
             &st,
