@@ -1,6 +1,7 @@
 //! `imbo daemon`: one per computer. Holds the device token, keeps the
 //! WebSocket to the server, tracks sessions and puts messages into them.
 
+mod activity;
 mod asks;
 mod consult;
 mod dedupe;
@@ -465,6 +466,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(check_updates(daemon.clone()));
     tokio::spawn(jobs::watch(daemon.clone()));
     tokio::spawn(asks::watch(daemon.clone()));
+    tokio::spawn(activity::watch(daemon.clone()));
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;

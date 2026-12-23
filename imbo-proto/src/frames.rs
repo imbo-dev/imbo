@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, DeviceTool, JobContent, MessageId, MessageView, Project, QuestionContent, RequestId,
-    SpawnTool,
+    Account, Activity, DeviceTool, JobContent, MessageId, MessageView, Project, QuestionContent,
+    RequestId, SpawnTool,
 };
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
@@ -35,6 +35,14 @@ pub struct PresenceItem {
     /// The project folder it was opened in, when its computer knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityItem {
+    pub tool: String,
+    pub session_id: String,
+    #[serde(flatten)]
+    pub activity: Activity,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +77,10 @@ pub enum ClientFrame {
     },
     Presence {
         sessions: Vec<PresenceItem>,
+    },
+    /// What some of the sessions reported before are at now (FLOW-ACTIVITY).
+    Activity {
+        sessions: Vec<ActivityItem>,
     },
     /// The tools on this computer changed; all of them.
     Tools {

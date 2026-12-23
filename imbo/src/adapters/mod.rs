@@ -16,6 +16,7 @@ pub mod grok;
 pub mod hermes;
 pub mod kimi;
 pub mod mcode;
+mod now;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
@@ -28,7 +29,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::{AskContent, AskFile, MessageView};
+use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -542,6 +543,12 @@ pub trait Adapter: Send + Sync {
         _session_id: &'a str,
     ) -> BoxFuture<'a, Option<Doing>> {
         Box::pin(std::future::ready(None))
+    }
+
+    /// What the session is at now (FLOW-ACTIVITY), `None` when nobody can
+    /// tell.
+    fn activity(&self, _session_id: &str) -> Option<Activity> {
+        None
     }
 
     /// What a session opened in `folder` wants to do, from the tool's name

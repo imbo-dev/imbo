@@ -1,5 +1,6 @@
 //! `imbo-server`: one binary for the central server and for self-hosting.
 
+mod activity;
 mod asks;
 mod auth;
 mod avatar;

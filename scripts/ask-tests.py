@@ -122,6 +122,10 @@ class Session:
         self.tool = subprocess.Popen(["sleep", "600"], cwd=self.folder)
         KIDS.append(self.tool)
         self.state("busy")
+        self.registers()
+
+    def registers(self):
+        """As its tool process does every 15 seconds."""
         r = local(op="register", tool="claude-code", session_id=self.id, pid=self.tool.pid, config_dir=self.config,
                   messaging_socket=None, messaging_token=None)
         assert r["ok"], r
@@ -129,7 +133,8 @@ class Session:
     def state(self, status, waiting=None):
         path = f"{self.config}/sessions/{self.tool.pid}.json"
         open(path + ".tmp", "w").write(json.dumps({"pid": self.tool.pid, "sessionId": self.id, "name": self.title,
-                                                   "status": status, "waitingFor": waiting}))
+                                                   "status": status, "waitingFor": waiting,
+                                                   "statusUpdatedAt": int(time.time() * 1000)}))
         os.rename(path + ".tmp", path)
 
     def wrote(self, **line):

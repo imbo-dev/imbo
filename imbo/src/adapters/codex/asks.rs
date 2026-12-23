@@ -1,14 +1,15 @@
-//! FLOW-ASK for Codex. Its app-server tells every client which threads wait
-//! for the person, and gives a client that joins one the request they are
-//! shown in the terminal; the first answer from any client counts, and the
-//! prompt goes away everywhere. The daemon joins a thread only while it
-//! waits.
+//! FLOW-ASK and FLOW-ACTIVITY for Codex. Its app-server tells every client
+//! which threads are busy or wait for the person, and gives a client that
+//! joins one its steps and the requests they are shown in the terminal; the
+//! first answer from any client counts, and the prompt goes away everywhere.
+//! The daemon joins a thread only while it is busy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::turn::Turn;
 use super::{Rpc, real, socket_path};
 use crate::adapters::{Ask, Over, command, other, written};
 use crate::paths::tilde;
@@ -29,8 +31,14 @@ const LOOK: Duration = Duration::from_secs(2);
 /// after its request.
 const LATE: Duration = Duration::from_millis(400);
 
+type Turns = &'static Mutex<BTreeMap<String, Turn>>;
+
 /// Listen to the app-server of each of `homes`, whenever it runs.
-pub(super) async fn watch(homes: impl Fn() -> Vec<PathBuf>, to: mpsc::UnboundedSender<Ask>) {
+pub(super) async fn watch(
+    homes: impl Fn() -> Vec<PathBuf>,
+    to: mpsc::UnboundedSender<Ask>,
+    turns: Turns,
+) {
     let on: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     loop {
         for home in homes() {
@@ -40,7 +48,7 @@ pub(super) async fn watch(homes: impl Fn() -> Vec<PathBuf>, to: mpsc::UnboundedS
             let (on, to) = (on.clone(), to.clone());
             tokio::spawn(async move {
                 let ended = match Rpc::connect(&home).await {
-                    Ok(rpc) => Server::new(rpc, to).listen().await,
+                    Ok(rpc) => Server::new(rpc, to, turns).listen().await,
                     Err(e) => e,
                 };
                 debug!(home = %home.display(), why = ended, "not listening to Codex's server");
@@ -54,6 +62,9 @@ pub(super) async fn watch(homes: impl Fn() -> Vec<PathBuf>, to: mpsc::UnboundedS
 struct Server {
     rpc: Rpc,
     to: mpsc::UnboundedSender<Ask>,
+    turns: Turns,
+    /// Which of `turns` are its threads'.
+    threads: HashSet<String>,
     /// Calls not answered yet.
     calls: HashMap<u64, Call>,
     joined: HashMap<String, Joined>,
@@ -80,8 +91,18 @@ struct Joined {
     now: PathBuf,
     /// Edits and tool calls that haven't ended.
     items: HashMap<String, Value>,
-    /// It still waits for the person.
-    waits: bool,
+    busy: bool,
+    /// Its turn's end came, which says what went wrong; it comes after the
+    /// thread stops being busy.
+    over: bool,
+}
+
+/// Nobody can tell any more what its threads are at.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap();
+        turns.retain(|id, _| !self.threads.contains(id));
+    }
 }
 
 struct Waiting {
@@ -119,10 +140,12 @@ impl Answers {
 type Asked = (&'static str, AskContent);
 
 impl Server {
-    fn new(rpc: Rpc, to: mpsc::UnboundedSender<Ask>) -> Self {
+    fn new(rpc: Rpc, to: mpsc::UnboundedSender<Ask>, turns: Turns) -> Self {
         Server {
             rpc,
             to,
+            turns,
+            threads: HashSet::new(),
             calls: HashMap::new(),
             joined: HashMap::new(),
             waiting: HashMap::new(),
@@ -133,7 +156,7 @@ impl Server {
 
     /// Until the connection ends; returns why.
     async fn listen(mut self) -> String {
-        // What began to wait before this connection isn't told again.
+        // What began before this connection isn't told again.
         let loaded = self.call("thread/loaded/list", json!({}), Call::Loaded);
         if let Err(e) = loaded.await {
             return e;
@@ -186,9 +209,10 @@ impl Server {
             return Ok(());
         }
         match method {
-            "thread/status/changed" => self.status(thread, &p["status"]).await,
+            "thread/status/changed" => self.status(thread, &p["status"], Utc::now()).await,
             "item/started" => {
                 let item = &p["item"];
+                self.turn(thread, |t| t.begins(item));
                 if let Some(j) = self.joined.get_mut(thread)
                     && matches!(item["type"].as_str(), Some("fileChange" | "mcpToolCall"))
                     && let Some(id) = item["id"].as_str()
@@ -202,12 +226,27 @@ impl Server {
                 if let Some(j) = self.joined.get_mut(thread) {
                     j.items.remove(id);
                 }
+                self.turn(thread, |t| t.ended(id));
                 let allowed = !turned_down(&p["item"]);
                 self.ended(thread, allowed, |w| w.item.as_deref() == Some(id))
                     .await
             }
-            "turn/completed" if p["turn"]["status"] == "interrupted" => {
-                self.ended(thread, false, |w| w.allowed.is_none()).await
+            "turn/started" => {
+                if let Some(j) = self.joined.get_mut(thread) {
+                    j.over = false;
+                }
+                Ok(())
+            }
+            "turn/completed" => {
+                let turn = &p["turn"];
+                if let Some(j) = self.joined.get_mut(thread) {
+                    j.over = true;
+                }
+                self.turn(thread, |t| t.failed(&turn["error"]));
+                if turn["status"] == "interrupted" {
+                    self.ended(thread, false, |w| w.allowed.is_none()).await?;
+                }
+                self.leave(thread).await
             }
             "serverRequest/resolved" => self.resolved(&p["requestId"]).await,
             _ => Ok(()),
@@ -235,10 +274,16 @@ impl Server {
                     }
                 }
             }
-            Call::Read(thread) => self.status(&thread, &r["thread"]["status"]).await,
+            Call::Read(thread) => {
+                let t = &r["thread"];
+                let at = t["updatedAt"].as_i64();
+                let at = at.and_then(|s| DateTime::from_timestamp(s, 0));
+                self.status(&thread, &t["status"], at.unwrap_or_else(Utc::now))
+                    .await
+            }
             Call::Join(thread) => {
                 if let Some(e) = v.get("error") {
-                    warn!(session = thread, error = %e, "couldn't join a Codex session that waits");
+                    warn!(session = thread, error = %e, "couldn't join a busy Codex session");
                     return Ok(());
                 }
                 let t = &r["thread"];
@@ -250,24 +295,47 @@ impl Server {
                     opened: folder(&t["cwd"]),
                     now: folder(&r["cwd"]),
                     items: HashMap::new(),
-                    waits: true,
+                    // It may have ended before this answer.
+                    busy: t["status"]["type"] == "active",
+                    over: t["status"]["type"] != "active",
                 };
-                self.joined.insert(thread, joined);
-                Ok(())
+                self.joined.insert(thread.clone(), joined);
+                self.leave(&thread).await
             }
             Call::Leave => Ok(()),
         }
     }
 
-    async fn status(&mut self, thread: &str, status: &Value) -> Result<(), String> {
-        let flags = status["activeFlags"].as_array();
-        let waits = flags.is_some_and(|f| f.iter().any(|f| f == "waitingOnApproval"));
+    fn turn(&self, thread: &str, f: impl FnOnce(&mut Turn)) {
+        if let Some(t) = self.turns.lock().unwrap().get_mut(thread) {
+            f(t);
+        }
+    }
+
+    /// What a thread is at since `at`.
+    async fn status(
+        &mut self,
+        thread: &str,
+        status: &Value,
+        at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let busy = status["type"] == "active";
+        {
+            let mut turns = self.turns.lock().unwrap();
+            if status["type"] == "notLoaded" {
+                self.joined.remove(thread);
+                turns.remove(thread);
+            } else {
+                self.threads.insert(thread.into());
+                turns.entry(thread.into()).or_default().status(status, at);
+            }
+        }
         if let Some(j) = self.joined.get_mut(thread) {
-            j.waits = waits;
+            j.busy = busy;
             return self.leave(thread).await;
         }
         let joining = |c: &Call| matches!(c, Call::Join(t) if t == thread);
-        if !waits || self.calls.values().any(joining) {
+        if !busy || self.calls.values().any(joining) {
             return Ok(());
         }
         let params = json!({ "threadId": thread, "excludeTurns": true });
@@ -275,10 +343,10 @@ impl Server {
             .await
     }
 
-    /// Unsubscribe from a thread that waits for nothing: Codex unloads one
-    /// nobody has open.
+    /// Unsubscribe from a thread that is idle: Codex unloads one nobody has
+    /// open.
     async fn leave(&mut self, thread: &str) -> Result<(), String> {
-        let done = self.joined.get(thread).is_some_and(|j| !j.waits)
+        let done = self.joined.get(thread).is_some_and(|j| !j.busy && j.over)
             && !self.waiting.values().any(|w| w.thread == thread);
         if !done {
             return Ok(());
@@ -471,7 +539,7 @@ fn command_asked(p: &Value, at: Option<&Path>, now: &Path) -> Option<Asked> {
 }
 
 /// What the shell is given to run: Codex says `/bin/zsh -lc '…'`.
-fn script(line: &str) -> String {
+pub(super) fn script(line: &str) -> String {
     let parts = shlex::split(line).unwrap_or_default();
     let [shell, flag, script] = &parts[..] else {
         return line.into();

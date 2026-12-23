@@ -434,7 +434,52 @@ pub struct Agent {
     /// session of mine; to clients that know channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Box<MessageView>>,
+    #[serde(flatten)]
+    pub activity: Activity,
 }
+
+/// What a session is at now (FLOW-ACTIVITY). Without a `state` it is idle,
+/// and without `state_at` as well, nobody can tell. The server keeps it only
+/// in memory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Activity {
+    /// One of [`BUSY`], [`OPENING`] and [`STUCK`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Since when; for an idle one, when it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_at: Option<DateTime<Utc>>,
+    /// With [`BUSY`], when its computer knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<Step>,
+    /// With [`STUCK`]: one of [`STUCK_ON`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_on: Option<String>,
+}
+
+pub const BUSY: &str = "busy";
+/// The server says so while the session's computer opens it.
+pub const OPENING: &str = "opening";
+/// It waits for its owner at the computer, for something no card can answer.
+pub const STUCK: &str = "stuck";
+/// What [`STUCK`] is for: to sign in to the tool, to trust the folder, or
+/// anything else.
+pub const STUCK_ON: [&str; 3] = ["login", "trust", "other"];
+
+/// The step a session is at. Clients make the sentence of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Step {
+    /// `command`, `edit`, `read`, `search` or `other`; clients show one they
+    /// don't know as `other`.
+    pub about: String,
+    /// The program and its first words, a file's name, a site, what is
+    /// searched for, or the tool's name: one line, never a path, at most
+    /// [`MAX_STEP_CHARS`] characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+pub const MAX_STEP_CHARS: usize = 100;
 
 /// How opening an offline session on its computer went (API-014).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
