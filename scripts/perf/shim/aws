@@ -1,0 +1,4 @@
+#!/bin/bash
+# aws 的替身：s3://桶/x 就是 /s3/x。
+a=(); for x in "$@"; do case $x in s3|cp|--only-show-errors) ;; s3://*) a+=("/s3/${x##*/}") ;; *) a+=("$x") ;; esac; done
+exec cp "${a[@]}"

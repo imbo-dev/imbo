@@ -1,0 +1,37 @@
+#!/bin/bash
+# systemctl 的替身：只认 install.sh 和演练用到的几句。imbo-server 照单元文件的写法跑：
+# imbo 用户、/etc/imbo/server.env、/var/lib/imbo，退出后 3 秒再起（Restart=always、RestartSec=3）。
+log=/var/log/imbo-server.log; pidf=/run/imbo-server.sup
+run_server() {
+  setsid bash -c '
+    ulimit -n 65536
+    while :; do
+      set -a; . /etc/imbo/server.env; set +a
+      cd /var/lib/imbo
+      [ -n "$WRAP" ] || WRAP="setpriv --reuid imbo --regid imbo --init-groups --bounding-set=-all"
+      $WRAP env HOME=/var/lib/imbo /opt/imbo/current/imbo-server serve >> '$log' 2>&1 &
+      echo $! > /run/imbo-server.pid
+      wait $!
+      echo "$(date +%FT%T.%3N) -- imbo-server exited $?" >> '$log'
+      sleep 3
+    done' </dev/null >/dev/null 2>&1 &
+  echo $! > $pidf
+}
+stop_server() {
+  [ -s $pidf ] && kill -9 "$(cat $pidf)" 2>/dev/null
+  rm -f $pidf
+  p=$(cat /run/imbo-server.pid 2>/dev/null) && [ -n "$p" ] && kill -TERM "$p" 2>/dev/null
+  for _ in $(seq 900); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+  kill -9 "$p" 2>/dev/null; rm -f /run/imbo-server.pid
+}
+now=; [ "$2" = --now ] && now=1
+case "$1 ${2#--now}" in
+  "daemon-reload "*|"enable "*) ;;
+  "start imbo-backup"*) set -a; . /etc/imbo/backup.env; set +a; exec /opt/imbo/backup.sh ;;
+  "start imbo-server"*) [ -s $pidf ] || run_server ;;
+  "stop imbo-server"*) stop_server ;;
+  "restart imbo-server"*) stop_server; run_server ;;
+  "is-active imbo-server"*) kill -0 "$(cat /run/imbo-server.pid 2>/dev/null)" 2>/dev/null && echo active || { echo inactive; exit 3; } ;;
+  "stop imbo-backup"*|"start imbo-backup.timer"*) ;;
+  *) echo "systemctl 替身不认识：$*" >&2; exit 1 ;;
+esac

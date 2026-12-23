@@ -154,9 +154,12 @@ pub async fn file_cleanup(st: &St) -> Result<(), sqlx::Error> {
 }
 
 async fn push_due(st: &St) -> Result<(), sqlx::Error> {
+    // From the online sessions' side: what waits for sessions that are gone
+    // is never cleared, so starting at deliveries reads the whole table.
     let agents: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT d.agent_id FROM deliveries d JOIN agents a ON a.id = d.agent_id
-         WHERE d.state = 'pending' AND d.next_push_at <= now() AND a.online",
+        "SELECT a.id FROM agents a WHERE a.online AND EXISTS (
+           SELECT 1 FROM deliveries d
+           WHERE d.agent_id = a.id AND d.state = 'pending' AND d.next_push_at <= now())",
     )
     .fetch_all(&st.db)
     .await?;
