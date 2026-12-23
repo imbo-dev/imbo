@@ -1434,7 +1434,8 @@ pub async fn send_to_agent(
             };
             let id = store(&st, &c, &target, &draft).await?.message_id;
             if c.web_person() {
-                crate::wake::request(&st, c.account_id, agent_id).await?;
+                let only = (!c.confirmed).then_some(c.device_id);
+                crate::wake::request(&st, c.account_id, agent_id, only).await?;
             }
             id
         }

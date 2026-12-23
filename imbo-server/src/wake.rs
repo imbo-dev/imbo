@@ -99,15 +99,22 @@ fn supports(version: Option<&str>) -> bool {
 
 /// After I send one of my sessions a message from the App or the web: if it
 /// is closed, its computer can open it, and no try is under way, ask that
-/// computer to.
-pub async fn request(st: &St, account_id: i32, agent: Uuid) -> Result<(), sqlx::Error> {
+/// computer to. With `only`, no other computer than that one.
+pub async fn request(
+    st: &St,
+    account_id: i32,
+    agent: Uuid,
+    only: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
     let row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT a.device_id, a.tool, a.session_id, d.client_version FROM agents a
          JOIN devices d ON d.id = a.device_id
-         WHERE a.id = $1 AND a.account_id = $2 AND NOT a.online AND d.revoked_at IS NULL",
+         WHERE a.id = $1 AND a.account_id = $2 AND NOT a.online AND d.revoked_at IS NULL
+           AND ($3::uuid IS NULL OR d.id = $3)",
     )
     .bind(agent)
     .bind(account_id)
+    .bind(only)
     .fetch_optional(&st.db)
     .await?;
     let Some((device, tool, session_id, version)) = row else {
@@ -165,7 +172,7 @@ pub async fn just_missed(st: &St, device: Uuid) -> Result<(), sqlx::Error> {
     .fetch_all(&st.db)
     .await?;
     for (account_id, agent) in missed {
-        request(st, account_id, agent).await?;
+        request(st, account_id, agent, None).await?;
     }
     Ok(())
 }

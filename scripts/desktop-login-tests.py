@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The desktop App's sign-in, against the local server: by email code, with the
-account this computer already has, switching accounts with a session open,
-signing out from either end, and FLOW-QR in both directions; and what its
+account this computer already has, that sign-in confirmed to be the person,
+switching accounts with a session open, signing out from either end, and FLOW-QR in both directions; and what its
 lists and lookups carry that older clients don't get.
 
     export IMBO_TEST_HOME=/tmp/imbo-l IMBO_TEST_PORT=18420
@@ -263,14 +263,51 @@ def existing(a):
     r = ask()
     one = r["body"]
     check("an App sign-in without a code", r["ok"] and alive(one["token"]) == 200 and one.get("device") is None, r)
-    check("the App's previous one ends", alive(a["token"]) == 401)
+    check("the one made with a code stays", alive(a["token"]) == 200)
     two = ask()["body"]
-    check("asked again, only the newest is good", (alive(one["token"]), alive(two["token"])) == (401, 200))
+    check("asked again, only the newest of these is good", (alive(one["token"]), alive(two["token"]), alive(a["token"])) == (401, 200, 200))
     r = daemon("desk", op="call", method="POST", path="/v1/app/session/computer", actor="claude-code:99999999-aaaa-bbbb-cccc-000000000001")
     check("a session can't ask for one", not r["ok"], r)
     r = call("POST", "/v1/app/session/computer", token=two["token"])
     check("nor can an App", r[0] == 403, r)
-    return two
+
+
+def confirming(ph):
+    """The person shows who they are where the App only had the computer's word."""
+    print("-- confirming it's you")
+    made = lambda: daemon("desk", op="call", method="POST", path="/v1/app/session/computer")["body"]["token"]
+    unsure = lambda t: problem(call("POST", "/v1/me/email/code", {"email": "new@example.com"}, t), 403, "owner-unconfirmed")
+    computers = lambda: [d["id"] for d in call("GET", "/v1/devices", token=ph["token"])[1]["devices"]]
+    daemons = re.search(r'^token = "(.*)"', open(f"{L}/desk/credentials").read(), re.M).group(1)
+    mail = lambda email, code, t: call("POST", "/v1/app/session", {"email": email, "code": code, "platform": "macos"}, t)
+    had, one = computers(), made()
+    check("a sign-in made of the computer's isn't the person", unsure(one) and alive(one) == 200)
+    r = mail("mac2@example.com", code_for("mac2@example.com"), one)
+    check("another account's email doesn't confirm it", problem(r, 409, "other-account"), r)
+    code = code_for("mac@example.com")
+    r = mail("mac@example.com", "000000" if code != "000000" else "000001", one)
+    check("nor does a wrong code", r[0] >= 400 and unsure(one), r)
+    r = mail("mac@example.com", code, one)
+    two = (r[1] or {}).get("token")
+    check("the emailed code does: a new sign-in, no computer added", r[0] == 200 and "device" not in r[1] and not unsure(two) and computers() == had, r)
+    check("the one before ends, the daemon's stays", (alive(one), alive(two), alive(daemons)) == (401, 200, 200) and status("desk")["connected"])
+    three = made()
+    check("another made of the computer's leaves it alone", alive(two) == 200 and unsure(three))
+
+    r = call("POST", "/v1/qr", {"for": "phone", "device": MAC}, three)
+    check("one that isn't the person signs no phone in", problem(r, 403, "owner-unconfirmed"), r)
+    q = show("computer", three)
+    r = scan(q["code"], phone("mac2@example.com")["token"])
+    check("a phone of another account can't confirm it", problem(r, 409, "other-account"), r)
+    p = scan(q["code"], ph["token"])
+    check("the phone is told what it is for", p[0] == 200 and p[1]["confirm"] is True and p[1]["computer"]["name"] == "Studio", p)
+    w = Wait(q["secret"], "scanned")
+    answer(p[1]["secret"], True, ph["token"])
+    b = w.get()[1]
+    si = b.get("sign_in") or {}
+    check("the phone's yes confirms it, no computer added", b["state"] == "done" and "device" not in si and not unsure(si.get("token")) and computers() == had, b)
+    check("the ones before end, the daemon's stays", (alive(two), alive(three), alive(daemons)) == (401, 401, 200) and status("desk")["connected"])
+    return si
 
 
 def signing_out(a, old, sid):
@@ -338,6 +375,7 @@ def qr_computer(ph):
     check("the computer sees who scanned, at once", b["state"] == "scanned" and b["account"]["id"] == ph["account"]["id"] and not b["account"].get("email") and w.took < 2, b)
     again = scan(q["code"], ph["token"], ip="198.51.100.7")
     check("the same phone may scan again; the network is compared anew", again[0] == 200 and again[1]["same_network"] is False, again)
+    check("it is for signing the computer in", "confirm" not in again[1], again)
     p = again[1]
     other = phone("mac2@example.com")
     check("another phone may not", problem(scan(q["code"], other["token"]), 409, "qr-used"))
@@ -515,8 +553,8 @@ def main():
     subprocess.run(["bash", ENV, "up"], check=True, stdout=subprocess.DEVNULL)
     a = by_email()
     last, old, sid = switching(a)
-    two = existing(last)
-    signing_out(two, old, sid)
+    existing(last)
+    signing_out(confirming(old), old, sid)
     terminal()
     mac = qr_computer(old)
     qr_phone(mac, old)

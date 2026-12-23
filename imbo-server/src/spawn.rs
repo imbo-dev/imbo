@@ -377,6 +377,7 @@ mod tests {
                 actor: None,
                 web: None,
                 app: Some(id),
+                confirmed: true,
                 channels: false,
             },
             device: id,

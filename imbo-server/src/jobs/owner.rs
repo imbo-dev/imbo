@@ -334,6 +334,7 @@ pub struct ProgramPatch {
 
 /// `PATCH /v1/programs/{id}`. Off ends its jobs. Back to asking first takes
 /// those that haven't started along; those under way go on as they began.
+/// Only the person lets it do more, or changes one of another computer.
 pub async fn update(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -354,8 +355,9 @@ pub async fn update(
     let per_day = req.per_day.map(|n| day_limit(&st, n)).transpose()?;
     let mut tx = st.db.begin().await?;
     lock_programs(&mut tx, c.account_id).await?;
-    let (name, on, access): (String, bool, String) = sqlx::query_as(
-        "SELECT name, turned_on, access FROM programs
+    type Was = (String, bool, String, Option<i32>, Option<Uuid>);
+    let (name, on, access, a_day, device): Was = sqlx::query_as(
+        "SELECT name, turned_on, access, per_day, device_id FROM programs
          WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL",
     )
     .bind(id)
@@ -363,6 +365,12 @@ pub async fn update(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(no_program)?;
+    let more = (req.on == Some(true) && !on)
+        || (req.access.as_deref() == Some(ACCESS_FULL) && access != ACCESS_FULL)
+        || per_day.is_some_and(|n| n > a_day.unwrap_or(st.cfg.jobs_per_day));
+    if more || (req.name.is_some() && device != Some(c.device_id)) {
+        c.require_owner()?;
+    }
     let mut raised = false;
     let mut ended = vec![];
     if let Some(new) = req.name.filter(|n| *n != name) {
@@ -422,9 +430,8 @@ pub async fn update(
     tx.commit().await?;
     say(&st, &ended);
     st.events.send(c.account_id, "programs");
-    // Someone at the computer can pass for its owner; the phone can't be
-    // reached from there.
-    if raised && matches!(via, "terminal" | "desktop") {
+    // Whoever sits at a computer left open can do it there.
+    if raised && via == "desktop" {
         crate::push::program_raised(&st, id);
     }
     get(State(st), Extension(c), Path(id)).await
@@ -471,7 +478,7 @@ pub async fn all_off(
 }
 
 /// `DELETE /v1/programs/{id}`: its key stops working and its jobs end. What
-/// it did stays on record.
+/// it did stays on record. One of another computer only the person removes.
 pub async fn revoke(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -480,16 +487,17 @@ pub async fn revoke(
     c.require_person()?;
     let mut tx = st.db.begin().await?;
     lock_programs(&mut tx, c.account_id).await?;
-    let done = sqlx::query(
+    let device: Option<Uuid> = sqlx::query_scalar(
         "UPDATE programs SET revoked_at = now()
-         WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL",
+         WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL RETURNING device_id",
     )
     .bind(id)
     .bind(c.account_id)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(no_program());
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(no_program)?;
+    if device != Some(c.device_id) {
+        c.require_owner()?;
     }
     let ended = end_all(&mut tx, &[id], "key_revoked").await?;
     tx.commit().await?;
@@ -565,7 +573,7 @@ pub struct ComputerIn {
 }
 
 /// `PUT /v1/programs/computers/{id}`: how many jobs a computer works on at
-/// once.
+/// once. Only the person makes it more.
 pub async fn set_computer(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -578,6 +586,14 @@ pub async fn set_computer(
             ErrorCode::InvalidRequest,
             format!("at_once can be 1 to {}.", super::MAX_OPEN),
         ));
+    }
+    let was: Option<i32> =
+        sqlx::query_scalar("SELECT at_once FROM job_computers WHERE device_id = $1")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+    if req.at_once > was.unwrap_or(AT_ONCE) {
+        c.require_owner()?;
     }
     let done = sqlx::query(
         "INSERT INTO job_computers (device_id, at_once)

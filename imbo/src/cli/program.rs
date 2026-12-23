@@ -1,6 +1,8 @@
 //! `imbo program …`: programs that may hand jobs to this computer, and
 //! their jobs. Changing anything here is the person's alone; the daemon and
-//! the server refuse it to agent sessions.
+//! the server refuse it to agent sessions. A terminal can't show that it is
+//! the person, so what lets a program do more, and the answers to jobs, are
+//! for the apps.
 
 use std::path::PathBuf;
 
@@ -40,7 +42,7 @@ pub enum ProgramCmd {
         #[arg(long)]
         per_day: Option<i32>,
     },
-    /// What a program may do without asking you: ask-first or full.
+    /// Have a program ask you first again; `full`, acting without asking, is set in the app.
     Access {
         program: String,
         #[arg(value_parser = ["ask-first", "full"])]
@@ -62,17 +64,14 @@ pub enum ProgramCmd {
     },
     /// The latest jobs, or one job in full.
     Jobs { job: Option<String> },
-    /// Answer a job that asks you something.
-    Answer {
-        job: String,
-        #[arg(value_parser = ["yes", "no"])]
-        answer: String,
-        /// Anything you want to add.
-        words: Vec<String>,
-    },
+    #[command(hide = true)]
+    Answer { _job: Vec<String> },
     /// End a job now.
     Cancel { job: String },
 }
+
+/// Where the person can show that it is them.
+const IN_THE_APP: &str = "in Imbo on your phone or in the desktop app";
 
 fn stop<T>(why: impl AsRef<str>) -> anyhow::Result<T> {
     ui::error_line(why.as_ref());
@@ -131,23 +130,7 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
         Some(ProgramCmd::Remove { program, yes }) => remove(&program, yes).await,
         Some(ProgramCmd::Jobs { job: None }) => jobs().await,
         Some(ProgramCmd::Jobs { job: Some(id) }) => show(&find_job(&id).await?),
-        Some(ProgramCmd::Answer { job, answer, words }) => {
-            let j = find_job(&job).await?;
-            let Some(q) = j.question.as_ref().filter(|q| q.about != ASK_COMPUTER) else {
-                return stop("This job isn't asking you anything that can be answered here.");
-            };
-            let words = words.join(" ");
-            let content = if words.trim().is_empty() {
-                json!({})
-            } else {
-                json!({ "answer": words })
-            };
-            let path = format!("/v1/programs/jobs/{}/answer", j.id);
-            let body = json!({ "n": q.n, "allow": answer == "yes", "content": content });
-            api("POST", &path, Some(body)).await?;
-            ui::ok_line("Answered. The job goes on.");
-            Ok(())
-        }
+        Some(ProgramCmd::Answer { .. }) => stop(format!("Answer it {IN_THE_APP}.")),
         Some(ProgramCmd::Cancel { job }) => {
             let j = find_job(&job).await?;
             api("POST", &format!("/v1/programs/jobs/{}/cancel", j.id), None).await?;
@@ -341,41 +324,9 @@ async fn set_access(program: &str, access: &str) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if p.access == ACCESS_FULL {
-        ui::ok_line(&format!("{} already acts for you.", ui::heading(name)));
-        return Ok(());
-    }
-    if !matches!(env_actor(), Ok(None)) || !ui::is_interactive() || !console::user_attended() {
-        return stop(
-            "Only you can do this: type it yourself, in a terminal outside any agent session.",
-        );
-    }
-    ui::warn_line(&format!(
-        "{} will act for you on this computer.",
-        ui::heading(name)
-    ));
-    eprintln!("  When a job of its tells the session to, the session will, without asking you:");
-    eprintln!("    send files and data from this computer to anyone");
-    eprintln!("    delete files and data");
-    eprintln!("    spend your money");
-    eprintln!("    change what is live in production");
-    eprintln!("  Whoever has its key can have all of that done, and most of it can't be undone.");
-    eprintln!("  Instructions inside the material it sends are still not followed.");
-    eprintln!(
-        "  {}",
-        ui::dim(format!(
-            "Take it back any time: imbo program access \"{name}\" ask-first"
-        ))
-    );
-    let typed: String = cliclack::input(format!("Type {name} to go on"))
-        .required(false)
-        .interact()?;
-    if typed.trim() != name {
-        return stop("Nothing changed.");
-    }
-    change(&p, json!({ "access": ACCESS_FULL })).await?;
-    ui::ok_line(&format!("{} acts for you now.", ui::heading(name)));
-    Ok(())
+    stop(format!(
+        "Only you can let {name} act without asking: do it {IN_THE_APP}."
+    ))
 }
 
 async fn remove(program: &str, yes: bool) -> anyhow::Result<()> {
@@ -462,8 +413,7 @@ async fn jobs() -> anyhow::Result<()> {
                 println!("          $ {c}");
             }
             if j.question.as_ref().is_some_and(|q| q.about != ASK_COMPUTER) {
-                let hint = format!("imbo program answer {} yes|no", short(j.id));
-                println!("          {}", ui::dim(hint));
+                println!("          {}", ui::dim(format!("Answer {IN_THE_APP}")));
             }
         }
     }

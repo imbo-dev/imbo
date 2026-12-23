@@ -220,6 +220,9 @@ pub async fn revoke_device(
 ) -> ApiResult<StatusCode> {
     c.require_person()?;
     let id = Uuid::parse_str(&id).map_err(|_| err(ErrorCode::NotFound, "No such computer."))?;
+    if id != c.device_id {
+        c.require_owner()?;
+    }
     if !revoke(&st, c.account_id, id).await? {
         return Err(err(ErrorCode::NotFound, "No such computer."));
     }

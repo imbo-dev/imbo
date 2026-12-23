@@ -1,6 +1,7 @@
 //! FLOW-QR: a computer shows a code, a phone scans it, and whichever of the
-//! two is signed in agrees to sign the other in. Codes and the two addresses
-//! they are compared by are kept in memory only.
+//! two is signed in agrees to sign the other in. A computer that is signed
+//! in shows one too, for the phone to say that its owner is there. Codes and
+//! the two addresses they are compared by are kept in memory only.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -40,6 +41,9 @@ struct Code {
     code: Hash,
     purpose: QrFor,
     computer: DeviceInfo,
+    /// The account and device of a computer that only wants to know that it
+    /// is the person.
+    confirm: Option<(i32, Uuid)>,
     /// Halves of the two sides; the phone's from the scan on.
     computer_secret: Hash,
     phone_secret: Option<Hash>,
@@ -221,12 +225,18 @@ pub async fn show(
 ) -> ApiResult<(StatusCode, Json<QrResponse>)> {
     let ip = client_ip(&headers, peer);
     limit(&st, "show", &ip, 300, 3600)?;
+    let mut confirm = None;
     let owner = match (req.purpose, caller(&st, &headers).await?) {
         (QrFor::Computer, None) => None,
+        (QrFor::Computer, Some(c)) if c.desktop() && !c.confirmed => {
+            confirm = Some((c.account_id, c.device_id));
+            None
+        }
         (QrFor::Computer, Some(_)) => {
             return Err(wrong_side("This computer is already signed in."));
         }
         (QrFor::Phone, Some(c)) if c.desktop() => {
+            c.require_owner()?;
             let app = c.app.unwrap_or_default();
             Some((account(&st, c.account_id).await?, app))
         }
@@ -242,6 +252,7 @@ pub async fn show(
         code: token_hash(&code),
         purpose: req.purpose,
         computer: clean(req.device),
+        confirm,
         computer_secret: token_hash(&secret),
         phone_secret: None,
         computer_ip: ip,
@@ -313,6 +324,14 @@ pub async fn scan(
             }
             _ => {}
         }
+        if let (Some((theirs, _)), Some((mine, _))) = (c.confirm, &who)
+            && theirs != mine.id
+        {
+            return Err(err(
+                ErrorCode::OtherAccount,
+                "This computer is signed in to another Imbo account.",
+            ));
+        }
         let again = c.state == QrState::Scanned
             && c.purpose == QrFor::Computer
             && c.owner.as_ref().map(|o| o.1) == who.as_ref().map(|w| w.1);
@@ -339,6 +358,7 @@ pub async fn scan(
         QrScanResponse {
             purpose: c.purpose,
             computer: shown(&c.computer),
+            confirm: c.confirm.is_some(),
             same_network: same,
             secret,
             expires_in_s: LIVE.as_secs(),
@@ -413,17 +433,20 @@ pub async fn wait(
             .with(&secret, |c| {
                 let take = c.state == QrState::Allowed && c.is_guest(&secret) && !c.signing;
                 let job = take
-                    .then(|| Some((c.owner.as_ref()?.0.id, c.guest()?.clone())))
+                    .then(|| {
+                        let device = c.confirm.map(|(_, device)| device);
+                        Some((c.owner.as_ref()?.0.id, c.guest()?.clone(), device))
+                    })
                     .flatten();
                 c.signing |= job.is_some();
                 (c.view(&secret), job, c.until)
             })
             .ok_or_else(|| err(ErrorCode::NotFound, "No such code."))?;
-        if let Some((account_id, info)) = job {
+        if let Some((account_id, info, confirm)) = job {
             // On its own task: a caller that hangs up must not leave it half done.
             let (st, secret) = (st.clone(), secret.clone());
             let done = tokio::spawn(async move {
-                let r = sign_in_by_code(&st, account_id, &info).await;
+                let r = sign_in_by_code(&st, account_id, &info, confirm).await;
                 st.codes.with(&secret, |c| {
                     c.signing = false;
                     if let Ok(r) = &r {
@@ -487,6 +510,7 @@ mod tests {
                     os: None,
                     client_version: "2.0.0".into(),
                 },
+                confirm: None,
                 computer_secret: secret.clone(),
                 phone_secret: None,
                 computer_ip: String::new(),

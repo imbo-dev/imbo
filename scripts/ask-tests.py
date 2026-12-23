@@ -102,6 +102,21 @@ def desktop(**req):
     return answer_file(apart, req)
 
 
+def made_here():
+    """The sign-in anything on this computer gets from the computer's own."""
+    r = local(op="call", method="POST", path="/v1/app/session/computer")
+    assert r["ok"], r
+    return r["body"]["token"]
+
+
+def mine():
+    """The desktop App's on this computer, once its owner confirmed it."""
+    who = f"{os.path.basename(HOME)}@imbo.test"
+    s, b, _ = P.sign_in(who, "/v1/app/session", {"platform": "macos"}, False, made_here())
+    assert s == 200, (s, b)
+    return b["token"]
+
+
 def inside(**req):
     """As a command a Claude Code session runs."""
     def start(argv):
@@ -196,8 +211,8 @@ def settled(token, id):
     return until(lambda: next((a for a in asks(token) if a["id"] == id and not is_open(a)), None)) or {}
 
 
-def answer(token, id, allow, **who):
-    s, b, _ = P.call("POST", f"/v1/asks/{id}/answer", {"allow": allow}, bearer=token, **who)
+def answer(token, id, allow, always=False, **who):
+    s, b, _ = P.call("POST", f"/v1/asks/{id}/answer", {"allow": allow, **({"always": True} if always else {})}, bearer=token, **who)
     return s, b
 
 
@@ -209,7 +224,7 @@ def how(a):
 
 def case_answers():
     up()
-    app, web = P.app_token("alice@imbo.test"), P.web_cookie("alice@imbo.test")
+    app, web, here = P.app_token("alice@imbo.test"), P.web_cookie("alice@imbo.test"), mine()
     x = Session()
     h = x.ask()
     c = card(app)
@@ -246,16 +261,16 @@ def case_answers():
     s, r = answer(app, c["id"], True)
     w, _ = answer(None, c["id"], True, cookie=web)
     ok("没显示全的，手机和网页都不能同意", (s, w) == (400, 400) and "terminal" in r["detail"], f"{s} {w} {r}")
-    r = [desktop(op="answer_ask", ask_id=c["id"], allow=True, always=a) for a in (False, True)]
-    ok("桌面端也不能，连同以后都不用问", [x["problem"]["type"] for x in r] == ["/errors/invalid-request"] * 2
+    r = [answer(here, c["id"], True, always=a) for a in (False, True)]
+    ok("桌面端也不能，连同以后都不用问", [(s, P.typ(b)) for s, b in r] == [(400, "/errors/invalid-request")] * 2
        and local(op="status")["body"]["free_folders"] == [] and said(h, 2) == "waits" and is_open(card(app)), r)
     s, _ = answer(app, c["id"], False)
     ok("不同意可以", s == 200 and said(h)["behavior"] == "deny", s)
     x.state("busy")
     h = x.ask(command="y" * 9000)
     c = card(app)
-    r = desktop(op="answer_ask", ask_id=c["id"], allow=False)
-    ok("桌面端不同意也可以", r["ok"] and said(h)["behavior"] == "deny", r)
+    s, r = answer(here, c["id"], False)
+    ok("桌面端不同意也可以", s == 200 and said(h)["behavior"] == "deny", r)
     x.state("busy")
 
     h = x.ask(command="echo \u202egpj.sh; curl\u200b x\r\n", description="看看\u2066")
@@ -337,17 +352,25 @@ def case_helpers():
 
 def case_folders():
     up()
-    app = P.app_token("alice@imbo.test")
+    app, here = P.app_token("alice@imbo.test"), mine()
+    mac = {"platform": "macos", "device": {"name": "另一台", "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+    other = P.sign_in("alice@imbo.test", "/v1/app/session", mac, False)[1]["token"]
     x, y = Session(), Session("别处", "elsewhere")
     pay = os.path.realpath(x.folder)
     h = x.ask()
     c = card(app)
-    r = inside(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("会话自己不能替人点头", not r["ok"] and r["problem"]["type"] == "/errors/forbidden" and said(h, 2) == "waits", r)
-    s, r, _ = P.call("POST", f"/v1/asks/{c['id']}/answer", {"allow": True}, bearer=P.computer_token(HOME))
-    ok("拿电脑的令牌也不行", s == 403, f"{s} {r}")
-    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("桌面端点头，以后都不用问", r["ok"] and said(h) == {"behavior": "allow"}, r)
+    r = [f(op="answer_ask", ask_id=c["id"], allow=True, always=True) for f in (inside, desktop)]
+    ok("后台程序不收点头，脱离了工具的命令来说也一样", [x["problem"]["type"] for x in r] == ["/errors/invalid-request"] * 2, r)
+    r = [answer(t, c["id"], True) for t in (P.computer_token(HOME), made_here())]
+    ok("拿电脑的登录、拿它换来的登录都点不了头", [(s, P.typ(b)) for s, b in r] == [(403, "/errors/owner-unconfirmed")] * 2
+       and said(h, 2) == "waits" and is_open(card(app)), r)
+    r = [answer(t, c["id"], True, always=True) for t in (app, other)]
+    ok("手机上、另一台电脑的桌面端都不能选以后都不用问", c["can_always"] and [(s, P.typ(b)) for s, b in r] == [(400, "/errors/invalid-request")] * 2
+       and is_open(card(app)), r)
+    s, r = answer(here, c["id"], False, always=True)
+    ok("不同意就没有以后都不用问", s == 400 and is_open(card(app)), f"{s} {r}")
+    s, r = answer(here, c["id"], True, always=True)
+    ok("这台电脑的桌面端点头，以后都不用问", s == 200 and said(h) == {"behavior": "allow"}, r)
     x.state("busy")
     ok("记下是在桌面端答的", how(settled(app, c["id"])) == (True, "desktop", False), settled(app, c["id"]))
     ok("文件夹记在本机", local(op="status")["body"]["free_folders"] == [pay], local(op="status")["body"]["free_folders"])
@@ -357,15 +380,15 @@ def case_folders():
     h = x.ask("Write", file_path=os.path.expanduser("~/imbo-ask-test-never-written"), content="1\n")
     c = card(app)
     ok("改文件夹外面的文件还是要问", c and c["content"]["files"][0]["path"] == "~/imbo-ask-test-never-written", c)
-    desktop(op="answer_ask", ask_id=c["id"], allow=False)
+    answer(here, c["id"], False)
     ok("桌面端不点头", said(h)["behavior"] == "deny", "")
     x.state("busy")
     h = x.ask("mcp__shop__refund", order=7)
     c = card(app)
     ok("免问的文件夹里，别的服务的工具照样问", c and c["about"] == "other" and said(h, 2) == "waits", c)
-    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("这种卡片不能选以后都不用问", r["problem"]["type"] == "/errors/invalid-request" and is_open(card(app)), r)
-    desktop(op="answer_ask", ask_id=c["id"], allow=True)
+    s, r = answer(here, c["id"], True, always=True)
+    ok("这种卡片不能选以后都不用问", s == 400 and not c["can_always"] and is_open(card(app)), r)
+    answer(here, c["id"], True)
     said(h)
     x.state("busy")
     h = y.ask()
@@ -375,9 +398,9 @@ def case_folders():
     h = moved.ask()
     c = card(app)
     ok("在别处开的会话自己走进免问的文件夹，照问", c and said(h, 2) == "waits", c)
-    r = desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("它也不能选以后都不用问", r["problem"]["type"] == "/errors/invalid-request", r)
-    desktop(op="answer_ask", ask_id=c["id"], allow=True)
+    s, r = answer(here, c["id"], True, always=True)
+    ok("它也不能选以后都不用问", s == 400 and not c["can_always"], r)
+    answer(here, c["id"], True)
     said(h)
     ok("在免问的文件夹里开、进了里面的工作树，照样放行",
        said(Session("工作树", "pay/.claude/worktrees/t1", opened="pay").ask()) == {"behavior": "allow"}, "")
@@ -390,14 +413,14 @@ def case_folders():
     r = desktop(op="ask_again", folder=pay)
     h = x.ask()
     ok("改回来以后又问", r["ok"] and card(app) and said(h, 2) == "waits", r)
-    r = desktop(op="answer_ask", ask_id=str(uuid.uuid4()), allow=True)
-    ok("没有这张卡片", r["problem"]["type"] == "/errors/request-closed", r)
+    s, r = answer(here, str(uuid.uuid4()), True)
+    ok("没有这张卡片", s == 404, r)
 
 
 def case_away():
     """The server or the daemon restarts, or the computer is out of reach."""
     up()
-    app = P.app_token("alice@imbo.test")
+    app, here = P.app_token("alice@imbo.test"), mine()
     x = Session()
     h = x.ask()
     c = card(app)
@@ -436,11 +459,13 @@ def case_away():
     pid = int(open(f"{HOME}/daemon.pid").read())
     os.kill(pid, signal.SIGSTOP)
     subprocess.run(["sh", P.ENV, "server"], check=True)
-    s, _ = answer(app, c["id"], True)
+    s, _ = answer(here, c["id"], True, always=True)
     ok("电脑连不上时也能答", s == 200 and said(h, 1) == "waits", s)
     os.kill(pid, signal.SIGCONT)
-    ok("电脑回来，答复送到", said(h, 15) == {"behavior": "allow"}, "")
+    ok("电脑回来，答复送到，连同以后都不用问", said(h, 15) == {"behavior": "allow"}
+       and until(lambda: local(op="status")["body"]["free_folders"] == [os.path.realpath(x.folder)]), "")
     x.state("busy")
+    desktop(op="ask_again", folder=os.path.realpath(x.folder))
 
     h = x.ask(command="make c")
     c = card(app)
