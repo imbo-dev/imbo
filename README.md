@@ -74,13 +74,13 @@ day it folds itself away.
 
 ### Your phone, their hands.
 
-**It asks before it touches anything.** When a Claude Code or Codex session
-wants to run a command or change files, you see which ones, and why. Answer
-from wherever you are and the terminal carries on.
+**It asks before it touches anything.** When a session wants to
+run a command or change files, you see which ones, and why. Answer from wherever
+you are and the terminal carries on.
 
-**Start one from the train.** Pick the computer, the folder and Claude Code or
-Codex, type the first line, and it starts on that machine. You allow this once,
-at that computer, with `imbo spawn on`.
+**Start one from the train.** Pick the computer, the folder and the tool,
+type the first line, and it starts on that machine. You allow this once, at that
+computer, with `imbo spawn on`.
 
 <!-- Before 2.0.0: swap in screenshots of the released app. -->
 <img src=".github/assets/phone.png" width="100%" alt="Two phones. On the left, a session wants to change 3 files and waits for Allow or Don't allow. On the right, a sheet for a new session: the first line, the tool, the computer, the folder and a Start button.">
@@ -112,8 +112,13 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
-Messages work with all of them. Approvals on your phone, new sessions from your
-phone and jobs from your programs work with Claude Code and Codex.
+Messages work with all of them. The rest depends on the tool:
+
+| | Works with |
+| --- | --- |
+| Approvals on your phone | Claude Code, Codex, GitHub Copilot CLI, opencode, DeepSeek Harness, Oh My Pi |
+| New sessions from your phone | Claude Code, Codex, opencode 2.1+, Antigravity CLI 1.6+ (needs [Herdr Core](https://herdr.dev/core)) |
+| Jobs from your programs | Claude Code, Codex |
 
 ## Hand it work from your programs
 
@@ -242,6 +247,8 @@ tools, and restarts the daemon. Restart open sessions afterwards. The daemon loo
 new version once a day, and commands you run in a terminal then end with a
 one-line hint. The Mac app updates itself, and the command line along with it.
 Versions before 0.2.11 don't have `imbo update`: run the install command again.
+On Linux, updating from 0.2.36 or earlier stops halfway and asks for
+`imbo setup`: run it once.
 
 ## Uninstall
 
