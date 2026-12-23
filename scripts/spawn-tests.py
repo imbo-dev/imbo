@@ -339,7 +339,8 @@ def case_folders():
     ok("搜不到就是空的", names(app, find="没有这个") == [], "")
 
     for path, what in (("~/code/none", "没有的文件夹"), (f"{L}/away", "个人文件夹外面的"), ("~/code/away", "指到外面的链接"),
-                       ("~/code/../../..", "往上翻出去的"), ("/etc", "系统的")):
+                       ("~/code/../../..", "往上翻出去的"), ("/etc", "系统的"),
+                       ("~/.cache", "隐藏的"), ("~/.cache/needle-dot", "隐藏的里面"), ("~/Library/needle-lib", "资源库里面")):
         s, b = look(app, path=path)[:2]
         ok(f"{what}看不到", s == 404 and b.get("reason") == "missing", (s, b))
     os.chmod(f"{H}/code/new", 0)

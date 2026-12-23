@@ -315,7 +315,7 @@ async fn ask(d: &D, o: &SpawnOrder, path: &Path) -> Result<(), Fail> {
     let (tx, rx) = oneshot::channel();
     let ask = FolderAsk {
         id: o.spawn_id,
-        path: crate::paths::tilde(path),
+        path: folders::shown(path),
         tool: o.tool.clone(),
         by: o.by.clone(),
         from: o.from.clone(),
