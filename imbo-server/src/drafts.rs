@@ -315,7 +315,8 @@ async fn answer(
     let draft: Option<Row> = sqlx::query_as(
         "SELECT d.id, d.asked_at, d.ended_at, d.reason, d.detail, d.up_to, d.read, d.left_out, d.body,
                 CASE WHEN d.up_to IS NOT NULL THEN
-                  (SELECT count(*) FROM messages m WHERE m.conversation_id = d.conversation_id AND m.id > d.up_to)
+                  (SELECT count(*) FROM messages m WHERE m.conversation_id = d.conversation_id AND m.id > d.up_to
+                   AND m.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $2))
                 END AS newer,
                 a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.tool, a.avatar
          FROM topic_drafts d JOIN agents a ON a.id = d.agent_id
