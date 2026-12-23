@@ -247,6 +247,8 @@ tools, and restarts the daemon. Restart open sessions afterwards. The daemon loo
 new version once a day, and commands you run in a terminal then end with a
 one-line hint. The Mac app updates itself, and the command line along with it.
 Versions before 0.2.11 don't have `imbo update`: run the install command again.
+On Linux, updating from 0.2.36 or earlier stops halfway and asks for
+`imbo setup`: run it once.
 
 ## Uninstall
 
