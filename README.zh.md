@@ -71,7 +71,6 @@ curl -fsSL https://imbo.dev/install | sh
 
 **人在地铁上，也能开工。** 选电脑、文件夹、Claude Code 或 Codex，写第一句话，它就在那台电脑上开始。这个权限要先在那台电脑前用 `imbo spawn on` 打开一次。
 
-<!-- 2.0.0 发布前换成 App 的真截图 -->
 <img src=".github/assets/phone-zh.png" width="100%" alt="两台手机。左边，一个会话想改 3 个文件，等你点同意或不同意。右边是新建会话：第一句话、工具、电脑、文件夹和「开始」按钮。">
 
 ## 工具不用换
