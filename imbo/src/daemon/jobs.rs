@@ -347,7 +347,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
         .map_err(|e| no(format!("It opened but didn't take the job: {e}")))
 }
 
-fn is_online(d: &D, key: &super::Key) -> bool {
+pub(super) fn is_online(d: &super::Daemon, key: &super::Key) -> bool {
     let sessions = d.sessions.lock().unwrap();
     sessions.get(key).is_some_and(|e| e.online)
 }
@@ -566,7 +566,12 @@ async fn hear(d: D, id: Uuid, h: Held) {
     let (folder, answers) = (h.folder, h.answers);
     let a = adapters::get(&key.0);
     let opened = if key.0 == imbo_proto::TOOL_CLAUDE {
-        d.open(&key).await
+        while d.opening.lock().unwrap().wake(&key).is_err() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let opened = d.open(&key).await;
+        d.opening.lock().unwrap().woken(&key);
+        opened
     } else {
         Ok(())
     };

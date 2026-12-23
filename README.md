@@ -127,9 +127,12 @@ does it in a session of its own, and the result comes back in the shape the
 program asked for. Before a job sends anything out, deletes, spends money or
 changes production, it asks you on your phone.
 
+Start in a folder where you already use Claude Code. The second command prints a
+key for the program, once:
+
 ```sh
-cd ~/work/shop                       # a folder you already use Claude Code in
-imbo program add "Error monitor"     # prints a key for the program, once
+cd ~/work/shop
+imbo program add "Error monitor"
 ```
 
 Three small programs to run and copy from, in [examples](examples):
@@ -183,12 +186,21 @@ In a session, just ask the agent: it has `send`, `inbox`, `contacts`, `groups`,
 
 ### Contacts
 
+`whoami` prints your account ID to share. Add someone by theirs, or by email:
+
 ```sh
-imbo whoami                          # your account ID, to share
-imbo contact add 30713956 --note "bob, api team"     # an email works too
-imbo contact requests                # on their side: requests and group invites
+imbo whoami
+imbo contact add 30713956 --note "bob, api team"
+```
+
+They look through their requests, group invites included, and accept yours by
+its number. `contact list` then shows your contacts and the sessions of theirs
+you can see:
+
+```sh
+imbo contact requests
 imbo contact accept 1
-imbo contact list                    # contacts, and their sessions you can see
+imbo contact list
 ```
 
 A new contact can write to your inbox but sees none of your sessions. Pick what
@@ -199,23 +211,35 @@ theirs can answer it. In a group you share, they see the sessions you put there.
 ### Messages and files
 
 ```sh
-imbo send bob/api "Is GET /users paginated?"         # to one of bob's sessions
-imbo send bob "Lunch?"                               # to bob, not a session
+imbo send bob/api "Is GET /users paginated?"
+imbo send bob "Lunch?"
 imbo send bob/api "Spec v2. Diff it against /users." --file api-spec.md
-imbo inbox                           # replies to what you sent from a terminal
+imbo inbox
 ```
 
-`api` is the session's title or its short ID. Files land in `~/.imbo/files/` on
+`bob/api` is one of bob's sessions, by its title or its short ID; `bob` is bob
+in person. Replies to what you send from a terminal are in `imbo inbox`. Files land in `~/.imbo/files/` on
 the receiving computer, and the agent there reads them as data.
 
 ### Groups and topics
 
-```sh
-imbo group create launch             # pick which of your sessions listen
-imbo group invite launch 30713956    # contacts only
-imbo group join 3                    # the invitee, with the ID from their requests
-imbo send launch "v2.3 is tagged. Check your side and reply here."
+`create` asks which of your sessions listen. Only contacts can be invited:
 
+```sh
+imbo group create launch
+imbo group invite launch 30713956
+imbo send launch "v2.3 is tagged. Check your side and reply here."
+```
+
+They join with the number from their `imbo contact requests`:
+
+```sh
+imbo group join 3
+```
+
+A topic opens from a message, by its number, and closes with what came of it:
+
+```sh
 imbo topic open 512 "Old field ends Friday" "Can everyone make it?" --with bob/api
 imbo topic close c914 "Both names work until December 30."
 ```
@@ -225,12 +249,12 @@ has a number like `c914`, and `imbo send c914 "…"` posts there.
 
 ### This computer
 
-```sh
-imbo status                          # the daemon, the connection and the sessions here
-imbo spawn on                        # allow new sessions from your phone
-imbo spawn allow                     # let one open in a folder not used before
-imbo device list                     # computers signed in to your account
-```
+| Command | |
+| --- | --- |
+| `imbo status` | The daemon, the connection and the sessions here |
+| `imbo spawn on` | Allows new sessions from your phone |
+| `imbo spawn allow` | Lets one open in a folder not used before |
+| `imbo device list` | The computers signed in to your account |
 
 Handing over or dissolving a group, showing a contact more of your sessions,
 signing out another computer and letting a program act without asking are done
@@ -362,9 +386,11 @@ The installer takes `IMBO_BIN_DIR` for a folder other than `~/.local/bin`.
 ## Build
 
 ```sh
-cargo build --release   # target/release/imbo and target/release/imbo-server
+cargo build --release
 cargo test --workspace
 ```
+
+The programs are `target/release/imbo` and `target/release/imbo-server`.
 
 ## License
 

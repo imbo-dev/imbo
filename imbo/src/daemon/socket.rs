@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use imbo_proto::api::{Account, PullResponse};
 use imbo_proto::frames::ClientFrame;
-use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse};
+use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse, NoResume};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -126,6 +126,9 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         | LocalRequest::AllowPhone { .. }
         | LocalRequest::OpenHere { .. }
         | LocalRequest::AnswerFolder { .. }
+        | LocalRequest::CanResume { .. }
+        | LocalRequest::Resume { .. }
+        | LocalRequest::TakeResume { .. }
         | LocalRequest::ConnectTool { .. } => {}
         _ => return None,
     }
@@ -265,6 +268,21 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             Ok(f) => LocalResponse::ok(200, serde_json::to_value(f).unwrap_or_default(), None),
             Err(p) => LocalResponse::err(p),
         },
+        LocalRequest::CanResume { sessions } => {
+            let can = super::resume::can(d, sessions).await;
+            LocalResponse::ok(200, serde_json::to_value(can).unwrap_or_default(), None)
+        }
+        LocalRequest::Resume { tool, session_id } => {
+            match super::resume::open(d, (tool, session_id)).await {
+                Ok(()) => LocalResponse::ok(200, Value::Null, None),
+                Err(no) => cannot_resume(no),
+            }
+        }
+        LocalRequest::TakeResume { ticket, pid } => match super::resume::take(d, ticket, pid).await
+        {
+            Ok(c) => LocalResponse::ok(200, serde_json::to_value(c).unwrap_or_default(), None),
+            Err(no) => cannot_resume(no),
+        },
         LocalRequest::FindTools => {
             let found = super::tools::find(d).await;
             LocalResponse::ok(200, serde_json::to_value(found).unwrap_or_default(), None)
@@ -378,6 +396,12 @@ fn unknown_tool(tool: &str) -> LocalResponse {
         ErrorCode::InvalidRequest,
         format!("Imbo doesn't know the tool `{tool}`."),
     ))
+}
+
+fn cannot_resume(no: NoResume) -> LocalResponse {
+    let mut p = Problem::new(ErrorCode::Unavailable, no.why);
+    p.extra.insert("reason".into(), no.reason.into());
+    LocalResponse::err(p)
 }
 
 /// Make sure the acting session is known and online before the server is
@@ -620,6 +644,15 @@ mod tests {
         gone.wait().unwrap();
         for req in [
             LocalRequest::AllowPhone { on: true },
+            LocalRequest::CanResume { sessions: vec![] },
+            LocalRequest::Resume {
+                tool: "codex".into(),
+                session_id: "s".into(),
+            },
+            LocalRequest::TakeResume {
+                ticket: uuid::Uuid::nil(),
+                pid: 1,
+            },
             LocalRequest::Call {
                 method: "GET".into(),
                 path: "/v1/programs".into(),

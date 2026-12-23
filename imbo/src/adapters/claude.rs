@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use imbo_proto::api::{
     Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView,
 };
-use imbo_proto::local::{LocalFile, LocalRequest};
+use imbo_proto::local::{LocalFile, LocalRequest, NoResume, ResumeCommand};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use super::{
     Adapter, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft, Paste,
     PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, on_path, other, run, server_env,
+    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -456,6 +456,33 @@ impl Adapter for Claude {
         })
     }
 
+    fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
+        claude_bin().ok_or_else(no_program)?;
+        closed_in(record_dirs(session_id), session_id)
+    }
+
+    fn resume(&self, folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
+        let claude = claude_bin().ok_or_else(no_program)?;
+        let dirs = record_dirs(session_id);
+        // Directories that share their records each list their own windows.
+        if dirs.iter().any(|d| open_in(d, session_id)) {
+            return Err(open_elsewhere());
+        }
+        let mode = find_in(dirs, session_id).and_then(|(_, t)| transcript_start(&t)?.1);
+        let known = background_id(&folder.config, session_id);
+        let args = resuming(session_id, mode, known, plugin_args());
+        let claude = claude.to_string_lossy();
+        let argv: Vec<&str> = std::iter::once(&*claude)
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        Ok(if folder.config == default_dir() {
+            in_a_window(folder, &[], &["CLAUDE_CONFIG_DIR"], &argv)
+        } else {
+            let set = [("CLAUDE_CONFIG_DIR", folder.config.as_path())];
+            in_a_window(folder, &set, &[], &argv)
+        })
+    }
+
     /// From the session's own file, and for what it waits for, the file of
     /// the background service. Neither format is in Claude Code's public
     /// docs (risk in DESIGN §28).
@@ -858,14 +885,29 @@ fn search_dirs(session_id: &str, known: &str, default: PathBuf, own: PathBuf) ->
     dirs
 }
 
+/// `search_dirs` here.
+fn record_dirs(session_id: &str) -> Vec<PathBuf> {
+    let known = super::remembered_dirs(DIRS);
+    search_dirs(session_id, &known, default_dir(), config_dir())
+}
+
 /// The config directory and transcript of a session, closed or not.
 fn find_transcript(session_id: &str) -> Option<(PathBuf, PathBuf)> {
-    let known = super::remembered_dirs(DIRS);
-    let dirs = search_dirs(session_id, &known, default_dir(), config_dir());
+    find_in(record_dirs(session_id), session_id)
+}
+
+fn find_in(dirs: Vec<PathBuf>, session_id: &str) -> Option<(PathBuf, PathBuf)> {
     let name = format!("{session_id}.jsonl");
     let mut seen = std::collections::HashSet::new();
-    for dir in dirs.into_iter().filter(|d| seen.insert(d.clone())) {
-        let Ok(projects) = std::fs::read_dir(dir.join("projects")) else {
+    for dir in dirs {
+        let projects = dir.join("projects");
+        let Ok(real) = std::fs::canonicalize(&projects) else {
+            continue;
+        };
+        if !seen.insert(real) {
+            continue;
+        }
+        let Ok(projects) = std::fs::read_dir(projects) else {
             continue;
         };
         for p in projects.filter_map(|e| e.ok()) {
@@ -901,6 +943,43 @@ fn transcript_start(path: &Path) -> Option<(String, Option<String>)> {
         }
     }
     Some((cwd?, mode))
+}
+
+/// `Adapter::closed`, with the session's record in one of `dirs`.
+fn closed_in(dirs: Vec<PathBuf>, session_id: &str) -> Result<Folder, NoResume> {
+    let (config, transcript) = find_in(dirs, session_id).ok_or_else(no_record)?;
+    let path = CLAUDE.opened_in(&transcript).ok_or_else(no_record)?;
+    if open_in(&config, session_id) {
+        return Err(open_elsewhere());
+    }
+    Ok(Folder { path, config })
+}
+
+fn no_program() -> NoResume {
+    NoResume::new(
+        "program",
+        "Claude Code isn't installed where Imbo can find it.",
+    )
+}
+
+/// The arguments that go on with a session in a window. One its background
+/// service keeps, as `known`, is shown from there: `--resume` takes it only
+/// once it is stopped, and with flags opens a copy.
+fn resuming(
+    session_id: &str,
+    mode: Option<String>,
+    known: Option<String>,
+    plugin: Vec<String>,
+) -> Vec<String> {
+    if let Some(short) = known {
+        return vec!["attach".into(), short];
+    }
+    let mut args = vec!["--resume".into(), session_id.into()];
+    args.extend(plugin);
+    if let Some(m) = mode {
+        args.extend(["--permission-mode".into(), m]);
+    }
+    args
 }
 
 /// Whether a running Claude Code process in `dir` has the session open.
@@ -946,7 +1025,7 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     let mut args = vec!["--resume".to_string(), session_id.into()];
     // Flags on a session that has run in the background before make Claude
     // Code open a copy of it; it keeps the ones it started with.
-    if !ran_in_background(&dir, session_id) {
+    if background_id(&dir, session_id).is_none() {
         args.extend(plugin_args());
         if let Some(m) = mode {
             args.extend(["--permission-mode".into(), m]);
@@ -955,13 +1034,10 @@ pub fn wake(session_id: &str) -> Result<(), String> {
     background(&dir, Path::new(&cwd), &args, session_id).map(|_| ())
 }
 
-/// Whether Claude Code's background service keeps the session, running or
-/// stopped.
-fn ran_in_background(dir: &Path, session_id: &str) -> bool {
-    let Some(claude) = claude_bin() else {
-        return false;
-    };
-    let mut cmd = std::process::Command::new(claude);
+/// What Claude Code's background service calls the session, when it keeps
+/// it, running or stopped.
+fn background_id(dir: &Path, session_id: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new(claude_bin()?);
     cmd.args(["agents", "--json", "--all"])
         .stdin(std::process::Stdio::null());
     in_dir(&mut cmd, dir);
@@ -973,7 +1049,8 @@ fn ran_in_background(dir: &Path, session_id: &str) -> bool {
     list.as_array()
         .into_iter()
         .flatten()
-        .any(|a| a["sessionId"] == session_id && a["id"].is_string())
+        .filter(|a| a["sessionId"] == session_id)
+        .find_map(|a| a["id"].as_str().map(String::from))
 }
 
 /// Test sessions load the plugin from a folder rather than the installed one.
@@ -1995,6 +2072,55 @@ mod tests {
         assert_eq!(config(at.clone()), None);
         assert_eq!(config(home.join("elsewhere")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_session_goes_on_from_the_directory_it_registered_in() {
+        let root = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
+        let (own, main) = (root.join("vin"), root.join("main"));
+        let closed = |id: &str| {
+            let dirs = vec![own.clone(), main.clone()];
+            closed_in(dirs, id).map_err(|no| no.reason)
+        };
+        // Both keep their records in one place.
+        let project = main.join("projects/-w");
+        for dir in [&project, &own.join("sessions")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(main.join("projects"), own.join("projects")).unwrap();
+        assert_eq!(closed("s1"), Err("record".into()));
+        std::fs::write(project.join("s0.jsonl"), "{}\n").unwrap();
+        assert_eq!(closed("s0"), Err("record".into()));
+
+        let begun = Path::new("/w/my work's 项目");
+        let lines = [
+            json!({ "type": "summary" }),
+            json!({ "cwd": begun }),
+            json!({ "cwd": "/w" }),
+        ];
+        let lines: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(project.join("s1.jsonl"), lines).unwrap();
+        let folder = closed("s1").unwrap();
+        assert_eq!((&*folder.path, &folder.config), (begun, &own));
+
+        let window = json!({ "sessionId": "s1", "pid": std::process::id() });
+        std::fs::write(own.join("sessions/1.json"), window.to_string()).unwrap();
+        assert_eq!(closed("s1"), Err("window".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_goes_on_with_the_permissions_it_had() {
+        let args = |mode: Option<&str>, known: Option<&str>| {
+            let plugin = vec!["--plugin-dir".into(), "/p".into()];
+            resuming("s1", mode.map(Into::into), known.map(Into::into), plugin).join(" ")
+        };
+        assert_eq!(args(None, None), "--resume s1 --plugin-dir /p");
+        assert_eq!(
+            args(Some("plan"), None),
+            "--resume s1 --plugin-dir /p --permission-mode plan"
+        );
+        assert_eq!(args(Some("plan"), Some("ab12")), "attach ab12");
     }
 
     #[test]

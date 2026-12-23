@@ -2,7 +2,9 @@
 //! names, the files they have open. Tools that give their commands no
 //! session ID are recognised through these (ADR-018).
 
-use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 pub fn alive(pid: u32) -> bool {
     if pid == 0 {
@@ -319,6 +321,27 @@ pub fn open_files(pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a process holds a `flock` on `path`. Asked without taking it: the
+/// tool it belongs to may want it at that moment.
+#[cfg(target_os = "macos")]
+pub fn locked(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // SAFETY: F_GETLK only fills in `lock`.
+    unsafe {
+        let mut lock: libc::flock = std::mem::zeroed();
+        lock.l_type = libc::F_WRLCK;
+        libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0 && lock.l_type != libc::F_UNLCK
+    }
+}
+
+/// Linux doesn't tell.
+#[cfg(not(target_os = "macos"))]
+pub fn locked(_path: &Path) -> bool {
+    false
+}
+
 /// The file this process's standard output goes to, when it is a file.
 #[cfg(target_os = "macos")]
 pub fn stdout_path() -> Option<PathBuf> {
@@ -342,6 +365,21 @@ pub fn stdout_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lock_is_seen_without_taking_it() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("imbo-lock-{}", std::process::id()));
+        assert!(!super::locked(&path));
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(!super::locked(&path));
+        unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
+        assert!(super::locked(&path));
+        drop(file);
+        assert!(!super::locked(&path));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn a_process_names_its_own_program() {
         let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();

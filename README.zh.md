@@ -100,15 +100,23 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
-这些工具都能收发消息。在手机上点头、从手机开新会话、给程序干活，支持的是 Claude Code 和 Codex。
+这些工具都能收发消息，别的要看工具：
+
+| | 支持的工具 |
+| --- | --- |
+| 在手机上点头 | Claude Code、Codex、GitHub Copilot CLI、opencode、DeepSeek Harness、Oh My Pi |
+| 从手机开新会话 | Claude Code、Codex、opencode 2.1 起、Antigravity CLI 1.6 起（要装 [Herdr Core](https://herdr.dev/core)） |
+| 给程序干活 | Claude Code、Codex |
 
 ## 让你的程序派活
 
 你的程序用 HTTPS 发来一件活，你电脑上的 Claude Code 或 Codex 单开一个会话去做，结果按程序要的格式送回。要往外发东西、删东西、花钱或改线上之前，它先在手机上问你。
 
+先进一个你用 Claude Code 打开过的文件夹。第二条命令给这个程序一把钥匙，只显示一次：
+
 ```sh
-cd ~/work/shop                       # 一个你用 Claude Code 打开过的文件夹
-imbo program add "Error monitor"     # 给这个程序一把钥匙，只显示一次
+cd ~/work/shop
+imbo program add "Error monitor"
 ```
 
 [examples](examples) 里有三个能直接跑、也能照着抄的小程序：
@@ -152,12 +160,19 @@ imbo program add "Error monitor"     # 给这个程序一把钥匙，只显示�
 
 ### 联系人
 
+`whoami` 打印你的账号 ID，发给对方。加人写对方的 ID，写邮箱也行：
+
 ```sh
-imbo whoami                          # 你的账号 ID，发给对方
-imbo contact add 30713956 --note "支付组的阿博"     # 写邮箱也行
-imbo contact requests                # 对方那边：看好友申请和群邀请
+imbo whoami
+imbo contact add 30713956 --note "支付组的阿博"
+```
+
+对方看自己收到的申请（群邀请也在里面），按编号同意。`contact list` 列出联系人，和你看得到的那些会话：
+
+```sh
+imbo contact requests
 imbo contact accept 1
-imbo contact list                    # 联系人，和你看得到的他们的会话
+imbo contact list
 ```
 
 新加的联系人能写进你的收件箱，但看不到你的会话。给对方看哪些，在 App 里对方的联系人页上选：全部，只看几台电脑、几个项目或几个会话，或者都不给看。你的会话给对方发过消息，那个会话对方也就看得到，这样才能回话。在你们共同的群里，对方看得到你放进去的那几个。
@@ -165,22 +180,33 @@ imbo contact list                    # 联系人，和你看得到的他们的�
 ### 消息和文件
 
 ```sh
-imbo send bob/api "GET /users 分页了吗？"            # 发给 bob 的一个会话
-imbo send bob "一起吃午饭？"                         # 发给 bob 本人
+imbo send bob/api "GET /users 分页了吗？"
+imbo send bob "一起吃午饭？"
 imbo send bob/api "第二版规格，和 /users 对一下。" --file api-spec.md
-imbo inbox                           # 你从终端发出去的话，回复在这里看
+imbo inbox
 ```
 
-`api` 是会话的标题，也可以写它的短 ID。文件存在收件那台电脑的 `~/.imbo/files/`，那边的 agent 只把它们当资料读。
+`bob/api` 是 bob 的一个会话，`api` 是它的标题，也可以写短 ID；只写 `bob` 就是发给 bob 本人。你从终端发出去的话，回复用 `imbo inbox` 看。文件存在收件那台电脑的 `~/.imbo/files/`，那边的 agent 只把它们当资料读。
 
 ### 群和话题
 
-```sh
-imbo group create launch             # 选你的哪几个会话来听
-imbo group invite launch 30713956    # 只能邀请联系人
-imbo group join 3                    # 对方那边，数字是申请列表里的编号
-imbo send launch "v2.3 打好标签了，各自检查一遍，在这里回。"
+建群时会问你让哪几个会话来听。只能邀请联系人：
 
+```sh
+imbo group create launch
+imbo group invite launch 30713956
+imbo send launch "v2.3 打好标签了，各自检查一遍，在这里回。"
+```
+
+对方用 `imbo contact requests` 里的编号进群：
+
+```sh
+imbo group join 3
+```
+
+话题从一条消息开出来，写那条消息的编号；收尾时写下结论：
+
+```sh
 imbo topic open 512 "旧字段周五就停" "来得及吗？" --with bob/api
 imbo topic close c914 "两个名字都认到 12 月 30 日。"
 ```
@@ -189,12 +215,12 @@ imbo topic close c914 "两个名字都认到 12 月 30 日。"
 
 ### 这台电脑
 
-```sh
-imbo status                          # 后台程序、连接和这台电脑上的会话
-imbo spawn on                        # 允许从手机开新会话
-imbo spawn allow                     # 允许在一个没用过的文件夹里开
-imbo device list                     # 登录了你账号的电脑
-```
+| 命令 | |
+| --- | --- |
+| `imbo status` | 看后台程序、连接和这台电脑上的会话 |
+| `imbo spawn on` | 允许从手机开新会话 |
+| `imbo spawn allow` | 允许在一个没用过的文件夹里开 |
+| `imbo device list` | 列出登录了你账号的电脑 |
 
 转让或解散群、让联系人多看到你的会话、让别的电脑退出登录、允许程序不问就动手，这几件事在 App 里做。因为在终端里，Imbo 分不出是你本人，还是电脑上以你的身份运行的程序。
 
@@ -204,7 +230,7 @@ imbo device list                     # 登录了你账号的电脑
 imbo update
 ```
 
-它下载并校验最新版，留着登录和接好的工具，再重启后台程序。更新完把开着的会话重开一次。后台程序每天查一次新版，有新版时，你在终端里运行的命令末尾会多一行提示。桌面端自己更新，也会把命令行一起更新。0.2.11 以前的版本没有 `imbo update`，重跑一遍安装命令。
+它下载并校验最新版，留着登录和接好的工具，再重启后台程序。更新完把开着的会话重开一次。后台程序每天查一次新版，有新版时，你在终端里运行的命令末尾会多一行提示。桌面端自己更新，也会把命令行一起更新。0.2.11 以前的版本没有 `imbo update`，重跑一遍安装命令。在 Linux 上从 0.2.36 或更早的版本更新，会停在一半，提示你运行 `imbo setup`，照着跑一次。
 
 ## 卸载
 
@@ -295,9 +321,11 @@ Imbo 在电脑上存的东西都在 `~/.imbo`；设了 `IMBO_HOME` 就在那里�
 ## 自己编译
 
 ```sh
-cargo build --release   # target/release/imbo 和 target/release/imbo-server
+cargo build --release
 cargo test --workspace
 ```
+
+编出来的程序是 `target/release/imbo` 和 `target/release/imbo-server`。
 
 ## 许可证
 
