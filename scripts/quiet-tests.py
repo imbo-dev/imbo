@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""FLOW-QUIET against the local server: the switches of an account, phones
+that hold still while their owner is at a computer and hear afterwards what
+was missed there, nights, requests, and the number on the App's icon.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/quiet-tests.py <RUN-ID> [case ...]
+
+A desktop App is played by its live connection, a phone by its push token;
+what a phone gets is read from the server's log (IMBO_PUSH_LOG_ONLY). Each
+case starts its own server and seed the way parity-tests.py does and writes
+its lines to docs/test-runs/<run>-quiet-<case>.txt; exits 1 when any step
+failed. About two minutes in all, half a minute of it waiting for a
+connection that doesn't come back.
+"""
+
+import datetime
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, f"{name}-tests.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+J, E, U = load("job"), load("events"), load("push")
+# The three of them each loaded their own.
+P = J.P
+L, OUT, req = P.L, P.OUT, J.req
+SID = "55555555-aaaa-bbbb-cccc-0000006"
+CASE = ""
+STEP = 0
+A = {}
+ALL_ON = dict.fromkeys(("ask", "reply", "mention", "direct", "request", "here_first", "quiet_night"), True)
+
+
+def ok(what, good, detail=""):
+    global STEP
+    STEP += 1
+    P.check(f"quiet-{CASE}", STEP, what, bool(good), detail)
+
+
+def do(method, path, token, body=None, **k):
+    s, b, _ = req(method, path, token, body, api=2, **k)
+    assert s < 300, (method, path, s, b)
+    return b
+
+
+def up():
+    P.up("alice:bob,alice:carol", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_PUSH_LOG_ONLY="1")
+    A.update(P.ids())
+
+
+def zone(hour):
+    """Somewhere it is that hour now."""
+    off = (hour - datetime.datetime.now(datetime.timezone.utc).hour + 12) % 24 - 12
+    # Signs in these names go the other way.
+    return f"Etc/GMT{-off:+d}" if off else "Etc/GMT"
+
+
+class Phone:
+    def __init__(self, who, name, api=2, **more):
+        self.token = P.app_token(f"{who}@imbo.test")
+        self.who = who
+        s = req("PUT", "/v1/app/push", self.token, {"push_token": f"ExponentPushToken[{name}]", **more}, api=api)[0]
+        assert s == 204, s
+
+
+def got(marker, wait=1.2):
+    """What phones were sent with `marker` in it, as Expo gets it, once it
+    had time to come."""
+    end = time.time() + wait
+    while time.time() < end:
+        out = []
+        for line in open(P.LOG, errors="replace"):
+            if 'event="push_logged"' in line and marker in line:
+                expo = U.JSON.raw_decode(line, line.index(" expo=") + 6)[0]
+                # Phones that get the same are written on one line.
+                phones = line.split("sessions=")[1].split()[0].count(",") + 1
+                out += [{**expo, "account": int(line.split("account_id=")[1].split()[0])}] * phones
+        if out and wait > 1.2:
+            break
+        time.sleep(0.2)
+    return out
+
+
+class Desktop(E.Conn):
+    """The desktop App of someone, on a computer of its own."""
+
+    def __init__(self, who, name="Mac"):
+        mac = {"platform": "macos", "device": {"name": name, "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+        s, b, _ = P.sign_in(f"{who}@imbo.test", "/v1/app/session", mac, False)
+        assert s == 200, (s, b)
+        self.token = b["token"]
+        self.connect()
+
+    def connect(self):
+        super().__init__(**{"Authorization": f"Bearer {self.token}", "imbo-api": "2"})
+        assert self.status == 101, self.status
+
+    def says(self, here, **more):
+        data = json.dumps({"type": "here", "here": here, **more}).encode()
+        mask = os.urandom(4)
+        assert len(data) < 126
+        self.sock.sendall(bytes([0x81, 0x80 | len(data)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        time.sleep(0.2)
+
+
+def say(who, to, body):
+    return do("POST", "/v1/messages", WEB[who], {"to": str(to), "body": body, "client_msg_id": uuid.uuid4().hex})["message_id"]
+
+
+WEB = {}
+
+
+def people(*who):
+    WEB.update({w: P.app_token(f"{w}@imbo.test") for w in who})
+
+
+def session(who, short, title):
+    """One of their sessions: its actor."""
+    P.imbo(who, "dev", "fake-session", SID + short, "--title", title)
+    return f"claude-code:{SID}{short}"
+
+
+def replies(who, actor, to, body):
+    return do("POST", "/v1/messages", P.computer_token(f"{L}/{who}"),
+              {"to": str(to), "body": body, "client_msg_id": uuid.uuid4().hex}, actor=actor)["message_id"]
+
+
+def alerts(token, **change):
+    return do("PATCH" if change else "GET", "/v1/me/alerts", token, change or None)["alerts"]
+
+
+# ---- Cases ----
+
+
+def case_switches():
+    """One set for the account, and what each of them keeps from the phones."""
+    up()
+    people("alice", "bob")
+    phone, old = Phone("alice", "new"), Phone("alice", "old", api=None)
+    live = E.Conn(**{"Authorization": f"Bearer {phone.token}", "imbo-api": "2"})
+    before = E.Conn(Authorization=f"Bearer {old.token}")
+    ok("没动过的账号七个都开着", alerts(phone.token) == ALL_ON)
+    ok("只改写了的那个", alerts(phone.token, reply=False) == {**ALL_ON, "reply": False} == alerts(WEB["alice"]))
+    a, b = live.areas(), before.areas(0.5)
+    ok("别处开着的 App 收到要重读，老版本的不知道这回事", "alerts" in a and "alerts" not in b, [a, b])
+    s = [req(m, "/v1/me/alerts", P.computer_token(f"{L}/alice"), b)[0] for m, b in (("GET", None), ("PATCH", {"ask": False}))]
+    ok("电脑上的程序读不到也改不了", s == [403, 403], s)
+    ok("写错类型的不认，不改", req("PATCH", "/v1/me/alerts", phone.token, {"ask": "no"})[0] == 400 and alerts(phone.token)["ask"])
+    alerts(phone.token, reply=True)
+
+    mine = session("alice", "00001", "deploy")
+    g = do("POST", "/v1/groups", WEB["alice"], {"name": "q1"})["group"]
+    do("POST", f"/v1/groups/{g['id']}/invites", WEB["alice"], {"account_id": A["bob"]})
+    asked = do("GET", "/v1/requests?direction=incoming", WEB["bob"])["requests"]
+    do("POST", f"/v1/requests/{asked[0]['id']}/accept", WEB["bob"])
+    news = {
+        "reply": lambda t: replies("alice", mine, A["alice"], t),
+        "direct": lambda t: say("bob", A["alice"], t),
+        "mention": lambda t: say("bob", f"#{g['id']}", f"@alice {t}"),
+    }
+    for name, tell in news.items():
+        tell(f"on-{name}")
+        on = got(f"on-{name}")
+        alerts(phone.token, **{name: False})
+        tell(f"off-{name}")
+        off = got(f"off-{name}")
+        ok(f"{name} 开着推，关了不推", len(on) == 2 and not off, [len(on), len(off)])
+    say("bob", f"#{g['id']}", "said to all")
+    n = len(got("said to all"))
+    ok("每条都响的频道，关了「点到我」照推", n == 2, n)
+
+
+def case_requests():
+    """Adding someone and groups ring too, on the Apps that can show it."""
+    up()
+    P.extra("dave")
+    people("alice", "bob")
+    WEB["dave"] = P.app_token("dave@imbo.test")
+    phone, _ = Phone("alice", "new", locale="zh-Hans"), Phone("alice", "old", api=None)
+    do("POST", "/v1/contacts/requests", WEB["dave"], {"account_id": A["alice"], "note": "发布的事"})
+    r = got("想加你")
+    ok("有人想加我", len(r) == 1 and (r[0]["title"], r[0]["body"]) == ("dave", "想加你为联系人：发布的事")
+       and r[0]["data"]["request"] == "contact" and r[0]["categoryId"] == "request" and r[0]["account"] == A["alice"], r)
+    g = do("POST", "/v1/groups", WEB["bob"], {"name": "bobs"})["group"]["id"]
+    do("POST", f"/v1/groups/{g}/invites", WEB["bob"], {"account_id": A["alice"]})
+    r = got("请你进")
+    ok("请我进群", len(r) == 1 and r[0]["body"] == "请你进「bobs」" and (r[0]["data"]["request"], r[0]["data"]["group_id"]) == ("invite", g), r)
+    h = do("POST", "/v1/groups", WEB["alice"], {"name": "open"})["group"]["id"]
+    do("PATCH", f"/v1/groups/{h}", WEB["alice"], {"discoverable": True})
+    do("POST", f"/v1/groups/{h}/join-requests", WEB["dave"], {})
+    r = got("想进")
+    ok("有人想进我管的群", len(r) == 1 and r[0]["body"] == "想进「open」" and (r[0]["data"]["request"], r[0]["data"]["group_id"]) == ("join", h), r)
+    alerts(phone.token, request=False)
+    do("POST", "/v1/groups", WEB["bob"], {"name": "again"})
+    k = do("POST", "/v1/groups", WEB["bob"], {"name": "third"})["group"]["id"]
+    do("POST", f"/v1/groups/{k}/invites", WEB["bob"], {"account_id": A["alice"]})
+    ok("关了就不推", not got("third"))
+
+
+def case_here():
+    """At a computer the phone holds still, and hears afterwards what was missed."""
+    up()
+    people("alice", "bob")
+    phone, _ = Phone("alice", "new"), Phone("bob", "bobs")
+    mac = Desktop("alice")
+    say("bob", A["alice"], "h-before")
+    ok("没说在用电脑，手机照推", len(got("h-before")) == 1)
+    mac.says(True)
+    say("bob", A["alice"], "h-seen")
+    say("bob", A["alice"], "h-long-ago")
+    ok("在用电脑，手机不推", not got("h-seen") + got("h-long-ago"))
+    time.sleep(12)
+    say("bob", A["alice"], "h-missed")
+    say("alice", A["bob"], "h-other")
+    ok("只有自己的手机不响", len(got("h-other")) == 1 and not got("h-missed"))
+    mac.says(False, idle_s=0)
+    a, b = got("h-missed"), got("h-long-ago")
+    ok("走了：最后动手以后来的补推，还在打字时来的不补", (len(a), len(b)) == (1, 0), [len(a), len(b)])
+    say("bob", A["alice"], "h-away")
+    ok("走了以后的照推", len(got("h-away")) == 1)
+    mac.says(False, idle_s=0)
+    ok("补过的不再补", len(got("h-missed")) == 1)
+
+    mac.says(True)
+    c = next(x["id"] for x in do("GET", "/v1/conversations", WEB["alice"])["conversations"] if x["kind"] == "direct")
+    last = say("bob", A["alice"], "h-read")
+    say("bob", A["alice"], "h-unread")
+    do("POST", f"/v1/conversations/{c}/read", WEB["alice"], {"up_to": last})
+    mac.says(False)
+    a, b = got("h-unread"), got("h-read")
+    ok("已经看过的不补", (len(a), len(b)) == (1, 0), [len(a), len(b)])
+
+    other = Desktop("alice", "Studio")
+    mac.says(True)
+    other.says(True)
+    mac.says(False, idle_s=60)
+    say("bob", A["alice"], "h-two")
+    ok("两台电脑，有一台在用就算在用", not got("h-two"))
+    other.sock.close()
+    t = time.time()
+    n = len(got("h-two", 45))
+    ok("断了线，等半分钟没回来才算走了，补推", n == 1 and time.time() - t > 24, [n, round(time.time() - t)])
+
+    mac.says(True)
+    alerts(phone.token, here_first=False)
+    say("bob", A["alice"], "h-off")
+    ok("关了「电脑在用时手机不响」就照推", len(got("h-off")) == 1)
+    alerts(phone.token, here_first=True)
+    fake = E.Conn(**{"Authorization": f"Bearer {phone.token}", "imbo-api": "2"})
+    mac.says(False, idle_s=0)
+    fake.token = phone.token
+    Desktop.says(fake, True)
+    say("bob", A["alice"], "h-phone")
+    ok("手机自己说在用电脑，不算", len(got("h-phone")) == 1)
+    fake.drain()
+    fake.sock.sendall(bytes([0x81, 0x82]) + b"\0\0\0\0{}")
+    say("bob", A["alice"], "h-odd")
+    ok("别的话不理，连接照样收新变化", "messages" in fake.areas(5) and not fake.close_code)
+
+
+def case_jobs():
+    """What waits for a yes is told however long ago it was asked; a program
+    let loose always rings."""
+    up()
+    pc = J.Computer(J.home())
+    pid, key, _ = J.add(pc)
+    phone, mac = Phone("dave", "new", tz=zone(3)), Desktop("dave")
+    id, actor = J.begin(pc, key)
+    pc.report(id, actor, "ask", "delete", question="Delete?")
+    r = got("Wants to delete")
+    ok("夜里要点头的照响", len(r) == 1 and r[0]["sound"] == "default" and "interruptionLevel" not in r[0], r)
+    ok("图标上的数字算上等我的活", r[0]["badge"] == 1, r[0].get("badge"))
+    do("POST", f"/v1/programs/jobs/{id}/answer", phone.token, {"n": 1, "allow": True})
+    mac.says(True)
+    J.until(key, id, lambda j: j["state"] == "working")
+    pc.report(id, actor, "ask", "spend", question="Buy?")
+    two, actor2 = J.begin(pc, key)
+    pc.report(two, actor2, "ask", "send_out", question="Send?")
+    ok("在用电脑，要点头的也只在电脑上弹", not got("Wants to spend") + got("Wants to send"))
+    do("POST", f"/v1/programs/jobs/{two}/answer", phone.token, {"n": 1, "allow": True})
+    time.sleep(11)
+    mac.says(False, idle_s=0)
+    a, b = got("Wants to spend"), got("Wants to send")
+    ok("走了：还等着的补推，答过的不补", (len(a), len(b)) == (1, 0), [len(a), len(b)])
+    mac.says(True)
+    alerts(phone.token, ask=False)
+    do("PATCH", f"/v1/programs/{pid}", mac.token, {"access": "full"})
+    r = got("No longer asks you first")
+    ok("有程序被改成不用再问，关了开关、人在电脑前、夜里也响", len(r) == 1 and r[0]["sound"] == "default", r)
+
+
+def case_night():
+    """Where the phone is, 23:00 to 8:00."""
+    up()
+    people("alice", "bob")
+    night, day = Phone("alice", "night", tz=zone(2)), Phone("alice", "day", tz=zone(12))
+    say("bob", A["alice"], "n-one")
+    r = got("n-one")
+    quiet = [x for x in r if "sound" not in x]
+    loud = [x for x in r if x.get("sound") == "default"]
+    ok("夜里的那台进列表不响，白天的那台照响", len(quiet) == len(loud) == 1 and (quiet[0]["interruptionLevel"], quiet[0]["channelId"]) == ("passive", "quiet")
+       and "channelId" not in loud[0] and "interruptionLevel" not in loud[0], r)
+    ok("两台图标上的数字都带着", {x["badge"] for x in r} == {1}, [x.get("badge") for x in r])
+    for name, tz in (("没带时区的", {}), ("时区认不出来的", {"tz": "Mars/Olympus"}), ("时区写了一长串的", {"tz": "x" * 99})):
+        req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", **tz}, api=2)
+        say("bob", A["alice"], f"n-{name}")
+        r = got(f"n-{name}")
+        ok(f"{name}夜里照响", len(r) == 1 and r[0]["sound"] == "default", r)
+    req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", "tz": zone(2)}, api=2)
+    alerts(day.token, quiet_night=False)
+    say("bob", A["alice"], "n-off")
+    r = got("n-off")
+    ok("关了「夜里不响」就照响", len(r) == 1 and r[0]["sound"] == "default", r)
+    for hour, still in ((22, False), (23, True), (7, True), (8, False)):
+        req("PUT", "/v1/app/push", night.token, {"push_token": "ExponentPushToken[night]", "tz": zone(hour)}, api=2)
+        alerts(day.token, quiet_night=True)
+        say("bob", A["alice"], f"n-at{hour}")
+        r = got(f"n-at{hour}")
+        ok(f"{hour} 点{'不响' if still else '响'}", any("sound" not in x for x in r) == still, len(r))
+
+
+def case_badge():
+    """The number on the icon is what the App counts itself."""
+    up()
+    people("alice", "bob", "carol")
+    Phone("alice", "new")
+    mine = session("alice", "00002", "deploy")
+    n = lambda marker: [x["badge"] for x in got(marker) if x["account"] == A["alice"]]
+    say("bob", A["alice"], "b-1")
+    say("bob", A["alice"], "b-2")
+    ok("私聊两条没读", n("b-2") == [2], n("b-2"))
+    replies("alice", mine, A["alice"], "b-3")
+    replies("alice", mine, A["alice"], "b-4")
+    ok("会话回了两条，按一个会话算", n("b-4") == [3], n("b-4"))
+    g = do("POST", "/v1/groups", WEB["alice"], {"name": "g"})["group"]
+    do("POST", f"/v1/groups/{g['id']}/invites", WEB["alice"], {"account_id": A["bob"]})
+    asked = do("GET", "/v1/requests?direction=incoming", WEB["bob"])["requests"]
+    do("POST", f"/v1/requests/{asked[0]['id']}/accept", WEB["bob"])
+    c = do("POST", f"/v1/groups/{g['id']}/channels", WEB["alice"], {"name": "c"})["conversation"]["id"]
+    say("bob", f"c{c}", "b-plain")
+    say("bob", f"c{c}", "@alice b-5")
+    ok("只提醒点到我的频道，只算点到我的", n("b-5") == [4], n("b-5"))
+    say("bob", f"#{g['id']}", "b-6")
+    ok("每条都响的频道每条都算", n("b-6") == [5], n("b-6"))
+    do("PUT", f"/v1/groups/{g['id']}/mute", WEB["alice"], {"muted": True})
+    say("bob", A["alice"], "b-7")
+    ok("静音的群不算", n("b-7") == [4], n("b-7"))
+    d = next(x["id"] for x in do("GET", "/v1/conversations", WEB["alice"])["conversations"] if x["kind"] == "direct")
+    do("POST", f"/v1/conversations/{d}/read", WEB["alice"], {"up_to": say("bob", A["alice"], "b-8")})
+    say("bob", A["alice"], "b-9")
+    ok("读过的不算", n("b-9") == [2], n("b-9"))
+
+
+def main():
+    global CASE, STEP
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        CASE, STEP = name, 0
+        OUT.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            tb = e.__traceback__
+            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+                tb = tb.tb_next
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {tb.tb_lineno}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-quiet-{name}.txt"), "w").write("\n".join(([head] if head else []) + OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()

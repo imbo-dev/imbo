@@ -18,6 +18,7 @@ use crate::state::St;
 use crate::{avatar, delivery, pay, push, safety};
 
 const MAX_PUSH_TOKEN: usize = 200;
+const MAX_TZ: usize = 64;
 
 /// API-049–051 change only the App sign-in the request came with.
 fn app_only(c: &Caller) -> ApiResult<Uuid> {
@@ -72,6 +73,14 @@ pub async fn register_push(
             "locale must be en or zh-Hans.",
         ));
     }
+    // Only one the database can tell the time in.
+    let tz = req.tz.filter(|tz| (1..=MAX_TZ).contains(&tz.len()));
+    let known = sqlx::query("SELECT now() AT TIME ZONE $1")
+        .bind(&tz)
+        .execute(&st.db)
+        .await
+        .is_ok();
+    let tz = tz.filter(|_| known);
     let mut tx = st.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(6, hashtext($1))")
         .bind(token)
@@ -82,13 +91,16 @@ pub async fn register_push(
         .bind(app)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE app_sessions SET push_token = $1, locale = $3, api = $4 WHERE id = $2")
-        .bind(token)
-        .bind(app)
-        .bind(&req.locale)
-        .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE app_sessions SET push_token = $1, locale = $3, api = $4, tz = $5 WHERE id = $2",
+    )
+    .bind(token)
+    .bind(app)
+    .bind(&req.locale)
+    .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
+    .bind(&tz)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -166,6 +178,10 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM blocks WHERE account_id = $1 OR blocked_id = $1")
+        .bind(me)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM alerts WHERE account_id = $1")
         .bind(me)
         .execute(&mut *tx)
         .await?;

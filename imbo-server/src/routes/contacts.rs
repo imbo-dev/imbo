@@ -25,7 +25,7 @@ use super::Body;
 use crate::auth::{Caller, revoked};
 use crate::error::{ApiResult, err, rate_limited};
 use crate::state::St;
-use crate::{delivery, notify, rooms, safety, views};
+use crate::{delivery, notify, push, rooms, safety, views};
 
 #[derive(sqlx::FromRow)]
 struct RequestRow {
@@ -295,6 +295,7 @@ pub async fn request_contact(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    push::request(&st, id);
     notify::send(
         &st,
         target,

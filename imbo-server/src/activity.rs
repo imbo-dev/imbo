@@ -22,6 +22,15 @@ impl Activities {
         map.get(&agent).map(|(_, a)| a.clone()).unwrap_or_default()
     }
 
+    /// The sessions that can't go on by themselves.
+    pub fn stuck(&self) -> Vec<Uuid> {
+        let map = self.0.lock().unwrap();
+        map.iter()
+            .filter(|(_, (_, a))| a.state.as_deref() == Some(STUCK))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// It closed.
     pub fn closed(&self, agent: Uuid) {
         self.0.lock().unwrap().remove(&agent);

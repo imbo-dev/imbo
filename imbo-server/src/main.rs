@@ -21,6 +21,7 @@ mod notify;
 mod pay;
 mod push;
 mod qr;
+mod quiet;
 mod rooms;
 mod routes;
 mod safety;
@@ -160,6 +161,7 @@ async fn serve() -> anyhow::Result<()> {
     delivery::spawn_tasks(state.clone());
     safety::spawn_ban_listener(state.clone());
     events::spawn_listener(state.clone());
+    quiet::spawn_sweeper(state.clone());
     jobs::spawn_worker(state.clone());
     let app = routes::router(state.clone());
 

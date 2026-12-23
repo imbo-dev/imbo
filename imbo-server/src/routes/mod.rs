@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{asks, dev, events, jobs, qr, ws};
+use crate::{asks, dev, events, jobs, qr, quiet, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -33,6 +33,7 @@ pub fn router(st: St) -> Router {
         .route("/v1/me/email/code", post(auth::request_email_change))
         .route("/v1/me/email", post(auth::change_email))
         .route("/v1/me/download-link", post(me::send_download_link))
+        .route("/v1/me/alerts", get(quiet::get).patch(quiet::patch))
         .route("/v1/devices", get(me::list_devices))
         .route("/v1/devices/{id}", delete(me::revoke_device))
         .route("/v1/devices/{id}/sessions", post(crate::spawn::open))
