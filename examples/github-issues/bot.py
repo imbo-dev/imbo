@@ -50,16 +50,16 @@ SCHEMA = {
 }
 
 
-# Imbo's events carry the job, not the issue it was for.
+# The newest `rev` heard of each job.
 db = sqlite3.connect("issues.db", isolation_level=None)
-db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, issue INTEGER, rev INTEGER, state TEXT, content TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS heard (job TEXT PRIMARY KEY, rev INTEGER)")
 
 
 def start(issue):
     n = issue["number"]
     body = {
         # GitHub sends an issue again when you press Redeliver; the same key
-        # is the same job.
+        # is the same job. It comes back with everything about the job.
         "key": f"{REPO}#{n}",
         "content": {
             "task": TASK.format(number=n, repo=REPO, gh=GH),
@@ -74,7 +74,6 @@ def start(issue):
     )
     with urllib.request.urlopen(req, timeout=8) as r:
         job = json.load(r)["job"]
-    db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, 0, 'queued', '{}')", (job["id"], n))
     print(f"#{n} handed to an agent, job {job['id']}", flush=True)
 
 
@@ -83,13 +82,12 @@ def heard(event):
     only goes up."""
     job = event["data"]
     content = job["content"]
-    row = db.execute("SELECT issue FROM jobs WHERE id = ? AND rev < ?", (job["id"], job["rev"])).fetchone()
-    if not row:
-        return
-    db.execute(
-        "UPDATE jobs SET rev = ?, state = ?, content = ? WHERE id = ?",
-        (job["rev"], job["state"], json.dumps(content), job["id"]),
+    newer = db.execute(
+        "INSERT INTO heard VALUES (?, ?) ON CONFLICT (job) DO UPDATE SET rev = excluded.rev WHERE excluded.rev > rev",
+        (job["id"], job["rev"]),
     )
+    if not newer.rowcount:
+        return
     if job["state"] == "done":
         r = content["result"]
         said = f"{r['kind']}, {'comment posted' if r['posted'] else 'comment not posted'}"
@@ -99,7 +97,7 @@ def heard(event):
         said = "the computer is offline; it goes on when it is back"
     else:
         said = f"{job['state']}, {job.get('error')}: {content.get('reason', '')}"
-    print(f"#{row[0]} {said}", flush=True)
+    print(f"{job['key'].removeprefix(REPO)} {said}", flush=True)
 
 
 def from_github(headers, body):

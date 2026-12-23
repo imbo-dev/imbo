@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{For, JobRow, PATIENCE, end, no_job, put, row, say, view};
 use crate::auth::token_hash;
-use crate::error::{ApiResult, err, rate_limited};
+use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::routes::Body;
 use crate::state::St;
 
@@ -33,19 +33,20 @@ struct Program {
     account_id: i32,
 }
 
+fn bad_key() -> ApiError {
+    err(
+        ErrorCode::KeyInvalid,
+        "The program's key is wrong, or was taken back.",
+    )
+}
+
 async fn program(st: &St, headers: &HeaderMap) -> ApiResult<Program> {
-    let bad = || {
-        err(
-            ErrorCode::Unauthorized,
-            "This key doesn't work, or was revoked.",
-        )
-    };
     let key = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|k| k.starts_with(KEY_PREFIX))
-        .ok_or_else(bad)?;
+        .ok_or_else(bad_key)?;
     let (id, account_id): (Uuid, i32) = sqlx::query_as(
         "SELECT p.id, p.account_id FROM programs p JOIN accounts a ON a.id = p.account_id
          WHERE p.key_hash = $1 AND p.revoked_at IS NULL AND a.banned_at IS NULL",
@@ -53,7 +54,7 @@ async fn program(st: &St, headers: &HeaderMap) -> ApiResult<Program> {
     .bind(token_hash(key))
     .fetch_optional(&st.db)
     .await?
-    .ok_or_else(bad)?;
+    .ok_or_else(bad_key)?;
     if let Err(wait) = st
         .limiter
         .hit(&format!("program:{id}"), 600, Duration::from_secs(60))
@@ -140,7 +141,7 @@ pub async fn start(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((on, access, device, per_day)) = now else {
-        return Err(err(ErrorCode::Unauthorized, "This key was revoked."));
+        return Err(bad_key());
     };
     if !on {
         return Err(err(
@@ -225,7 +226,10 @@ async fn room_today(
     Err(rate_limited(
         "jobs-day",
         Some(p.account_id),
-        format!("{who} can start {limit} jobs in 24 hours."),
+        format!(
+            "{who} can start {limit} {} in 24 hours.",
+            if limit == 1 { "job" } else { "jobs" }
+        ),
         wait.unwrap_or(3600.0).ceil() as u64,
     ))
 }

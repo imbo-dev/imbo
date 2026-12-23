@@ -134,7 +134,7 @@ def case_monitor():
     shop.stop()
     shop = Example("error-monitor", "node", "shop.mjs", at=shop.at, IMBO_KEY="imbojob_wrong")
     crash(9)
-    ok("钥匙不对，商店照常，原因打出来", shop.says("Imbo said 401: This key doesn't work"), shop.said.splitlines()[-1])
+    ok("钥匙不对，商店照常，原因打出来", shop.says("Imbo said 401: The program's key is wrong"), shop.said.splitlines()[-1])
     shop.stop()
 
 
