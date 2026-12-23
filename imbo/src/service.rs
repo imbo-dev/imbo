@@ -2,7 +2,8 @@
 //! service on Linux, or a detached process when neither is available.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 
@@ -67,6 +68,48 @@ fn daemon_env(home: &Home) -> Vec<(String, String)> {
     env
 }
 
+/// What the service runs, and with which environment.
+pub struct Registered {
+    pub program: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+/// As the launchd agent has it; `None` on other systems.
+pub fn registered(home: &Home) -> Option<Registered> {
+    let mut cmd = Command::new("plutil");
+    cmd.args(["-convert", "json", "-o", "-"])
+        .arg(plist_path(home));
+    let out = within(cmd, Duration::from_secs(5)).filter(|o| o.status.success())?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let env = v["EnvironmentVariables"].as_object().into_iter().flatten();
+    Some(Registered {
+        program: v["ProgramArguments"][0].as_str()?.into(),
+        env: env
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+            .collect(),
+    })
+}
+
+/// Run `cmd`, but not for longer than `limit`.
+pub fn within(mut cmd: Command, limit: Duration) -> Option<Output> {
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.ok(),
+        Err(_) => {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            None
+        }
+    }
+}
+
 pub fn installed(home: &Home) -> bool {
     if cfg!(target_os = "macos") {
         plist_path(home).exists()
@@ -78,6 +121,7 @@ pub fn installed(home: &Home) -> bool {
 /// Write and (re)start the service. Returns a description of what runs it.
 pub fn install(home: &Home) -> anyhow::Result<&'static str> {
     home.ensure()?;
+    let _ = std::fs::remove_file(home.left_path());
     if cfg!(target_os = "macos") {
         let plist = plist_path(home);
         std::fs::create_dir_all(plist.parent().unwrap())?;
@@ -184,14 +228,15 @@ fn run_ok(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The daemon calls this too, so what ends it comes last.
 pub fn uninstall(home: &Home) {
     if cfg!(target_os = "macos") {
+        let _ = std::fs::remove_file(plist_path(home));
         let _ = Command::new("launchctl")
             .args(["bootout", &format!("gui/{}/{}", uid(), home.label())])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = std::fs::remove_file(plist_path(home));
     } else {
         let label = home.label();
         let _ = Command::new("systemctl")
@@ -244,15 +289,20 @@ fn stop_running(home: &Home) {
 }
 
 fn spawn_detached(home: &Home) -> anyhow::Result<()> {
+    let mut cmd = Command::new(exe());
+    cmd.arg("daemon");
+    detach(home, cmd).context("start imbo daemon")
+}
+
+/// Run `cmd` on its own, with what it prints in the daemon's log.
+pub fn detach(home: &Home, mut cmd: Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     home.ensure()?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(home.logs().join("daemon.log"))?;
-    let mut cmd = Command::new(exe());
-    cmd.arg("daemon")
-        .env("IMBO_HOME", &home.dir)
+    cmd.env("IMBO_HOME", &home.dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -266,7 +316,7 @@ fn spawn_detached(home: &Home) -> anyhow::Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("start imbo daemon")?;
+    cmd.spawn()?;
     Ok(())
 }
 
@@ -275,11 +325,10 @@ fn spawn_detached(home: &Home) -> anyhow::Result<()> {
 pub fn start_daemon(home: &Home) {
     if installed(home) {
         if cfg!(target_os = "macos") {
-            let _ = Command::new("launchctl")
-                .args(["kickstart", &format!("gui/{}/{}", uid(), home.label())])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            // It never returns when the program can't be run.
+            let mut cmd = Command::new("launchctl");
+            cmd.args(["kickstart", &format!("gui/{}/{}", uid(), home.label())]);
+            within(cmd, Duration::from_secs(5));
         } else {
             let _ = Command::new("systemctl")
                 .args(["--user", "start", &home.label()])

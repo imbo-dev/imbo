@@ -22,6 +22,10 @@ pub struct SetupArgs {
     /// reconnect the tools the last setup connected, without asking.
     #[arg(long, hide = true)]
     pub refresh: bool,
+    /// Run by the desktop App after it replaced the program: only reconnect
+    /// those tools.
+    #[arg(long, hide = true)]
+    pub reconnect: bool,
 }
 
 #[derive(Args)]
@@ -79,6 +83,13 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     if a.refresh {
         return refresh(&home).await;
     }
+    if a.reconnect {
+        reconnect(&home);
+        let _ = Local::new().send(&LocalRequest::ToolsChanged).await;
+        return Ok(());
+    }
+    // The person uses the command line themselves now: it outlives the App.
+    let _ = std::fs::remove_file(home.brought_path());
     cliclack::intro(ui::heading("imbo setup"))?;
     let server = choose_server(&home, a.server)?;
 
@@ -216,6 +227,9 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
 /// `imbo start`: leave a daemon that is at least this new alone; otherwise
 /// this program takes its place.
 pub async fn start() -> anyhow::Result<()> {
+    if let Some(app) = crate::bundle::app() {
+        return crate::bundle::start(&app).await;
+    }
     let home = Home::resolve();
     // Not through `Local`, which wouldn't start one before a sign-in, and
     // would start the installed one, perhaps older, after it.
@@ -223,7 +237,10 @@ pub async fn start() -> anyhow::Result<()> {
         Ok(_) => daemon_status().await,
         Err(_) => None,
     };
-    if running.is_some_and(|s| !crate::update::newer(crate::VERSION, &s.version)) {
+    let same = |p: &PathBuf| p.canonicalize().ok() == exe().canonicalize().ok();
+    if running.is_some_and(|s| !crate::update::newer(crate::VERSION, &s.version))
+        && service::registered(&home).is_none_or(|r| same(&r.program))
+    {
         return Ok(());
     }
     service::install(&home)?;
@@ -309,6 +326,17 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
         }
     };
     ui::ok_line(&format!("Background daemon restarted  {}", ui::dim(how)));
+    if reconnect(home) {
+        eprintln!(
+            "  {}",
+            ui::dim("Sessions that were already open use the new version after a restart.")
+        );
+    }
+    Ok(())
+}
+
+/// Connect the tools the last setup connected again; whether any was.
+fn reconnect(home: &Home) -> bool {
     let mut reconnected = false;
     for id in home.tools() {
         let Some(a) = adapters::get(&id) else {
@@ -335,13 +363,7 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
             _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.name())),
         }
     }
-    if reconnected {
-        eprintln!(
-            "  {}",
-            ui::dim("Sessions that were already open use the new version after a restart.")
-        );
-    }
-    Ok(())
+    reconnected
 }
 
 /// "A", "A and B", "A, B and C".

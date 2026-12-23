@@ -2,6 +2,7 @@
 //! MCP process, in one binary.
 
 mod adapters;
+mod bundle;
 mod cli;
 mod daemon;
 mod files;

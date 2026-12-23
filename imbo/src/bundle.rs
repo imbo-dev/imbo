@@ -1,0 +1,339 @@
+//! The program that comes inside the desktop App (FLOW-BUNDLE). The App can
+//! be moved, renamed or deleted, so nothing points into it: this copy only
+//! puts itself where the command line lives, and that one runs. A daemon the
+//! App brought stops once the App is gone.
+
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::{info, warn};
+
+use crate::adapters::{self, Install};
+use crate::paths::{Home, exe, user_home, write_private};
+use crate::service::{self, within};
+use crate::update::{is_trial, newer, replace, version_of};
+
+/// How often the daemon looks whether its App is still there.
+const LOOK: Duration = Duration::from_secs(300);
+/// How long a login shell may take to say what it has in its environment.
+const SHELL: Duration = Duration::from_secs(5);
+
+/// Kept when the App brought the program: a computer that had the command
+/// line first has none, and its daemon outlives the App.
+#[derive(Serialize, Deserialize)]
+struct Brought {
+    /// Where the App is; `None` until it runs from a place it stays in.
+    app: Option<PathBuf>,
+    /// Its bundle identifier, to find it again after a move.
+    id: String,
+}
+
+impl Brought {
+    fn read(home: &Home) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(home.brought_path()).ok()?).ok()
+    }
+
+    fn write(&self, home: &Home) {
+        let data = serde_json::to_vec(self).unwrap_or_default();
+        if let Err(e) = write_private(&home.brought_path(), &data) {
+            warn!(error = %e, "can't note where the App is");
+        }
+    }
+}
+
+/// `…/Imbo.app` for a program at `…/Imbo.app/Contents/MacOS/imbo`.
+fn app_of(program: &Path) -> Option<&Path> {
+    let macos = program.parent().filter(|p| p.ends_with("Contents/MacOS"))?;
+    let app = macos.parent()?.parent()?;
+    app.extension().is_some_and(|e| e == "app").then_some(app)
+}
+
+/// The App this program runs in.
+pub fn app() -> Option<PathBuf> {
+    app_of(&exe()).map(Path::to_path_buf)
+}
+
+/// False on a disk image, and where macOS puts an App opened straight from
+/// the downloads: gone once it quits.
+fn stays(app: &Path) -> bool {
+    !app.starts_with("/Volumes") && !app.iter().any(|p| p == "AppTranslocation")
+}
+
+/// Where install.sh puts the program. Another home than the person's own, as
+/// in tests, keeps its program to itself.
+fn usual(home: &Home) -> PathBuf {
+    let dir = std::env::var_os("IMBO_BIN_DIR").filter(|d| !d.is_empty());
+    match dir {
+        Some(d) => PathBuf::from(d),
+        None if home.is_primary() => user_home().join(".local/bin"),
+        None => home.dir.join("bin"),
+    }
+    .join("imbo")
+}
+
+/// `imbo start`, run by the App with its own copy: the program at the usual
+/// place becomes at least this new and starts the daemon.
+pub async fn start(app: &Path) -> anyhow::Result<()> {
+    let home = Home::resolve();
+    home.ensure()?;
+    let _turn = lock(&home)?;
+    let old = service::registered(&home);
+    // The place the service runs it from goes first: the tools' configs and
+    // the open sessions name it too.
+    let mut places: Vec<PathBuf> = old
+        .iter()
+        .map(|r| r.program.clone())
+        .filter(|p| app_of(p).is_none() && p.is_file())
+        .collect();
+    let usual = usual(&home);
+    let new_here = places.is_empty() && !usual.exists();
+    if !places.contains(&usual) {
+        places.push(usual);
+    }
+    let (program, had) = settle(&home, &places)?;
+
+    let brought = Brought::read(&home);
+    if new_here || brought.is_some() {
+        Brought {
+            app: stays(app)
+                .then(|| app.to_path_buf())
+                .or(brought.as_ref().and_then(|b| b.app.clone())),
+            id: id_of(app).unwrap_or_default(),
+        }
+        .write(&home);
+    }
+
+    let elsewhere = old.as_ref().is_some_and(|r| r.program != program);
+    // Opened from the Finder, the App has none of what the person's terminal
+    // sets: what the service had stays, and a first one asks a login shell.
+    let env = old.map_or_else(login_env, |r| r.env);
+    let with_env = |args: &[&str]| {
+        let mut cmd = Command::new(&program);
+        for k in adapters::all().iter().flat_map(|a| a.env_pass()) {
+            cmd.env_remove(k);
+        }
+        cmd.args(args).envs(env.iter().map(|(k, v)| (k, v)));
+        cmd
+    };
+    let back = home.left_path().exists();
+    let out = with_env(&["start"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("run {}", program.display()))?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if (had.is_some() || elsewhere || back) && !home.tools().is_empty() {
+        // Some tools take seconds; the App needn't wait for them.
+        service::detach(&home, with_env(&["setup", "--reconnect"]))?;
+    }
+    // The person put that command line there: the App tells them.
+    let replaced = had.filter(|_| brought.is_none());
+    println!(
+        "{}",
+        json!({ "version": crate::VERSION, "replaced": replaced })
+    );
+    Ok(())
+}
+
+/// The first of `places` that is, or could be made, at least this new, and
+/// the version it had before when it was replaced.
+fn settle(home: &Home, places: &[PathBuf]) -> anyhow::Result<(PathBuf, Option<String>)> {
+    let mut failed = None;
+    for place in places {
+        let had = version_of(place).ok();
+        if let Some(v) = &had {
+            if !newer(crate::VERSION, v) {
+                return Ok((place.clone(), None));
+            }
+            if keeps_off(home.is_primary(), crate::VERSION, v) {
+                bail!(
+                    "imbo {} is a trial version and leaves imbo {v} at {} alone",
+                    crate::VERSION,
+                    place.display()
+                );
+            }
+        }
+        // A link stays; what it points to is replaced.
+        let target = place.canonicalize().unwrap_or_else(|_| place.clone());
+        match replace(&exe(), &target) {
+            Ok(()) => return Ok((place.clone(), had)),
+            Err(e) => failed = Some(e),
+        }
+    }
+    Err(failed.context("no place for the program")?)
+}
+
+/// A trial version doesn't take the released one off a computer in use.
+fn keeps_off(primary: bool, mine: &str, theirs: &str) -> bool {
+    primary && is_trial(mine) && !is_trial(theirs)
+}
+
+/// Two windows, or an App that opens as someone signs in, take turns.
+fn lock(home: &Home) -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::create(home.state().join("start.lock"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock start.lock");
+    }
+    Ok(f)
+}
+
+fn id_of(app: &Path) -> Option<String> {
+    let mut cmd = Command::new("plutil");
+    cmd.args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+        .arg(app.join("Contents/Info.plist"));
+    let out = within(cmd, SHELL).filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// PATH, and where the tools keep their files, as the person's own terminal
+/// has them.
+fn login_env() -> Vec<(String, String)> {
+    const FROM: &str = "__imbo__";
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let mut cmd = Command::new(shell);
+    // Interactive too: PATH is often set in .zshrc.
+    cmd.args(["-ilc", &format!("echo {FROM}; /usr/bin/env")]);
+    // Away from the terminal the App may have been opened in: the shell
+    // would stop to get hold of it.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let out = within(cmd, SHELL)
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let keep: Vec<&str> = adapters::all()
+        .iter()
+        .flat_map(|a| a.env_pass().iter().copied())
+        .chain(["PATH"])
+        .collect();
+    let mut env: Vec<(String, String)> = out
+        .lines()
+        .skip_while(|l| *l != FROM)
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, v)| keep.contains(k) && !v.is_empty())
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    if !env.iter().any(|(k, _)| k == "PATH") {
+        let own = user_home().join(".local/bin").display().to_string();
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.push(("PATH".into(), format!("{own}:{path}")));
+    }
+    env
+}
+
+/// Stops this daemon once the App that brought it was deleted: gone twice in
+/// a row, as an update takes it away for a moment.
+pub async fn watch(home: Home) {
+    let every = if adapters::fault("app-gone") {
+        Duration::from_secs(1)
+    } else {
+        LOOK
+    };
+    let mut missed = 0;
+    while missed < 2 {
+        tokio::time::sleep(every).await;
+        let h = home.clone();
+        let gone = tokio::task::spawn_blocking(move || is_gone(&h)).await;
+        missed = if gone.unwrap_or(false) { missed + 1 } else { 0 };
+    }
+    info!("the App was deleted; disconnecting the tools and stopping");
+    let _ = tokio::task::spawn_blocking(move || leave(&home)).await;
+}
+
+fn is_gone(home: &Home) -> bool {
+    let Some(mut brought) = Brought::read(home) else {
+        return false;
+    };
+    let Some(app) = &brought.app else {
+        return false;
+    };
+    if app.join("Contents").is_dir() {
+        return false;
+    }
+    match moved_to(&brought.id) {
+        Some(app) => {
+            brought.app = Some(app);
+            brought.write(home);
+            false
+        }
+        None => true,
+    }
+}
+
+/// Where Spotlight knows an App with this identifier, outside the Trash.
+fn moved_to(id: &str) -> Option<PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("mdfind");
+    cmd.arg(format!("kMDItemCFBundleIdentifier == '{id}'"));
+    let out = within(cmd, Duration::from_secs(20))?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(PathBuf::from)
+        .find(|p| {
+            stays(p)
+                && !p.iter().any(|x| x == ".Trash" || x == ".Trashes")
+                && p.join("Contents").is_dir()
+        })
+}
+
+/// The sign-in, the program and the list of tools stay, so opening the App
+/// again brings everything back. Ends this process.
+fn leave(home: &Home) {
+    if let Err(e) = std::fs::write(home.left_path(), "") {
+        warn!(error = %e, "can't note that the App is gone");
+        return;
+    }
+    for a in adapters::all() {
+        let bin = match a.find() {
+            Install::Found(bin) => Some(bin),
+            _ => None,
+        };
+        a.disconnect(home, bin.as_deref());
+    }
+    service::uninstall(home);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_app_it_is_in() {
+        let of = |p| app_of(Path::new(p)).map(|a| a.display().to_string());
+        assert_eq!(
+            of("/Applications/Imbo 2.app/Contents/MacOS/imbo").as_deref(),
+            Some("/Applications/Imbo 2.app")
+        );
+        assert_eq!(of("/Users/a/.local/bin/imbo"), None);
+        assert_eq!(of("/tmp/x/Contents/MacOS/imbo"), None);
+    }
+
+    #[test]
+    fn a_trial_leaves_a_release_alone() {
+        assert!(keeps_off(true, "2.0.0-alpha.1", "0.2.36"));
+        assert!(!keeps_off(true, "2.0.0-alpha.2", "2.0.0-alpha.1"));
+        assert!(!keeps_off(true, "2.0.0", "0.2.36"));
+        assert!(!keeps_off(false, "2.0.0-alpha.1", "0.2.36"));
+    }
+
+    #[test]
+    fn an_app_that_wont_stay_isnt_installed() {
+        assert!(stays(Path::new("/Applications/Imbo.app")));
+        assert!(!stays(Path::new("/Volumes/Imbo/Imbo.app")));
+        assert!(!stays(Path::new(
+            "/private/var/folders/x/T/AppTranslocation/1-2/d/Imbo.app"
+        )));
+    }
+}

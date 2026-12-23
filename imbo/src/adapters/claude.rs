@@ -1229,7 +1229,8 @@ fn remove_plugin(home: &Home, claude: &Path) {
         ],
     );
     let _ = run(claude, &["plugin", "marketplace", "remove", &market]);
-    let _ = std::fs::remove_dir_all(plugin_dir(home));
+    // The files stay: a session that is open runs its hooks from there, and
+    // shows an error at every prompt without them.
 }
 
 /// Claude Code permission rule covering every tool of the imbo plugin's MCP server.
