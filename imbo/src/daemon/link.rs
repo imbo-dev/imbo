@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::DeviceTool;
-use imbo_proto::frames::{CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
+use imbo_proto::frames::{CLOSE_REPLACED, CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
 use imbo_proto::{ErrorCode, Problem};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -15,8 +15,27 @@ use super::sessions::Sessions;
 use crate::net::{WsError, ws_connect};
 use crate::paths::Credentials;
 
+/// Two computers with one sign-in, as after `~/.imbo` was copied to a new
+/// one, push each other off the server. Each waits longer every time.
+const CROWDED: &str =
+    "another computer is using this one's sign-in; run `imbo login` on each to give it its own";
+const CROWDED_MIN: Duration = Duration::from_secs(30);
+const CROWDED_MAX: Duration = Duration::from_secs(600);
+
+/// How long to stay away after being pushed off again, having `waited` the
+/// time before and been connected for `held`. The other one stays away up to
+/// [`CROWDED_MAX`], so only well past that is it gone.
+fn crowded(waited: Duration, held: Duration) -> Duration {
+    if held > CROWDED_MAX * 2 {
+        CROWDED_MIN
+    } else {
+        (waited * 2).clamp(CROWDED_MIN, CROWDED_MAX)
+    }
+}
+
 pub async fn run(d: D) {
     let mut backoff = 1u64;
+    let mut waited = Duration::ZERO;
     let mut reload = d.reload.subscribe();
     loop {
         // Before reading them, so a change from here on is not missed.
@@ -68,10 +87,26 @@ pub async fn run(d: D) {
             }
             Ok(ws) => {
                 backoff = 1;
-                session(&d, ws, &creds, &mut reload).await;
-                d.link.lock().unwrap().connected = false;
+                let since = tokio::time::Instant::now();
+                let replaced = session(&d, ws, &creds, &mut reload).await;
                 *d.out.lock().unwrap() = None;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                {
+                    let mut l = d.link.lock().unwrap();
+                    l.connected = false;
+                    if replaced {
+                        l.last_error = Some(CROWDED.into());
+                    }
+                }
+                if !replaced {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                waited = crowded(waited, since.elapsed());
+                warn!(retry_in = waited.as_secs(), "{CROWDED}");
+                tokio::select! {
+                    _ = tokio::time::sleep(waited) => {}
+                    _ = reload.changed() => waited = Duration::ZERO,
+                }
             }
         }
     }
@@ -86,7 +121,13 @@ pub(super) fn tools(d: &D) -> Vec<DeviceTool> {
     d.home.tools().into_iter().map(connected).collect()
 }
 
-async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut watch::Receiver<()>) {
+/// Returns whether another connection of this computer took its place.
+async fn session(
+    d: &D,
+    ws: crate::net::Ws,
+    creds: &Credentials,
+    reload: &mut watch::Receiver<()>,
+) -> bool {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
     let hello = d.told(Sessions::hello);
@@ -113,7 +154,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
         .await
         .is_err()
     {
-        return;
+        return false;
     }
     *d.out.lock().unwrap() = Some(tx);
     {
@@ -160,7 +201,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
                         if code == CLOSE_UNAUTHORIZED {
                             d.revoked(&creds.token);
                         }
-                        break;
+                        return code == CLOSE_REPLACED;
                     }
                     _ => {}
                 }
@@ -177,6 +218,7 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
             }
         }
     }
+    false
 }
 
 /// Returns false when the connection should end.
@@ -291,4 +333,43 @@ fn handle(d: &D, f: ServerFrame) -> bool {
         ServerFrame::DraftStop { draft_id } => super::draft::stop(d, draft_id),
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two computers taking turns: when each came on, in seconds.
+    fn turns(hours: u64) -> Vec<u64> {
+        let mut waited = [Duration::ZERO; 2];
+        // The other one comes just after this one.
+        let (mut on, mut since, mut back) = (0, 0, 0);
+        let mut came = vec![0];
+        while back < hours * 3600 {
+            let held = Duration::from_secs(back - since);
+            waited[on] = crowded(waited[on], held);
+            (on, since) = (1 - on, back);
+            came.push(since);
+            // A second to connect.
+            back = since + waited[1 - on].as_secs() + 1;
+        }
+        came
+    }
+
+    #[test]
+    fn two_with_one_sign_in_push_each_other_off_less_and_less() {
+        let came = turns(24);
+        assert_eq!(came[..6], [0, 0, 31, 62, 123, 184]);
+        // Never back to short waits, however long it goes on.
+        let last = came.windows(2).skip(12).map(|w| w[1] - w[0]);
+        assert_eq!(last.clone().min(), Some(601), "{came:?}");
+        assert!(came.len() < 160, "{}", came.len());
+    }
+
+    #[test]
+    fn once_the_other_is_long_gone_it_starts_over() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(crowded(CROWDED_MAX, hour), CROWDED_MIN);
+        assert_eq!(crowded(CROWDED_MIN, CROWDED_MAX), CROWDED_MIN * 2);
+    }
 }

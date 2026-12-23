@@ -5,22 +5,24 @@
 # ///
 """When a computer was last there, what someone I block sees of me
 (RULE-013, RULE-018), who hears that a member's role changed, that my own
-devices hear of my new name, and what becomes of a session nobody
-opens (FLOW-WAKE), against the local server.
+devices hear of my new name, what becomes of a session nobody opens
+(FLOW-WAKE), and two computers with one sign-in, against the local server.
 
     . crates/scripts/local-env.sh
-    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me unanswered again]
+    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me unanswered again crowded]
 
 Run it directly so uv supplies psycopg. Each case starts its own server and
 seed the way parity-tests.py does and writes its lines to
 docs/test-runs/<run>-presence-<case>.txt; exits 1 when any step failed. The
-computers are played by this script. About two minutes, one of them in
-`unanswered`.
+computers are played by this script, but for those of `crowded`. About four
+minutes, most of it `unanswered` and `crowded` waiting.
 """
 
 import datetime
 import importlib.util
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -268,6 +270,37 @@ def case_again():
     now = [wake("alice", a)[0] for a in (fresh, old, there, other)]
     ok("电脑连回来：刚叫过还没送到的再叫一次，只这一个", now == ["waking", None, None, None], now)
     ok("又断又连，不重复叫", first is None and not any(f["type"] == "wake" for f in got), [first, got])
+
+
+def case_crowded():
+    """alice's ~/.imbo was copied to a new computer; both are on."""
+    T.up()
+    homes = [f"{L}/alice", f"{L}/copy"]
+    shutil.copytree(*homes, ignore=shutil.ignore_patterns("daemon.*"))
+    came = lambda h: open(f"{h}/daemon.log").read().count("welcome")
+    before, start = came(homes[0]), time.time()
+
+    def after(seconds):
+        """How often each came on since the second one did, by then."""
+        time.sleep(max(0, start + seconds - time.time()))
+        return [came(homes[0]) - before, came(homes[1])]
+    env = {**os.environ, "IMBO_HOME": homes[1], "CODEX_HOME": f"{homes[1]}/codex-none", "ANTIGRAVITY_APP_DATA_DIR": f"{homes[1]}/agy-none"}
+    with open(f"{homes[1]}/daemon.log", "w") as log:
+        second = subprocess.Popen([os.environ["I"], "daemon"], env=env, stdout=log, stderr=log)
+    try:
+        ok("后来的连上，先来的让开，十秒里不去抢", (n := after(10)) == [0, 1], n)
+        _, out = P.imbo("alice", "status")
+        ok("状态里说清楚是怎么回事、怎么办", "another computer is using this one's sign-in" in out and "imbo login" in out, out)
+        ok("半分钟后先来的回来，再半分钟换后来的", (n := after(45)) == [1, 1] and (n := after(75)) == [1, 2], n)
+        ok("这回先来的等满一分钟：到第 115 秒还没动", (n := after(115)) == [1, 2], n)
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(f"{homes[0]}/daemon.sock")
+        s.sendall(b'{"op":"reload"}\n')
+        s.makefile().readline()
+        ok("重新登录过就马上连", until(lambda: after(0) == [2, 2]), after(0))
+    finally:
+        second.terminate()
+        second.wait(10)
 
 
 def main():
