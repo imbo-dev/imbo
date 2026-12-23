@@ -7,8 +7,8 @@ use std::time::Duration;
 use imbo_proto::api::BUSY;
 use imbo_proto::frames::{ActivityItem, ClientFrame};
 
-use super::D;
-use crate::adapters;
+use super::{D, spawn};
+use crate::{adapters, hc};
 
 /// The server and the clients hear of a session at most this often.
 const EVERY: Duration = Duration::from_secs(3);
@@ -26,7 +26,12 @@ pub async fn watch(d: D) {
         let told = d.sessions.lock().unwrap().told();
         let (mut now, mut waits) = (vec![], HashSet::new());
         for key in told {
-            let a = adapters::get(&key.0).and_then(|a| a.activity(&key.1));
+            let mut a = adapters::get(&key.0).and_then(|a| a.activity(&key.1));
+            if a.is_none()
+                && let Some(t) = spawn::terminal(&d.home, &key.1)
+            {
+                a = hc::activity(&t).await;
+            }
             let mut a = a.unwrap_or_default();
             if a.stuck_on.as_deref() == Some("other") {
                 // Its owner can answer the card from anywhere.

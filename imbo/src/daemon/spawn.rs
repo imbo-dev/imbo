@@ -433,13 +433,12 @@ fn remember_terminal(home: &Home, session: &str, t: &hc::Terminal) {
     }
 }
 
-/// Close the terminal Imbo opened `session` in, if it did.
-pub async fn close_terminal(home: &Home, session: &str) {
-    let known = std::fs::read_to_string(terminals(home)).unwrap_or_default();
+/// The terminal Imbo opened `session` in, if it did.
+pub fn terminal(home: &Home, session: &str) -> Option<String> {
+    let known = std::fs::read_to_string(terminals(home)).ok()?;
     let mut lines = known.lines().filter_map(|l| l.split_once(' '));
-    if let Some((_, address)) = lines.find(|(s, _)| *s == session) {
-        hc::kill(address).await;
-    }
+    let (_, address) = lines.find(|(s, _)| *s == session)?;
+    Some(address.into())
 }
 
 /// Wait for the session in `t`; an answer the tool waits for at the

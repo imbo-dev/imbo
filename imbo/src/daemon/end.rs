@@ -8,7 +8,7 @@ use tracing::info;
 
 use super::D;
 use super::sessions::Key;
-use crate::adapters;
+use crate::{adapters, hc};
 
 /// A closed session is gone from its tool's list within a few seconds.
 const GONE_WITHIN: Duration = Duration::from_secs(5);
@@ -33,7 +33,9 @@ pub async fn end(d: &D, key: Key) -> EndResponse {
             detail: e,
         };
     }
-    super::spawn::close_terminal(&d.home, &key.1).await;
+    if let Some(address) = super::spawn::terminal(&d.home, &key.1) {
+        hc::kill(&address).await;
+    }
     let end = tokio::time::Instant::now() + GONE_WITHIN;
     while online() && tokio::time::Instant::now() < end {
         d.presence_dirty.notify_one();
