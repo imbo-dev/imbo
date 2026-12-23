@@ -129,6 +129,10 @@ impl Adapter for Pi {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["pi", "/pi-coding-agent/"]
+    }
+
     fn changes(&self) -> String {
         format!("pi  {}  extension imbo", tilde(&extension_file()))
     }

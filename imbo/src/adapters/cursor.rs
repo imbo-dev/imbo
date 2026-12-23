@@ -205,6 +205,11 @@ impl Adapter for Cursor {
         }
     }
 
+    /// Its other command, `agent`, could be anyone's.
+    fn processes(&self) -> &'static [&'static str] {
+        &["cursor-agent", "/cursor-agent/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Cursor  {}  mcpServers.imbo; {}  stop, preToolUse, postToolUse, beforeSubmitPrompt hooks; {}  {RULE} in permissions.allow",

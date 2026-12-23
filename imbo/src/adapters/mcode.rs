@@ -201,6 +201,11 @@ impl Adapter for Mcode {
         on_path("mcode")
     }
 
+    /// It calls itself `minimax-code`.
+    fn processes(&self) -> &'static [&'static str] {
+        &["mcode", "minimax-code", "/@minimax-ai/code/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "MiniMax Code  {}  plugin imbo (tools + hooks); `imbo wait` allowed in {}",

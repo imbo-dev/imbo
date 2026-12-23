@@ -528,11 +528,11 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
-    /// What its processes are called, for those the command's own name and
-    /// file don't show ([`runs_inside`]).
-    fn processes(&self) -> &'static [&'static str] {
-        &[]
-    }
+    /// How its processes are told from others, whatever its version: the
+    /// names of its commands and programs and those they give themselves,
+    /// or, starting with `/`, a part of the path only its programs have.
+    /// A name other programs go by too, like `agent`, needs the path.
+    fn processes(&self) -> &'static [&'static str];
 
     /// A setting of the tool that Imbo needs and that changes more than
     /// Imbo, as the question `imbo setup` asks before it connects the tool;
@@ -560,47 +560,48 @@ pub trait Adapter: Send + Sync {
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
 }
 
-/// Whether process `pid` runs inside an agent tool: one of its parents is a
-/// tool Imbo knows, by its file or its command's name, since a computer can
-/// have several versions. A process that cut itself loose from its parents
-/// passes.
+/// The agent tool process `pid` is part of or was started in, going by the
+/// processes above it. A tool counts even when Imbo doesn't work with its
+/// version. A process that cut itself loose from its parents passes.
 pub fn runs_inside(pid: u32) -> Option<&'static str> {
-    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
-    let command = |p: &Path| p.file_stem().map(|s| s.to_os_string());
-    let mut commands = vec![("claude".into(), "Claude Code"), ("codex".into(), "Codex")];
-    let mut tools: Vec<(PathBuf, &'static str)> = vec![];
-    // Many tools are asked for their version, which takes some a second.
-    let found: Vec<_> = std::thread::scope(|s| {
-        let asked: Vec<_> = ALL.iter().map(|a| (a, s.spawn(|| a.find()))).collect();
-        asked.into_iter().map(|(a, t)| (a, t.join())).collect()
-    });
-    for (a, install) in found {
-        commands.extend(a.processes().iter().map(|n| ((*n).into(), a.name())));
-        if let Ok(Install::Found(p)) = install {
-            commands.extend(command(&p).map(|c| (c, a.name())));
-            tools.push((real(p), a.name()));
-        }
-    }
-    crate::procs::ancestors_of(pid).into_iter().find_map(|p| {
-        // A script's program is its interpreter; the script comes next.
-        let mut args = crate::procs::args(p).into_iter().map(PathBuf::from);
-        let called = args.next();
-        let script = args.next().filter(|s| s.is_absolute());
-        let by_name = [&called, &script]
-            .into_iter()
-            .flatten()
-            .filter_map(|p| command(p))
-            .find_map(|c| commands.iter().find(|(name, _)| *name == c));
-        let ran: Vec<PathBuf> = [crate::procs::exe(p), script.clone()]
-            .into_iter()
-            .flatten()
-            .map(real)
-            .collect();
-        by_name.map(|(_, name)| *name).or_else(|| {
-            let by_file = tools.iter().find(|(t, _)| ran.contains(t));
-            by_file.map(|(_, name)| *name)
+    std::iter::once(pid)
+        .chain(crate::procs::ancestors_of(pid))
+        .find_map(|p| {
+            let mut args = crate::procs::args(p).into_iter();
+            let called = args.next();
+            // A script's program is its interpreter; the script comes next.
+            let script = args
+                .find(|a| !a.starts_with("--"))
+                .filter(|a| a.starts_with('/'));
+            let mut programs: Vec<PathBuf> = [called, script, crate::procs::name(p)]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::from)
+                .chain(crate::procs::exe(p))
+                .collect();
+            // The path behind a link shows what a command belongs to.
+            let behind: Vec<_> = programs
+                .iter()
+                .filter(|p| p.is_absolute())
+                .filter_map(|p| std::fs::canonicalize(p).ok())
+                .collect();
+            programs.extend(behind);
+            tool_of(&programs)
         })
-    })
+}
+
+/// The tool that one of `programs`, a name or a path each, belongs to.
+fn tool_of(programs: &[PathBuf]) -> Option<&'static str> {
+    let is = |p: &Path, known: &str| match known.strip_prefix('/') {
+        Some(_) => p.to_string_lossy().contains(known),
+        None => p.file_stem().is_some_and(|s| s == known),
+    };
+    ALL.iter()
+        .find(|a| {
+            let known = a.processes();
+            programs.iter().any(|p| known.iter().any(|k| is(p, k)))
+        })
+        .map(|a| a.name())
 }
 
 /// `IMBO_FAULT_INJECT=claude-code,codex` (tool IDs) makes those tools'
@@ -1328,25 +1329,74 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_known_by_what_its_process_is_called() {
-        for (called, tool) in [
-            ("/somewhere/else/codex", "Codex"),
-            ("command-code", "Command Code"),
-            ("/somewhere/else/cline/bin/.cline", "Cline CLI"),
-        ] {
-            let mut run = std::process::Command::new("/bin/sh")
-                .arg0(called)
-                .args(["-c", "sleep 5 & echo $!; wait"])
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut pid = String::new();
-            let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
-            out.read_line(&mut pid).unwrap();
-            let found = runs_inside(pid.trim().parse().unwrap());
-            run.kill().unwrap();
-            run.wait().unwrap();
-            assert_eq!(found, Some(tool));
+    fn every_tool_is_told_by_its_own_processes() {
+        for a in ALL {
+            for known in a.processes() {
+                let program = match known.strip_prefix('/') {
+                    Some(_) => format!("/somewhere{known}run"),
+                    None => format!("/somewhere/{known}"),
+                };
+                assert_eq!(
+                    tool_of(&[program.clone().into()]),
+                    Some(a.name()),
+                    "{program}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_name_others_go_by_too_needs_the_path() {
+        for (program, tool) in [
+            ("/usr/local/bin/agent", None),
+            ("/usr/local/bin/cmd", None),
+            ("/usr/local/bin/node", None),
+            ("/h/.grok/downloads/agent-host-2.0.25", Some("Grok Build")),
+            (
+                "/h/.local/share/cursor-agent/versions/1/node",
+                Some("Cursor"),
+            ),
+            (
+                "/h/lib/node_modules/command-code/dist/index.mjs",
+                Some("Command Code"),
+            ),
+        ] {
+            assert_eq!(tool_of(&[program.into()]), tool, "{program}");
+        }
+    }
+
+    /// What `run` prints first is the number of a process it started.
+    fn tool_around(mut run: std::process::Command) -> Option<&'static str> {
+        let mut run = run.stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut pid = String::new();
+        let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
+        out.read_line(&mut pid).unwrap();
+        let found = runs_inside(pid.trim().parse().unwrap());
+        run.kill().unwrap();
+        run.wait().unwrap();
+        found
+    }
+
+    #[test]
+    fn a_tool_counts_whatever_version_and_wherever_it_is() {
+        let titled = |title: &str| {
+            let mut run = std::process::Command::new("/bin/sh");
+            run.arg0(title).args(["-c", "sleep 5 & echo $!; wait"]);
+            tool_around(run)
+        };
+        assert_eq!(titled("codex"), Some("Codex"));
+        assert_eq!(titled("kimi-code"), Some("Kimi Code"));
+
+        let dir = std::env::temp_dir().join(format!("imbo-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("pi");
+        std::fs::write(&script, "sleep 5 & echo $!; wait").unwrap();
+        std::os::unix::fs::symlink(&script, dir.join("p")).unwrap();
+        for called in ["pi", "p"] {
+            let mut run = std::process::Command::new("/bin/sh");
+            run.arg(dir.join(called));
+            assert_eq!(tool_around(run), Some("pi"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

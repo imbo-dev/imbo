@@ -185,6 +185,15 @@ impl Adapter for CodeBuddy {
         }
     }
 
+    /// Its other command, `cbc`, could be anyone's.
+    fn processes(&self) -> &'static [&'static str] {
+        &[
+            "codebuddy",
+            "codebuddy-code",
+            "/@tencent-ai/codebuddy-code/",
+        ]
+    }
+
     fn consent(&self) -> Option<String> {
         (!allowed()).then(|| {
             format!(

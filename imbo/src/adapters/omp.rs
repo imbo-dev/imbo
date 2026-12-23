@@ -154,6 +154,10 @@ impl Adapter for Omp {
         }
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["omp", "/@oh-my-pi/"]
+    }
+
     fn changes(&self) -> String {
         format!("Oh My Pi  {}  extension imbo", tilde(&extension_file()))
     }

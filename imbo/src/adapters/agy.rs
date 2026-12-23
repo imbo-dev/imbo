@@ -244,6 +244,10 @@ impl Adapter for Agy {
         on_path("agy")
     }
 
+    fn processes(&self) -> &'static [&'static str] {
+        &["agy"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Antigravity CLI  {}  plugin imbo; {}  permissions.allow for Imbo's tools and `imbo hook antigravity attach`",

@@ -227,6 +227,11 @@ impl Adapter for Hermes {
         }
     }
 
+    /// Hermes runs as its own copy of Python.
+    fn processes(&self) -> &'static [&'static str] {
+        &["hermes", "hermes-agent", "/.hermes/", "/hermes-agent/"]
+    }
+
     fn changes(&self) -> String {
         format!(
             "Hermes Agent  {}  plugin imbo, enabled, allowed to insert messages",
