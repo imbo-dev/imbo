@@ -63,7 +63,9 @@ pub struct Caller {
     pub app: Option<Uuid>,
     /// It is the person: signed in with a code from their email, from their
     /// phone, or on the web. Not a computer's own sign-in or what is made of
-    /// it: every program and session on that computer can read those.
+    /// it: every program and session on that computer can read those. A server
+    /// without the apps can count them too (`IMBO_TRUST_TERMINAL`), but never
+    /// a session that says it is one.
     pub confirmed: bool,
     /// The client knows channels; the others see each group as one
     /// conversation, its main channel.
@@ -286,7 +288,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         actor: None,
         web: None,
         app: Some(app),
-        confirmed: !from_computer,
+        confirmed: !from_computer || st.cfg.trust_terminal,
         channels: false,
     })
 }
@@ -357,10 +359,10 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         account_id,
         name,
         device_id,
+        confirmed: actor.is_none() && st.cfg.trust_terminal,
         actor,
         web: None,
         app: None,
-        confirmed: false,
         channels: false,
     })
 }

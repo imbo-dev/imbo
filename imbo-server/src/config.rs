@@ -57,6 +57,10 @@ pub struct Config {
     pub review: Option<Review>,
     /// Most jobs an account's programs start in 24 hours, all together.
     pub jobs_per_day: i32,
+    /// A terminal signed in on a computer counts as the person, for a server
+    /// whose people have no app: every program and session on that computer
+    /// can then do what only they may.
+    pub trust_terminal: bool,
     /// Job results may go to addresses inside a private network, for local
     /// tests; only with IMBO_DEV=1.
     pub callback_private: bool,
@@ -515,6 +519,13 @@ impl Config {
             Some(w) => alipay_from_env(dev, w.live)?,
             None => None,
         };
+        let web_origin = var("IMBO_WEB_ORIGIN").map(|o| o.trim_end_matches('/').to_string());
+        let trust_terminal = flag("IMBO_TRUST_TERMINAL");
+        if trust_terminal && web_origin.is_some() {
+            bail!(
+                "IMBO_TRUST_TERMINAL is for a server whose people only have a terminal; with IMBO_WEB_ORIGIN they can show that it is them"
+            );
+        }
         Ok(Self {
             domain,
             tls,
@@ -535,7 +546,7 @@ impl Config {
             alipay,
             apple,
             billing_start: billing_start_from_env()?,
-            web_origin: var("IMBO_WEB_ORIGIN").map(|o| o.trim_end_matches('/').to_string()),
+            web_origin,
             expo_access_token: var("IMBO_EXPO_ACCESS_TOKEN"),
             push_log_only: flag("IMBO_PUSH_LOG_ONLY"),
             admin_emails: var("IMBO_ADMIN_EMAILS")
@@ -557,6 +568,7 @@ impl Config {
                     .context("IMBO_JOBS_PER_DAY must be 1 to 100000")?,
                 None => JOBS_PER_DAY,
             },
+            trust_terminal,
             callback_private: dev && flag("IMBO_CALLBACK_PRIVATE"),
         })
     }

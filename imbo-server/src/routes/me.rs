@@ -94,6 +94,7 @@ pub async fn get_me(
             avatar_url: crate::avatar::url_of(&st.cfg, avatar),
             admin,
         },
+        trusted: device.is_some() && st.cfg.trust_terminal,
         device,
         access: Some(access.view()),
     }))
