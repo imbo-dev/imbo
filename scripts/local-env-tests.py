@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Two test environments side by side from one checkout: taking one down
-stops all of its own processes and none of the other's.
+stops all of its own processes, its databases too, and none of the other's.
+However it is taken down, no database leaves its shared memory behind: macOS
+has room for 32, everyone's together, and then no new one starts.
 
     python3 crates/scripts/local-env-tests.py [first port]
 
-Uses three free ports from 18440 on, and /tmp/imbo-e1 and /tmp/imbo-e2. Exits 1
-when any step failed. About 20 seconds.
+Uses five free ports from 18440 on, and /tmp/imbo-e1 to /tmp/imbo-e5. Exits 1
+when any step failed. About 50 seconds.
 """
 
+import concurrent.futures
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -39,6 +44,12 @@ def alive(pid):
     return bool(state) and not state.startswith("Z")
 
 
+def segments():
+    """Which process made each piece of shared memory."""
+    out = subprocess.run(["ipcs", "-m", "-p"], capture_output=True, text=True).stdout
+    return {int(f[-2]) for f in map(str.split, out.splitlines()) if len(f) > 3 and f[-1].isdigit() and f[-2].isdigit()}
+
+
 class Env:
     def __init__(self, home, port):
         self.home, self.port, self.pids = home, port, {}
@@ -53,9 +64,13 @@ class Env:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pids[name] = p.pid
 
+    def database(self, data="server"):
+        return int(open(f"{self.home}/{data}/pg/pgdata/postmaster.pid").readline())
+
     def up(self):
         self.run("up", "alice:bob")
         self.pids["server"] = int(open(f"{self.home}/server.pid").read())
+        self.pids["its database"] = self.database()
         for who in ("alice", "bob", "carol"):
             self.pids[f"{who}'s daemon"] = int(open(f"{self.home}/{who}/daemon.pid").read())
         alice = f"{self.home}/alice"
@@ -71,7 +86,8 @@ class Env:
         """One a test starts by itself, which writes no server.pid."""
         self.start("a test's own server", SERVER, IMBO_DATA_DIR=f"{self.home}/server2", IMBO_LISTEN=f"127.0.0.1:{port}",
                    IMBO_MAIL_LOG_ONLY="1", IMBO_DEV="1")
-        time.sleep(2)
+        until(lambda: not free(port), 20)
+        self.pids["that server's database"] = self.database("server2")
 
     def down(self):
         self.run("down")
@@ -86,22 +102,74 @@ class Env:
             return False
 
 
+def until(what, wait):
+    end = time.time() + wait
+    while not what() and time.time() < end:
+        time.sleep(0.02)
+
+
+def left_behind(home, port, what, stop):
+    """Bring one up, `stop` it some way, take it down, and look for its database."""
+    e = Env(home, port)
+    try:
+        stop_it(e, what, stop)
+    finally:
+        e.down()
+
+
+def stop_it(e, what, stop):
+    if stop != "as it starts":
+        e.run("up", "alice:bob")
+        pid = e.database()
+    if stop == "as it starts":
+        p = subprocess.Popen(["sh", ENV, "up", "alice:bob"], env=e.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lock = f"{e.home}/server/pg/pgdata/postmaster.pid"
+        until(lambda: os.path.exists(lock) and open(lock).readline().strip(), 30)
+        pid = e.database()
+        e.down()
+        p.kill()
+        p.wait()
+    elif stop == "killed":
+        os.kill(int(open(f"{e.home}/server.pid").read()), 9)
+        e.down()
+    elif stop == "folder first":
+        shutil.rmtree(f"{e.home}/server")
+        e.down()
+    else:
+        rows = [l.split(None, 2) for l in subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()]
+        slow = next(int(r[0]) for r in rows if r[1] == str(pid) and "checkpointer" in r[2])
+        os.kill(slow, signal.SIGSTOP)
+        e.down()
+        # Stopped, it would outlive a down that doesn't end it.
+        if alive(slow):
+            os.kill(slow, signal.SIGKILL)
+    ok(what, not alive(pid) and pid not in segments(), f"database {pid}: {'still runs' if alive(pid) else 'gone'}, its shared memory {'left' if pid in segments() else 'too'}")
+
+
 def main():
     start = int(sys.argv[1]) if sys.argv[1:] else 18440
-    ports = [p for p in range(start, start + 50) if free(p)][:3]
+    ports = [p for p in range(start, start + 50) if free(p)][:5]
     a, b = Env("/tmp/imbo-e1", ports[0]), Env("/tmp/imbo-e2", ports[1])
     try:
         a.up()
         b.up()
         a.second_server(ports[2])
         ok("both environments run", a.left() == list(a.pids) and b.left() == list(b.pids) and a.answers() and b.answers(), f"{len(a.left())} and {len(b.left())} processes: {', '.join(a.left())}")
+        made = {p for n, p in a.pids.items() if "database" in n}
+        ok("each database has its shared memory", made <= segments(), made - segments())
         a.down()
+        ok("nor its databases' shared memory", not made & segments(), made & segments())
         ok("nothing of the one taken down is left", not a.left() and not os.path.exists(a.home) and free(a.port) and free(ports[2]), a.left())
         ok("the other one still runs, whole", b.left() == list(b.pids) and b.answers(), f"stopped: {sorted(set(b.pids) - set(b.left()))}")
     finally:
         a.down()
         b.down()
     ok("nothing is left of the other one either", not b.left() and not os.path.exists(b.home) and free(b.port), b.left())
+    ways = [("taken down as its database starts", "as it starts"), ("its server was killed", "killed"),
+            ("its data was deleted first", "folder first"), ("its database is slow to stop", "slow")]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for r in [pool.submit(left_behind, f"/tmp/imbo-e{i + 1}", ports[i], *way) for i, way in enumerate(ways, 1)]:
+            r.result()
     sys.exit(FAILS > 0)
 
 

@@ -12,9 +12,10 @@ group link shows.
 
 One server and seed for all cases, started the way parity-tests.py does. Mail
 only goes to the log. `imbo setup` runs with a home folder and a Cursor of its
-own. Prints PASS or FAIL for every step and writes them to
-docs/test-runs/<run>-onboarding.txt; exits 1 when any step failed. Under a
-minute.
+own; on a Mac the checkout can't be in Documents, Desktop or Downloads, where
+launchd isn't let start the daemon from. Prints PASS or FAIL for every step
+and writes them to docs/test-runs/<run>-onboarding.txt; exits 1 when any step
+failed. Under a minute.
 """
 
 import http.client
