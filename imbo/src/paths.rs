@@ -113,6 +113,29 @@ impl Home {
         self.dir.join("state")
     }
 
+    /// The tools the last setup connected (ADR-026): `imbo update` reconnects
+    /// these, and the server is told them.
+    pub fn tools_path(&self) -> PathBuf {
+        self.state().join("tools")
+    }
+
+    pub fn tools(&self) -> Vec<String> {
+        std::fs::read_to_string(self.tools_path())
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn save_tools(&self, ids: &[&str]) {
+        let _ = std::fs::write(
+            self.tools_path(),
+            ids.iter().map(|i| format!("{i}\n")).collect::<String>(),
+        );
+    }
+
     pub fn ensure(&self) -> anyhow::Result<()> {
         for d in [self.dir.clone(), self.logs(), self.state()] {
             std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;

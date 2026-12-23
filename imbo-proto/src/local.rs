@@ -121,6 +121,9 @@ pub enum LocalRequest {
     AskAgain {
         folder: PathBuf,
     },
+    /// The tools connected on this computer changed, as `Home::tools` has
+    /// them; the daemon tells the server.
+    ToolsChanged,
     /// Pin a session that has no live tool behind it (tests and demos).
     FakeSession {
         tool: String,

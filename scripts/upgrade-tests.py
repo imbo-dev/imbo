@@ -438,6 +438,9 @@ def commands():
         check("0.2.36 sends to an inbox and reads it", "to the inbox" in got, out + got)
 
         ta, tc = (P.computer_token(f"{L}/{who}") for who in ("alice", "carol"))
+        got = [get("/v1/devices", t, 2)[1]["devices"][0].get("tools", "left out") for t in (ta, P.computer_token(f"{L}/bob"))]
+        check("a computer on 0.2.36 never said which tools it has, one on this build has none", got == ["left out", []], got)
+
         gid = P.group_id(ta, "old-and-new")
         c = ask("POST", f"/v1/groups/{gid}/channels", ta, {"name": "new-only"}, 2)[1]["conversation"]["id"]
         agent = get("/v1/agents", tc)[1]["agents"][0]["id"]

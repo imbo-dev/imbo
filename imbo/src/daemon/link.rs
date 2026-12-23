@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use imbo_proto::api::DeviceTool;
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -74,17 +75,28 @@ pub async fn run(d: D) {
     }
 }
 
+/// The tools on this computer, for the server.
+pub(super) fn tools(d: &D) -> Vec<DeviceTool> {
+    let connected = |tool| DeviceTool {
+        tool,
+        connected: true,
+    };
+    d.home.tools().into_iter().map(connected).collect()
+}
+
 async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut watch::Receiver<()>) {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
     let hidden = d.jobs.lock().unwrap().not_begun();
     let hello = d.sessions.lock().unwrap().hello(&hidden);
     let n = hello.len();
+    let told = tools(d);
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
         api: Some(imbo_proto::API_CHANNELS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
+        tools: Some(told.clone()),
         programs: super::jobs::places(&d.home).into_keys().collect(),
         jobs: d.jobs.lock().unwrap().ids(),
         asks: d.asks.lock().unwrap().ids(),
@@ -108,6 +120,11 @@ async fn session(d: &D, ws: crate::net::Ws, creds: &Credentials, reload: &mut wa
     d.flush_presence();
     super::jobs::connected(d);
     super::asks::connected(d);
+    // Connected while the hello went out, before `out` was there to tell.
+    let now = tools(d);
+    if now != told {
+        d.send_frame(ClientFrame::Tools { tools: now });
+    }
 
     let mut last_seen = tokio::time::Instant::now();
     let mut check = tokio::time::interval(Duration::from_secs(15));
