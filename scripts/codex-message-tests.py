@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Messages to a Codex session whose window was closed: Codex unloads it a
+minute later, and from then on it is offline and its messages wait.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/codex-message-tests.py <RUN-ID> [case ...]
+
+The Codex, the model and the computer are those of codex-job-tests.py, with
+Codex's minute set to 8 seconds. An open window is a client that stays
+connected to the session. Lines go to
+docs/test-runs/<run>-codex-messages-<case>.txt; exits 1 when any step failed.
+About two minutes.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("codexjobs", os.path.join(HERE, "codex-job-tests.py"))
+C = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(C)
+P, J, L, OUT, ok = C.P, C.J, C.L, C.OUT, C.ok
+RPC = [sys.executable, os.path.join(HERE, "codex-rpc.py")]
+
+
+def reply(items):
+    """The model: calls Imbo when told CALL, and answers anything else."""
+    last = next((C.text(m) for m in reversed(items) if m.get("type") == "message" and m.get("role") == "user"), "")
+    if "CALL" in last and items[-1].get("type") != "function_call_output":
+        return {"action": "done", "result": {}}, None
+    C.HEARD.append(last)
+    return None, "ok"
+
+
+C.reply = reply
+
+
+def until(cond, secs, every=0.3):
+    began = time.time()
+    while time.time() - began < secs:
+        if cond():
+            return round(time.time() - began, 1)
+        time.sleep(every)
+    return None
+
+
+class Window:
+    """A Codex window: open on a new session, or on `session`."""
+
+    def __init__(self, session=None):
+        call = ["thread/resume", {"threadId": session}] if session else ["thread/start", {"cwd": os.path.realpath(C.WORK)}]
+        self.p = subprocess.Popen([*RPC, "--hold", C.CODEX, call[0], json.dumps(call[1])], stdout=subprocess.PIPE, text=True)
+        self.session = json.loads(self.p.stdout.readline())["result"]["thread"]["id"]
+
+    def close(self):
+        self.p.terminate()
+        self.p.wait()
+
+
+class Alice:
+    """What bob's contact sees and does."""
+
+    def __init__(self):
+        self.token = P.app_token("alice@imbo.test")
+
+    def online(self, session):
+        _, b, _ = P.call("GET", "/v1/contacts?offline=true", bearer=self.token)
+        return next((a["online"] for c in b["contacts"] for a in c["sessions"] if a["short_id"] == session[-6:]), None)
+
+    def send(self, session, words):
+        _, out = P.imbo("alice", "send", f"bob/{session[-6:]}", words)
+        m = re.search(r"Sent #(\d+)", out)
+        return int(m.group(1)) if m else None
+
+    def arrived(self, id):
+        """Whether the message shows as taken by the session."""
+        _, b, _ = P.call("GET", "/v1/conversations", bearer=self.token)
+        chat = next(c["id"] for c in b["conversations"] if (c.get("peer") or {}).get("name") == "bob")
+        _, b, _ = P.call("GET", f"/v1/conversations/{chat}/messages", bearer=self.token)
+        return next(m["receipts"]["read"] == m["receipts"]["total"] for m in b["messages"] if m["id"] == id)
+
+
+def heard(words):
+    return sum(words in t for t in C.HEARD)
+
+
+def queued(session):
+    """Messages in Codex's own queue, seen only when someone opens the session."""
+    db = f"{C.CODEX}/queue_1.sqlite"
+    if not os.path.exists(db):
+        return 0
+    return sqlite3.connect(db).execute("SELECT count(*) FROM queued_items WHERE thread_id = ?", (session,)).fetchone()[0]
+
+
+def begin():
+    C.up()
+    subprocess.run(["codex", "app-server", "daemon", "start"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=30)
+    return Alice()
+
+
+def say(session, words):
+    """The person types into the session, and its answer ends."""
+    C.codex("turn/start", threadId=session, input=[{"type": "text", "text": words, "text_elements": []}])
+    return until(lambda: heard(words), 30)
+
+
+# ---- Cases ----
+
+
+def case_closed():
+    """The window is closed; the session had used Imbo a moment before."""
+    alice = begin()
+    w = Window()
+    s = w.session
+    say(s, "CALL")
+    ok("会话用过 Imbo，对方看到在线", until(lambda: alice.online(s), 15) is not None, alice.online(s))
+    time.sleep(C.UNLOAD + 6)
+    ok("窗口开着闲了 14 秒，还是在线", alice.online(s) is True, alice.online(s))
+    m = alice.send(s, "open-1")
+    took = until(lambda: alice.arrived(m) and heard("open-1"), 10)
+    ok("这时发的消息马上送到", took is not None and heard("open-1") == 1, f"{took} 秒，会话收到 {heard('open-1')} 次")
+
+    w.close()
+    ok("关掉窗口，Codex 把会话卸掉", (t := C.asleep(s)) is not None, f"{t} 秒")
+    now = alice.send(s, "closed-1")
+    ok("对方看到离线", (t := until(lambda: alice.online(s) is False, 12)) is not None, f"{t} 秒")
+    later = alice.send(s, "closed-2")
+    time.sleep(12)
+    ok("刚卸掉时发的、离线后发的，都显示还没送到", not alice.arrived(now) and not alice.arrived(later), f"{alice.arrived(now)} {alice.arrived(later)}")
+    ok("没有压进 Codex 自己的排队表，会话也没收到", queued(s) == 0 and not heard("closed-"), f"排队 {queued(s)} 条，收到 {heard('closed-')} 次")
+
+    w = Window(s)
+    # One sent before Imbo noticed was returned once, and is pushed again
+    # 30 seconds after that; later ones don't overtake it.
+    took = until(lambda: alice.arrived(now) and alice.arrived(later), 40)
+    ok("重新打开后两条都送到", took is not None, f"{took} 秒")
+    time.sleep(15)
+    ok("各只送了一次", heard("closed-1") == 1 and heard("closed-2") == 1, f"{heard('closed-1')} 次、{heard('closed-2')} 次")
+    ok("对方看到又在线了", alice.online(s) is True, alice.online(s))
+    w.close()
+
+
+def case_alone():
+    """A session that runs without Codex's background server: nothing tells
+    when it closes, so it counts as online for 30 minutes after its last call."""
+    alice = begin()
+    r = subprocess.run(["codex", "exec", "--skip-git-repo-check", "CALL"], capture_output=True, text=True, cwd=C.WORK,
+                       env={**os.environ, "CODEX_HOME": C.CODEX}, stdin=subprocess.DEVNULL, timeout=60)
+    s = re.search(r"session id: (\S+)", r.stdout + r.stderr).group(1)
+    ok("不在后台服务上的会话用过 Imbo，对方看到在线", until(lambda: alice.online(s), 15) is not None, alice.online(s))
+    time.sleep(C.UNLOAD + 12)
+    ok("20 秒后还在线", alice.online(s) is True, alice.online(s))
+    alice.send(s, "alone-1")
+    ok("消息交给 codex queue", until(lambda: queued(s) == 1, 15) is not None, f"排队 {queued(s)} 条")
+
+
+def main():
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        J.CASE, J.STEP = f"codex-{name}", 0
+        OUT.clear()
+        C.HEARD.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-codex-messages-{name}.txt"), "w").write("\n".join(([head] if head else []) + OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()

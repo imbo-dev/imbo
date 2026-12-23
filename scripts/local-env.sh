@@ -40,11 +40,25 @@ start_daemon() {
 # Code requests skip the one-a-minute and 20-an-hour limits unless the
 # shell sets IMBO_SKIP_CODE_WAIT=0, as the cases that test those limits do.
 start_server() {
+  # A server already there would answer for this one. curl exits 7 when
+  # nothing listens.
+  curl -s -m 2 --noproxy '*' -o /dev/null "http://127.0.0.1:$IMBO_TEST_PORT/"
+  if [ $? -ne 7 ]; then
+    echo "Port $IMBO_TEST_PORT is taken; set IMBO_TEST_PORT to a free one." >&2
+    exit 1
+  fi
   (cd "$L" || exit
     IMBO_DATA_DIR=$L/server IMBO_LISTEN=127.0.0.1:$IMBO_TEST_PORT IMBO_MAIL_LOG_ONLY=1 IMBO_DEV=1 \
       IMBO_SKIP_CODE_WAIT=${IMBO_SKIP_CODE_WAIT:-1} nohup "$S" >> "$L/server.log" 2>&1 &
     echo $! > "$L/server.pid")
-  until curl -sf --noproxy '*' "http://127.0.0.1:$IMBO_TEST_PORT/v1/health" >/dev/null; do sleep 0.3; done
+  until curl -sf -m 2 --noproxy '*' "http://127.0.0.1:$IMBO_TEST_PORT/v1/health" >/dev/null; do sleep 0.3; still_up; done
+}
+
+# The server stops as it starts when something took its port meanwhile.
+still_up() {
+  kill -0 "$(cat "$L/server.pid")" 2>/dev/null && return
+  echo "The server stopped; see $L/server.log." >&2
+  exit 1
 }
 
 # Every process of this computer: its command, then its environment.
@@ -81,7 +95,7 @@ case "${1:-}" in
     fi
     for n in alice bob carol; do start_daemon $n; done
     for n in alice bob carol; do
-      until grep -q connected "$L/$n/daemon.log" 2>/dev/null; do sleep 0.2; done
+      until grep -q connected "$L/$n/daemon.log" 2>/dev/null; do sleep 0.2; still_up; done
     done
     cat "$L/ids.tsv"
     ;;

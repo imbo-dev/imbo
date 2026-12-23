@@ -7,7 +7,7 @@ has room for 32, everyone's together, and then no new one starts.
     python3 crates/scripts/local-env-tests.py [first port]
 
 Uses five free ports from 18440 on, and /tmp/imbo-e1 to /tmp/imbo-e5. Exits 1
-when any step failed. About 50 seconds.
+when any step failed. About a minute.
 """
 
 import concurrent.futures
@@ -157,6 +157,16 @@ def main():
         ok("both environments run", a.left() == list(a.pids) and b.left() == list(b.pids) and a.answers() and b.answers(), f"{len(a.left())} and {len(b.left())} processes: {', '.join(a.left())}")
         made = {p for n, p in a.pids.items() if "database" in n}
         ok("each database has its shared memory", made <= segments(), made - segments())
+        third = {**os.environ, "IMBO_TEST_HOME": "/tmp/imbo-e3"}
+        r = subprocess.run(["sh", ENV, "up"], env={**third, "IMBO_TEST_PORT": str(b.port)}, capture_output=True, text=True, timeout=20)
+        ok("a third one on a taken port says so and stops", r.returncode == 1 and "is taken" in r.stderr, r.stderr.strip())
+        p = subprocess.Popen(["sh", ENV, "up"], env={**third, "IMBO_TEST_PORT": str(ports[3])}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", ports[3]))
+            s.listen()
+            said = p.communicate(timeout=40)[1].strip()
+        ok("so does one that loses its port while its server starts", p.returncode == 1 and "The server stopped" in said, said)
         a.down()
         ok("nor its databases' shared memory", not made & segments(), made & segments())
         ok("nothing of the one taken down is left", not a.left() and not os.path.exists(a.home) and free(a.port) and free(ports[2]), a.left())
@@ -164,6 +174,7 @@ def main():
     finally:
         a.down()
         b.down()
+        Env("/tmp/imbo-e3", b.port)
     ok("nothing is left of the other one either", not b.left() and not os.path.exists(b.home) and free(b.port), b.left())
     ways = [("taken down as its database starts", "as it starts"), ("its server was killed", "killed"),
             ("its data was deleted first", "folder first"), ("its database is slow to stop", "slow")]

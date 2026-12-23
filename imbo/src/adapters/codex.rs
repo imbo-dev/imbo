@@ -1,8 +1,8 @@
 //! Codex: sessions loaded in an app-server the daemon watches count as online
 //! (ADR-005). Codex runs one app-server per `CODEX_HOME`; the daemon watches
 //! its own and the ones its tool processes report (ADR-083). Busy sessions get
-//! `turn/steer`, idle ones `turn/start`; sessions on none of them get
-//! `codex queue`.
+//! `turn/steer`, idle ones `turn/start`; sessions that were never on any of
+//! them get `codex queue`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,8 @@ use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// A session seen only through its own tool calls stays online this long.
+/// A session seen only through its own tool calls stays online this long:
+/// nothing tells when it closes.
 const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
 /// A reported `CODEX_HOME` is watched this long after its last report; tool
 /// processes report every 15 seconds.
@@ -147,14 +148,16 @@ impl Adapter for Codex {
     }
 
     /// Threads loaded in the watched app-servers, plus threads that called
-    /// within `ADOPTED_TTL`.
+    /// within `ADOPTED_TTL`. One that Codex unloaded, a minute after its last
+    /// window closed, is offline however lately it called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
+            let mut loaded = BTreeMap::new();
             let mut threads = vec![];
             for home in self.homes() {
-                for t in loaded_threads(&home).await?.unwrap_or_default() {
-                    threads.push((t, home.clone()));
-                }
+                let (ids, top) = loaded_threads(&home).await?.unwrap_or_default();
+                loaded.extend(ids.into_iter().map(|id| (id, home.clone())));
+                threads.extend(top);
             }
             let mut st = self.state.lock().unwrap();
             let ttl = if super::fault("short-stay") {
@@ -162,15 +165,16 @@ impl Adapter for Codex {
             } else {
                 ADOPTED_TTL
             };
-            st.adopted.retain(|_, a| a.at.elapsed() < ttl);
-            st.loaded = threads
-                .iter()
-                .map(|(t, home)| (t.id.clone(), home.clone()))
-                .collect();
-            let mut list: Vec<Found> = st
-                .adopted
+            let before = std::mem::replace(&mut st.loaded, loaded);
+            let State {
+                adopted, loaded, ..
+            } = &mut *st;
+            adopted.retain(|id, a| {
+                a.at.elapsed() < ttl && (loaded.contains_key(id) || !before.contains_key(id))
+            });
+            let mut list: Vec<Found> = adopted
                 .keys()
-                .filter(|id| !st.loaded.contains_key(*id))
+                .filter(|id| !threads.iter().any(|t| t.id == **id))
                 .map(|id| Found {
                     session_id: id.clone(),
                     title: String::new(),
@@ -178,7 +182,7 @@ impl Adapter for Codex {
                     folder: None,
                 })
                 .collect();
-            list.extend(threads.into_iter().map(|(t, _)| Found {
+            list.extend(threads.into_iter().map(|t| Found {
                 session_id: t.id,
                 title: t.title,
                 online: true,
@@ -278,7 +282,7 @@ impl Adapter for Codex {
     /// the folder since the launch.
     fn launched<'a>(&'a self, folder: &'a Folder, since: u64) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let threads = loaded_threads(&folder.config).await.ok()??;
+            let (_, threads) = loaded_threads(&folder.config).await.ok()??;
             first_since(threads, &real(&folder.path), since)
         })
     }
@@ -714,9 +718,9 @@ fn index_titles(home: &Path) -> HashMap<String, String> {
     out
 }
 
-/// Top-level threads loaded in the app-server of `home`, with titles.
-/// `Ok(None)` when that app-server isn't running.
-async fn loaded_threads(home: &Path) -> Result<Option<Vec<Thread>>, String> {
+/// The IDs of all threads loaded in the app-server of `home`, and the
+/// top-level ones with titles. `Ok(None)` when that app-server isn't running.
+async fn loaded_threads(home: &Path) -> Result<Option<(Vec<String>, Vec<Thread>)>, String> {
     if !socket_path(home).exists() {
         return Ok(None);
     }
@@ -727,7 +731,7 @@ async fn loaded_threads(home: &Path) -> Result<Option<Vec<Thread>>, String> {
     let ids = rpc.loaded_ids().await?;
     let titles = index_titles(home);
     let mut out = vec![];
-    for id in ids {
+    for id in ids.clone() {
         let Ok(r) = rpc.call("thread/read", json!({ "threadId": id })).await else {
             continue;
         };
@@ -754,7 +758,7 @@ async fn loaded_threads(home: &Path) -> Result<Option<Vec<Thread>>, String> {
         });
     }
     rpc.close().await;
-    Ok(Some(out))
+    Ok(Some((ids, out)))
 }
 
 /// Deliver into one thread. Returns how ("steer", "start" or "queue").
@@ -762,9 +766,9 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
     if super::fault(imbo_proto::TOOL_CODEX) {
         return Err("fault injected".into());
     }
-    let (home, queue_home) = match at {
-        Where::Loaded(home) => (home.clone(), Some(home)),
-        Where::Called(home) => (home.clone().unwrap_or_else(config_dir), home),
+    let home = match &at {
+        Where::Loaded(home) => home.clone(),
+        Where::Called(home) => home.clone().unwrap_or_else(config_dir),
     };
     if socket_path(&home).exists()
         && let Ok(mut rpc) = Rpc::connect(&home).await
@@ -777,7 +781,12 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
         }
         rpc.close().await;
     }
-    queue(thread, text, queue_home.as_deref()).await
+    match at {
+        // Unloaded since the last discovery. `codex queue` would take the
+        // message, and keep it unseen until someone opens the thread.
+        Where::Loaded(_) => Err("Codex closed the session".into()),
+        Where::Called(home) => queue(thread, text, home.as_deref()).await,
+    }
 }
 
 /// Into a loaded thread: its running turn, or a new one.
@@ -895,6 +904,13 @@ mod tests {
             Some("01a29e39-36df-76b1-bca1-cdc1373075d8")
         );
         assert_eq!(first_since(threads, folder, since + 60_000), None);
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_thread_codex_unloaded_goes_back() {
+        let home = PathBuf::from("/nonexistent/codex-home");
+        let r = deliver("t1", "hi", Where::Loaded(home)).await;
+        assert_eq!(r, Err("Codex closed the session".into()));
     }
 
     fn reg(session_id: &str, home: Option<&Path>) -> Registration {
