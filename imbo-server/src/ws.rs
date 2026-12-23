@@ -293,13 +293,20 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             about,
             content,
             partial,
+            can_always,
         } => {
             let from = (tool.as_str(), session_id.as_str());
-            asks::asked(st, caller, ask_id, from, &about, (&content, partial)).await?;
+            let what = asks::What {
+                about,
+                content,
+                partial,
+                can_always,
+            };
+            asks::asked(st, caller, ask_id, from, what).await?;
         }
         ClientFrame::AskHeard { ask_id } => asks::heard(st, caller, ask_id).await?,
-        ClientFrame::AskOver { ask_id, allow, by } => {
-            asks::over(st, caller, ask_id, allow, &by).await?;
+        ClientFrame::AskOver { ask_id, allow } => {
+            asks::over(st, caller, ask_id, allow).await?;
         }
     }
     Ok(())

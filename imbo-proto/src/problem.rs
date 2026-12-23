@@ -10,6 +10,7 @@ pub enum ErrorCode {
     Unauthorized,
     NotLoggedIn,
     Forbidden,
+    OwnerUnconfirmed,
     SignupClosed,
     NotContact,
     NotMember,
@@ -75,13 +76,14 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 68] = [
+    pub const ALL: [ErrorCode; 69] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
         Self::Unauthorized,
         Self::NotLoggedIn,
         Self::Forbidden,
+        Self::OwnerUnconfirmed,
         Self::SignupClosed,
         Self::NotContact,
         Self::NotMember,
@@ -154,6 +156,7 @@ impl ErrorCode {
             Self::Unauthorized => "unauthorized",
             Self::NotLoggedIn => "not-logged-in",
             Self::Forbidden => "forbidden",
+            Self::OwnerUnconfirmed => "owner-unconfirmed",
             Self::SignupClosed => "signup-closed",
             Self::NotContact => "not-contact",
             Self::NotMember => "not-member",
@@ -237,6 +240,7 @@ impl ErrorCode {
             Self::Unauthorized | Self::NotLoggedIn => 401,
             Self::SubscriptionRequired => 402,
             Self::Forbidden
+            | Self::OwnerUnconfirmed
             | Self::SignupClosed
             | Self::NotContact
             | Self::NotMember
@@ -300,6 +304,7 @@ impl ErrorCode {
             Self::Unauthorized => "Not signed in on this computer",
             Self::NotLoggedIn => "Not logged in",
             Self::Forbidden => "Only the account owner can do this",
+            Self::OwnerUnconfirmed => "Confirm it's you first",
             Self::SignupClosed => "Sign-up is closed for this email",
             Self::NotContact => "Not a contact",
             Self::NotMember => "Not a group member",
@@ -346,7 +351,7 @@ impl ErrorCode {
             Self::AlreadyReported => "Already reported",
             Self::ReportClosed => "Report already handled",
             Self::ImageInvalid => "Not a JPEG or PNG image",
-            Self::OtherAccount => "Subscription belongs to another account",
+            Self::OtherAccount => "It belongs to another account",
             Self::AppStoreRenewing => "App Store subscription still renews",
             Self::ReplyNotFound => "Can't find the message to reply to",
             Self::FileAlreadySent => "File already sent",

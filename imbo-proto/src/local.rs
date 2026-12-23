@@ -108,15 +108,6 @@ pub enum LocalRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript: Option<PathBuf>,
     },
-    /// The desktop App answers one of this computer's asks; `always` lets
-    /// sessions in that folder run commands and change its files from now
-    /// on.
-    AnswerAsk {
-        ask_id: uuid::Uuid,
-        allow: bool,
-        #[serde(default)]
-        always: bool,
-    },
     /// Ask before everything in this folder again.
     AskAgain {
         folder: PathBuf,

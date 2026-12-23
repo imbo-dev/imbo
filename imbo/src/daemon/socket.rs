@@ -98,9 +98,12 @@ async fn conn(d: D, stream: UnixStream) {
     }
 }
 
-/// Programs, their jobs and what a session may do are the person's alone:
-/// refused for a process started inside an agent tool, even one that hides
-/// which session it belongs to, and for one that can't be looked up.
+/// Programs, and what the files on this computer let sessions do, are the
+/// person's: refused for a process started inside an agent tool, even one
+/// that hides which session it belongs to, and for one that can't be looked
+/// up. This only stops a session that goes ahead by mistake: one that means
+/// to can detach a process first, or write those files itself. What needs
+/// the person for certain asks the server (`imbo-server/src/auth.rs`).
 async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
     match req {
         LocalRequest::Call { path, .. } if !is_plain(path) => {
@@ -110,8 +113,7 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
             )));
         }
         LocalRequest::Call { path, .. } if path.starts_with("/v1/programs") => {}
-        LocalRequest::AnswerAsk { .. }
-        | LocalRequest::AskAgain { .. }
+        LocalRequest::AskAgain { .. }
         | LocalRequest::AllowPhone { .. }
         | LocalRequest::OpenHere { .. }
         | LocalRequest::AnswerFolder { .. } => {}
@@ -234,11 +236,6 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             session_id,
             report,
         } => super::jobs::report(d, &tool, &session_id, report).await,
-        LocalRequest::AnswerAsk {
-            ask_id,
-            allow,
-            always,
-        } => super::asks::answer_here(d, ask_id, allow, always),
         LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
         LocalRequest::AllowPhone { on } => super::spawn::allow(d, on),
         LocalRequest::OpenHere { client_msg_id } => super::spawn::open_here(d, client_msg_id),
@@ -585,11 +582,7 @@ mod tests {
         let pid = gone.id() as i32;
         gone.wait().unwrap();
         for req in [
-            LocalRequest::AnswerAsk {
-                ask_id: uuid::Uuid::nil(),
-                allow: true,
-                always: false,
-            },
+            LocalRequest::AllowPhone { on: true },
             LocalRequest::Call {
                 method: "GET".into(),
                 path: "/v1/programs".into(),

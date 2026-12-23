@@ -986,6 +986,10 @@ pub struct QrScanResponse {
     pub purpose: QrFor,
     /// The computer showing the code.
     pub computer: QrDevice,
+    /// It is signed in already, and this says that whoever is there is the
+    /// phone's owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
     pub same_network: bool,
     /// The scanning phone's half.
     pub secret: String,
@@ -2067,6 +2071,10 @@ pub struct AskView {
     /// `content` is only the start of it: a yes is given in the session's
     /// terminal, where all of it can be read; a no from anywhere.
     pub partial: bool,
+    /// In the desktop App on its computer, a yes can also be for all that
+    /// sessions in its folder ask from now on (`always`).
+    #[serde(default)]
+    pub can_always: bool,
     pub asked_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<DateTime<Utc>>,

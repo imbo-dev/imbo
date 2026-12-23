@@ -276,8 +276,8 @@ def case_answers():
     files = sorted((f["path"], f["added"], f["removed"]) for f in (c or {}).get("content", {}).get("files", []))
     ok("改文件的卡片有路径和行数", c and c["about"] == "edit"
        and files == [(f"{at}/gone.txt", 0, 2), (f"{at}/new.txt", 2, 0), (f"{at}/old.txt", 1, 1)], c)
-    r = A.desktop(op="answer_ask", ask_id=c["id"], allow=True)
-    ok("桌面端点头，文件改了", r["ok"] and t.ended() == "completed" and open(f"{THERE}/old.txt").read() == "一\n新\n" and there("there/new.txt"), r)
+    s, r = A.answer(A.mine(), c["id"], True)
+    ok("桌面端点头，文件改了", s == 200 and t.ended() == "completed" and open(f"{THERE}/old.txt").read() == "一\n新\n" and there("there/new.txt"), r)
     ok("记下是在桌面端答的", how(A.settled(app, c["id"])) == (True, "desktop", False), A.settled(app, c["id"]))
 
     refund = {"name": "refund", "ns": "mcp__shop", "args": {"order": 7, "note": "全额"}}
@@ -358,8 +358,8 @@ def case_folders():
     pay = os.path.realpath(WORK)
     t.says(run(f"touch {L}/work/f1.txt"))
     c = A.card(app)
-    r = A.desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("桌面端点头，以后都不用问", r["ok"] and t.ended() == "completed" and A.local(op="status")["body"]["free_folders"] == [pay], r)
+    s, r = A.answer(A.mine(), c["id"], True, always=True)
+    ok("桌面端点头，以后都不用问", s == 200 and t.ended() == "completed" and A.local(op="status")["body"]["free_folders"] == [pay], r)
     n = len(A.asks(app))
     t.says(run(f"touch {L}/work/f2.txt"))
     ok("这个文件夹里直接放行，不出卡片", t.ended() == "completed" and there("f2.txt") and len(A.asks(app)) == n, len(A.asks(app)))
@@ -511,8 +511,8 @@ def walk(real):
     A.answer(app, c["id"], True)
     ok("点头后文件写好了", t.ended(120) == "completed" and there("there/new.txt"), "")
     c = command("always")
-    r = A.desktop(op="answer_ask", ask_id=c["id"], allow=True, always=True)
-    ok("桌面端点「以后都不用问」", r["ok"] and t.ended(120) == "completed" and there("always.txt"), r)
+    s, r = A.answer(A.mine(), c["id"], True, always=True)
+    ok("桌面端点「以后都不用问」", s == 200 and t.ended(120) == "completed" and there("always.txt"), r)
     n, cmd = len(A.asks(app)), f"touch {L}/work/free.txt"
     t.types(f"Run exactly this shell command once, with escalated permissions: {cmd}\nThen stop.") if real else t.says(run(cmd))
     ok("下一条不再问，直接跑", t.ended(120) == "completed" and there("free.txt") and len(A.asks(app)) == n, len(A.asks(app)))

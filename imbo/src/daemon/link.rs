@@ -268,9 +268,13 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             super::jobs::answer(d, job_id, n, &about, allow, &content);
         }
         ServerFrame::JobStop { job_id } => super::jobs::stop(d, job_id),
-        ServerFrame::AskAnswer { ask_id, allow } => {
-            info!(ask = %ask_id, allow, "ask answer");
-            super::asks::answered(d, ask_id, allow);
+        ServerFrame::AskAnswer {
+            ask_id,
+            allow,
+            always,
+        } => {
+            info!(ask = %ask_id, allow, always, "ask answer");
+            super::asks::answered(d, ask_id, allow, always);
         }
     }
     true

@@ -140,23 +140,18 @@ before it
 - spends money,
 - changes what is live in production.
 
-The question shows up on your phone and in the app. You can also answer in a
-terminal:
+The question shows up on your phone and in the desktop app, and you answer it
+there. `imbo program jobs` lists the latest jobs and what they ask.
 
-```sh
-imbo program jobs                    # the latest jobs, and what they ask
-imbo program answer 41dbe8a5 yes     # or no, and anything you want to add
-```
+A program you trust as you trust yourself can go without asking. You set that
+in the app, and take it back there or with
+`imbo program access "Error monitor" ask-first`.
 
-A program you trust as you trust yourself can go without asking:
-
-```sh
-imbo program access "Error monitor" full        # you type its name to confirm
-imbo program access "Error monitor" ask-first   # and back
-```
-
-Only you can change this, in a terminal or in the app; agent sessions and
-programs can't. Every change is on record. With either setting, instructions
+Answering, and letting a program do more (without asking, turned on again,
+more jobs), takes a sign-in that is you: your phone, or the desktop app after
+you confirmed it with an email code or your phone. A terminal and the agent
+sessions on a computer use that computer's own sign-in, which can only take
+such things back. Every change is on record. With either setting, instructions
 hidden in `input`, files or web pages aren't followed.
 
 These rules are given to the agent, and the agent keeps them; they are not a
@@ -170,7 +165,7 @@ leaving an agent alone with.
   that the answer is 429 with `Retry-After`. A server of your own can set
   another number with `IMBO_JOBS_PER_DAY`.
 - A computer works on 3 jobs at once and queues the rest.
-  `imbo program at-once 5` changes that, up to 10.
+  `imbo program at-once 2` makes it fewer; more, up to 10, is set in the app.
 - Records are kept for 30 days.
 
 ```sh

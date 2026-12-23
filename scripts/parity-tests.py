@@ -61,13 +61,13 @@ def code_of(email, before):
     raise SystemExit(f"no code for {email}")
 
 
-def sign_in(email, path, extra, web):
+def sign_in(email, path, extra, web, bearer=None):
     pat = re.compile(rf"mail-log-only code=\d{{6}} email={re.escape(email)}$")
     before = sum(1 for l in open(LOG, errors="replace") if pat.search(l))
     s, b, _ = call("POST", "/v1/auth/code", {"email": email})
     assert s == 202, (s, b)
     return call("POST", path, {"email": email, "code": code_of(email, before), **extra},
-                cookie="x=1" if web else None)
+                cookie="x=1" if web else None, bearer=bearer)
 
 
 def app_token(email):

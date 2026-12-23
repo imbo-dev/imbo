@@ -1076,7 +1076,8 @@ pub async fn get_share(
     Ok(Json(share_view(&mut conn, c.account_id, peer).await?))
 }
 
-/// API-082: replaces the whole setting for one contact.
+/// API-082: replaces the whole setting for one contact. Only the person lets
+/// them see more.
 pub async fn set_share(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -1115,18 +1116,21 @@ pub async fn set_share(
         ));
     }
     let mut tx = st.db.begin().await?;
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT peer_id FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR UPDATE",
+    let was: Option<String> = sqlx::query_scalar(
+        "SELECT share FROM contacts WHERE account_id = $1 AND peer_id = $2 FOR UPDATE",
     )
     .bind(c.account_id)
     .bind(peer)
     .fetch_optional(&mut *tx)
     .await?;
-    if found.is_none() {
+    let Some(was) = was else {
         return Err(err(
             ErrorCode::NotContact,
             "That account is not your contact.",
         ));
+    };
+    if share != SHARE_NONE && was != SHARE_ALL {
+        c.require_owner()?;
     }
     let mine: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM devices WHERE account_id = $1 AND id = ANY($2) AND revoked_at IS NULL",

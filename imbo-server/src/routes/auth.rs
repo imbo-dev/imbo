@@ -465,17 +465,19 @@ fn app_platform(platform: &str) -> Option<&'static str> {
         .find(|p| *p == os)
 }
 
-/// An App sign-in, on a phone or, with `device`, on that computer.
+/// An App sign-in, on a phone or, with `device`, on that computer;
+/// `from_computer` when its daemon asked for it.
 async fn add_app_session(
     tx: &mut Transaction<'static, Postgres>,
     account_id: i32,
     platform: &str,
     device: Option<Uuid>,
+    from_computer: bool,
 ) -> ApiResult<String> {
     let token = new_app_token();
     sqlx::query(
-        "INSERT INTO app_sessions (id, account_id, token_hash, platform, device_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, now() + make_interval(days => $6))",
+        "INSERT INTO app_sessions (id, account_id, token_hash, platform, device_id, expires_at, from_computer)
+         VALUES ($1, $2, $3, $4, $5, now() + make_interval(days => $6), $7)",
     )
     .bind(Uuid::now_v7())
     .bind(account_id)
@@ -483,17 +485,44 @@ async fn add_app_session(
     .bind(platform)
     .bind(device)
     .bind(APP_DAYS)
+    .bind(from_computer)
     .execute(&mut **tx)
     .await?;
     Ok(token)
 }
 
-/// FLOW-QR: sign in the side that was agreed to. The account exists, so
-/// only a ban stands in the way.
+/// The desktop App on `device` knows now that it is the person: a new
+/// sign-in in place of those it had. The computer's own stays.
+async fn confirmed_session(
+    tx: &mut Transaction<'static, Postgres>,
+    account_id: i32,
+    platform: &str,
+    device: Uuid,
+) -> ApiResult<String> {
+    sqlx::query(
+        "UPDATE app_sessions SET revoked_at = now() WHERE device_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(device)
+    .execute(&mut **tx)
+    .await?;
+    add_app_session(tx, account_id, platform, Some(device), false).await
+}
+
+fn other_account() -> crate::error::ApiError {
+    err(
+        ErrorCode::OtherAccount,
+        "That is another Imbo account, not the one on this computer.",
+    )
+}
+
+/// FLOW-QR: sign in the side that was agreed to, or `confirm` that it is the
+/// person at that computer. The account exists, so only a ban stands in the
+/// way.
 pub(crate) async fn sign_in_by_code(
     st: &St,
     account_id: i32,
     info: &DeviceInfo,
+    confirm: Option<Uuid>,
 ) -> ApiResult<AppLoginResponse> {
     let Some(platform) = app_platform(&info.platform) else {
         return Err(err(ErrorCode::InvalidRequest, "Unknown platform."));
@@ -508,12 +537,22 @@ pub(crate) async fn sign_in_by_code(
     if banned {
         return Err(banned_error(st));
     }
-    let device = match platform {
-        "ios" | "android" => None,
-        _ => Some(add_device(&mut tx, account_id, info).await?),
+    let (device, token) = match (platform, confirm) {
+        ("ios" | "android", _) => {
+            let token = add_app_session(&mut tx, account_id, platform, None, false).await?;
+            (None, token)
+        }
+        (_, Some(device)) => {
+            let token = confirmed_session(&mut tx, account_id, platform, device).await?;
+            (None, token)
+        }
+        _ => {
+            let device = add_device(&mut tx, account_id, info).await?;
+            let token =
+                add_app_session(&mut tx, account_id, platform, Some(device.id), false).await?;
+            (Some(device), token)
+        }
     };
-    let token =
-        add_app_session(&mut tx, account_id, platform, device.as_ref().map(|d| d.id)).await?;
     tx.commit().await?;
     info!(
         event = "qr_login",
@@ -600,27 +639,54 @@ pub async fn web_logout(
 
 /// API-048: sign the App in with an email code; the token goes in the
 /// `Authorization` header and needs no `Origin` (ADR-033). On a computer the
-/// daemon is signed in along with it.
+/// daemon is signed in along with it; the desktop App there that sends the
+/// sign-in it has and no `device` only confirms that it is the person.
 pub async fn app_login(
     State(st): State<St>,
+    headers: HeaderMap,
     Body(req): Body<AppLoginRequest>,
 ) -> ApiResult<Json<AppLoginResponse>> {
     let platform = app_platform(&req.platform);
     let phone = matches!(platform, Some("ios" | "android"));
-    let (Some(platform), true) = (platform, phone || req.device.is_some()) else {
+    let confirm = match platform {
+        Some(_)
+            if !phone && req.device.is_none() && headers.contains_key(header::AUTHORIZATION) =>
+        {
+            Some(crate::auth::resolve(&st, &headers).await?).filter(Caller::desktop)
+        }
+        _ => None,
+    };
+    let (Some(platform), true) = (platform, phone || req.device.is_some() || confirm.is_some())
+    else {
         return Err(err(
             ErrorCode::InvalidRequest,
             "platform must be ios or android, or macos, windows or linux with the computer in device.",
         ));
     };
+    if let Some(c) = &confirm {
+        let mine: bool =
+            sqlx::query_scalar("SELECT lower(email) = lower($2) FROM accounts WHERE id = $1")
+                .bind(c.account_id)
+                .bind(req.email.trim())
+                .fetch_one(&st.db)
+                .await?;
+        if !mine {
+            return Err(other_account());
+        }
+    }
     let (mut tx, account, new_account) =
         sign_in(&st, &req.email, &req.code, req.name.as_ref()).await?;
     let device = match &req.device {
         Some(info) if !phone => Some(add_device(&mut tx, account.id, info).await?),
         _ => None,
     };
-    let token =
-        add_app_session(&mut tx, account.id, platform, device.as_ref().map(|d| d.id)).await?;
+    let token = match confirm {
+        Some(c) => confirmed_session(&mut tx, account.id, platform, c.device_id).await?,
+        None => {
+            let device = device.as_ref().map(|d| d.id);
+            add_app_session(&mut tx, account.id, platform, device, false).await?
+        }
+    };
     tx.commit().await?;
     registered(&account, new_account, if phone { "app" } else { "desktop" });
     info!(
@@ -639,7 +705,8 @@ pub async fn app_login(
 }
 
 /// Sign the desktop App in on a computer whose daemon already is, asked by
-/// that daemon. The one before it on the same computer ends.
+/// that daemon, or by anything else there. The one before it that came about
+/// this way ends; one the person confirmed doesn't.
 pub async fn desktop_login(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -655,12 +722,13 @@ pub async fn desktop_login(
     .await?;
     let platform = app_platform(&platform).unwrap_or("linux");
     sqlx::query(
-        "UPDATE app_sessions SET revoked_at = now() WHERE device_id = $1 AND revoked_at IS NULL",
+        "UPDATE app_sessions SET revoked_at = now()
+         WHERE device_id = $1 AND from_computer AND revoked_at IS NULL",
     )
     .bind(c.device_id)
     .execute(&mut *tx)
     .await?;
-    let token = add_app_session(&mut tx, c.account_id, platform, Some(c.device_id)).await?;
+    let token = add_app_session(&mut tx, c.account_id, platform, Some(c.device_id), true).await?;
     tx.commit().await?;
     info!(
         event = "app_login",
