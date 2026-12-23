@@ -34,6 +34,14 @@ impl std::fmt::Display for Reported {
 
 impl std::error::Error for Reported {}
 
+/// Where the person can show that it is them.
+const IN_THE_APP: &str = "in Imbo on your phone, in the web app or in the desktop app";
+
+fn stop<T>(why: impl AsRef<str>) -> anyhow::Result<T> {
+    ui::error_line(why.as_ref());
+    Err(Reported.into())
+}
+
 pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
     use crate::Cmd;
     // The new-version hint (REQ-046); status shows it in its own output.

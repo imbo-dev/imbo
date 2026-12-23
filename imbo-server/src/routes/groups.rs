@@ -641,13 +641,13 @@ async fn leave_group(st: &St, c: &Caller, g: &GroupRef) -> ApiResult<StatusCode>
         .await?;
         let detail = if others > 0 {
             format!(
-                "You own {} (#{}). Make someone else the owner first: imbo group transfer #{} <account ID>.",
-                g.name, g.id, g.id
+                "You own {} (#{}). Make someone else the owner first, in Imbo on your phone, in the web app or in the desktop app.",
+                g.name, g.id
             )
         } else {
             format!(
-                "You're the only one left in {} (#{}). Dissolve it instead: imbo group dissolve #{}.",
-                g.name, g.id, g.id
+                "You're the only one left in {} (#{}). Dissolve it instead, in Imbo on your phone, in the web app or in the desktop app.",
+                g.name, g.id
             )
         };
         return Err(err(ErrorCode::OwnerCannotLeave, detail));

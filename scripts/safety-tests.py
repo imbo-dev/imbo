@@ -489,7 +489,7 @@ def tc173():
           "--remove, twice: both exit 0; no avatar_url for g173; the old address 404", (out, code2, gv, brief(old)))
     _, out = imbo("alice", "group", "avatar", f"#{gid}", photo)
     url2 = (re.search(r"(http\S+\.jpg)", out) or [None, ""])[1]
-    imbo("alice", "group", "dissolve", f"#{gid}", "--yes")
+    call("DELETE", f"/v1/groups/{gid}", token=TA)
     gone = call("GET", url2)
     r = put_avatar(f"/v1/groups/{gid}/avatar", photo, "image/jpeg", token=TA)
     check(173, 8, url2 and problem(gone, 404, "not-found") and problem(r, 404, "not-found"),
