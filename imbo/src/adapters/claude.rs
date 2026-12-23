@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use super::{
     Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, changed, clean_argv, env, hook_command, on_path, run, server_env, shown, visible,
+    Registration, changed, clean_argv, command, env, hook_command, on_path, other, run, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -1289,16 +1289,7 @@ fn asked(name: &str, input: &Value, folder: Option<&Path>) -> Option<(&'static s
     };
     match name {
         "AskUserQuestion" | "ExitPlanMode" => None,
-        "Bash" => {
-            let (command, more) = shown(text("command")?);
-            let content = AskContent {
-                command: Some(command),
-                why: text("description").map(visible),
-                more,
-                ..Default::default()
-            };
-            Some(("command", content))
-        }
+        "Bash" => Some(command(text("command")?, text("description"))),
         "Edit" => files(text("file_path")?, text("old_string")?, text("new_string")?),
         "Write" => {
             let path = text("file_path")?;
@@ -1307,22 +1298,7 @@ fn asked(name: &str, input: &Value, folder: Option<&Path>) -> Option<(&'static s
         }
         _ => {
             let tool = name.strip_prefix("mcp__").unwrap_or(name);
-            let given = input.as_object().into_iter().flatten();
-            let given = given.map(|(k, v)| match v.as_str() {
-                Some(s) => format!("\n{k}: {s}"),
-                None => format!("\n{k}: {v}"),
-            });
-            let (text, more) = shown(&format!(
-                "{}{}",
-                tool.replace("__", " · "),
-                given.collect::<String>()
-            ));
-            let content = AskContent {
-                text: Some(text),
-                more,
-                ..Default::default()
-            };
-            Some(("other", content))
+            Some(other(&tool.replace("__", " · "), input))
         }
     }
 }

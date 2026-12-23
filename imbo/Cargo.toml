@@ -38,6 +38,8 @@ rmcp = { version = "3.7", default-features = false, features = ["server", "macro
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 schemars = "1"
+# How Codex joins a command into one line.
+shlex = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 webpki-roots = "1"

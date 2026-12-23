@@ -23,6 +23,8 @@ const AREA: &str = "asks";
 /// Someone at the computer answers there within this time, and the phone
 /// stays quiet.
 const RING_AFTER: Duration = Duration::from_secs(15);
+/// Tools ask again within this time after their daemon restarts.
+const ASKS_AGAIN: Duration = Duration::from_secs(30);
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
 /// From one computer in a minute; more stay between it and its tools.
 const PER_MINUTE: usize = 120;
@@ -68,8 +70,8 @@ impl From<Row> for AskView {
 /// something while it was away.
 pub async fn hello(st: &St, c: &Caller, asks: &[Uuid]) -> Result<(), sqlx::Error> {
     let gone = sqlx::query(
-        "UPDATE asks SET ended_at = now(), answered_at = NULL, allow = NULL, via = NULL
-         WHERE device_id = $1 AND heard_at IS NULL AND ended_at IS NULL AND id <> ALL($2)",
+        "UPDATE asks SET ended_at = now()
+         WHERE device_id = $1 AND answered_at IS NULL AND ended_at IS NULL AND id <> ALL($2)",
     )
     .bind(c.device_id)
     .bind(asks)
@@ -86,14 +88,36 @@ pub async fn hello(st: &St, c: &Caller, asks: &[Uuid]) -> Result<(), sqlx::Error
     .await?;
     for (ask_id, allow) in open {
         match allow {
-            Some(allow) => {
+            Some(allow) if asks.contains(&ask_id) => {
                 st.hub
                     .send(c.device_id, ServerFrame::AskAnswer { ask_id, allow });
             }
+            Some(_) => forget(st, c.account_id, ask_id),
             None => ring(st, ask_id),
         }
     }
     Ok(())
+}
+
+/// An answer to something the computer doesn't know: its daemon has just
+/// started, and the tool asks again, or it never does.
+fn forget(st: &St, account: i32, id: Uuid) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(ASKS_AGAIN).await;
+        let gone = sqlx::query(
+            "UPDATE asks SET ended_at = now(), answered_at = NULL, allow = NULL, via = NULL
+             WHERE id = $1 AND heard_at IS NULL AND ended_at IS NULL",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await;
+        match gone {
+            Ok(r) if r.rows_affected() > 0 => st.events.send(account, AREA),
+            Ok(_) => {}
+            Err(e) => warn!(ask = %id, error = %e, "ask"),
+        }
+    });
 }
 
 pub async fn asked(
@@ -140,6 +164,19 @@ pub async fn asked(
     if new.rows_affected() > 0 {
         st.events.send(c.account_id, AREA);
         ring(st, id);
+        return Ok(());
+    }
+    let answer: Option<bool> = sqlx::query_scalar(
+        "SELECT allow FROM asks
+         WHERE id = $1 AND device_id = $2 AND answered_at IS NOT NULL AND heard_at IS NULL AND ended_at IS NULL",
+    )
+    .bind(id)
+    .bind(c.device_id)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some(allow) = answer {
+        st.hub
+            .send(c.device_id, ServerFrame::AskAnswer { ask_id: id, allow });
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ The daemon and `imbo hook ask` are the real ones; Claude Code is played by a
 process that sleeps, its session file and its transcript. Each case starts
 its own server and seed the way parity-tests.py does and writes its lines to
 docs/test-runs/<run>-asks-<case>.txt; exits 1 when any step failed. About
-two minutes in all.
+two and a half minutes in all.
 """
 
 import importlib.util
@@ -54,11 +54,12 @@ def up(person="nobody-here", **env):
     P.up("alice:bob,alice:carol", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_FAULT_INJECT=person, IMBO_PUSH_LOG_ONLY="1", **env)
 
 
-def daemon(person="nobody-here"):
+def daemon(person="nobody-here", meanwhile=lambda: None):
     """Restart alice's daemon."""
     pid = int(open(f"{HOME}/daemon.pid").read())
     os.kill(pid, signal.SIGTERM)
     until(lambda: not os.path.exists(f"{HOME}/daemon.sock"))
+    meanwhile()
     subprocess.run(["sh", P.ENV, "daemon", "alice"], env={**os.environ, "IMBO_FAULT_INJECT": person})
     until(lambda: os.path.exists(f"{HOME}/daemon.sock"))
 
@@ -406,6 +407,21 @@ def case_away():
     answer(app, c["id"], False)
     ok("答复照样送到", (said(h, 10) or {}).get("behavior") == "deny", "")
     x.state("busy")
+
+    h, gone = x.ask(command="make a2"), x.ask(command="make a3", shown=False, helper="a1")
+    until(lambda: len([a for a in asks(app) if is_open(a)]) == 2)
+    two = {a["content"]["command"]: a["id"] for a in asks(app) if is_open(a)}
+
+    def meanwhile():
+        gone.kill()
+        for id in two.values():
+            answer(app, id, True)
+    daemon(meanwhile=meanwhile)
+    ok("后台程序没开着时答的，开起来以后送到", said(h, 15) == {"behavior": "allow"}
+       and how(settled(app, two["make a2"])) == (True, "app", False), asks(app)[:2])
+    x.state("busy")
+    ok("工具这时已经不等了，答复不算数", until(lambda: how(settled(app, two["make a3"])) == (None, None, True), 40),
+       next(a for a in asks(app) if a["id"] == two["make a3"]))
 
     h = x.ask(command="make b")
     c = card(app)
