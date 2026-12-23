@@ -26,7 +26,12 @@ trusting it (with Claude Code, one inside such a folder is fine too):
 ```sh
 cd ~/work/shop
 imbo program add "Error monitor"
-export IMBO_KEY=imbojob_…          # the key it prints, once
+```
+
+It prints the program's key, once. Put it where the examples below look for it:
+
+```sh
+export IMBO_KEY=imbojob_…
 ```
 
 The key can start jobs and see its own; it can't read your messages, your
@@ -241,8 +246,8 @@ Claude Code's auto mode, or allow the commands they need in the folder's
   `imbo program at-once 2` makes it fewer; more, up to 10, is set in the app.
 - Records are kept for 30 days.
 
-```sh
-imbo program off "Error monitor"     # ends its jobs, takes no new ones
-imbo program off all                 # everything, now
-imbo program remove "Error monitor"  # its key stops working for good
-```
+| Command | |
+| --- | --- |
+| `imbo program off "Error monitor"` | Ends its jobs and takes no new ones |
+| `imbo program off all` | The same for every program, now |
+| `imbo program remove "Error monitor"` | Its key stops working for good |
