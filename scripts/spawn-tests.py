@@ -446,6 +446,34 @@ def case_fails():
     ok("电脑不在线", s == 503 and look(app, device)[0] == 503, (s, v))
 
 
+def case_looks():
+    """The desktop App asks how the daemon is all the time."""
+    begin()
+    looks, on = [], [True]
+
+    def look_on():
+        while on:
+            try:
+                looks.append(status()["pid"] > 0)
+            except OSError:
+                return looks.append(False)
+    eyes = [threading.Thread(target=look_on) for _ in range(6)]
+    for t in eyes:
+        t.start()
+    came = 0
+    for n in range(200):
+        if False in looks:
+            break
+        try:
+            came += A.local(op="fake_session", tool="claude-code", session_id=f"s{n % 4}", title="shop", remove=n % 8 > 3)["ok"]
+        except OSError:
+            break
+    on.clear()
+    for t in eyes:
+        t.join()
+    ok("会话来来去去的同时一直问状态，后台都答得上", came == 200 and all(looks), (came, len(looks), looks.count(False)))
+
+
 def case_asks():
     """In a folder nobody used, someone at the computer has to allow it."""
     app = begin()

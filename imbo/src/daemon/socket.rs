@@ -260,6 +260,11 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
         }
         LocalRequest::Status => {
             let creds = d.creds();
+            // One lock at a time: `Daemon::told` holds two of these, and
+            // everything in one expression stays locked to its end.
+            let folder_asks = d.spawns.lock().unwrap().asks();
+            let sessions = d.sessions.lock().unwrap().list();
+            let notices = d.notices.lock().unwrap().iter().cloned().collect();
             let link = d.link.lock().unwrap();
             let status = DaemonStatus {
                 version: crate::VERSION.into(),
@@ -279,14 +284,14 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
                 device_id: creds.as_ref().and_then(|c| c.device_id.parse().ok()),
                 connected: link.connected,
                 last_error: link.last_error.clone(),
-                sessions: d.sessions.lock().unwrap().list(),
-                notices: d.notices.lock().unwrap().iter().cloned().collect(),
+                sessions,
+                notices,
                 latest_version: crate::update::available(&d.home),
                 min_version: link.outdated.clone(),
                 free_folders: super::asks::free(&d.home).into_iter().collect(),
                 phone: super::spawn::allowed(&d.home),
                 opens: super::spawn::opens(),
-                folder_asks: d.spawns.lock().unwrap().asks(),
+                folder_asks,
             };
             LocalResponse::ok(200, serde_json::to_value(status).unwrap_or_default(), None)
         }
