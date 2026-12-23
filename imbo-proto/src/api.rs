@@ -1311,6 +1311,9 @@ pub struct LinkPreview {
     pub expires_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whoever asks is signed in and in the group already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
 }
 
 /// API-091 likeMessage, API-092 unlikeMessage: who has a 👍 on the message
