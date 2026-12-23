@@ -23,8 +23,7 @@ use uuid::Uuid;
 
 use super::turn::Turn;
 use super::{Rpc, real, socket_path};
-use crate::adapters::{Ask, Over, command, other, written};
-use crate::paths::tilde;
+use crate::adapters::{Ask, Over, command, other, typed, written};
 
 const LOOK: Duration = Duration::from_secs(2);
 /// What was turned down in the terminal ends as declined within this long
@@ -549,18 +548,6 @@ pub(super) fn script(line: &str) -> String {
         && ["-c", "-lc"].contains(&flag.as_str())
         && shlex::try_join(parts.iter().map(String::as_str)).as_deref() == Ok(line);
     if is_it { script.clone() } else { line.into() }
-}
-
-/// A folder as it is typed in a shell.
-fn typed(folder: &Path) -> String {
-    let short = tilde(folder);
-    let plain = |c: char| c.is_alphanumeric() || "~/._-".contains(c);
-    if short.chars().all(plain) {
-        return short;
-    }
-    let path = folder.to_string_lossy();
-    let quoted = shlex::try_quote(&path).map(|q| q.into_owned());
-    quoted.unwrap_or_else(|_| path.into_owned())
 }
 
 /// The files of the edit `item` is.

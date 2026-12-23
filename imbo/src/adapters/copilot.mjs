@@ -1,14 +1,17 @@
 // Imbo for GitHub Copilot CLI: written by `imbo setup`, removed by `imbo
 // uninstall`. Copilot CLI runs it once for each open session: it gives the
-// session Imbo's tools, and puts messages from other sessions into it
-// through a socket only Imbo's background daemon knows the token of.
+// session Imbo's tools, puts messages from other sessions into it through a
+// socket only Imbo's background daemon knows the token of, and tells that
+// daemon what the session is at and what it asks for.
 
 import { joinSession } from "@microsoft/copilot-sdk/extension";
 __INBOX__
 __MCP__
+__OWNER__
 const IMBO = __IMBO__;
 const ENV = __ENV__;
 const NOTE = __NOTE__;
+const REFUSED = "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
 let inbox;
 let ready;
@@ -39,6 +42,12 @@ const session = await joinSession({
 			handler: (args) => run(t.name, args),
 		})),
 	},
+	permissions: {
+		// Copilot CLI tells only an extension with a handler what it asks for,
+		// and takes an answer only from one. This one has no opinion: what it
+		// is asked stays with the tool's own prompt.
+		onRequest: () => ({ kind: "no-result" }),
+	},
 	hooks: {
 		handlers: {
 			// Without this, models take a message from another session for a
@@ -57,9 +66,76 @@ const title = async () => {
 	return (name ?? "").trim().split("\n")[0].slice(0, 200);
 };
 
+// By request, what ends the card of each prompt that is still open.
+const asked = new Map();
+
+const ask = (requestId, request) => {
+	// A message can't be put in yet, and registering without the inbox would
+	// take it away.
+	if (!inbox) return;
+	const register = {
+		tool: ENV.IMBO_HOST,
+		session_id: session.sessionId,
+		messaging_socket: inbox.socket,
+		messaging_token: inbox.token,
+		pid: process.pid,
+	};
+	const { tool, session_id } = register;
+	const end = askOwner(
+		register,
+		{ tool, session_id, name: request.kind, input: request, folder: process.cwd() },
+		async (allow) => {
+			// The request is over before the answer to this comes.
+			asked.delete(requestId);
+			const result = allow ? { kind: "approve-once" } : { kind: "reject", feedback: REFUSED };
+			const { success } = await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result });
+			return success;
+		},
+	);
+	asked.set(requestId, end);
+};
+
+const permission = (type, { requestId, permissionRequest, promptRequest, resolvedByHook, result }) => {
+	if (type === "permission.completed") {
+		asked.get(requestId)?.(result.kind.startsWith("approved") || (result.kind.startsWith("denied") ? false : undefined));
+		asked.delete(requestId);
+	} else if (!resolvedByHook && promptRequest?.kind !== "path") {
+		// The prompt for a path is about the folder, not about what is done
+		// there. What a rule settles by itself is over within the wait.
+		const timer = setTimeout(ask, 500, requestId, permissionRequest);
+		asked.set(requestId, () => clearTimeout(timer));
+	}
+};
+
+const follow = () => {
+	const at = tellOwner(ENV.IMBO_HOST, session.sessionId);
+	session.on(({ type, agentId, data }) => {
+		if (type.startsWith("permission.")) {
+			at.waits(data.requestId, type === "permission.requested" && !data.resolvedByHook);
+			return permission(type, data);
+		}
+		// A sub-agent's turns and steps are events of this session too, and may
+		// go on after its own turn is over.
+		if (agentId) return;
+		if (type === "assistant.turn_start") at.busy(true);
+		else if (type === "session.idle" || type === "abort") at.busy(false);
+		else if (type === "tool.execution_start") {
+			const { mcpServerName, mcpToolName, toolName } = data;
+			at.begins(data.toolCallId, mcpToolName ? `${mcpServerName} · ${mcpToolName}` : toolName, data.arguments);
+			if (["ask_user", "exit_plan_mode"].includes(toolName)) at.waits(data.toolCallId, true);
+		} else if (type === "tool.execution_complete") {
+			at.ended(data.toolCallId);
+			at.waits(data.toolCallId, false);
+		}
+	});
+};
+
 // `copilot -p` ends with its answer: a message put in then would be lost, so
 // it waits until the session is opened again.
-if (session.capabilities.ui?.elicitation) inbox = await openInbox("copilot", deliver, title);
+if (session.capabilities.ui?.elicitation) {
+	follow();
+	inbox = await openInbox("copilot", deliver, title);
+}
 const mine = new ImboTools(IMBO, {
 	...ENV,
 	COPILOT_AGENT_SESSION_ID: session.sessionId,

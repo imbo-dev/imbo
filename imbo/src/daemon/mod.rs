@@ -355,6 +355,10 @@ impl Daemon {
             if self.settled(&d) {
                 continue;
             }
+            if spawn::is_said(&self, &key, &d.message) {
+                self.ack(&d, "inject");
+                continue;
+            }
             let entry = self.sessions.lock().unwrap().get(&key).cloned();
             let Some(entry) = entry.filter(|e| e.online) else {
                 self.nack(&d, "session-offline");

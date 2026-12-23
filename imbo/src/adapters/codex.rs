@@ -333,7 +333,7 @@ impl Adapter for Codex {
         out
     }
 
-    fn launch(&self, folder: &Folder) -> Option<Launch> {
+    fn launch(&self, folder: &Folder, _first: &str) -> Option<Launch> {
         let codex = crate::paths::which("codex")?;
         Some(Launch {
             argv: clean_argv(
@@ -342,12 +342,18 @@ impl Adapter for Codex {
                 &[&codex.to_string_lossy()],
             ),
             session_id: None,
+            said: false,
         })
     }
 
     /// Codex names its threads itself, so the new one is the first begun in
     /// the folder since the launch.
-    fn launched<'a>(&'a self, folder: &'a Folder, since: u64) -> BoxFuture<'a, Option<String>> {
+    fn launched<'a>(
+        &'a self,
+        folder: &'a Folder,
+        since: u64,
+        _pid: Option<u32>,
+    ) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             let (_, threads) = loaded_threads(&folder.config).await.ok()??;
             first_since(threads, &real(&folder.path), since)

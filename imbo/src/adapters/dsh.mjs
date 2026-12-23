@@ -1,6 +1,8 @@
 // Imbo for DeepSeek Harness: written by `imbo setup`, removed by `imbo uninstall`.
 // Gives each session Imbo's tools, and puts messages from other sessions
 // into it through a socket only Imbo's background daemon knows the token of.
+// Its owner sees elsewhere what a session is at and what it asks for, and can
+// say yes or no there.
 
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -9,7 +11,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-
+__OWNER__
 const IMBO = __IMBO__;
 const ENV = __ENV__;
 const NOTE = __NOTE__;
@@ -44,6 +46,7 @@ export async function apply(ctx) {
 	// Subagents' sessions are parts of another session's turn.
 	const ours = (agent) => agent.session?.header?.origin !== "subagent";
 	const servers = new Map();
+	const told = new Map();
 
 	// Each session gets its own `imbo mcp`, which knows the session from its
 	// environment.
@@ -56,6 +59,110 @@ export async function apply(ctx) {
 			args: ["mcp"],
 			env: { ...ENV, IMBO_DSH_SESSION: agent.id, IMBO_DSH_SOCKET: socket, IMBO_DSH_TOKEN: token },
 		}));
+		const at = tellOwner(ENV.IMBO_HOST, agent.id);
+		at.busy(agent.status === "running");
+		told.set(agent.id, at);
+	};
+
+	const detach = (id) => {
+		told.get(id)?.busy(false);
+		told.delete(id);
+		servers.delete(id);
+	};
+
+	// The session a subagent works for, or itself.
+	const rootOf = (agent) => {
+		while (agent && !ours(agent)) agent = ctx.agents.get(agent.session.header.parentSession);
+		return agent;
+	};
+
+	// Until `answer` is there, the session waits for someone at this computer.
+	const waits = (agent, answer) => {
+		const at = told.get(rootOf(agent)?.id);
+		const id = Symbol();
+		const over = () => at?.waits(id, false);
+		at?.waits(id, true);
+		Promise.resolve(answer).then(over, over);
+		return answer;
+	};
+
+	// What each call that runs is given, which an approval doesn't say; by
+	// agent, as two agents' calls can have the same ID.
+	const calls = new WeakMap();
+
+	// What the daemon is told of an approval, or nothing when only the page
+	// can take the answer.
+	const card = ({ agent, callId, reason }) => {
+		const exec = calls.get(agent)?.get(callId);
+		const root = rootOf(agent);
+		const folder = root?.session?.header?.cwd;
+		// On another machine the folder and the files are not the ones here.
+		// Only the web page can take its prompt back; an editor connected over
+		// ACP can't.
+		if (!exec || exec.host || !folder || !ctx.get("webServer")) return;
+		const cwd = ctx.get("workingDirectory")?.get(agent.session);
+		return [
+			{ tool: ENV.IMBO_HOST, session_id: root.id, messaging_socket: socket, messaging_token: token, pid: process.pid },
+			{ tool: ENV.IMBO_HOST, session_id: root.id, name: exec.name, input: { arguments: exec.arguments, reason, cwd }, folder, now: cwd },
+		];
+	};
+
+	// Ends each card whose prompt is still open.
+	const open = new Set();
+
+	// The page's own prompt shows as always, and the first answer counts:
+	// `next` passes the request on to the page, which drops its prompt when
+	// the request's signal is aborted.
+	const approve = (req, next) => {
+		const turn = req.signal;
+		const page = new AbortController();
+		let asked;
+		try {
+			asked = card(req);
+			// Not put back: the page's side reads it later.
+			if (asked) req.signal = AbortSignal.any(turn ? [turn, page.signal] : [page.signal]);
+		} catch {
+			asked = undefined;
+		}
+		const there = next();
+		if (!asked) return there;
+		return new Promise((resolve, reject) => {
+			let over = false;
+			let ended;
+			const end = (allow) => {
+				if (over) return;
+				over = true;
+				open.delete(end);
+				clearTimeout(timer);
+				ended?.(allow);
+			};
+			// What something else in dsh answers at once needs no card.
+			const timer = setTimeout(() => {
+				// Thrown here, it would end dsh.
+				try {
+					ended = askOwner(...asked, (allow) => {
+						if (over) return false;
+						over = true;
+						open.delete(end);
+						resolve(allow ? "allowed-once" : "rejected");
+						page.abort();
+						return true;
+					});
+				} catch {}
+			}, 500);
+			open.add(end);
+			turn?.addEventListener("abort", () => end(), { once: true });
+			Promise.resolve(there).then(
+				(outcome) => {
+					resolve(outcome);
+					end({ "allowed-once": true, rejected: false }[outcome]);
+				},
+				(e) => {
+					reject(e);
+					end();
+				},
+			);
+		});
 	};
 
 	// One request per connection, one JSON line each way: `deliver` puts a
@@ -102,12 +209,31 @@ export async function apply(ctx) {
 			server.close();
 			rmSync(dir, { recursive: true, force: true });
 			for (const s of servers.values()) s?.dispose?.();
-			servers.clear();
+			for (const id of [...servers.keys()]) detach(id);
+			for (const end of [...open]) end();
 		};
 	});
 
 	ctx.on("agent/created", ({ agent }) => attach(agent));
-	ctx.on("agent/disposed", ({ agent }) => servers.delete(agent.id));
+	ctx.on("agent/disposed", ({ agent }) => detach(agent.id));
+	ctx.on("agent/status", ({ agent, status }) => told.get(agent.id)?.busy(status === "running"));
+	ctx.on("tools/pre-execute", (exec, next) => {
+		const { agent, callId } = exec;
+		// Thrown here, it would stop the tool.
+		try {
+			if (!calls.has(agent)) calls.set(agent, new Map());
+			calls.get(agent).set(callId, exec);
+			told.get(agent.id)?.begins(callId, exec.name, exec.arguments);
+		} catch {}
+		return next();
+	}, { prepend: true });
+	ctx.on("tools/result", ({ agent, callId }) => {
+		calls.get(agent)?.delete(callId);
+		told.get(agent?.id)?.ended(callId);
+	});
+	ctx.on("approval/request", (req, next) => waits(req.agent, approve(req, next)), { prepend: true });
+	// Questions to choose an answer to, and plans to look at.
+	ctx.on("user-questions/request", (req, next) => waits(req.agent, next()), { prepend: true });
 	// Sessions already open when Imbo was connected to a running dsh.
 	for (const agent of ctx.agents.list()) attach(agent);
 

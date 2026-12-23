@@ -77,7 +77,8 @@ elif args[0] in ("--session", "--session-id"):
     id, me = args[1], os.getpid()
     file, path = f"{sessions}/{me}.json", f"{home}/{me}.sock"
     os.makedirs(sessions, exist_ok=True)
-    json.dump({"pid": me, "sessionId": id, "name": os.path.basename(cwd), "status": "idle", "statusUpdatedAt": int(time.time() * 1000),
+    json.dump({"pid": me, "sessionId": id, "name": os.path.basename(cwd),
+               **({} if os.path.exists("quiet") else {"status": "idle", "statusUpdatedAt": int(time.time() * 1000)}),
                **({"jobId": id[:8]} if args[0] == "--session" else {})}, open(file, "w"))
 
     def leave(*_):
@@ -601,6 +602,15 @@ def case_terminal():
     s, v = opens(app, folder="~/code/shop/b")
     ok("工具一打开就退出", how(done(app, v["id"])) == ("failed", "ended"), spawn(app, v["id"]))
     ok("一共只有过一个会话", len(agents(app)) == 1, len(agents(app)))
+
+    m = folder("code/shop/m")
+    open(f"{m}/quiet", "w").close()
+    s, v = opens(app, folder="~/code/shop/m")
+    done(app, v["id"])
+    open(f"{m}/asks", "w").close()
+    ok("工具自己不说在做什么时，照终端里看到的：停下来等人", until(lambda: agent(app, v["id"]).get("state") == "stuck", 12), agent(app, v["id"]))
+    os.remove(f"{m}/asks")
+    ok("答完就不等了", until(lambda: not agent(app, v["id"]).get("state"), 12), agent(app, v["id"]))
 
 
 def case_end():

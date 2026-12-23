@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use imbo_proto::api::SpawnTool;
+use imbo_proto::api::{AccountRef, MessageView, SpawnTool};
 use imbo_proto::frames::{ClientFrame, SpawnOrder};
 use imbo_proto::local::{FolderAsk, LocalResponse};
 use imbo_proto::{ErrorCode, Problem};
@@ -33,6 +33,11 @@ const HERE_WITHIN: Duration = Duration::from_secs(120);
 /// How the last ones went, told again after a reconnect in case the server
 /// missed it.
 const KEEP_DONE: usize = 20;
+/// A longer first message doesn't fit on a command line.
+const ON_COMMAND_LINE: usize = 100_000;
+/// Said instead of one that can't be.
+const NEXT: &str =
+    "Your user's first message comes next, through Imbo. Until it is here, do only what Imbo asks.";
 
 pub const OFF: &str = "Opening sessions is off on this computer.";
 
@@ -42,6 +47,9 @@ pub struct Spawns {
     done: VecDeque<(Uuid, ClientFrame)>,
     /// What the desktop App here said it is about to open.
     here: Vec<(String, Instant)>,
+    /// First messages sessions were opened with, which the server still
+    /// sends them.
+    said: Vec<(Key, String)>,
 }
 
 #[derive(Default)]
@@ -189,11 +197,22 @@ pub fn allowed(home: &Home) -> bool {
         .is_some_and(|c| home.config().spawn_for == Some(c.account_id))
 }
 
+/// Whether `key` was opened with this message.
+pub fn is_said(d: &D, key: &Key, m: &MessageView) -> bool {
+    let mut spawns = d.spawns.lock().unwrap();
+    let first = |(k, body): &(Key, String)| k == key && m.from_me && *body == m.body;
+    let at = spawns.said.iter().position(first);
+    at.map(|i| spawns.said.remove(i)).is_some()
+}
+
 /// Tools new sessions can be opened of on this computer.
 pub fn opens() -> Vec<SpawnTool> {
-    let found = adapters::all()
-        .iter()
-        .filter(|a| a.opens() && matches!(a.find(), adapters::Install::Found(_)));
+    let terminals = hc::find().is_some();
+    let found = adapters::all().iter().filter(|a| {
+        a.opens()
+            && (terminals || a.opens_quietly())
+            && matches!(a.find(), adapters::Install::Found(_))
+    });
     let one = |a: &&dyn Adapter| SpawnTool {
         tool: a.id().into(),
         name: a.name().into(),
@@ -366,16 +385,35 @@ async fn opened(
         return Ok((session, q.attach));
     }
     let name = format!("imbo-{}", &o.spawn_id.simple().to_string()[24..]);
-    let launch = a.launch(&folder).ok_or(Fail("tool", None))?;
+    let whole = !o.files && o.body.len() < ON_COMMAND_LINE;
+    let first = match d.creds() {
+        Some(c) if whole => {
+            let owner = AccountRef {
+                id: c.account_id,
+                name: c.name,
+            };
+            crate::render::first(owner, &o.by, &o.body)
+        }
+        _ => NEXT.into(),
+    };
+    let launch = a.launch(&folder, &first).ok_or(Fail("tool", None))?;
     let since = chrono::Utc::now().timestamp_millis() as u64;
     let t = hc::run(&launch.argv, &folder.path.to_string_lossy(), &name).await?;
-    match in_terminal(d, a, &folder, launch.session_id, since, &t).await {
+    match in_terminal(d, a, &folder, launch.session_id.clone(), since, &t).await {
         Ok(session) => {
             remember_terminal(&d.home, &session, &t);
+            if launch.said && whole {
+                let key = (a.id().to_string(), session.clone());
+                d.spawns.lock().unwrap().said.push((key, o.body.clone()));
+            }
             Ok((session, format!("hc attach {}", t.name)))
         }
         Err(e) => {
             hc::kill(&t.address).await;
+            // With a background service, it may go on without its window.
+            if let Some(id) = &launch.session_id {
+                let _ = a.close(&folder, id).await;
+            }
             Err(e)
         }
     }
@@ -395,13 +433,12 @@ fn remember_terminal(home: &Home, session: &str, t: &hc::Terminal) {
     }
 }
 
-/// Close the terminal Imbo opened `session` in, if it did.
-pub async fn close_terminal(home: &Home, session: &str) {
-    let known = std::fs::read_to_string(terminals(home)).unwrap_or_default();
+/// The terminal Imbo opened `session` in, if it did.
+pub fn terminal(home: &Home, session: &str) -> Option<String> {
+    let known = std::fs::read_to_string(terminals(home)).ok()?;
     let mut lines = known.lines().filter_map(|l| l.split_once(' '));
-    if let Some((_, address)) = lines.find(|(s, _)| *s == session) {
-        hc::kill(address).await;
-    }
+    let (_, address) = lines.find(|(s, _)| *s == session)?;
+    Some(address.into())
 }
 
 /// Wait for the session in `t`; an answer the tool waits for at the
@@ -419,15 +456,18 @@ async fn in_terminal(
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if session.is_none() {
-            session = a.launched(folder, since).await;
+            session = a.launched(folder, since, t.pid).await;
         }
         if let Some(s) = session.as_deref().and_then(|s| known(d, a, s)) {
             return Ok(s);
         }
         let why = match hc::state(t).await? {
             hc::State::Ended => "ended",
-            hc::State::Blocked if blocked == 1 => "stuck",
+            hc::State::Blocked if blocked == 4 => "stuck",
             hc::State::Blocked => {
+                // Its first turn may ask for something before the session
+                // has been seen here.
+                d.presence_dirty.notify_one();
                 blocked += 1;
                 continue;
             }

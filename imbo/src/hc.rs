@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use chrono::DateTime;
+use imbo_proto::api::{Activity, BUSY, STUCK};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -25,6 +27,8 @@ pub struct Terminal {
     /// `t7`: this terminal forever on this core.
     pub address: String,
     pub name: String,
+    /// Its program.
+    pub pid: Option<u32>,
 }
 
 /// How a terminal is doing.
@@ -96,6 +100,7 @@ pub async fn run(argv: &[String], folder: &str, name: &str) -> Result<Terminal, 
             .ok_or("Herdr Core gave the terminal no address")?
             .into(),
         name: name.into(),
+        pid: r["pid"].as_u64().map(|p| p as u32),
     })
 }
 
@@ -108,6 +113,27 @@ pub async fn state(t: &Terminal) -> Result<State, String> {
     } else {
         State::Running
     })
+}
+
+/// What the tool in a live terminal is at, as Herdr Core makes it out from
+/// the screen: enough for a tool that doesn't tell Imbo.
+pub async fn activity(address: &str) -> Option<Activity> {
+    let r = call("terminal.get", json!({ "terminal": address }));
+    let r = r.await.ok().filter(|r| r["state"] != "finished")?;
+    let since = r["status_ms"].as_i64();
+    let mut a = Activity {
+        state_at: since.and_then(DateTime::from_timestamp_millis),
+        ..Default::default()
+    };
+    match r["status"]["state"].as_str()? {
+        "working" => a.state = Some(BUSY.into()),
+        "blocked" => {
+            a.state = Some(STUCK.into());
+            a.stuck_on = Some("other".into());
+        }
+        _ => {}
+    }
+    Some(a)
 }
 
 /// The text on the terminal's screen, a few lines of it.

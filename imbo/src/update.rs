@@ -228,7 +228,9 @@ pub async fn update() -> anyhow::Result<()> {
         ui::ok_line(&format!("imbo {} is the latest version", crate::VERSION));
         return Ok(());
     }
-    let target = exe().canonicalize().unwrap_or_else(|_| exe());
+    // Asked now: once the file is replaced, Linux says it is deleted.
+    let me = exe();
+    let target = me.canonicalize().unwrap_or_else(|_| me.clone());
     let tmp = std::env::temp_dir().join(format!("imbo-update.{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     eprintln!(
@@ -245,12 +247,12 @@ pub async fn update() -> anyhow::Result<()> {
     ui::ok_line(&format!(
         "Updated imbo {} → {got}  {}",
         crate::VERSION,
-        ui::dim(crate::paths::tilde(&exe()))
+        ui::dim(crate::paths::tilde(&me))
     ));
     // The new program restarts the daemon and reconnects the tools (ADR-026).
     // Started by the path the user ran, so the configs keep pointing there.
     use std::os::unix::process::CommandExt;
-    let err = Command::new(exe()).args(["setup", "--refresh"]).exec();
+    let err = Command::new(&me).args(["setup", "--refresh"]).exec();
     bail!("Couldn't restart Imbo with the new program ({err}); run `imbo setup`")
 }
 
