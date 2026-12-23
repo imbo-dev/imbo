@@ -126,7 +126,7 @@ imbo program add "Error monitor"     # 给这个程序一把钥匙，只显示�
 | Mac 桌面端 | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple 芯片，macOS 12 或更高版本 |
 | 命令行 | `curl -fsSL https://imbo.dev/install \| sh` | macOS 和 Linux，arm64 和 x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
-| 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | 安卓手机 |
+| 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 或更高版本 |
 | 网页 | [app.imbo.dev](https://app.imbo.dev) | 任何浏览器 |
 
 每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。Windows 还没有。
