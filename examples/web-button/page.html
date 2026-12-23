@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support desk</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f5f5f7, #161618);
+    --card: light-dark(#fff, #202023);
+    --well: light-dark(#f5f5f7, #161618);
+    --line: light-dark(#e3e3e8, #34343a);
+    --text: light-dark(#1b1b1f, #ececf0);
+    --quiet: light-dark(#63636e, #a0a0ab);
+    --accent: light-dark(#1f5fe0, #7aa5ff);
+    --on-accent: light-dark(#fff, #10131a);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 16px/1.5 system-ui, sans-serif; background: var(--page); color: var(--text); padding: 40px 20px 80px; }
+  main { max-width: 640px; margin: auto; display: grid; gap: 16px; }
+  h1 { font-size: 24px; line-height: 1.3; margin-bottom: 8px; }
+  h2, .decision { font-size: 16px; font-weight: 600; }
+  article { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; display: grid; gap: 12px; }
+  header, .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .bar { min-height: 40px; }
+  .quiet { color: var(--quiet); font-size: 14px; }
+  button { font: inherit; font-size: 14px; font-weight: 600; min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; white-space: nowrap; }
+  button.ask { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:active { transform: translateY(1px); }
+  button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .result { display: grid; gap: 10px; background: var(--well); border-radius: 10px; padding: 16px; }
+  label { display: grid; gap: 6px; }
+  textarea { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; width: 100%; min-height: 96px; field-sizing: content; resize: vertical; }
+  [hidden] { display: none !important; }
+</style>
+
+<main>
+  <h1>Support desk</h1>
+</main>
+
+<template>
+  <article>
+    <header><h2></h2><span class="order quiet"></span></header>
+    <p class="text"></p>
+    <div class="bar">
+      <span class="status quiet" role="status"></span>
+      <button class="ask">Look into it</button>
+      <button class="stop" hidden>Stop</button>
+    </div>
+    <div class="result" hidden>
+      <p class="decision"></p>
+      <p class="because"></p>
+      <label><span class="quiet">Reply</span><textarea></textarea></label>
+    </div>
+  </article>
+</template>
+
+<script type="module">
+  const euros = new Intl.NumberFormat("en", { style: "currency", currency: "EUR" });
+  const DECISIONS = {
+    refund: (r) => `Refund ${euros.format(r.amount)}`,
+    decline: () => "Decline",
+    ask_customer: () => "Ask the customer",
+  };
+
+  for (const ticket of await (await fetch("/api/tickets")).json()) card(ticket);
+
+  function card(ticket) {
+    const el = document.querySelector("template").content.firstElementChild.cloneNode(true);
+    const $ = (s) => el.querySelector(s);
+    const url = `/api/tickets/${ticket.id}/job`;
+    $("h2").textContent = ticket.from;
+    $(".order").textContent = ticket.order ? `Order ${ticket.order}` : "No order given";
+    $(".text").textContent = ticket.text;
+    $(".ask").onclick = () => follow("POST");
+    $(".stop").onclick = () => call("DELETE").then(show, failed);
+    document.querySelector("main").append(el);
+    follow("GET");
+
+    async function call(method, query = "") {
+      const res = await fetch(url + query, { method });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error);
+      return body;
+    }
+
+    // Each answer is held until something changes, so this is a request
+    // every now and then.
+    async function follow(method) {
+      try {
+        let job = await call(method);
+        show(job);
+        while (job && !job.finished_at) {
+          job = await call("GET", `?rev=${job.rev}`);
+          show(job);
+        }
+      } catch (e) {
+        failed(e);
+      }
+    }
+
+    function failed(e) {
+      $(".status").textContent = e.message;
+      $(".ask").hidden = false;
+      $(".stop").hidden = true;
+    }
+
+    function show(job) {
+      if (!job) return;
+      const open = !job.finished_at;
+      $(".ask").hidden = open;
+      $(".ask").textContent = "Look again";
+      $(".stop").hidden = !open;
+      $(".status").textContent = status(job);
+      const r = job.content.result;
+      $(".result").hidden = !r;
+      if (!r) return;
+      // The schema says what is in here. It is still text from outside:
+      // textContent and value, never innerHTML.
+      $(".decision").textContent = DECISIONS[r.decision](r);
+      $(".because").textContent = r.because;
+      $("textarea").value = r.reply;
+    }
+  }
+
+  function status(job) {
+    if (job.state === "waiting") return `Waiting for an answer in Imbo: ${job.content.question}`;
+    if (job.state === "canceled") return "Stopped";
+    if (job.state === "done") return "Suggested by the agent. Nothing has been sent or paid.";
+    if (job.finished_at) return job.content.reason ?? `No suggestion (${job.error.replaceAll("_", " ")})`;
+    if (!job.computer_online) return "The computer is offline. It goes on when it is back.";
+    return job.state === "queued" ? "Waiting for its turn…" : "Looking into it…";
+  }
+</script>
+</html>
