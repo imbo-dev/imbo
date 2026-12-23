@@ -24,6 +24,7 @@ NAME = {
     "health": "查健康（监控每 15 秒一次）",
 }
 GOAL = 200.0
+MIXED = "**alpha.1 和改后的差别，不全是体检的功劳：改后那版里也有 v2 这几天的新功能。**"
 
 
 def load(name):
@@ -76,23 +77,31 @@ def main():
     for tag, a, b in (("一倍量：现在的线上", "old-1x", "new-1x"), ("十倍量", "old-10x", "new-10x")):
         compare(tag, load(a), load(b))
     print("\n### 一拥而上：所有电脑同时连\n")
+    if load("fix-burst"):
+        print(MIXED + "\n")
     print("| 版本 | 连上 | 一半 | 95% | 最慢 | 目标 |")
     print("| --- | --- | --- | --- | --- | --- |")
-    for v, n in (("0.2.36", "old-burst"), ("2.0", "new-burst"), ("改后", "fix-burst")):
+    for v, n in (("0.2.36", "old-burst"), ("2.0（alpha.1）", "new-burst"), ("036172c（底）", "base-burst"),
+                 ("改后（aa8f181）", "fix-burst")):
         b = load(n)
         if not b:
             continue
         m = b["ms"] or {"p50": "—", "p95": "—", "max": "—"}
         print(f"| {v} | {b['connected']}/{b['computers']} | {m['p50']} 毫秒 | {m['p95']} 毫秒 | {m['max']} 毫秒 | 30 秒内全回来 |")
-    new, fix = load("new-10x"), load("fix-10x")
+    new, base, fix = load("new-10x"), load("base-10x"), load("fix-10x")
     if new and fix:
-        print("\n### 十倍量：改前和改后\n")
-        print("| 请求 | 改前 p50/p95 | 改后 p50/p95 | 过没过 |")
-        print("| --- | --- | --- | --- |")
+        print("\n### 十倍量：alpha.1 和改后\n")
+        print(MIXED + ("体检自己省了多少，看最后一列。\n" if base else "036172c 没赶上单量，体检自己省了多少分不出来。\n"))
+        extra = (" 036172c（底） |", " --- |", " 改后 ÷ 底（p95） |") if base else ("", "", "")
+        print(f"| 请求 | alpha.1 p50/p95 |{extra[0]} 改后 aa8f181 p50/p95 | 改后过没过 |{extra[2]}")
+        print(f"| --- | --- |{extra[1]} --- | --- |{extra[1]}")
         for k, label in NAME.items():
-            n, f = new["took"].get(k), fix["took"].get(k)
-            if n and f:
-                print(f"| {label} | {cell(n)} | {cell(f)} | {'过' if f['p95'] < GOAL else '**没过**'} |")
+            n, b, f = new["took"].get(k), base and base["took"].get(k), fix["took"].get(k)
+            if not (n and f):
+                continue
+            ratio = f"{f['p95'] / b['p95']:.2f}" if b and b["p95"] else "—"
+            print(f"| {label} | {cell(n)} |" + (f" {cell(b)} |" if base else "") +
+                  f" {cell(f)} | {'过' if f['p95'] < GOAL else '**没过**'} |" + (f" {ratio} |" if base else ""))
     one = load("new-10x-0.2core")
     if one:
         print("\n### 只给 0.2 个核的十倍量（照线上积分用完以后的份额）\n")
@@ -103,7 +112,7 @@ def main():
             if s:
                 print(f"| {label} | {cell(s)} |")
     cost(["old-1x", "new-1x", "old-10x", "new-10x", "old-burst", "new-burst",
-          "new-10x-0.2core", "old-idle", "new-idle", "fix-10x", "fix-burst"])
+          "new-10x-0.2core", "old-idle", "new-idle", "base-10x", "fix-10x", "base-burst", "fix-burst"])
 
 
 if __name__ == "__main__":

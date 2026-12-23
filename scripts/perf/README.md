@@ -35,9 +35,9 @@ V=old ./round.sh mix old-10x 220 6 --old --plan plan-old.json
 | `load.py` | `plan` 挑账号（`--like` 照搬另一份名单）、`mix` 日常混合、`burst` 一拥而上、`once` 每种请求各来一次（看查询计划用） |
 | `watch.py` | `on` 开 pg_stat_statements、`explain on` 打印计划、`sample` 量内存处理器连接数、`slow` 最耗时的语句、`speed` 标定这台此刻有多快 |
 | `round.sh` | 一轮：起机器、起服务、标定、后台采样、跑负载、收慢语句 |
-| `night.sh` | 夜里自己跑六轮、空转、图标数字，再编改后那版跑两轮，自己开关虚拟机，自己写和删编译的 hold 文件 |
+| `night.sh` | 夜里自己跑六轮、空转、图标数字，再编改后那版跑两轮，六点前还安静就把底那版（`src-base/`）也编了跑两轮，自己开关虚拟机，自己写和删编译的 hold 文件 |
 | `badge.py`、`badge.sql` | App 图标上的数字一次多久：在副本里造一个 300 个群的账号和一个 100 人的群 |
-| `build.sh` | 把 `src/` 编成 Linux 正式包放进 `rel-fix/`，量改后那版 |
+| `build.sh` | 把 `src/` 编成 Linux 正式包放进 `rel-fix/`，量改后那版；`SRC`、`PKG` 换成别的目录 |
 | `table.py` | 把 `out/` 里跑完的几轮拼成报告里的表格 |
 | `probe.py` | 端到端量不到时用：发一条、把收到的每一帧打出来 |
 | `Dockerfile`、`shim/` | 机器本身，和隔壁升级彩排那套一样 |
