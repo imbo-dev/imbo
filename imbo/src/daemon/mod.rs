@@ -5,6 +5,7 @@ mod activity;
 mod asks;
 mod consult;
 mod dedupe;
+mod draft;
 mod end;
 mod files;
 mod folders;
@@ -65,6 +66,7 @@ pub struct Daemon {
     jobs: Mutex<jobs::Jobs>,
     asks: Mutex<asks::Asks>,
     spawns: Mutex<spawn::Spawns>,
+    drafts: Mutex<draft::Drafts>,
     /// The credentials changed.
     pub reload: watch::Sender<()>,
     pub presence_dirty: Notify,
@@ -89,6 +91,7 @@ impl Daemon {
         if moved {
             self.asks.lock().unwrap().drop_all();
             self.spawns.lock().unwrap().drop_asks();
+            self.drafts.lock().unwrap().drop_all();
         }
         self.uploads.lock().unwrap().clear();
         {
@@ -469,6 +472,7 @@ pub async fn run() -> anyhow::Result<()> {
         jobs: Mutex::new(jobs::Jobs::load(&home)),
         asks: Mutex::default(),
         spawns: Mutex::default(),
+        drafts: Mutex::default(),
         reload: watch::Sender::new(()),
         presence_dirty: Notify::new(),
         shutdown: Notify::new(),

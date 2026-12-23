@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::{Activity, MessageView};
+use imbo_proto::api::{Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView};
 use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
@@ -24,8 +24,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Ask, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, clean_argv, env, on_path, run,
+    Adapter, Ask, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft, Paste,
+    PastedImage, Quiet, Registration, clean_argv, complaint, env, on_path, run,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -464,6 +464,10 @@ impl Adapter for Codex {
             .collect()
     }
 
+    fn drafter(&self) -> Option<&dyn Drafter> {
+        Some(self)
+    }
+
     fn paste(&self) -> Paste {
         Paste::Path(
             " Images the user pasted in this session: the image tag <image … path=…> has the path; put it in files to send it as an attachment.",
@@ -526,12 +530,7 @@ impl Codex {
     /// `CODEX_HOME`, with the model and permissions it had (ADR-049). Nobody
     /// has it open there, so Codex unloads it a minute after its last turn.
     pub async fn wake(&self, session_id: &str) -> Result<(), String> {
-        let home = super::remembered_dirs(HOMES)
-            .lines()
-            .rev()
-            .filter_map(|l| l.split_once(' '))
-            .find(|(id, _)| *id == session_id)
-            .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home));
+        let home = last_home(session_id);
         let mut rpc = serve(&home).await?;
         let r = load(&mut rpc, session_id).await;
         rpc.close().await;
@@ -553,6 +552,147 @@ impl Codex {
             None => Where::Called(st.adopted.get(thread).and_then(|a| a.home.clone())),
         }
     }
+}
+
+/// What `codex exec` could act with, each off by name: a message in a topic
+/// may ask for anything. A version that doesn't know one of these says so
+/// and stops; one that brings new ones needs them added here.
+const OFF: [&str; 14] = [
+    "shell_tool",
+    "unified_exec",
+    "code_mode_host",
+    "view_image",
+    "multi_agent",
+    "multi_agent_v2",
+    "goals",
+    "apps",
+    "plugins",
+    "hooks",
+    "image_generation",
+    "tool_suggest",
+    "sleep_tool",
+    "model_catalog_lookup",
+];
+
+impl Drafter for Codex {
+    /// Codex takes no account from a folder's own settings, so the folder
+    /// doesn't matter.
+    fn folder(&self, session_id: &str) -> Option<Folder> {
+        let config = match self.home_of(session_id) {
+            Where::Loaded(home) | Where::Called(Some(home)) => home,
+            Where::Called(None) => last_home(session_id),
+        };
+        Some(Folder {
+            path: PathBuf::new(),
+            config,
+        })
+    }
+
+    fn command(
+        &self,
+        folder: &Folder,
+        rules: &str,
+        _scratch: &Path,
+    ) -> Result<std::process::Command, String> {
+        let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
+        let mut cmd = std::process::Command::new(codex);
+        cmd.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check"])
+            .args(["--sandbox", "read-only", "--no-subagents"])
+            .args(["-c", "approval_policy=\"never\""])
+            .args(["-c", "web_search=\"disabled\""]);
+        // A JSON string is a TOML one too.
+        cmd.args(["-c", &format!("developer_instructions={}", json!(rules))]);
+        for name in OFF {
+            cmd.args(["--disable", name]);
+        }
+        for path in [
+            folder.config.join("config.toml"),
+            PathBuf::from("/etc/codex/config.toml"),
+        ] {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            for name in servers(&text) {
+                cmd.args(["-c", &format!("mcp_servers.{name}.enabled=false")]);
+            }
+        }
+        cmd.arg("-")
+            .env("CODEX_HOME", &folder.config)
+            .env_remove("CODEX_THREAD_ID");
+        Ok(cmd)
+    }
+
+    fn read(&self, out: &std::process::Output) -> Result<String, NoDraft> {
+        let (mut wrote, mut error) = (None, None);
+        for v in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        {
+            let text = |v: &Value| v.as_str().map(String::from);
+            match v["type"].as_str() {
+                Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                    wrote = text(&v["item"]["text"]);
+                }
+                Some("turn.failed") => error = text(&v["error"]["message"]),
+                _ => {}
+            }
+        }
+        match (error, wrote) {
+            (None, Some(text)) if out.status.success() => Ok(text),
+            (error, _) => {
+                let words = error.unwrap_or_else(|| complaint(out));
+                Err(NoDraft(failed(&words), words))
+            }
+        }
+    }
+}
+
+/// The MCP servers in a `config.toml`. Codex itself skips those with other
+/// names.
+fn servers(config: &str) -> Vec<String> {
+    let v: toml::Table = toml::from_str(config).unwrap_or_default();
+    let known = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    v.get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::keys)
+        .filter(|name| !name.is_empty() && name.chars().all(known))
+        .cloned()
+        .collect()
+}
+
+/// Why a run failed, from Codex's words for it, which are not in its public
+/// docs (risk in DESIGN §28).
+fn failed(text: &str) -> &'static str {
+    const QUOTA: [&str; 4] = [
+        "hit your usage limit",
+        "hit your spend cap",
+        "quota exceeded",
+        "out of credits",
+    ];
+    const SIGNED_OUT: [&str; 4] = [
+        "401 unauthorized",
+        "not logged in",
+        "codex login",
+        "log out and sign in again",
+    ];
+    let text = text.to_lowercase();
+    let says = |any: &[&str]| any.iter().any(|t| text.contains(t));
+    if says(&QUOTA) {
+        DRAFT_QUOTA
+    } else if says(&SIGNED_OUT) {
+        DRAFT_SIGNED_OUT
+    } else {
+        DRAFT_OTHER
+    }
+}
+
+/// The `CODEX_HOME` a session was last seen in, else the daemon's own.
+fn last_home(session_id: &str) -> PathBuf {
+    super::remembered_dirs(HOMES)
+        .lines()
+        .rev()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(id, _)| *id == session_id)
+        .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home))
 }
 
 enum Where {
@@ -1023,6 +1163,60 @@ async fn queue(thread: &str, text: &str, home: Option<&Path>) -> Result<&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_is_told_from_what_stopped_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let read = |code: i32, lines: &[Value], stderr: &str| {
+            let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+            Drafter::read(
+                &CODEX,
+                &std::process::Output {
+                    status: std::process::ExitStatus::from_raw(code << 8),
+                    stdout: lines.join("\n").into_bytes(),
+                    stderr: stderr.into(),
+                },
+            )
+        };
+        let said = |text: &str| json!({ "type": "item.completed", "item": { "type": "agent_message", "text": text } });
+        let failed = |text: &str| json!({ "type": "turn.failed", "error": { "message": text } });
+        let done = json!({ "type": "turn.completed" });
+        assert_eq!(
+            read(0, &[said("Let me see."), said("v1 停在 12-30。"), done], ""),
+            Ok("v1 停在 12-30。".into())
+        );
+        for (text, reason) in [
+            (
+                "You’ve hit your usage limit. Upgrade to Pro or try again at 2:55 PM.",
+                DRAFT_QUOTA,
+            ),
+            (
+                "Quota exceeded. Check your plan and billing details.",
+                DRAFT_QUOTA,
+            ),
+            (
+                "unexpected status 401 Unauthorized: Missing bearer",
+                DRAFT_SIGNED_OUT,
+            ),
+            (
+                "Your access token could not be refreshed. Please log out and sign in again.",
+                DRAFT_SIGNED_OUT,
+            ),
+            ("stream disconnected before completion", DRAFT_OTHER),
+        ] {
+            let out = read(1, &[said("Let me see."), failed(text)], "");
+            assert_eq!(out, Err(NoDraft(reason, text.into())));
+        }
+        let old = "error: Unknown feature flag: sleep_tool";
+        assert_eq!(read(1, &[], old), Err(NoDraft(DRAFT_OTHER, old.into())));
+    }
+
+    #[test]
+    fn every_mcp_server_is_turned_off_for_a_draft() {
+        let config = "[mcp_servers.imbo]\ncommand = \"imbo\"\n[mcp_servers.my-shop_2]\nurl = \"https://a.test\"\n[mcp_servers.\"no name.d\"]\ncommand = \"x\"\n";
+        assert_eq!(servers(config), ["imbo", "my-shop_2"]);
+        assert!(servers("model = \"x\"").is_empty());
+    }
 
     #[test]
     fn codex_keys_go_into_the_imbo_table() {

@@ -49,8 +49,14 @@ const REASONS: [&str; 6] = [
 // ---- The computer's side ----
 
 /// What this computer can draft with and is still at. What it doesn't know
-/// of got lost on the way, or with its daemon.
-pub async fn hello(st: &St, c: &Caller, drafting: &[Uuid]) -> Result<(), sqlx::Error> {
+/// of got lost on the way, or with its daemon. It gets new ones only after
+/// that, or they would count as lost too.
+pub async fn hello(
+    st: &St,
+    c: &Caller,
+    tools: Option<Vec<String>>,
+    drafting: &[Uuid],
+) -> Result<(), sqlx::Error> {
     let known: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM topic_drafts WHERE device_id = $1 AND ended_at IS NULL")
             .bind(c.device_id)
@@ -69,6 +75,7 @@ pub async fn hello(st: &St, c: &Caller, drafting: &[Uuid]) -> Result<(), sqlx::E
     .bind(DRAFT_LOST)
     .fetch_all(&st.db)
     .await?;
+    st.hub.set_drafts(c.device_id, tools);
     tell(st, &lost);
     Ok(())
 }
@@ -87,7 +94,7 @@ pub async fn drafted(st: &St, c: &Caller, d: Drafted) -> Result<(), sqlx::Error>
     let detail = d
         .detail
         .filter(|_| reason.is_some())
-        .map(|t| truncate_chars(strip_control(&t, false).trim(), MAX_DETAIL_CHARS).0)
+        .map(|t| truncate_chars(strip_control(&t, true).trim(), MAX_DETAIL_CHARS).0)
         .filter(|t| !t.is_empty());
     let done: Vec<(i32, i64)> = sqlx::query_as(
         "UPDATE topic_drafts SET ended_at = now(), body = $3, reason = $4, detail = $5,
@@ -233,7 +240,7 @@ async fn mine(
          FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
          WHERE s.conversation_id = $1 AND a.account_id = $2 AND a.tool <> 'terminal' AND a.device_id IS NOT NULL
          ORDER BY (SELECT max(m.id) FROM messages m
-                   WHERE m.conversation_id = $1 AND m.from_agent = a.id) DESC NULLS LAST, a.id",
+                   WHERE m.conversation_id = $1 AND m.from_agent_id = a.id) DESC NULLS LAST, a.id",
     )
     .bind(topic)
     .bind(me)
@@ -431,7 +438,7 @@ pub async fn ask(
     let begun = answer(&st, &mut tx, topic.id, c.account_id).await?;
     tx.commit().await?;
     info!(draft_id = %id, topic = topic.id, account = c.account_id, tool = %by.tool, "draft");
-    st.hub.send(
+    let sent = st.hub.send(
         by.device_id,
         ServerFrame::Draft {
             draft_id: id,
@@ -440,6 +447,13 @@ pub async fn ask(
             session_id: by.session_id,
         },
     );
+    if !sent {
+        sqlx::query("UPDATE topic_drafts SET ended_at = now(), reason = $2 WHERE id = $1")
+            .bind(id)
+            .bind(DRAFT_LOST)
+            .execute(&st.db)
+            .await?;
+    }
     tell(&st, &[(c.account_id, topic.id)]);
     Ok((StatusCode::CREATED, Json(begun)))
 }

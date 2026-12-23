@@ -151,7 +151,6 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             drafting,
         } => {
             st.hub.set_spawn(caller.device_id, spawn, wakes);
-            st.hub.set_drafts(caller.device_id, drafts);
             st.activities.gone(caller.device_id);
             crate::spawn::hello(st, caller, &spawning);
             sqlx::query(
@@ -197,7 +196,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             delivery::kick(st, online);
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
             asks::hello(st, caller, &asks).await?;
-            drafts::hello(st, caller, &drafting).await?;
+            drafts::hello(st, caller, drafts, &drafting).await?;
             // A computer without open sessions is news too.
             st.events.send(caller.account_id, "agents");
             st.events.send(caller.account_id, "devices");
