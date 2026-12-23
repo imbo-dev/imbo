@@ -39,6 +39,22 @@ pub fn started(_pid: u32) -> Option<u64> {
     None
 }
 
+/// Whether `pid` runs in a terminal window.
+#[cfg(target_os = "macos")]
+pub fn in_a_terminal(pid: u32) -> bool {
+    bsd_info(pid).is_some_and(|i| ![0, u32::MAX].contains(&i.e_tdev))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn in_a_terminal(pid: u32) -> bool {
+    let tty = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(4)?.parse::<i64>().ok()
+    };
+    tty().is_some_and(|t| t != 0)
+}
+
 /// Short name of the program `pid` runs, like `zsh` or `node`.
 #[cfg(target_os = "macos")]
 pub fn name(pid: u32) -> Option<String> {

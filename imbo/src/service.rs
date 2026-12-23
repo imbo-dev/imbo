@@ -79,7 +79,9 @@ pub fn registered(home: &Home) -> Option<Registered> {
     let mut cmd = Command::new("plutil");
     cmd.args(["-convert", "json", "-o", "-"])
         .arg(plist_path(home));
-    let out = within(cmd, Duration::from_secs(5)).filter(|o| o.status.success())?;
+    let out = within(cmd, Duration::from_secs(5))
+        .ok()
+        .filter(|o| o.status.success())?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let env = v["EnvironmentVariables"].as_object().into_iter().flatten();
     Some(Registered {
@@ -91,21 +93,23 @@ pub fn registered(home: &Home) -> Option<Registered> {
 }
 
 /// Run `cmd`, but not for longer than `limit`.
-pub fn within(mut cmd: Command, limit: Duration) -> Option<Output> {
+pub fn within(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped())
+        .spawn()?;
     let pid = child.id() as i32;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
     match rx.recv_timeout(limit) {
-        Ok(out) => out.ok(),
+        Ok(out) => out,
         Err(_) => {
             unsafe { libc::kill(pid, libc::SIGKILL) };
-            None
+            Err(std::io::Error::other(format!(
+                "no answer in {} seconds",
+                limit.as_secs()
+            )))
         }
     }
 }
@@ -328,7 +332,7 @@ pub fn start_daemon(home: &Home) {
             // It never returns when the program can't be run.
             let mut cmd = Command::new("launchctl");
             cmd.args(["kickstart", &format!("gui/{}/{}", uid(), home.label())]);
-            within(cmd, Duration::from_secs(5));
+            let _ = within(cmd, Duration::from_secs(5));
         } else {
             let _ = Command::new("systemctl")
                 .args(["--user", "start", &home.label()])

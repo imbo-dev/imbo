@@ -14,6 +14,7 @@ pub mod listen;
 mod sessions;
 mod socket;
 pub mod spawn;
+mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;

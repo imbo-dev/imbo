@@ -14,8 +14,8 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, env, hook_command,
-    on_path, open_ro, remember, remembered, remembered_all, server_env, write_json,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env,
+    hook_command, on_path, open_ro, remember, remembered, remembered_all, server_env, write_json,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 
@@ -206,12 +206,14 @@ impl Adapter for Mcode {
         &["mcode", "minimax-code", "/@minimax-ai/code/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "MiniMax Code  {}  plugin imbo (tools + hooks); `imbo wait` allowed in {}",
-            tilde(&plugins_dir().join("imbo")),
-            tilde(&permission_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (
+                plugins_dir().join("imbo"),
+                "plugin imbo (tools + hooks)".into(),
+            ),
+            (permission_file(), "`imbo wait` allowed".into()),
+        ]
     }
 
     /// MiniMax Code loads the plugin folder as soon as it appears; its

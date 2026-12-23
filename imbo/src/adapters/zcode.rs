@@ -15,10 +15,10 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty, edit_json,
-    env, hook_command, object, open_ro, server_env, set_hook,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, drop_empty,
+    edit_json, env, hook_command, object, open_ro, server_env, set_hook,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 
 /// A session seen only through its calls and hooks stays online this long.
 const CALLED_TTL: Duration = Duration::from_secs(5 * 60);
@@ -224,11 +224,11 @@ impl Adapter for Zcode {
         &["zcode", "ZCode", "/ZCode.app/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "ZCode  {}  mcp.servers.imbo; Stop and UserPromptSubmit hooks, hooks.enabled on; Imbo's tools in permission.allowedTools",
-            tilde(&config_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![(
+            config_file(),
+            "mcp.servers.imbo; Stop and UserPromptSubmit hooks, hooks.enabled on; Imbo's tools in permission.allowedTools".into(),
+        )]
     }
 
     /// The desktop app reads its MCP servers when it starts, so ZCode has

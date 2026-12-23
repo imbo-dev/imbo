@@ -10,7 +10,7 @@ use super::Reported;
 use super::login::{choose_server, need_terminal, reload_daemon, sign_in};
 use crate::adapters::{self, Adapter, Install};
 use crate::local::Local;
-use crate::paths::{Home, exe};
+use crate::paths::{Home, exe, tilde};
 use crate::{service, ui};
 
 #[derive(Args)]
@@ -170,21 +170,25 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         let picked = pick.initial_values(ticked).interact()?;
         chosen.retain(|(a, _)| picked.contains(&a.id()));
     }
+    let asked = |question: &str| -> anyhow::Result<bool> {
+        Ok(console::Term::stderr().is_term()
+            && cliclack::confirm(question)
+                .initial_value(false)
+                .interact()?)
+    };
     let mut agreed = vec![];
     for (a, bin) in chosen {
-        if let Some(question) = a.consent()
-            && !(console::Term::stderr().is_term()
-                && cliclack::confirm(question)
-                    .initial_value(false)
-                    .interact()?)
+        let more = a.more(&home);
+        if let Some(m) = more.as_ref().filter(|m| !m.optional)
+            && !asked(&m.question)?
         {
             cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))?;
             continue;
         }
-        agreed.push((a, bin));
+        agreed.push((a, bin, more.filter(|m| m.optional)));
     }
     let chosen = agreed;
-    let changes: Vec<String> = chosen.iter().map(|(a, _)| a.changes()).collect();
+    let changes: Vec<String> = chosen.iter().map(|(a, ..)| changes_of(*a)).collect();
     if !changes.is_empty() {
         cliclack::log::info(format!(
             "Changing these so Imbo's tools run without asking each time:\n{}",
@@ -192,17 +196,23 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         ))?;
     }
     let mut connected = vec![];
-    for (a, bin) in &chosen {
+    for (a, bin, more) in &chosen {
         let sp = Step::start(format!("Connecting {}", a.name()));
-        match a.connect(&home, bin) {
+        match adapters::connect(&home, *a, bin) {
             Ok(done) => {
                 connected.push(a.id());
                 sp.done(format!("{} connected  {}", a.name(), ui::dim(done.detail)));
                 if let Some(w) = done.warning {
                     cliclack::log::warning(w)?;
                 }
-                if let Some(note) = a.after_connect(&home, console::Term::stderr().is_term())? {
-                    cliclack::log::remark(note)?;
+                if let Some(m) = more {
+                    cliclack::log::remark(if asked(&m.question)? {
+                        a.set_more(&home)
+                            .map(String::from)
+                            .unwrap_or_else(|e| format!("{e}  {}", ui::dim(m.unset)))
+                    } else {
+                        m.unset.into()
+                    })?;
                 }
             }
             Err(e) => sp.fail(format!("{}: {e}", a.name())),
@@ -309,7 +319,16 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Said of a tool whose `consent` was not given.
+/// The files connecting `a` changes, on one line.
+fn changes_of(a: &dyn Adapter) -> String {
+    let files = a.changes().into_iter();
+    let files: Vec<_> = files
+        .map(|(path, what)| format!("{}  {what}", tilde(&path)))
+        .collect();
+    format!("{}  {}", a.name(), files.join("; "))
+}
+
+/// Said of a tool whose `more` got no yes.
 const NEEDS_YES: &str = "Imbo needs that setting; run `imbo setup` again to turn it on";
 
 /// `imbo setup --refresh`, run by the new program after `imbo update`.
@@ -343,10 +362,10 @@ fn reconnect(home: &Home) -> bool {
             continue;
         };
         match a.find() {
-            Install::Found(_) if a.consent().is_some() => {
+            Install::Found(_) if a.more(home).is_some_and(|m| !m.optional) => {
                 ui::warn_line(&format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))
             }
-            Install::Found(bin) => match a.connect(home, &bin) {
+            Install::Found(bin) => match adapters::connect(home, a, &bin) {
                 Ok(done) => {
                     reconnected = true;
                     ui::ok_line(&format!(
