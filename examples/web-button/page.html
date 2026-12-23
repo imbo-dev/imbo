@@ -25,7 +25,7 @@
   .bar { min-height: 40px; }
   .quiet { color: var(--quiet); font-size: 14px; }
   button { font: inherit; font-size: 14px; font-weight: 600; min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; white-space: nowrap; }
-  button.ask { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.first { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   button:active { transform: translateY(1px); }
   button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .result { display: grid; gap: 10px; background: var(--well); border-radius: 10px; padding: 16px; }
@@ -44,12 +44,13 @@
     <p class="text"></p>
     <div class="bar">
       <span class="status quiet" role="status"></span>
-      <button class="ask">Look into it</button>
+      <button class="ask first">Look into it</button>
       <button class="stop" hidden>Stop</button>
     </div>
     <div class="result" hidden>
       <p class="decision"></p>
       <p class="because"></p>
+      <p class="note quiet"></p>
       <label><span class="quiet">Reply</span><textarea></textarea></label>
     </div>
   </article>
@@ -110,6 +111,7 @@
       const open = !job.finished_at;
       $(".ask").hidden = open;
       $(".ask").textContent = "Look again";
+      $(".ask").classList.remove("first");
       $(".stop").hidden = !open;
       $(".status").textContent = status(job);
       const r = job.content.result;
@@ -119,6 +121,8 @@
       // textContent and value, never innerHTML.
       $(".decision").textContent = DECISIONS[r.decision](r);
       $(".because").textContent = r.because;
+      $(".note").textContent = job.content.note ?? "";
+      $(".note").hidden = !job.content.note;
       $("textarea").value = r.reply;
     }
   }
@@ -129,7 +133,7 @@
     if (job.state === "done") return "Suggested by the agent. Nothing has been sent or paid.";
     if (job.finished_at) return job.content.reason ?? `No suggestion (${job.error.replaceAll("_", " ")})`;
     if (!job.computer_online) return "The computer is offline. It goes on when it is back.";
-    return job.state === "queued" ? "Waiting for its turn…" : "Looking into it…";
+    return job.state === "queued" ? "Waiting to start…" : "Looking into it…";
   }
 </script>
 </html>
