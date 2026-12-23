@@ -110,7 +110,10 @@ const permission = (type, { requestId, permissionRequest, promptRequest, resolve
 const follow = () => {
 	const at = tellOwner(ENV.IMBO_HOST, session.sessionId);
 	session.on(({ type, agentId, data }) => {
-		if (type.startsWith("permission.")) return permission(type, data);
+		if (type.startsWith("permission.")) {
+			at.waits(data.requestId, type === "permission.requested" && !data.resolvedByHook);
+			return permission(type, data);
+		}
 		// A sub-agent's turns and steps are events of this session too, and may
 		// go on after its own turn is over.
 		if (agentId) return;
@@ -119,7 +122,11 @@ const follow = () => {
 		else if (type === "tool.execution_start") {
 			const { mcpServerName, mcpToolName, toolName } = data;
 			at.begins(data.toolCallId, mcpToolName ? `${mcpServerName} · ${mcpToolName}` : toolName, data.arguments);
-		} else if (type === "tool.execution_complete") at.ended(data.toolCallId);
+			if (["ask_user", "exit_plan_mode"].includes(toolName)) at.waits(data.toolCallId, true);
+		} else if (type === "tool.execution_complete") {
+			at.ended(data.toolCallId);
+			at.waits(data.toolCallId, false);
+		}
 	});
 };
 
