@@ -146,7 +146,7 @@ can start 50 jobs a day on imbo.dev.
 | Mac app | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple silicon, macOS 12 or later |
 | Command line | `curl -fsSL https://imbo.dev/install \| sh` | macOS and Linux, arm64 and x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
-| Android | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android |
+| Android | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 or later |
 | Web | [app.imbo.dev](https://app.imbo.dev) | Any browser |
 
 Sign in everywhere with the same email. The Mac app brings the command line
