@@ -22,6 +22,7 @@ pub mod opencode;
 pub mod pi;
 pub mod qwen;
 mod sockets;
+mod told;
 pub mod zcode;
 
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
-use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
+use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -569,6 +570,9 @@ pub trait Adapter: Send + Sync {
     fn activity(&self, _session_id: &str) -> Option<Activity> {
         None
     }
+
+    /// What Imbo's extension in the tool says the session is at now.
+    fn at(&self, _session_id: &str, _at: At) {}
 
     /// What a session opened in `folder` wants to do, from the tool's name
     /// for it and what it is given: one of [`imbo_proto::api::ASKS`], and

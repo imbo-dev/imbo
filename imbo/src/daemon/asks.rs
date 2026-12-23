@@ -3,8 +3,9 @@
 //! desktop App, always through the server: only it can tell the person from
 //! a session that uses this computer's sign-in. The tool's own prompt is there the whole time, or comes
 //! back when someone sits down at the computer, so no session gets stuck
-//! here. A tool asks through its hook ([`serve`]), or the daemon hears it
-//! from the tool's own server ([`watch`]).
+//! here. A tool asks through its hook ([`serve`]) or Imbo's extension in it
+//! ([`beside`]), or the daemon hears it from the tool's own server
+//! ([`watch`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,12 +14,12 @@ use std::time::Duration;
 use anyhow::Context as _;
 use imbo_proto::api::AskContent;
 use imbo_proto::frames::ClientFrame;
-use imbo_proto::local::{AskReply, LocalResponse};
+use imbo_proto::local::{AskEnd, AskReply, LocalResponse};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -262,6 +263,57 @@ pub async fn serve(
         }
     };
     over(d, ask.id, frame);
+}
+
+/// An ask whose prompt the tool has open beside the card.
+pub async fn beside(
+    d: &D,
+    ask: Asked,
+    folder: PathBuf,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut w: OwnedWriteHalf,
+) {
+    let folder = adapters::openable(folder);
+    let shown = adapters::get(&ask.tool)
+        .zip(folder)
+        .and_then(|(a, f)| Some((a, a.asked(&ask.name, &ask.input, Some(&f))?, f)));
+    let Some((a, (about, content), folder)) = shown else {
+        reply(&mut w, None).await;
+        return;
+    };
+    let (answer, said) = oneshot::channel();
+    let (end, over) = oneshot::channel();
+    let ask = adapters::Ask {
+        id: ask.id,
+        tool: a.id(),
+        session_id: ask.session_id,
+        about,
+        content,
+        opened: folder.clone(),
+        now: folder,
+        elsewhere: false,
+        answer,
+        over,
+    };
+    let asker = async {
+        let line = tokio::select! {
+            allow = said => {
+                let allow = allow.ok();
+                if !reply(&mut w, allow).await || allow.is_none() {
+                    return;
+                }
+                lines.next_line().await
+            }
+            line = lines.next_line() => line,
+        };
+        let line = line.ok().flatten().unwrap_or_default();
+        let _ = match serde_json::from_str::<AskEnd>(&line) {
+            Ok(AskEnd { heard: true, .. }) => end.send(Over::Heard),
+            Ok(AskEnd { allow: Some(a), .. }) => end.send(Over::There(a)),
+            _ => return,
+        };
+    };
+    tokio::join!(follow(d.clone(), ask), asker);
 }
 
 async fn reply(w: &mut OwnedWriteHalf, allow: Option<bool>) -> bool {

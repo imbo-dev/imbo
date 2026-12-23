@@ -69,6 +69,8 @@ async fn conn(d: D, stream: UnixStream) {
                 input,
                 helper,
                 transcript,
+                beside,
+                folder,
             }) => {
                 let ask = super::asks::Asked {
                     id,
@@ -79,7 +81,10 @@ async fn conn(d: D, stream: UnixStream) {
                     helper,
                     transcript,
                 };
-                return super::asks::serve(&d, ask, lines, w).await;
+                return match folder {
+                    Some(folder) if beside => super::asks::beside(&d, ask, folder, lines, w).await,
+                    _ => super::asks::serve(&d, ask, lines, w).await,
+                };
             }
             Ok(req) => match for_the_owner(&req, peer).await {
                 Some(no) => no,
@@ -236,6 +241,16 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             session_id,
             report,
         } => super::jobs::report(d, &tool, &session_id, report).await,
+        LocalRequest::At {
+            tool,
+            session_id,
+            at,
+        } => {
+            if let Some(a) = adapters::get(&tool) {
+                a.at(&session_id, at);
+            }
+            LocalResponse::ok(200, Value::Null, None)
+        }
         LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
         LocalRequest::AllowPhone { on } => super::spawn::allow(d, on),
         LocalRequest::OpenHere { client_msg_id } => super::spawn::open_here(d, client_msg_id),

@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -107,6 +108,21 @@ pub enum LocalRequest {
         helper: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript: Option<PathBuf>,
+        /// The tool's own prompt is open beside the card: the asker says how
+        /// it ended with one `AskEnd` line, after the answer when it got one.
+        #[serde(default)]
+        beside: bool,
+        /// With `beside`, the folder the session was opened in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+    },
+    /// What a session is at (FLOW-ACTIVITY), from Imbo's extension in its
+    /// tool.
+    At {
+        tool: String,
+        session_id: String,
+        #[serde(flatten)]
+        at: At,
     },
     /// Ask before everything in this folder again.
     AskAgain {
@@ -231,6 +247,42 @@ pub struct ListenerStatus {
 pub struct AskReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<bool>,
+}
+
+/// How an ask with the tool's own prompt beside it ended: with neither,
+/// nobody can answer it any more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskEnd {
+    /// The tool took the owner's answer.
+    #[serde(default)]
+    pub heard: bool,
+    /// What was answered at the tool's prompt.
+    #[serde(default)]
+    pub allow: Option<bool>,
+}
+
+/// What a session is at, all of it each time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct At {
+    pub busy: bool,
+    /// Since when it is, or isn't.
+    pub since: DateTime<Utc>,
+    /// The turn waits for the person at the computer.
+    #[serde(default)]
+    pub waits: bool,
+    /// The newest one of the turn.
+    #[serde(default)]
+    pub step: Option<AtStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtStep {
+    /// The tool's own name for it, and what it is given.
+    pub name: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub ended: Option<DateTime<Utc>>,
 }
 
 /// `imbo status` payload.

@@ -1531,6 +1531,8 @@ async fn ask_hook(session_id: String, mut input: Value) -> anyhow::Result<()> {
         }),
         helper: helper.is_some(),
         session_id,
+        beside: false,
+        folder: None,
     };
     let decision = match Local::new().ask(&session, &ask).await {
         Some(true) => json!({ "behavior": "allow" }),
