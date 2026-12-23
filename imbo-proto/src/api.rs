@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::problem::Problem;
+
 pub type AccountId = i32;
 pub type GroupId = i32;
 pub type MessageId = i64;
@@ -719,6 +721,99 @@ pub struct MessageView {
     /// yet: a client shows a number it doesn't know as needing an update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<u32>,
+    /// The piece of chat it forwards; `body` is what the sender added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<ForwardView>,
+}
+
+/// Forwarded chat, as copied when it was sent. Among messages it has the
+/// first few items cut short; API-100 gives them all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardView {
+    pub source: ForwardSource,
+    pub count: u32,
+    pub items: Vec<ForwardItem>,
+}
+
+/// Where forwarded chat is from. `kind` is `channel`, `topic`, `temp`,
+/// `direct` (two `people`) or `session` (one of `people` and their
+/// `sessions`, none for what came to their inbox).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ForwardSource {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Missing for a main channel nobody renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+}
+
+/// One message of forwarded chat: no number of it, nor of who said it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// The session that said it, as it was called then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<ForwardSession>,
+    /// The reader's account said it: in person, or that session of theirs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    pub created_at: DateTime<Utc>,
+    pub body: String,
+    /// `body` is only the start of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileView>,
+    /// It forwarded something itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<ForwardCount>,
+    /// Whoever said it deleted their account, and it went with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ForwardSession {
+    pub title: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ForwardCount {
+    pub count: u32,
+}
+
+/// API-100 getForward.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardResponse {
+    pub forward: ForwardView,
+}
+
+/// API-099 forward: what became of it in each conversation, in the order
+/// they were given.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardedResponse {
+    pub results: Vec<Forwarded>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Forwarded {
+    pub client_msg_id: String,
+    #[serde(flatten)]
+    pub sent: Option<SendResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Problem>,
 }
 
 /// A session or a person, by number, with the name it has now.
@@ -811,6 +906,9 @@ pub struct ReplyRef {
     /// place of `preview` (REQ-123).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// How many messages it forwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<u32>,
 }
 
 /// One of the reader's own sessions, as `siblings` lists it.

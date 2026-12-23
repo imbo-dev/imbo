@@ -417,6 +417,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::PUT, "/v1/messages/{id}/like"),
     (Method::DELETE, "/v1/messages/{id}/like"),
     (Method::GET, "/v1/messages/{id}/receipts"),
+    (Method::GET, "/v1/messages/{id}/forward"),
+    (Method::POST, "/v1/forwards"),
     (Method::GET, "/v1/billing"),
     (Method::POST, "/v1/billing/checkout"),
     (Method::POST, "/v1/billing/portal"),

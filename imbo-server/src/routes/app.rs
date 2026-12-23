@@ -15,7 +15,7 @@ use super::groups::{cancel_group, close_requests, lock_group, post_notice};
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::state::St;
-use crate::{avatar, delivery, pay, push, safety};
+use crate::{avatar, delivery, forwards, pay, push, safety};
 
 const MAX_PUSH_TOKEN: usize = 200;
 
@@ -139,8 +139,12 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     // who can see where it did, or once could, as their read marks and the
     // record of who came and went tell.
     let holders: Vec<i32> = sqlx::query_scalar(
-        "WITH places AS (
-           SELECT conversation_id AS id FROM messages WHERE from_account = $1
+        "WITH RECURSIVE cards (id) AS (
+           SELECT forward_id FROM forward_items WHERE from_account = $1
+           UNION SELECT i.forward_id FROM forward_items i JOIN cards ON i.inner_id = cards.id
+         ), places AS (
+           SELECT conversation_id AS id FROM messages
+           WHERE from_account = $1 OR forward_id IN (SELECT id FROM cards)
            UNION SELECT conversation_id FROM channel_events WHERE by_account = $1 OR $1 = ANY(accounts)
          ), who AS (
            SELECT unnest(imbo_readers(c)) AS id FROM conversations c JOIN places p ON p.id = c.id
@@ -258,6 +262,16 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .bind(me)
         .execute(&mut *tx)
         .await?;
+    // What others forwarded of his stays without his words, and nothing
+    // holds the cards of his own any more.
+    forwards::forget(&mut tx, me).await?;
+    let cards: Vec<i64> = sqlx::query_scalar("SELECT id FROM forwards WHERE account_id = $1")
+        .bind(me)
+        .fetch_all(&mut *tx)
+        .await?;
+    for card in cards {
+        forwards::sweep(&mut *tx, Some(card)).await?;
+    }
     // Huddles are left as groups are, and a topic's or a huddle's title is
     // something its opener wrote.
     sqlx::query("DELETE FROM channel_people WHERE account_id = $1")

@@ -5,11 +5,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
-use imbo_proto::ErrorCode;
 use imbo_proto::api::{
     BlockItem, BlockRequest, BlockResponse, BlocksResponse, Profile, ReportCreated,
     ReportCreatedResponse, ReportRequest,
 };
+use imbo_proto::{ErrorCode, MAX_BODY_CHARS};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tracing::{info, warn};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::Body;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
+use crate::forwards::{self, Part};
 use crate::state::St;
 use crate::{delivery, safety, views};
 
@@ -207,12 +208,13 @@ fn copied(kind: &str, from: i32, body: &str, files: Value, at: DateTime<Utc>) ->
 /// in a direct report the notes of their pending requests to me count among
 /// the 20.
 async fn snapshot(
+    st: &St,
     tx: &mut PgConnection,
     me: i32,
     target: i32,
     group: Option<i32>,
 ) -> Result<Value, sqlx::Error> {
-    let rows: Vec<(i64, i32, String, DateTime<Utc>)> = match group {
+    let mut rows: Vec<(i64, i32, String, DateTime<Utc>)> = match group {
         None => {
             let (lo, hi) = (me.min(target), me.max(target));
             sqlx::query_as(
@@ -242,6 +244,14 @@ async fn snapshot(
         }
     };
     let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let of = forwards::carried(&st.db, &ids).await?;
+    let which: Vec<i64> = of.values().copied().collect();
+    let cards = forwards::cards(st, &which, me, Part::All(MAX_BODY_CHARS)).await?;
+    for (id, _, body, _) in &mut rows {
+        if let Some(card) = of.get(id).and_then(|c| cards.get(c)) {
+            *body = forwards::as_text(body, card);
+        }
+    }
     let files: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT message_id, name, size FROM files WHERE message_id = ANY($1) ORDER BY created_at, id",
     )
@@ -364,7 +374,7 @@ pub async fn report(
             3600,
         ));
     }
-    let copy = snapshot(&mut tx, me, target, req.group_id).await?;
+    let copy = snapshot(&st, &mut tx, me, target, req.group_id).await?;
     // Two at once: the partial unique index keeps one (INV-031).
     let inserted: Result<(i64, DateTime<Utc>), sqlx::Error> = sqlx::query_as(
         "INSERT INTO reports (reporter_id, target_id, group_id, reason, note, snapshot)

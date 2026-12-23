@@ -69,6 +69,8 @@ pub struct Draft {
     pub mentions: Option<Vec<Mention>>,
     /// The topic it is the outcome of.
     pub closes: Option<i64>,
+    /// The card it carries; the body is what the sender added.
+    pub forward: Option<i64>,
 }
 
 /// What every way of writing a message checks first. With files the body
@@ -95,12 +97,7 @@ pub fn draft(
             "The message must be 1 to 32000 characters.",
         ));
     }
-    if client_msg_id.is_empty() || client_msg_id.len() > 64 {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "client_msg_id must be 1 to 64 characters.",
-        ));
-    }
+    check_client_id(&client_msg_id)?;
     Ok(Draft {
         body,
         client_msg_id,
@@ -108,7 +105,18 @@ pub fn draft(
         quote: None,
         mentions: None,
         closes: None,
+        forward: None,
     })
+}
+
+pub fn check_client_id(id: &str) -> ApiResult<()> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "client_msg_id must be 1 to 64 characters.",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -605,11 +613,23 @@ pub async fn send(
         return Ok((StatusCode::CREATED, Json(done)));
     }
     billing::require_active(&st, c.account_id, "API-015").await?;
+    let done = send_to(&st, &c, &to, req.seen, &draft).await?;
+    Ok((StatusCode::CREATED, Json(done)))
+}
+
+/// Sends `draft` to whoever `to` says (DESIGN §9 收件人写法).
+pub async fn send_to(
+    st: &St,
+    c: &Caller,
+    to: &str,
+    seen: Option<i64>,
+    draft: &Draft,
+) -> ApiResult<SendResponse> {
     let me = AccountRef {
         id: c.account_id,
         name: c.name.clone(),
     };
-    let target = resolve(&st.db, &me, &to, c.channels).await?;
+    let target = resolve(&st.db, &me, to, c.channels).await?;
     if let Target::Direct { agent, .. } = &target
         && c.actor.as_ref().is_some_and(|a| a.id == agent.id)
     {
@@ -636,9 +656,8 @@ pub async fn send(
             ),
         ));
     }
-    check_seen(&st, &c, &target, req.seen).await?;
-    let done = store(&st, &c, &target, &draft).await?;
-    Ok((StatusCode::CREATED, Json(done)))
+    check_seen(st, c, &target, seen).await?;
+    store(st, c, &target, draft).await
 }
 
 /// The most messages `unseen` hands back; older ones are only counted.
@@ -728,7 +747,8 @@ pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>)
         ));
     }
     let more = (newer.len() as i64 - UNSEEN).max(0);
-    let unseen = views::messages(st, &newer[more as usize..], c.account_id, true).await?;
+    let mut unseen = views::messages(st, &newer[more as usize..], c.account_id, true).await?;
+    crate::forwards::for_a_session(st, &mut unseen, c.account_id).await?;
     Err(err(
         ErrorCode::Unseen,
         "Not sent: there are messages here this session hasn't read.",
@@ -810,11 +830,11 @@ pub async fn write(
     }
     if let Some(q) = &draft.quote {
         let room = matches!(target, Target::Room(_));
-        check_reply(tx, to.conversation.id, c.account_id, q, room).await?;
+        check_reply(tx, st, c, to.conversation.id, q, room).await?;
     }
     let message_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, from_device)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, forward_id, from_device)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13,
                  (SELECT $11::uuid FROM agents WHERE id = $5 AND account_id = $2 AND tool <> $12 AND device_id <> $11))
          ON CONFLICT (from_account, client_msg_id) DO NOTHING RETURNING id",
     )
@@ -830,6 +850,7 @@ pub async fn write(
     .bind(draft.closes)
     .bind((from_agent.is_none() && !c.confirmed).then_some(c.device_id))
     .bind(TOOL_TERMINAL)
+    .bind(draft.forward)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(message_id) = message_id else {
@@ -1322,30 +1343,36 @@ fn check_quote(quote: Option<i64>, text: Option<String>) -> ApiResult<Option<Quo
 /// The message a reply answers is in the conversation it goes to, and the
 /// sender sees it as API-024 decides: it still exists, and in a group the
 /// sender hasn't blocked whoever sent it (FLOW-REPLY S4, RULE-013).
-/// The passage picked is a run of the message's text.
+/// The passage picked is a run of the message's text, which for a client
+/// from before 2.0 has the card a message carries in it.
 async fn check_reply(
     tx: &mut sqlx::PgConnection,
+    st: &St,
+    c: &Caller,
     conversation: i64,
-    me: i32,
     q: &Quote,
     group: bool,
 ) -> ApiResult<()> {
-    let body: Option<String> = sqlx::query_scalar(
-        "SELECT m.body FROM messages m WHERE m.id = $1 AND m.conversation_id = $2
+    let original: Option<(String, bool)> = sqlx::query_as(
+        "SELECT m.body, m.forward_id IS NOT NULL FROM messages m WHERE m.id = $1 AND m.conversation_id = $2
            AND NOT ($4 AND m.from_account IN (SELECT blocked_id FROM blocks WHERE account_id = $3))",
     )
     .bind(q.id)
     .bind(conversation)
-    .bind(me)
+    .bind(c.account_id)
     .bind(group)
     .fetch_optional(tx)
     .await?;
-    let Some(body) = body else {
+    let Some((mut body, card)) = original else {
         return Err(err(
             ErrorCode::ReplyNotFound,
             "Can't find the message to reply to.",
         ));
     };
+    if card && !c.channels && q.text.is_some() {
+        let shown = views::messages(st, &[q.id], c.account_id, false).await?;
+        body = shown.into_iter().map(|m| m.body).collect();
+    }
     if q.text.as_ref().is_some_and(|t| !body.contains(t.as_str())) {
         return Err(err(
             ErrorCode::InvalidRequest,
@@ -1428,19 +1455,7 @@ pub async fn send_to_agent(
         Some(done) => done.message_id,
         None => {
             billing::require_active(&st, c.account_id, "API-043").await?;
-            let target = Target::Direct {
-                peer: AccountRef {
-                    id: c.account_id,
-                    name: c.name.clone(),
-                },
-                agent,
-            };
-            let id = store(&st, &c, &target, &draft).await?.message_id;
-            if c.web_person() {
-                let only = (!c.confirmed).then_some(c.device_id);
-                crate::wake::request(&st, c.account_id, agent_id, only).await?;
-            }
-            id
+            to_mine(&st, &c, agent, &draft).await?.message_id
         }
     };
     let mut messages = views::messages(&st, &[message_id], c.account_id, c.channels).await?;
@@ -1455,6 +1470,36 @@ pub async fn send_to_agent(
         .next()
         .ok_or_else(|| err(ErrorCode::Unavailable, "Retry."))?;
     Ok((StatusCode::CREATED, Json(MessageResponse { message })))
+}
+
+/// Sends `draft` to one of my sessions, and opens it again when I write
+/// from an app and it was closed (FLOW-WAKE).
+async fn to_mine(st: &St, c: &Caller, agent: AgentRow, draft: &Draft) -> ApiResult<SendResponse> {
+    let id = agent.id;
+    let target = Target::Direct {
+        peer: AccountRef {
+            id: c.account_id,
+            name: c.name.clone(),
+        },
+        agent,
+    };
+    let done = store(st, c, &target, draft).await?;
+    if c.web_person() {
+        let only = (!c.confirmed).then_some(c.device_id);
+        crate::wake::request(st, c.account_id, id, only).await?;
+    }
+    Ok(done)
+}
+
+/// The same for the session `raw` names.
+pub async fn send_to_mine(
+    st: &St,
+    c: &Caller,
+    raw: &str,
+    draft: &Draft,
+) -> ApiResult<SendResponse> {
+    let agent = my_session(st, c.account_id, raw).await?;
+    to_mine(st, c, agent, draft).await
 }
 
 /// The first message to a session FLOW-SPAWN just opened, stored the way
@@ -1613,16 +1658,18 @@ pub async fn pull(
     let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
-        views::for_a_session(&st.db, &mut messages, c.device_id).await?;
+        views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
     }
     Ok(Json(PullResponse { messages }))
 }
 
-pub async fn get_message(
-    State(st): State<St>,
-    Extension(c): Extension<Caller>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<MessageResponse>> {
+fn no_message(id: i64) -> ApiError {
+    err(ErrorCode::NotFound, format!("No message {id}."))
+}
+
+/// Whether API-024 gives the caller message `id`: they sent it, can read
+/// where it is, or it was sent to them.
+pub async fn check_visible(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     let visible: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
@@ -1635,15 +1682,23 @@ pub async fn get_message(
     .bind(c.channels)
     .fetch_one(&st.db)
     .await?;
-    let not_found = || -> ApiError { err(ErrorCode::NotFound, format!("No message {id}.")) };
     if !visible {
-        return Err(not_found());
+        return Err(no_message(id));
     }
+    Ok(())
+}
+
+pub async fn get_message(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<MessageResponse>> {
+    check_visible(&st, &c, id).await?;
     let mut messages = views::messages(&st, &[id], c.account_id, c.channels).await?;
     if c.actor.is_some() {
-        views::for_a_session(&st.db, &mut messages, c.device_id).await?;
+        views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
     }
-    let message = messages.into_iter().next().ok_or_else(not_found)?;
+    let message = messages.into_iter().next().ok_or_else(|| no_message(id))?;
     Ok(Json(MessageResponse { message }))
 }
 
@@ -1696,7 +1751,7 @@ async fn listed(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     .fetch_one(&st.db)
     .await?;
     if !listed {
-        return Err(err(ErrorCode::NotFound, format!("No message {id}.")));
+        return Err(no_message(id));
     }
     Ok(())
 }

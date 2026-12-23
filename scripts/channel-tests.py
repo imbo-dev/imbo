@@ -48,6 +48,7 @@ A = {}  # account IDs
 APP = {}  # App tokens
 S = {}  # sessions by title: (agent ID, whose, session ID)
 CASE, N = "", 0
+NAME = "channels"
 
 
 def ok(what, cond, detail=""):
@@ -1029,7 +1030,7 @@ def main():
     root = os.path.dirname(HERE)
     out = next((d for d in (f"{root}/docs/test-runs", f"{root}/../docs/test-runs") if os.path.isdir(d)), None)
     if out:
-        open(f"{out}/{run.lower()}-channels.txt", "w").write("\n".join(P.OUT) + "\n")
+        open(f"{out}/{run.lower()}-{NAME}.txt", "w").write("\n".join(P.OUT) + "\n")
     print(f"failed steps: {P.FAILS}")
     if not os.environ.get("KEEP"):
         subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "down"], capture_output=True)

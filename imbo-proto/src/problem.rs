@@ -73,10 +73,11 @@ pub enum ErrorCode {
     ChannelsChanged,
     NotInGroup,
     LinkClosed,
+    ForwardTooLong,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 69] = [
+    pub const ALL: [ErrorCode; 70] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -146,6 +147,7 @@ impl ErrorCode {
         Self::ChannelsChanged,
         Self::NotInGroup,
         Self::LinkClosed,
+        Self::ForwardTooLong,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -219,6 +221,7 @@ impl ErrorCode {
             Self::ChannelsChanged => "channels-changed",
             Self::NotInGroup => "not-in-group",
             Self::LinkClosed => "link-closed",
+            Self::ForwardTooLong => "forward-too-long",
         }
     }
 
@@ -277,7 +280,7 @@ impl ErrorCode {
             | Self::ChannelsChanged
             | Self::NotInGroup => 409,
             Self::CodeExpired | Self::FileExpired | Self::LinkClosed | Self::QrExpired => 410,
-            Self::FileTooLarge => 413,
+            Self::FileTooLarge | Self::ForwardTooLong => 413,
             Self::ClientOutdated => 426,
             Self::NameRequired
             | Self::InvalidName
@@ -367,6 +370,7 @@ impl ErrorCode {
             Self::ChannelsChanged => "The channels changed meanwhile",
             Self::NotInGroup => "Not everyone is in the group",
             Self::LinkClosed => "This link no longer works",
+            Self::ForwardTooLong => "Too much to forward at once",
         }
     }
 }
