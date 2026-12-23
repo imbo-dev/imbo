@@ -18,10 +18,10 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Adapter, Connected, Found, Install, Paste, PastedImage, edit_json, env, object, on_path,
-    put_back, run, server_env, set_key, write_text,
+    Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, edit_json, env, object,
+    on_path, put_back, run, server_env, set_key, write_text,
 };
-use crate::paths::{Home, exe, tilde, user_home};
+use crate::paths::{Home, exe, user_home};
 use crate::render;
 
 /// The oldest version Imbo was tried with.
@@ -165,18 +165,23 @@ impl Adapter for Codewhale {
         &["codewhale", "codew"]
     }
 
-    fn consent(&self) -> Option<String> {
-        (!control_socket_on()).then(|| {
-            "Turn on Codewhale's control socket? Messages come in through it. While it is on, every program running as you on this computer can put messages into your Codewhale sessions".into()
+    fn more(&self, _home: &Home) -> Option<More> {
+        (!control_socket_on()).then(|| More {
+            question: "Turn on Codewhale's control socket? Messages come in through it. While it is on, every program running as you on this computer can put messages into your Codewhale sessions".into(),
+            change: (config_file(), "control_socket.enabled = true".into()),
+            optional: false,
+            unset: "",
         })
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Codewhale  {}  servers.imbo; {}  control_socket.enabled, tools.always_load",
-            tilde(&mcp_file()),
-            tilde(&config_file())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (mcp_file(), "servers.imbo".into()),
+            (
+                config_file(),
+                "control_socket.enabled, tools.always_load".into(),
+            ),
+        ]
     }
 
     fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {

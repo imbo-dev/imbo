@@ -24,6 +24,7 @@ pub mod qwen;
 mod sockets;
 pub mod zcode;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -342,6 +343,22 @@ pub enum Over {
     There(bool),
 }
 
+/// A file or folder connecting a tool changes, and what in it.
+pub type Change = (PathBuf, String);
+
+/// A setting that changes more than Imbo, which the person says yes to on
+/// its own.
+pub struct More {
+    /// As `imbo setup` asks it.
+    pub question: String,
+    /// Where it is written, and what.
+    pub change: Change,
+    /// Without it the tool connects too, and `unset` says what it is like.
+    /// Otherwise `connect` makes the change.
+    pub optional: bool,
+    pub unset: &'static str,
+}
+
 pub trait Adapter: Send + Sync {
     /// Tool ID, the part before `:` in an actor.
     fn id(&self) -> &'static str;
@@ -622,27 +639,23 @@ pub trait Adapter: Send + Sync {
     /// A name other programs go by too, like `agent`, needs the path.
     fn processes(&self) -> &'static [&'static str];
 
-    /// A setting of the tool that Imbo needs and that changes more than
-    /// Imbo, as the question `imbo setup` asks before it connects the tool;
-    /// without a yes the tool is skipped. `None` when there is none, or it
-    /// is on already.
-    fn consent(&self) -> Option<String> {
+    /// What else to ask about before Imbo is connected; `None` when there is
+    /// nothing, or it is that way already.
+    fn more(&self, _home: &Home) -> Option<More> {
         None
     }
 
-    /// One line on what connecting changes, shown before it's done
-    /// (ADR-013).
-    fn changes(&self) -> String;
+    /// Make the change of an optional `more`; the text is what it is like
+    /// now.
+    fn set_more(&self, _home: &Home) -> Result<&'static str, String> {
+        Ok("")
+    }
+
+    /// What connecting changes, shown before it's done (ADR-013).
+    fn changes(&self) -> Vec<Change>;
 
     /// Connect Imbo and let its tools run without asking each time.
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String>;
-
-    /// Asked in `imbo setup` once the tool is connected, not when `imbo
-    /// update` reconnects it; `interactive` when there is a terminal to ask
-    /// in. Returns a note to show.
-    fn after_connect(&self, _home: &Home, _interactive: bool) -> std::io::Result<Option<String>> {
-        Ok(None)
-    }
 
     /// Undo `connect`; `bin` is `None` when the tool isn't installed any more.
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
@@ -654,32 +667,54 @@ pub trait Adapter: Send + Sync {
 pub fn runs_inside(pid: u32) -> Option<&'static str> {
     std::iter::once(pid)
         .chain(crate::procs::ancestors_of(pid))
-        .find_map(|p| {
-            let mut args = crate::procs::args(p).into_iter();
-            let called = args.next();
-            // A script's program is its interpreter; the script comes next.
-            let script = args
-                .find(|a| !a.starts_with("--"))
-                .filter(|a| a.starts_with('/'));
-            let mut programs: Vec<PathBuf> = [called, script, crate::procs::name(p)]
-                .into_iter()
-                .flatten()
-                .map(PathBuf::from)
-                .chain(crate::procs::exe(p))
-                .collect();
-            // The path behind a link shows what a command belongs to.
-            let behind: Vec<_> = programs
-                .iter()
-                .filter(|p| p.is_absolute())
-                .filter_map(|p| std::fs::canonicalize(p).ok())
-                .collect();
-            programs.extend(behind);
-            tool_of(&programs)
-        })
+        .find_map(program_of)
+        .map(|a| a.name())
+}
+
+/// How many windows each tool (by ID) has open in terminals here, whether or
+/// not Imbo is connected to it.
+pub fn windows() -> HashMap<&'static str, u32> {
+    let mut n = HashMap::new();
+    for pid in crate::procs::pids() {
+        if !crate::procs::in_a_terminal(pid) {
+            continue;
+        }
+        if let Some(a) = program_of(pid) {
+            let part = |p: &u32| program_of(*p).is_some_and(|b| b.id() == a.id());
+            if !crate::procs::ancestors_of(pid).iter().any(part) {
+                *n.entry(a.id()).or_default() += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The tool whose program process `pid` runs.
+fn program_of(pid: u32) -> Option<&'static dyn Adapter> {
+    let mut args = crate::procs::args(pid).into_iter();
+    let called = args.next();
+    // A script's program is its interpreter; the script comes next.
+    let script = args
+        .find(|a| !a.starts_with("--"))
+        .filter(|a| a.starts_with('/'));
+    let mut programs: Vec<PathBuf> = [called, script, crate::procs::name(pid)]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .chain(crate::procs::exe(pid))
+        .collect();
+    // The path behind a link shows what a command belongs to.
+    let behind: Vec<_> = programs
+        .iter()
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    programs.extend(behind);
+    tool_of(&programs)
 }
 
 /// The tool that one of `programs`, a name or a path each, belongs to.
-fn tool_of(programs: &[PathBuf]) -> Option<&'static str> {
+fn tool_of(programs: &[PathBuf]) -> Option<&'static dyn Adapter> {
     let is = |p: &Path, known: &str| match known.strip_prefix('/') {
         Some(_) => p.to_string_lossy().contains(known),
         None => p.file_stem().is_some_and(|s| s == known),
@@ -689,7 +724,7 @@ fn tool_of(programs: &[PathBuf]) -> Option<&'static str> {
             let known = a.processes();
             programs.iter().any(|p| known.iter().any(|k| is(p, k)))
         })
-        .map(|a| a.name())
+        .copied()
 }
 
 /// `IMBO_FAULT_INJECT=claude-code,codex` (tool IDs) makes those tools'
@@ -707,11 +742,11 @@ pub fn fault(tool: &str) -> bool {
 
 /// Run a tool's command; the error is the last line it printed.
 fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
-    match Command::new(cmd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
+    const LIMIT: Duration = Duration::from_secs(60);
+    let mut cmd = Command::new(cmd);
+    // A script's interpreter can be in the same new folder as the tool.
+    cmd.args(args).env("PATH", crate::paths::path());
+    match crate::service::within(cmd, LIMIT) {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
             let mut e = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1617,7 +1652,7 @@ mod tests {
                     None => format!("/somewhere/{known}"),
                 };
                 assert_eq!(
-                    tool_of(&[program.clone().into()]),
+                    tool_of(&[program.clone().into()]).map(|a| a.name()),
                     Some(a.name()),
                     "{program}"
                 );
@@ -1641,7 +1676,8 @@ mod tests {
                 Some("Command Code"),
             ),
         ] {
-            assert_eq!(tool_of(&[program.into()]), tool, "{program}");
+            let found = tool_of(&[program.into()]).map(|a| a.name());
+            assert_eq!(found, tool, "{program}");
         }
     }
 

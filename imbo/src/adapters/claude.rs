@@ -20,7 +20,7 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Adapter, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
     Registration, changed, clean_argv, command, env, hook_command, on_path, other, run, server_env,
 };
 use crate::local::Local;
@@ -542,11 +542,14 @@ impl Adapter for Claude {
         &["claude", "/@anthropic-ai/claude-code/", "/claude/versions/"]
     }
 
-    fn changes(&self) -> String {
-        format!(
-            "Claude Code  {}  plugin imbo; {CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it",
-            tilde(&settings())
-        )
+    fn changes(&self) -> Vec<Change> {
+        vec![
+            (config_dir().join("plugins"), "plugin imbo".into()),
+            (
+                settings(),
+                format!("{CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it"),
+            ),
+        ]
     }
 
     /// The plugin brings the MCP server and the hooks; the allow rule
@@ -859,6 +862,7 @@ fn plugin_args() -> Vec<String> {
 
 /// Run `cmd` with the config directory `dir`, as no session.
 fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
+    cmd.env("PATH", crate::paths::path());
     if dir == default_dir() {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     } else {
