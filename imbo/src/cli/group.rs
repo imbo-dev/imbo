@@ -262,7 +262,10 @@ async fn search(query: String) -> anyhow::Result<()> {
             "{}  {}  {}  {}  {}",
             ui::s(ui::text(), format!("#{}", g.id)),
             ui::heading(&g.name),
-            ui::dim(format!("{} members", g.member_count)),
+            ui::dim(match g.member_count {
+                1 => "1 member".into(),
+                n => format!("{n} members"),
+            }),
             ui::dim(format!("owner {}", g.owner.name)),
             ui::s(ui::warn(), mark)
         );

@@ -182,9 +182,11 @@ def tc340():
     got = [sub("t340a@imbo.test", bad) for _ in range(5)]
     last = sub("t340a@imbo.test", k2)
     email = call("GET", "/v1/me", bearer=a)[1]["account"]["email"]
+    left = [x[1]["detail"] for x in got[:4]]
     ok = (s0 == 202 and all(x[0] == 400 and typ(x[1]) == "/errors/code-invalid" for x in got[:4])
+          and left == ["Wrong code. 4 tries left.", "Wrong code. 3 tries left.", "Wrong code. 2 tries left.", "Wrong code. 1 try left."]
           and got[4][0] == 429 and typ(got[4][1]) == "/errors/code-locked" and last[0] in (400, 429) and email == "alice@imbo.test")
-    check(340, 4, "locked", ok, f"{s0} {[x[0] for x in got]} {last} {email}")
+    check(340, 4, "locked", ok, f"{s0} {[x[0] for x in got]} {left} {last} {email}")
     s, b = ask_code("t340b@imbo.test")
     l_code = code_of("t340b@imbo.test")
     s2, b2 = sub("t340b@imbo.test", l_code)

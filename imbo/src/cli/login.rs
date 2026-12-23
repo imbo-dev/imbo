@@ -226,7 +226,7 @@ pub async fn sign_in(
             Err(p) if p.is(ErrorCode::CodeInvalid) => {
                 let left = p
                     .attempts_left
-                    .map(|n| format!(" · {n} tries left"))
+                    .map(|n| format!(" · {n} {} left", if n == 1 { "try" } else { "tries" }))
                     .unwrap_or_default();
                 sp.error(format!("Wrong code{left}"));
                 code = ask_code()?;

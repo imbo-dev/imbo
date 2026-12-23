@@ -274,9 +274,10 @@ async fn check_code(st: &St, email: &str, account: Option<i32>, code: &str) -> A
             ));
         }
         let left = (MAX_ATTEMPTS - attempts) as u32;
+        let tries = if left == 1 { "try" } else { "tries" };
         return Err(err(
             ErrorCode::CodeInvalid,
-            format!("Wrong code. {left} tries left."),
+            format!("Wrong code. {left} {tries} left."),
         )
         .attempts_left(left));
     }
