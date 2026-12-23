@@ -16,6 +16,7 @@ pub mod topic;
 mod wait;
 
 use imbo_proto::Problem;
+use imbo_proto::api::MeResponse;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -36,6 +37,25 @@ impl std::error::Error for Reported {}
 
 /// Where the person can show that it is them.
 const IN_THE_APP: &str = "in Imbo on your phone, in the web app or in the desktop app";
+
+/// Whether the server takes a terminal here for the person.
+async fn trusted() -> anyhow::Result<bool> {
+    Ok(api_as::<MeResponse>("GET", "/v1/me", None).await?.trusted)
+}
+
+/// Stops at what a terminal can't do on its own, unless the server takes it
+/// for the person.
+async fn only_you(what: &str) -> anyhow::Result<()> {
+    if !trusted().await? {
+        return stop(format!("Only you can {what}: do it {IN_THE_APP}."));
+    }
+    if !matches!(env_actor(), Ok(None)) {
+        return stop(format!(
+            "Only you can {what}: type it yourself, in a terminal outside any agent session."
+        ));
+    }
+    Ok(())
+}
 
 fn stop<T>(why: impl AsRef<str>) -> anyhow::Result<T> {
     ui::error_line(why.as_ref());

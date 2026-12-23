@@ -102,6 +102,10 @@ pub struct MeResponse {
     /// Absent from servers older than 0.2.7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessView>,
+    /// The server takes a terminal for the person (`IMBO_TRUST_TERMINAL`);
+    /// only told to a computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
 }
 
 /// Whether the account may send and receive (RULE-007).
