@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{AskContent, MessageView};
 use imbo_proto::local::{LocalFile, LocalRequest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use super::{
     Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
-    Registration, clean_argv, env, hook_command, on_path, run, server_env,
+    Registration, changed, clean_argv, env, hook_command, on_path, run, server_env, shown, visible,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -136,6 +136,13 @@ impl Adapter for Claude {
                 &now,
             );
             r.session_id = now;
+        }
+        // Its hooks aren't given the socket its tool process has.
+        if r.messaging_socket.is_none()
+            && let Some(s) = map.get(&r.session_id).filter(|s| s.pid == r.pid)
+        {
+            r.messaging_socket = s.socket.clone();
+            r.messaging_token = s.token.clone();
         }
         let failures = match map.get(&r.session_id) {
             Some(s)
@@ -401,6 +408,31 @@ impl Adapter for Claude {
         ))
     }
 
+    fn asked(
+        &self,
+        name: &str,
+        input: &Value,
+        folder: Option<&Path>,
+    ) -> Option<(&'static str, AskContent)> {
+        asked(name, input, folder)
+    }
+
+    fn opened_in(&self, transcript: &Path) -> Option<PathBuf> {
+        let file = std::fs::File::open(transcript).ok()?;
+        std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| l.contains("\"cwd\""))
+            .find_map(|l| {
+                let v: Value = serde_json::from_str(&l).ok()?;
+                v["cwd"].as_str().map(PathBuf::from)
+            })
+    }
+
+    fn refused(&self, transcript: &Path, name: &str, input: &Value) -> bool {
+        refused(transcript, name, input)
+    }
+
     fn endpoints(&self, folder: &Folder) -> Vec<String> {
         const BASE: &str = "ANTHROPIC_BASE_URL";
         let mine = folder.path.join(".claude");
@@ -443,7 +475,7 @@ impl Adapter for Claude {
         )
     }
 
-    /// The plugin brings the MCP server and the prompt hook; the allow rule
+    /// The plugin brings the MCP server and the hooks; the allow rule
     /// lets its tools run without asking (ADR-013), and `crossSessionInbound`
     /// lets Imbo's messages in without asking (ADR-055).
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
@@ -458,7 +490,7 @@ impl Adapter for Claude {
             )
         });
         Ok(Connected {
-            detail: "plugin imbo: tools + prompt hook",
+            detail: "plugin imbo: tools + prompt and permission hooks",
             warning,
         })
     }
@@ -999,13 +1031,16 @@ pub fn write_plugin(home: &Home, root: &Path) -> anyhow::Result<()> {
         "args": ["mcp"],
         "env": server_env(home, imbo_proto::TOOL_CLAUDE),
     });
-    let hook_cmd = hook_command(home, "hook prompt");
     let mcp = json!({ "mcpServers": { "imbo": server } });
     std::fs::write(root.join(".mcp.json"), serde_json::to_string_pretty(&mcp)?)?;
     let hooks = json!({
         "hooks": {
             "UserPromptSubmit": [
-                { "hooks": [ { "type": "command", "command": hook_cmd, "timeout": 10 } ] }
+                { "hooks": [ { "type": "command", "command": hook_command(home, "hook prompt"), "timeout": 10 } ] }
+            ],
+            // As long as its own prompt may stay open.
+            "PermissionRequest": [
+                { "matcher": "*", "hooks": [ { "type": "command", "command": hook_command(home, "hook ask"), "timeout": 86400 } ] }
             ]
         }
     });
@@ -1240,14 +1275,106 @@ fn one_off() -> bool {
     env("CLAUDE_CODE_ENTRYPOINT").is_some_and(|e| e.starts_with("sdk-"))
 }
 
-/// `imbo hook prompt`: Claude Code's UserPromptSubmit hook (API-LOCAL-003).
-/// Hands unread messages to the session as additional context when live
-/// insertion isn't working. Never blocks the prompt: any failure exits 0
-/// with no output.
-pub async fn prompt_hook(event: String) -> anyhow::Result<()> {
-    if event != "prompt" {
-        return Ok(());
+/// What its PermissionRequest hook is given, as the person sees it. Its
+/// questions and plans take more than a yes or no.
+fn asked(name: &str, input: &Value, folder: Option<&Path>) -> Option<(&'static str, AskContent)> {
+    let text = |k: &str| input[k].as_str();
+    let files = |path: &str, before: &str, after: &str| {
+        let path = PathBuf::from(path);
+        let content = AskContent {
+            files: vec![changed(&path, folder, before, after)],
+            ..Default::default()
+        };
+        Some(("edit", content))
+    };
+    match name {
+        "AskUserQuestion" | "ExitPlanMode" => None,
+        "Bash" => {
+            let (command, more) = shown(text("command")?);
+            let content = AskContent {
+                command: Some(command),
+                why: text("description").map(visible),
+                more,
+                ..Default::default()
+            };
+            Some(("command", content))
+        }
+        "Edit" => files(text("file_path")?, text("old_string")?, text("new_string")?),
+        "Write" => {
+            let path = text("file_path")?;
+            let before = std::fs::read(path).unwrap_or_default();
+            files(path, &String::from_utf8_lossy(&before), text("content")?)
+        }
+        _ => {
+            let tool = name.strip_prefix("mcp__").unwrap_or(name);
+            let given = input.as_object().into_iter().flatten();
+            let given = given.map(|(k, v)| match v.as_str() {
+                Some(s) => format!("\n{k}: {s}"),
+                None => format!("\n{k}: {v}"),
+            });
+            let (text, more) = shown(&format!(
+                "{}{}",
+                tool.replace("__", " · "),
+                given.collect::<String>()
+            ));
+            let content = AskContent {
+                text: Some(text),
+                more,
+                ..Default::default()
+            };
+            Some(("other", content))
+        }
     }
+}
+
+/// Whether the last `name` with this input in the transcript was turned
+/// down at its prompt.
+fn refused(transcript: &Path, name: &str, input: &Value) -> bool {
+    let is_this = |b: &Value| {
+        // The hook is given defaults the transcript leaves out.
+        let given = b["input"].as_object();
+        b["type"] == "tool_use"
+            && b["name"] == name
+            && given.is_some_and(|g| g.iter().all(|(k, v)| input.get(k) == Some(v)))
+    };
+    // Newest first, so a call's result comes before the call.
+    let mut turned_down = vec![];
+    for v in last_lines(transcript) {
+        for b in v["message"]["content"].as_array().into_iter().flatten() {
+            let how = v["toolUseResult"].as_str().unwrap_or_default();
+            if b["type"] == "tool_result" && how.starts_with("User rejected") {
+                turned_down.push(b["tool_use_id"].clone());
+            } else if is_this(b) {
+                return turned_down.contains(&b["id"]);
+            }
+        }
+    }
+    false
+}
+
+/// The last lines of a transcript, the newest first.
+fn last_lines(transcript: &Path) -> Vec<Value> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL: i64 = 1024 * 1024;
+    let read = || {
+        let mut f = std::fs::File::open(transcript)?;
+        if f.metadata()?.len() > TAIL as u64 {
+            f.seek(SeekFrom::End(-TAIL))?;
+        }
+        let mut bytes = vec![];
+        f.read_to_end(&mut bytes)?;
+        std::io::Result::Ok(bytes)
+    };
+    read()
+        .unwrap_or_default()
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .collect()
+}
+
+/// Claude Code's own hook, `None` when another tool runs it or for a run
+/// that isn't a session: what it was given.
+fn hook_input() -> Option<Value> {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let input = serde_json::from_str::<Value>(&input).unwrap_or_default();
@@ -1258,11 +1385,17 @@ pub async fn prompt_hook(event: String) -> anyhow::Result<()> {
             .iter()
             .any(|v| env(v).is_some())
     {
-        return Ok(());
+        return None;
     }
-    if one_off() {
+    (!one_off()).then_some(input)
+}
+
+/// `imbo hook prompt` and `imbo hook ask`. Never in the way: whatever fails
+/// exits 0 with no output.
+pub async fn hook(event: &str) -> anyhow::Result<()> {
+    let Some(input) = hook_input() else {
         return Ok(());
-    }
+    };
     let session_id = input["session_id"]
         .as_str()
         .map(str::to_string)
@@ -1270,6 +1403,61 @@ pub async fn prompt_hook(event: String) -> anyhow::Result<()> {
     let Some(session_id) = session_id else {
         return Ok(());
     };
+    match event {
+        "prompt" => prompt_hook(session_id).await,
+        "ask" => ask_hook(session_id, input).await,
+        _ => Ok(()),
+    }
+}
+
+/// Its PermissionRequest hook (FLOW-ASK): waits as long as the prompt is
+/// open, and answers it when the owner does so elsewhere.
+async fn ask_hook(session_id: String, mut input: Value) -> anyhow::Result<()> {
+    let r = registration(session_id.clone());
+    let session = LocalRequest::Register {
+        tool: imbo_proto::TOOL_CLAUDE.into(),
+        session_id: r.session_id,
+        messaging_socket: r.messaging_socket,
+        messaging_token: r.messaging_token,
+        pid: r.pid,
+        config_dir: r.config_dir,
+    };
+    let helper = input["agent_id"].as_str().map(String::from);
+    let transcript = input["transcript_path"].as_str().map(PathBuf::from);
+    let ask = LocalRequest::Ask {
+        ask_id: uuid::Uuid::now_v7(),
+        tool: imbo_proto::TOOL_CLAUDE.into(),
+        name: input["tool_name"].as_str().unwrap_or_default().into(),
+        input: input["tool_input"].take(),
+        transcript: transcript.map(|t| match &helper {
+            // A helper's record is beside the session's.
+            Some(id) => t
+                .with_extension("")
+                .join(format!("subagents/agent-{id}.jsonl")),
+            None => t,
+        }),
+        helper: helper.is_some(),
+        session_id,
+    };
+    let decision = match Local::new().ask(&session, &ask).await {
+        Some(true) => json!({ "behavior": "allow" }),
+        Some(false) => json!({ "behavior": "deny", "message": REFUSED }),
+        None => return Ok(()),
+    };
+    let out = json!({
+        "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }
+    });
+    println!("{out}");
+    Ok(())
+}
+
+/// Told to the session when its owner says no from elsewhere.
+const REFUSED: &str =
+    "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
+
+/// Its UserPromptSubmit hook (API-LOCAL-003): hands unread messages to the
+/// session as additional context when live insertion isn't working.
+async fn prompt_hook(session_id: String) -> anyhow::Result<()> {
     let req = LocalRequest::HookPrompt {
         tool: imbo_proto::TOOL_CLAUDE.into(),
         session_id,
@@ -1319,6 +1507,32 @@ mod tests {
             token: socket.map(String::from),
             failures: 0,
         }
+    }
+
+    #[test]
+    fn a_no_at_the_prompt_is_told_from_an_earlier_one() {
+        let path = std::env::temp_dir().join(format!("imbo-refused-{}", std::process::id()));
+        let call = |id: &str| {
+            json!({ "message": { "content": [
+                { "type": "tool_use", "id": id, "name": "Edit", "input": { "file_path": "/a", "old_string": "x" } }
+            ] } })
+        };
+        let no = |id: &str| {
+            json!({ "toolUseResult": "User rejected tool use", "message": { "content": [
+                { "type": "tool_result", "tool_use_id": id, "is_error": true }
+            ] } })
+        };
+        let input = json!({ "file_path": "/a", "old_string": "x", "replace_all": false });
+        let after = |lines: &[Value]| {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(&path, text).unwrap();
+            refused(&path, "Edit", &input)
+        };
+        assert!(after(&[call("1"), no("1")]));
+        assert!(!after(&[call("1"), no("1"), call("2")]));
+        assert!(!after(&[call("1")]));
+        assert!(!refused(Path::new("/nowhere"), "Edit", &input));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

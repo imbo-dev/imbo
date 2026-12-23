@@ -35,6 +35,10 @@ impl Entry {
         }
     }
 
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
     fn presence(&self) -> PresenceItem {
         PresenceItem {
             tool: self.tool.clone(),

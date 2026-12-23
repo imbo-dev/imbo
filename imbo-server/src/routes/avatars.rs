@@ -17,7 +17,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::groups::{not_manager, require_member, role_locked};
-use crate::auth::Caller;
+use crate::auth::{Caller, revoked};
 use crate::avatar;
 use crate::error::{ApiResult, err, rate_limited};
 use crate::state::St;
@@ -134,7 +134,7 @@ pub async fn set_mine(
             .fetch_one(&mut *tx)
             .await?;
     if deleted {
-        return Err(err(ErrorCode::Unauthorized, "This account was deleted."));
+        return Err(revoked("This account was deleted."));
     }
     let id = avatar::insert(&mut tx, jpeg).await?;
     sqlx::query("UPDATE accounts SET avatar_id = $2 WHERE id = $1")

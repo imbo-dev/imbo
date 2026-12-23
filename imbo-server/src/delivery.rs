@@ -52,6 +52,9 @@ pub fn spawn_tasks(st: St) {
             if let Err(e) = file_cleanup(&st).await {
                 warn!(error = %e, "file.cleanup");
             }
+            if let Err(e) = crate::asks::sweep(&st).await {
+                warn!(error = %e, "ask.cleanup");
+            }
             // Reports closed a year ago go, with what was copied into them (ADR-039).
             match sqlx::query(
                 "DELETE FROM reports WHERE status <> 'open' AND resolved_at < now() - interval '1 year'",

@@ -90,6 +90,37 @@ pub enum LocalRequest {
         session_id: String,
         report: JobReport,
     },
+    /// A tool asks before it runs a command or changes files (FLOW-ASK).
+    /// The connection stays open until the daemon answers with one
+    /// `AskReply` line. The hook asks again as the same `ask_id` when the
+    /// daemon restarts.
+    Ask {
+        ask_id: uuid::Uuid,
+        tool: String,
+        session_id: String,
+        /// The tool's own name for what it is about to use, and what it
+        /// gives it.
+        name: String,
+        input: Value,
+        /// A helper the session started asks, not the session itself.
+        #[serde(default)]
+        helper: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<PathBuf>,
+    },
+    /// The desktop App answers one of this computer's asks; `always` lets
+    /// sessions in that folder run commands and change its files from now
+    /// on.
+    AnswerAsk {
+        ask_id: uuid::Uuid,
+        allow: bool,
+        #[serde(default)]
+        always: bool,
+    },
+    /// Ask before everything in this folder again.
+    AskAgain {
+        folder: PathBuf,
+    },
     /// Pin a session that has no live tool behind it (tests and demos).
     FakeSession {
         tool: String,
@@ -179,6 +210,13 @@ pub struct ListenerStatus {
     pub handed: bool,
 }
 
+/// How an ask ended; `None` leaves it to the tool's own prompt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<bool>,
+}
+
 /// `imbo status` payload.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -203,6 +241,9 @@ pub struct DaemonStatus {
     /// The server's minimum client version, when this one is older (REQ-048).
     #[serde(default)]
     pub min_version: Option<String>,
+    /// Folders whose sessions no longer ask first.
+    #[serde(default)]
+    pub free_folders: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -9,6 +9,13 @@ use crate::api::{
 
 /// Close code: token invalid or revoked; the daemon stops reconnecting.
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
+
+/// Why a sign-in ended: the `reason` of an `unauthorized` problem and of a
+/// 4401 close on `/v1/events`. An app keeps what it stored when its sign-in
+/// only ran out, and deletes it when the sign-in was taken away.
+pub const SIGN_IN_EXPIRED: &str = "expired";
+/// Signed out from elsewhere, banned, deleted, or never heard of.
+pub const SIGN_IN_REVOKED: &str = "revoked";
 /// Close code: the same device opened a second connection.
 pub const CLOSE_REPLACED: u16 = 4409;
 
@@ -47,6 +54,9 @@ pub enum ClientFrame {
         programs: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         jobs: Vec<Uuid>,
+        /// What its sessions wait for its owner to allow.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asks: Vec<Uuid>,
     },
     Presence {
         sessions: Vec<PresenceItem>,
@@ -100,6 +110,29 @@ pub enum ClientFrame {
     JobStuck {
         job_id: Uuid,
         content: JobContent,
+    },
+    /// A session waits for its owner's yes or no (FLOW-ASK). Sent again
+    /// after a reconnect.
+    Ask {
+        ask_id: Uuid,
+        tool: String,
+        session_id: String,
+        about: String,
+        content: serde_json::Value,
+        /// `content` is only the start of it.
+        partial: bool,
+    },
+    /// The owner's answer reached the tool.
+    AskHeard {
+        ask_id: Uuid,
+    },
+    /// It was answered on this computer, `by` `terminal` or `desktop`;
+    /// without `allow` the tool stopped waiting and nobody answered.
+    AskOver {
+        ask_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow: Option<bool>,
+        by: String,
     },
 }
 
@@ -176,5 +209,10 @@ pub enum ServerFrame {
     /// The job is over: close its session.
     JobStop {
         job_id: Uuid,
+    },
+    /// The owner's answer to an `ask`.
+    AskAnswer {
+        ask_id: Uuid,
+        allow: bool,
     },
 }

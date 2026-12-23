@@ -20,7 +20,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::Body;
-use crate::auth::Caller;
+use crate::auth::{Caller, revoked};
 use crate::billing;
 use crate::delivery;
 use crate::error::{ApiError, ApiResult, err, rate_limited};
@@ -790,10 +790,10 @@ pub async fn write(
             .fetch_one(&mut *tx)
             .await?;
     if deleted {
-        return Err(err(ErrorCode::Unauthorized, "This account was deleted."));
+        return Err(revoked("This account was deleted."));
     }
     if banned {
-        return Err(err(ErrorCode::Unauthorized, "This account was banned."));
+        return Err(revoked("This account was banned."));
     }
     let to = match target {
         Target::Direct { peer, agent } => to_session(tx, c, peer, agent).await?,

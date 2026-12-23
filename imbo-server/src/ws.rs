@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::asks;
 use crate::auth::Caller;
 use crate::delivery;
 use crate::hub::Outbound;
@@ -127,6 +128,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             spawn,
             programs,
             jobs,
+            asks,
         } => {
             st.hub.set_spawn(caller.device_id, spawn);
             sqlx::query(
@@ -169,6 +171,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             st.wakes.online(&online);
             delivery::kick(st, online);
             jobs::computer::hello(st, caller, &programs, &jobs).await?;
+            asks::hello(st, caller, &asks).await?;
             // A computer without open sessions is news too.
             st.events.send(caller.account_id, "agents");
         }
@@ -224,6 +227,21 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             jobs::computer::stuck(st, caller, job_id, content.question)
                 .await
                 .map_err(|e| anyhow::anyhow!(e.0.detail))?;
+        }
+        ClientFrame::Ask {
+            ask_id,
+            tool,
+            session_id,
+            about,
+            content,
+            partial,
+        } => {
+            let from = (tool.as_str(), session_id.as_str());
+            asks::asked(st, caller, ask_id, from, &about, (&content, partial)).await?;
+        }
+        ClientFrame::AskHeard { ask_id } => asks::heard(st, caller, ask_id).await?,
+        ClientFrame::AskOver { ask_id, allow, by } => {
+            asks::over(st, caller, ask_id, allow, &by).await?;
         }
     }
     Ok(())

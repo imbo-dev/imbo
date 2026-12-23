@@ -13,6 +13,7 @@ mod mcp;
 mod names;
 mod net;
 mod paths;
+mod person;
 mod procs;
 mod render;
 mod service;

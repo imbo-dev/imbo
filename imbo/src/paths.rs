@@ -87,6 +87,10 @@ impl Home {
     pub fn programs_path(&self) -> PathBuf {
         self.dir.join("programs.json")
     }
+    /// The folders whose sessions no longer ask first.
+    pub fn free_folders_path(&self) -> PathBuf {
+        self.dir.join("free-folders.json")
+    }
     /// What numbers the folders sessions are opened in: random, made on
     /// first use and never sent, so a number says nothing about its path.
     pub fn folders_key(&self) -> String {

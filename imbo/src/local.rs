@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use imbo_proto::local::{LocalRequest, LocalResponse, WaitReply};
+use imbo_proto::local::{AskReply, LocalRequest, LocalResponse, WaitReply};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -201,6 +201,42 @@ impl Local {
             }
             let _ = w.write_all(b"printed\n").await;
             return Ok(Heard::Messages);
+        }
+    }
+
+    /// FLOW-ASK: wait for the answer to `ask`; `None` leaves it to the
+    /// tool's own prompt. `session` registers who asks: a daemon that just
+    /// restarted may not know it yet.
+    pub async fn ask(&self, session: &LocalRequest, ask: &LocalRequest) -> Option<bool> {
+        /// The daemon is back from a restart within this time.
+        const BACK_WITHIN: Duration = Duration::from_secs(60);
+        let mut both = serde_json::to_vec(session).unwrap_or_default();
+        both.push(b'\n');
+        both.extend(serde_json::to_vec(ask).unwrap_or_default());
+        both.push(b'\n');
+        let mut stream = self
+            .connect_or_start(Duration::from_millis(1500))
+            .await
+            .ok()?;
+        loop {
+            if stream.write_all(&both).await.is_ok() {
+                let mut lines = BufReader::new(&mut stream).lines();
+                if let Ok(Some(_registered)) = lines.next_line().await
+                    && let Ok(Some(answer)) = lines.next_line().await
+                {
+                    return serde_json::from_str::<AskReply>(&answer).ok()?.allow;
+                }
+            }
+            let deadline = tokio::time::Instant::now() + BACK_WITHIN;
+            stream = loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(s) = self.connect().await {
+                    break s;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return None;
+                }
+            };
         }
     }
 

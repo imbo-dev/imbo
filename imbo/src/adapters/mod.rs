@@ -28,7 +28,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{AskContent, AskFile, MessageView};
 use imbo_proto::local::{ListenerStatus, LocalFile, LocalRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -513,6 +513,31 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(None))
     }
 
+    /// What a session opened in `folder` wants to do, from the tool's name
+    /// for it and what it is given: one of [`imbo_proto::api::ASKS`], and
+    /// how to show it (FLOW-ASK). `None` for what only the tool's own prompt
+    /// can take an answer to.
+    fn asked(
+        &self,
+        _name: &str,
+        _input: &Value,
+        _folder: Option<&Path>,
+    ) -> Option<(&'static str, AskContent)> {
+        None
+    }
+
+    /// The folder the session with this record was opened in. Its process
+    /// may have moved on since: the agent can take it to another worktree.
+    fn opened_in(&self, _transcript: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// Whether its record says the person said no to this in the tool's own
+    /// prompt.
+    fn refused(&self, _transcript: &Path, _name: &str, _input: &Value) -> bool {
+        false
+    }
+
     /// Addresses of the model services it is set to use in `folder`,
     /// besides its own maker's.
     fn endpoints(&self, _folder: &Folder) -> Vec<String> {
@@ -642,6 +667,90 @@ pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
     let home = crate::paths::user_home();
     let home = std::fs::canonicalize(&home).unwrap_or(home);
     (!home.starts_with(&p)).then_some(p)
+}
+
+/// Characters of a command shown to the person who allows it.
+const SHOWN: usize = 8000;
+
+/// The start of `text`, and how many characters are left out.
+fn shown(text: &str) -> (String, Option<u32>) {
+    match text.char_indices().nth(SHOWN) {
+        Some((at, _)) => (
+            visible(&text[..at]),
+            Some(text[at..].chars().count().try_into().unwrap_or(u32::MAX)),
+        ),
+        None => (visible(text), None),
+    }
+}
+
+/// `text` with every character that can't be seen, or that turns the rest
+/// around, written as `⟨U+202E⟩`: the person allows what they read, and the
+/// tool does what is there.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unseen(c) {
+            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The joiners U+200C and U+200D stay as they are: emoji and several
+/// scripts are written with them.
+fn unseen(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{AD}'
+        | '\u{61C}'
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{180E}'
+        | '\u{200B}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{E0000}'..='\u{E007F}' => true,
+        _ => c.is_control(),
+    }
+}
+
+/// A changed file and its lines, `path` as people write it from `folder`.
+fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> AskFile {
+    // Only a file that is already there has a real path of its own.
+    let real = std::fs::canonicalize(path).or_else(|_| {
+        let (dir, name) = (path.parent(), path.file_name());
+        let dir = std::fs::canonicalize(dir.unwrap_or(path))?;
+        std::io::Result::Ok(dir.join(name.unwrap_or_default()))
+    });
+    let real = real.unwrap_or_else(|_| path.into());
+    let (removed, added) = lines_changed(before, after);
+    let path = match folder.and_then(|f| real.strip_prefix(f).ok()) {
+        Some(inside) => inside.display().to_string(),
+        None => crate::paths::tilde(&real),
+    };
+    AskFile {
+        path: visible(&path),
+        added,
+        removed,
+    }
+}
+
+/// Lines taken out of and put into `before` to make `after`, but for those
+/// both start and end with.
+fn lines_changed(before: &str, after: &str) -> (u32, u32) {
+    let (a, b): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    let end = a.iter().rev().zip(b.iter().rev());
+    let same = end.take_while(|(x, y)| x == y).count();
+    ((a.len() - same) as u32, (b.len() - same) as u32)
 }
 
 /// `argv` run without the variables that name another session, and with
@@ -1165,6 +1274,40 @@ mod tests {
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
 
     #[test]
+    fn what_cannot_be_seen_is_written_out() {
+        for (text, seen) in [
+            ("rm -rf build\n\tmake", "rm -rf build\n\tmake"),
+            ("echo \u{202E}cod.sh", "echo ⟨U+202E⟩cod.sh"),
+            (
+                "a\u{200B}b\u{FEFF}\u{2066}c\u{E0041}",
+                "a⟨U+200B⟩b⟨U+FEFF⟩⟨U+2066⟩c⟨U+E0041⟩",
+            ),
+            ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
+            ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
+        ] {
+            assert_eq!(super::visible(text), seen);
+        }
+        let (start, more) = super::shown(&"\u{200B}".repeat(super::SHOWN + 5));
+        assert_eq!(
+            (start.matches("⟨U+200B⟩").count(), more),
+            (super::SHOWN, Some(5))
+        );
+    }
+
+    #[test]
+    fn only_the_lines_that_differ_count() {
+        for (before, after, counts) in [
+            ("1\n2\n3\n", "1\ntwo\n2.5\n3\n", (1, 2)),
+            ("", "a\nb\n", (0, 2)),
+            ("a\nb", "", (2, 0)),
+            ("a\na", "a\na\na", (0, 1)),
+            ("same", "same", (0, 0)),
+        ] {
+            assert_eq!(super::lines_changed(before, after), counts, "{before:?}");
+        }
+    }
+
+    #[test]
     fn a_toml_key_is_replaced_and_put_back() {
         let (text, was) = set_key(TOML, "control_socket", "enabled", "true");
         assert_eq!(was.as_deref(), Some("false"));
@@ -1252,6 +1395,13 @@ mod tests {
             assert_eq!(agent("AGENT", off), None);
             assert_eq!(agent("AI_AGENT", off), None);
         }
+    }
+
+    #[test]
+    fn a_long_command_is_cut_between_characters() {
+        assert_eq!(super::shown("好"), ("好".into(), None));
+        let (start, more) = super::shown(&"好".repeat(super::SHOWN + 5));
+        assert_eq!((start.chars().count(), more), (super::SHOWN, Some(5)));
     }
 
     #[test]
