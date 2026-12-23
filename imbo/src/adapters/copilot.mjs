@@ -97,7 +97,9 @@ const ask = (requestId, request) => {
 
 const permission = (type, { requestId, permissionRequest, promptRequest, resolvedByHook, result }) => {
 	if (type === "permission.completed") {
-		asked.get(requestId)?.(result.kind.startsWith("approved") || (result.kind.startsWith("denied") ? false : undefined));
+		// Esc at the prompt is a no as well: it also stops the turn, which
+		// comes back as cancelled.
+		asked.get(requestId)?.(result.kind.startsWith("approved"));
 		asked.delete(requestId);
 	} else if (!resolvedByHook && promptRequest?.kind !== "path") {
 		// The prompt for a path is about the folder, not about what is done
