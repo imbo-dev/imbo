@@ -688,18 +688,24 @@ fn shown(text: &str) -> (String, Option<u32>) {
 /// tool does what is there.
 fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if unseen(c) {
+    let mut before = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        // Emoji and several scripts are written with the joiners; next to an
+        // ASCII character they join nothing.
+        let ascii = |c: Option<char>| c.is_none_or(|c| c.is_ascii());
+        let joins_nothing =
+            matches!(c, '\u{200C}' | '\u{200D}') && (ascii(before) || ascii(rest.peek().copied()));
+        if unseen(c) || joins_nothing {
             out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
         } else {
             out.push(c);
         }
+        before = Some(c);
     }
     out
 }
 
-/// The joiners U+200C and U+200D stay as they are: emoji and several
-/// scripts are written with them.
 fn unseen(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
@@ -1284,6 +1290,8 @@ mod tests {
             ),
             ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
             ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
+            ("npm i lod\u{200D}ash", "npm i lod⟨U+200D⟩ash"),
+            ("می\u{200C}خواهم", "می\u{200C}خواهم"),
         ] {
             assert_eq!(super::visible(text), seen);
         }
