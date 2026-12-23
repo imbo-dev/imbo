@@ -4,7 +4,7 @@ pub(crate) mod auth;
 pub(crate) mod avatars;
 mod billing;
 pub mod channels;
-mod contacts;
+pub(crate) mod contacts;
 mod conversations;
 mod files;
 mod forwards;

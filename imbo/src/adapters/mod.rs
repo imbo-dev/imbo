@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
-use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest};
+use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -639,6 +639,24 @@ pub trait Adapter: Send + Sync {
         Box::pin(std::future::ready(Err(None)))
     }
 
+    /// The folder a closed session goes on in, and the tool's own directory
+    /// it is kept in, from what the tool has written down itself; or why it
+    /// can't go on in a terminal window (FLOW-RESUME). Asked about every
+    /// closed session at once: what takes longer to find out is left to
+    /// `resume`.
+    fn closed(&self, _session_id: &str) -> Result<Folder, NoResume> {
+        Err(NoResume::new(
+            "tool",
+            format!("Imbo can't open {} sessions in a terminal.", self.name()),
+        ))
+    }
+
+    /// What goes on with a session in the window that has come up for it,
+    /// in `folder` from `closed`.
+    fn resume(&self, _folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
+        Err(self.closed(session_id).err().unwrap_or_else(no_record))
+    }
+
     /// What a session `launch_quiet` opened in `folder` is doing; `None`
     /// when the tool doesn't say.
     fn doing<'a>(
@@ -809,8 +827,9 @@ fn tool_of(programs: &[PathBuf]) -> Option<&'static dyn Adapter> {
 /// attachment downloads fail, `slow-upload` holds each upload 55 seconds,
 /// `file-wait` keeps files to send from opening, `lose-ack` drops each
 /// delivery's first ack, `short-stay` counts a Codex session as online
-/// for 10 seconds after its last call and `app-gone` looks for the App every
-/// second (tests of the fallbacks).
+/// for 10 seconds after its last call, `app-gone` looks for the App every
+/// second and `no-window` leaves the file that opens a terminal window for the
+/// test to run (tests of the fallbacks).
 pub fn fault(tool: &str) -> bool {
     std::env::var("IMBO_FAULT_INJECT")
         .map(|v| v.split(',').any(|t| t.trim() == tool))
@@ -1013,6 +1032,34 @@ fn clean_argv(set: &[(&str, &Path)], unset: &[&str], argv: &[&str]) -> Vec<Strin
     out.extend(set.iter().map(|(k, v)| format!("{k}={}", v.display())));
     out.extend(argv.iter().map(|a| a.to_string()));
     out
+}
+
+/// `clean_argv` for a window the person opens, which starts from their own
+/// environment rather than the daemon's.
+fn in_a_window(
+    folder: &Folder,
+    set: &[(&str, &Path)],
+    unset: &[&str],
+    argv: &[&str],
+) -> ResumeCommand {
+    let sessions = ALL.iter().flat_map(|a| a.env_session().iter());
+    ResumeCommand {
+        argv: argv.iter().map(|a| a.to_string()).collect(),
+        folder: folder.path.clone(),
+        set: set.iter().map(|(k, v)| (k.to_string(), v.into())).collect(),
+        unset: sessions.chain(unset).map(|k| k.to_string()).collect(),
+    }
+}
+
+fn no_record() -> NoResume {
+    NoResume::new("record", "No record of this session on this computer.")
+}
+
+fn open_elsewhere() -> NoResume {
+    NoResume::new(
+        "window",
+        "It's open in a window that isn't connected to Imbo.",
+    )
 }
 
 /// A non-empty environment variable.
@@ -1513,7 +1560,7 @@ fn server_env(home: &crate::paths::Home, tool: &str) -> Map<String, Value> {
     env
 }
 
-fn sh_quote(s: &str) -> String {
+pub fn sh_quote(s: &str) -> String {
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-+:=@".contains(c))
     {

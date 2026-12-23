@@ -1,4 +1,4 @@
--- App 图标上的数字：imbo-server/src/push.rs 的 badge()，照 f044043 拼好的整句。
+-- App 图标上的数字：imbo-server/src/push.rs 的 badge()，照 036172c 拼好的整句。
 PREPARE badge(integer, integer[], uuid[]) AS
 WITH c AS MATERIALIZED (
            SELECT c.*, coalesce(cp.read_up_to, 0) AS read_up_to, coalesce(cp.pinned, false) AS pinned,
@@ -14,7 +14,7 @@ FROM conversations c LEFT JOIN conversation_prefs cp ON cp.account_id = $1 AND c
                WHERE gm.account_id = $1 AND g.archived_at IS NULL AND g.closed_at IS NULL
                  AND up.archived_at IS NULL AND NOT coalesce(gp.muted, false))
              AND (c.last_id > coalesce(cp.read_up_to, 0) OR c.kind IN ('direct', 'group'))
-         ), waiting AS (SELECT m.conversation_id AS id, count(*) AS n
+         ), waiting AS (SELECT m.conversation_id AS id, count(*) AS n, count(*) FILTER (WHERE m.event IS NULL) AS said
 FROM deliveries d JOIN messages m ON m.id = d.message_id
 WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND tool = 'terminal'))
   AND d.state IN ('pending', 'pushed') GROUP BY m.conversation_id), wants AS (
@@ -31,7 +31,7 @@ WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND to
                            LEFT JOIN waiting w ON w.id = c.id
                            LEFT JOIN channel_people p ON p.conversation_id = c.id AND p.account_id = $1
                            CROSS JOIN LATERAL (SELECT
-  CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.n, 0) + CASE
+  CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.said, 0) + CASE
     WHEN c.last_id > c.read_up_to THEN (SELECT count(*) FROM (
       SELECT 1 FROM messages m
       WHERE m.conversation_id = c.id AND m.id > c.read_up_to
@@ -62,4 +62,7 @@ WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND to
                     WHERE a.account_id = $1 AND a.tool <> 'terminal'
                       AND (a.online OR a.last_online_at > now() - interval '7 days'))
                  + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
-                    WHERE p.account_id = $1 AND j.state = 'waiting'))::bigint;
+                    WHERE p.account_id = $1 AND j.state = 'waiting')
+                 + (SELECT count(*) FROM requests r WHERE r.status = 'pending'
+                    AND (r.to_account = $1 OR (r.kind = 'join' AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = r.group_id
+        AND m.account_id = $1 AND m.role IN ('owner', 'admin'))))))::bigint;

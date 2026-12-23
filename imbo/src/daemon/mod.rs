@@ -12,6 +12,7 @@ mod folders;
 pub mod jobs;
 mod link;
 pub mod listen;
+pub mod resume;
 mod sessions;
 mod socket;
 pub mod spawn;
@@ -56,9 +57,8 @@ pub struct Daemon {
     /// Sessions with a delivery sent back to the server: only these pull in
     /// the prompt hooks (API-LOCAL-003).
     pub nacked: Mutex<HashSet<Key>>,
-    /// Closed sessions being opened for a message from the App or the web
-    /// (FLOW-WAKE).
-    waking: Mutex<HashSet<Key>>,
+    /// Closed sessions being opened, each by one at a time.
+    opening: Mutex<resume::Opening>,
     uploads: Mutex<files::Recent>,
     fetch_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     /// One upload at a time per file (SHA-256, name): a caller that gave up
@@ -220,17 +220,26 @@ impl Daemon {
 
     /// FLOW-WAKE: open a closed session in the background, wait for it to
     /// come online and tell the server how it went. Once per session at a
-    /// time.
+    /// time, and not while a terminal window opens it.
     fn wake(self: &Arc<Self>, agent_id: Uuid, tool: String, session_id: String) {
         let key = (tool, session_id);
-        if !self.waking.lock().unwrap().insert(key.clone()) {
-            info!(session = %key.1, "already opening this session");
-            return;
+        let begun = self.opening.lock().unwrap().wake(&key);
+        match begun {
+            Ok(()) => {}
+            Err(resume::By::Waking) => {
+                info!(session = %key.1, "already opening this session");
+                return;
+            }
+            Err(by @ resume::By::Window(_)) => {
+                let error = Some(by.no().why);
+                self.send_frame(ClientFrame::Woken { agent_id, error });
+                return;
+            }
         }
         let me = self.clone();
         tokio::spawn(async move {
             let error = me.open(&key).await.err();
-            me.waking.lock().unwrap().remove(&key);
+            me.opening.lock().unwrap().woken(&key);
             match &error {
                 Some(e) => warn!(session = %key.1, error = %e, "couldn't open the session"),
                 None => info!(session = %key.1, "session opened"),
@@ -458,6 +467,7 @@ pub async fn run() -> anyhow::Result<()> {
     };
     std::fs::write(home.dir.join("daemon.pid"), std::process::id().to_string())?;
     crate::files::sweep_outbox(&home);
+    resume::sweep(&home);
     let daemon = Arc::new(Daemon {
         creds: RwLock::new(home.credentials()),
         dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
@@ -470,7 +480,7 @@ pub async fn run() -> anyhow::Result<()> {
         canceled: Mutex::new(HashSet::new()),
         lost_acks: Mutex::new(HashSet::new()),
         nacked: Mutex::new(HashSet::new()),
-        waking: Mutex::new(HashSet::new()),
+        opening: Mutex::default(),
         uploads: Mutex::new(HashMap::new()),
         fetch_locks: Mutex::new(HashMap::new()),
         upload_locks: Mutex::new(HashMap::new()),

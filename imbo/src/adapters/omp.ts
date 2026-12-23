@@ -35,7 +35,16 @@ export default function (pi: any) {
 		return askOwner(
 			{ ...of, messaging_socket: inbox.socket, messaging_token: inbox.token, pid: process.pid },
 			{ ...of, name: toolName, input, folder: ctx.sessionManager.getRecordedCwd(), now: cwd },
-			async (allow: boolean) => ctx.resolveToolApproval(approvalId, allow ? "once" : "deny"),
+			async (allow: boolean) => {
+				const taken = ctx.resolveToolApproval(approvalId, allow ? "once" : "deny");
+				// omp only says that an extension denied the call, and the model
+				// tries it again. This reaches it along with that.
+				if (taken && !allow) {
+					const content = `The user said no to that ${toolName} call in Imbo. Don't try it again or another way; ask them what they want instead.`;
+					pi.sendMessage({ customType: "imbo-refused", content, display: false }, { deliverAs: "aside" });
+				}
+				return taken;
+			},
 		);
 	};
 

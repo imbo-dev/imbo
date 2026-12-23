@@ -43,6 +43,8 @@ def behind(db, who, n):
 def build(db):
     """造出大账号和 100 人的群，返回 (大账号, 群里的 100 个人)。"""
     db.execute("SET session_replication_role = replica")        # 造数据不发事件
+    # 夜里的库只迁到 0035，句子里要用的这一列是 0041 才加的。
+    db.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS event jsonb")
     who = [r[0] for r in db.execute("""SELECT account_id FROM agents WHERE tool = 'terminal'
         GROUP BY account_id ORDER BY account_id LIMIT %s""", (CROWD + 1,))]
     big, crowd = who[0], who[1:]
