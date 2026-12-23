@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use imbo_proto::INJECT_TRUNCATE_CHARS;
 use imbo_proto::Problem;
-use imbo_proto::api::{ConversationRef, GroupRef, MessageView, SendResponse, Sender};
+use imbo_proto::api::{AccountRef, ConversationRef, GroupRef, MessageView, SendResponse, Sender};
 use imbo_proto::local::LocalFile;
 use imbo_proto::text::{strip_control, truncate_chars};
 
@@ -245,15 +245,35 @@ pub fn written_in(s: &Sender) -> &'static str {
     }
 }
 
+fn own_footer(mark: &str, written: &str, reply_to: &str) -> String {
+    format!(
+        "---\n[{mark}] {OWN_RULES} They wrote it {written}. To reply, use Imbo's send tool with to set to account ID {reply_to} only; the reply goes to their inbox and shows in the Imbo app and the web app."
+    )
+}
+
+/// The owner's first message to a session that opens with it, before the
+/// server has given it a number.
+pub fn first(owner: AccountRef, via: &str, body: &str) -> String {
+    let from = Sender {
+        account_id: owner.id,
+        name: owner.name,
+        agent: None,
+        via: Some(via.into()),
+        unconfirmed: None,
+    };
+    format!(
+        "[from {}]\n{}\n\n{}",
+        strip_control(&from.display(), false),
+        strip_control(body, true),
+        own_footer("Imbo message", written_in(&from), &owner.id.to_string())
+    )
+}
+
 /// Handling rules appended to every injected message.
 pub fn footer(m: &MessageView) -> String {
     if m.from_me && m.conversation.kind == "direct" {
-        let mut s = format!(
-            "---\n[Imbo message #{}] {OWN_RULES} They wrote it {}. To reply, use Imbo's send tool with to set to account ID {} only; the reply goes to their inbox and shows in the Imbo app and the web app.",
-            m.id,
-            written_in(&m.from),
-            m.reply_to
-        );
+        let mark = format!("Imbo message #{}", m.id);
+        let mut s = own_footer(&mark, written_in(&m.from), &m.reply_to);
         if !m.files.is_empty() {
             s.push_str(FILE_RULE);
         }
@@ -474,6 +494,21 @@ mod tests {
             event: None,
             enc: None,
         }
+    }
+
+    #[test]
+    fn a_first_message_is_written_like_the_owners_others() {
+        let mut m = msg("改一下登录页", false);
+        m.from.agent = None;
+        m.from.via = Some("app".into());
+        m.from_me = true;
+        m.reply_to = "51730462".into();
+        let owner = AccountRef {
+            id: 51730462,
+            name: "alice".into(),
+        };
+        let numbered = for_codex(&m, &[]).replace("Imbo message #7", "Imbo message");
+        assert_eq!(first(owner, "app", "改一下登录页"), numbered);
     }
 
     #[test]

@@ -48,7 +48,8 @@ function askOwner(register, ask, answer) {
 // What the session is at, for its owner to see elsewhere. The daemon keeps
 // what it was told last, and is told again now and then in case it restarted.
 function tellOwner(tool, session_id) {
-	const at = { busy: false, since: new Date().toISOString() };
+	const at = { busy: false, since: new Date().toISOString(), waits: false };
+	const waiting = new Set();
 	let timer;
 	const tell = () => {
 		const conn = connect(DAEMON);
@@ -63,13 +64,22 @@ function tellOwner(tool, session_id) {
 		timer = setTimeout(tell, ms);
 		timer.unref();
 	};
+	const turn = (to) => {
+		if (Object.keys(to).every((k) => at[k] === to[k])) return;
+		Object.assign(at, to, { since: new Date().toISOString() });
+		soon();
+	};
 	return {
 		busy(busy) {
-			if (busy === at.busy) return;
-			at.busy = busy;
-			at.since = new Date().toISOString();
-			if (busy) at.step = undefined;
-			soon();
+			if (busy && !at.busy) at.step = undefined;
+			if (!busy) waiting.clear();
+			turn({ busy, waits: waiting.size > 0 });
+		},
+		// Something the person has to answer, by its ID, and whether it still is.
+		waits(id, on) {
+			if (on) waiting.add(id);
+			else waiting.delete(id);
+			turn({ waits: waiting.size > 0 });
 		},
 		begins(id, name, input) {
 			// What is written to a file is no step.

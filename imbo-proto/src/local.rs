@@ -115,6 +115,9 @@ pub enum LocalRequest {
         /// With `beside`, the folder the session was opened in.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<PathBuf>,
+        /// The one it is in now, when it has moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<PathBuf>,
     },
     /// What a session is at (FLOW-ACTIVITY), from Imbo's extension in its
     /// tool.

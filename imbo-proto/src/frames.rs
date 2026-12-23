@@ -212,9 +212,13 @@ pub struct SpawnOrder {
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    /// The first message, to show to whoever has to allow the folder; the
-    /// server sends it to the session once it is online.
+    /// The first message, to show to whoever has to allow the folder and for
+    /// tools that take it on their command line; the server sends it to the
+    /// session once it is online.
     pub body: String,
+    /// It has attachments, which only come with the message itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
     /// The App's name for the request. The desktop App told this computer
     /// about its own ones, `LocalRequest::OpenHere`.
     pub client_msg_id: String,

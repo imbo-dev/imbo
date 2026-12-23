@@ -269,15 +269,15 @@ pub async fn serve(
 pub async fn beside(
     d: &D,
     ask: Asked,
-    folder: PathBuf,
+    opened: PathBuf,
+    now: PathBuf,
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
 ) {
-    let folder = adapters::openable(folder);
     let shown = adapters::get(&ask.tool)
-        .zip(folder)
+        .zip(adapters::openable(opened))
         .and_then(|(a, f)| Some((a, a.asked(&ask.name, &ask.input, Some(&f))?, f)));
-    let Some((a, (about, content), folder)) = shown else {
+    let Some((a, (about, content), opened)) = shown else {
         reply(&mut w, None).await;
         return;
     };
@@ -289,8 +289,8 @@ pub async fn beside(
         session_id: ask.session_id,
         about,
         content,
-        opened: folder.clone(),
-        now: folder,
+        opened,
+        now,
         elsewhere: false,
         answer,
         over,

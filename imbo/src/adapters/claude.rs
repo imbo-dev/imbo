@@ -20,7 +20,7 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet,
+    Adapter, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage, Quiet, REFUSED,
     Registration, changed, clean_argv, command, env, hook_command, on_path, other, run, server_env,
 };
 use crate::local::Local;
@@ -341,7 +341,7 @@ impl Adapter for Claude {
         })
     }
 
-    fn launch(&self, folder: &Folder) -> Option<Launch> {
+    fn launch(&self, folder: &Folder, _first: &str) -> Option<Launch> {
         let claude = claude_bin()?.to_string_lossy().into_owned();
         let id = uuid::Uuid::new_v4().to_string();
         let plugin = plugin_args();
@@ -355,6 +355,7 @@ impl Adapter for Claude {
         Some(Launch {
             argv,
             session_id: Some(id),
+            said: false,
         })
     }
 
@@ -1533,6 +1534,7 @@ async fn ask_hook(session_id: String, mut input: Value) -> anyhow::Result<()> {
         session_id,
         beside: false,
         folder: None,
+        now: None,
     };
     let decision = match Local::new().ask(&session, &ask).await {
         Some(true) => json!({ "behavior": "allow" }),
@@ -1545,10 +1547,6 @@ async fn ask_hook(session_id: String, mut input: Value) -> anyhow::Result<()> {
     println!("{out}");
     Ok(())
 }
-
-/// Told to the session when its owner says no from elsewhere.
-const REFUSED: &str =
-    "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
 /// Its UserPromptSubmit hook (API-LOCAL-003): hands unread messages to the
 /// session as additional context when live insertion isn't working.

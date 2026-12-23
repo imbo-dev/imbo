@@ -71,6 +71,7 @@ async fn conn(d: D, stream: UnixStream) {
                 transcript,
                 beside,
                 folder,
+                now,
             }) => {
                 let ask = super::asks::Asked {
                     id,
@@ -82,7 +83,10 @@ async fn conn(d: D, stream: UnixStream) {
                     transcript,
                 };
                 return match folder {
-                    Some(folder) if beside => super::asks::beside(&d, ask, folder, lines, w).await,
+                    Some(opened) if beside => {
+                        let now = now.unwrap_or_else(|| opened.clone());
+                        super::asks::beside(&d, ask, opened, now, lines, w).await
+                    }
                     _ => super::asks::serve(&d, ask, lines, w).await,
                 };
             }

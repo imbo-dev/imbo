@@ -25,7 +25,7 @@ mod sockets;
 mod told;
 pub mod zcode;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -293,6 +293,8 @@ pub struct Launch {
     /// The session's ID, for tools that take one from outside; otherwise
     /// `launched` looks for it.
     pub session_id: Option<String>,
+    /// The first message is in `argv`: the session only comes to be with it.
+    pub said: bool,
 }
 
 /// A session a tool opened without a terminal of ours.
@@ -514,14 +516,20 @@ pub trait Adapter: Send + Sync {
     }
 
     /// How to open a new session in a terminal, with the tool's own
-    /// permission mode.
-    fn launch(&self, _folder: &Folder) -> Option<Launch> {
+    /// permission mode. `first` is the owner's first message as it goes into
+    /// a session; it comes in like any other unless the launch says it.
+    fn launch(&self, _folder: &Folder, _first: &str) -> Option<Launch> {
         None
     }
 
     /// The session `launch` opened in `folder` at `since` (milliseconds
-    /// since 1970), once it shows up.
-    fn launched<'a>(&'a self, _folder: &'a Folder, _since: u64) -> BoxFuture<'a, Option<String>> {
+    /// since 1970) as process `pid`, once it shows up.
+    fn launched<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _since: u64,
+        _pid: Option<u32>,
+    ) -> BoxFuture<'a, Option<String>> {
         Box::pin(std::future::ready(None))
     }
 
@@ -814,20 +822,47 @@ fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> Ask
     }
 }
 
-/// `path` as people write it from `folder`.
+/// `path` as people write it from `folder`; in full when it leads out of
+/// there or that can't be told.
 fn written(path: &Path, folder: Option<&Path>) -> String {
-    // Only a file that is already there has a real path of its own.
-    let real = std::fs::canonicalize(path).or_else(|_| {
-        let (dir, name) = (path.parent(), path.file_name());
-        let dir = std::fs::canonicalize(dir.unwrap_or(path))?;
-        std::io::Result::Ok(dir.join(name.unwrap_or_default()))
-    });
-    let real = real.unwrap_or_else(|_| path.into());
-    visible(&match folder.and_then(|f| real.strip_prefix(f).ok()) {
+    let path: PathBuf = folder.unwrap_or(path).join(path).components().collect();
+    // Only what is already there has a real path of its own.
+    let real = path
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .and_then(|there| {
+            let new = path.strip_prefix(there).ok()?;
+            let known = new.components().all(|c| c != Component::ParentDir);
+            let there = std::fs::canonicalize(there).ok().filter(|_| known)?;
+            Some(
+                there
+                    .components()
+                    .chain(new.components())
+                    .collect::<PathBuf>(),
+            )
+        });
+    let inside = real.as_ref().zip(folder);
+    visible(&match inside.and_then(|(r, f)| r.strip_prefix(f).ok()) {
         Some(inside) => inside.display().to_string(),
-        None => crate::paths::tilde(&real),
+        None => crate::paths::tilde(&real.unwrap_or(path)),
     })
 }
+
+/// A folder as it is typed in a shell.
+fn typed(folder: &Path) -> String {
+    let short = crate::paths::tilde(folder);
+    let plain = |c: char| c.is_alphanumeric() || "~/._-".contains(c);
+    if short.chars().all(plain) {
+        return short;
+    }
+    let path = folder.to_string_lossy();
+    let quoted = shlex::try_quote(&path).map(|q| q.into_owned());
+    quoted.unwrap_or_else(|_| path.into_owned())
+}
+
+/// Told to the session when its owner says no from elsewhere.
+const REFUSED: &str =
+    "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
 /// A command and why it is run.
 fn command(text: &str, why: Option<&str>) -> (&'static str, AskContent) {
@@ -1426,6 +1461,34 @@ mod tests {
             (start.matches("⟨U+200B⟩").count(), more),
             (super::SHOWN, Some(5))
         );
+    }
+
+    #[test]
+    fn a_path_is_short_only_when_it_stays_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("imbo-written-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("w/src")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let w = dir.join("w");
+        std::os::unix::fs::symlink(&dir, w.join("up")).unwrap();
+        std::os::unix::fs::symlink(dir.join("none"), w.join("lost")).unwrap();
+        for (path, inside) in [
+            ("src/new/a.rs", Some("src/new/a.rs")),
+            ("src/../b.rs", Some("b.rs")),
+            ("../c.rs", None),
+            ("new/../../c.rs", None),
+            ("up/c.rs", None),
+            ("lost", None),
+            ("lost/", None),
+        ] {
+            for path in [w.join(path), path.into()] {
+                let shown = super::written(&path, Some(&w));
+                match inside {
+                    Some(inside) => assert_eq!(shown, inside),
+                    None => assert!(shown.starts_with(['/', '~']), "{shown}"),
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

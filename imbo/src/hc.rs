@@ -25,6 +25,8 @@ pub struct Terminal {
     /// `t7`: this terminal forever on this core.
     pub address: String,
     pub name: String,
+    /// Its program.
+    pub pid: Option<u32>,
 }
 
 /// How a terminal is doing.
@@ -96,6 +98,7 @@ pub async fn run(argv: &[String], folder: &str, name: &str) -> Result<Terminal, 
             .ok_or("Herdr Core gave the terminal no address")?
             .into(),
         name: name.into(),
+        pid: r["pid"].as_u64().map(|p| p as u32),
     })
 }
 
