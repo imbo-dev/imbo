@@ -170,6 +170,7 @@ class Session:
                                   "hook_event_name": "PermissionRequest", "tool_name": name, "tool_input": given,
                                   **({"agent_id": helper} if helper else {})}))
         p.stdin.close()
+        p.stdin = None  # communicate() would flush it, which Python 3.13 won't do once it is closed
         p.call = call["id"]
         if shown:
             self.state("waiting", "permission prompt")

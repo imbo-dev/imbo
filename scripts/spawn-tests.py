@@ -322,7 +322,9 @@ def case_folders():
     s, f, b = look(app)
     ok("先列个人文件夹：没有隐藏的、资源库和应用程序包", s == 200 and b["at"] == "~"
        and [x["path"] for x in f] == ["~/bin", "~/code", "~/Documents", "~/Downloads", "~/Imbo-notes"], [x["path"] for x in f])
-    ok("文稿、下载没点开之前，只当它里面有东西", [x["has_more"] for x in f] == [False, True, True, True, False], [x["has_more"] for x in f])
+    # Only macOS asks before someone looks into these two; elsewhere they are folders like others.
+    asks = sys.platform == "darwin"
+    ok("文稿、下载没点开之前，只当它里面有东西", [x["has_more"] for x in f] == [False, True, True, asks, False], [x["has_more"] for x in f])
     s, f, b = look(app, path="~/code")
     by = {x["name"]: x for x in f}
     ok("下一层：用过的标着用过，没有文件，也没有指到外面的链接", list(by) == ["a", "blog", "new", "shop"]
@@ -333,7 +335,7 @@ def case_folders():
     got = names(app, find="")
     ok("不写字的搜索就是用过的", sorted(got) == ["~/code/blog", "~/code/shop"], got)
     got = names(app, find="needle")
-    ok("按名字搜：不分大小写，不进依赖目录、资源库、隐藏的和文稿", sorted(got) == ["~/code/a/b/Needle-Deep", "~/code/shop/src/needle-src"], got)
+    ok("按名字搜：不分大小写，不进依赖目录、资源库、隐藏的和文稿", sorted(got) == ([] if asks else ["~/Documents/needle-doc"]) + ["~/code/a/b/Needle-Deep", "~/code/shop/src/needle-src"], got)
     look(app, path="~/Documents")
     got = names(app, find="needle")
     ok("文稿点开过一次，之后也搜得到", "~/Documents/needle-doc" in got, got)
