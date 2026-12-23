@@ -49,6 +49,12 @@ def api(who, method, path, body=None, session=None):
     return r.status, (json.loads(raw) if raw else {})
 
 
+def app(who, method, path, body=None):
+    """The same from `who`'s phone, for what only the person does."""
+    s, b, _ = P.call(method, path, body, bearer=P.app_token(f"{who}@imbo.test"))
+    return s, b or {}
+
+
 def search(who, q):
     return api(who, "GET", f"/v1/groups/search?q={quote(q)}")
 
@@ -246,11 +252,11 @@ def tc629():
           and s2 == 403 and typ(b2) == "/errors/not-owner" and f"The owner of t629b (#{g}) can't be removed." in b2.get("detail", ""),
           f"{s0}; {s1}; dave: {box[-200:]}; {s2} {typ(b2)} {b2.get('detail')}")
 
-    got = [api("bob", "PUT", f"/v1/groups/{g}/owner", {"account_id": B}), api("bob", "DELETE", f"/v1/groups/{g}")]
+    got = [app("bob", "PUT", f"/v1/groups/{g}/owner", {"account_id": B}), app("bob", "DELETE", f"/v1/groups/{g}")]
     check(629, 9, "the admin can't hand it on or dissolve it",
           all(s == 403 and typ(b) == "/errors/not-owner" for s, b in got), "; ".join(f"{s} {typ(b)}" for s, b in got))
 
-    s, b = api("alice", "PUT", f"/v1/groups/{g}/owner", {"account_id": B})
+    s, b = app("alice", "PUT", f"/v1/groups/{g}/owner", {"account_id": B})
     r = roles(b.get("group", {}))
     check(629, 10, "handed to the admin: bob owns it, alice is a member, no admins", s == 200
           and r == {"alice": "member", "bob": "owner"}, f"{s} {r}")
@@ -403,12 +409,12 @@ def tc633():
     check(633, 3, "he leaves; a member invites him and he joins", all(rc == 0 for rc, _ in got),
           " | ".join(f"exit {rc}: {o}" for rc, o in got))
 
-    got = [imbo("alice", "group", "remove", "t633", str(B), "--yes"), imbo("alice", "group", "invite", "t633", str(B)),
-           imbo("alice", "group", "transfer", "t633", str(C), "--yes")]
+    got = [imbo("alice", "group", "remove", "t633", str(B), "--yes"), imbo("alice", "group", "invite", "t633", str(B))]
+    s, _ = app("alice", "PUT", f"/v1/groups/{g}/owner", {"account_id": C})
     rc, out = imbo("bob", "group", "join", "t633")
     check(633, 4, "removed, invited by alice who then hands it to carol: he can't join", all(r == 0 for r, _ in got)
-          and rc == 1 and "Removed from this group" in out,
-          " | ".join(f"exit {r}: {o}" for r, o in got) + f" | bob exit {rc}: {out}")
+          and s == 200 and rc == 1 and "Removed from this group" in out,
+          " | ".join(f"exit {r}: {o}" for r, o in got) + f" | handed on {s} | bob exit {rc}: {out}")
 
     _, out = imbo("carol", "group", "list")
     line = next((l.strip() for l in out.splitlines() if l.strip().startswith("members")), "")
@@ -446,8 +452,8 @@ def tc651():
           rc1 == 0 and rc2 == 0 and request_line(bob_in, r1) and request_line(alice_in, r2),
           f"g #{g} invite #{r1} join #{r2} | bob: {request_line(bob_in, r1)!r} | alice: {request_line(alice_in, r2)!r}")
 
-    rc, out = imbo("alice", "group", "dissolve", "t651", "--yes")
-    check(651, 2, "alice dissolves it", rc == 0 and "t651" in out, f"exit {rc}: {out}")
+    s, _ = app("alice", "DELETE", f"/v1/groups/{g}")
+    check(651, 2, "alice dissolves it", s == 204, s)
 
     _, bob_in = waiting("bob")
     _, alice_in = waiting("alice")

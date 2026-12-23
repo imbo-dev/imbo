@@ -100,7 +100,7 @@ impl Caller {
         }
         Err(err(
             ErrorCode::OwnerUnconfirmed,
-            "Only you can do this: in Imbo on your phone, or in the desktop app once it knows it's you.",
+            "Only you can do this: in Imbo on your phone, in the web app, or in the desktop app once it knows it's you.",
         ))
     }
 
@@ -531,6 +531,9 @@ const OWNER_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
     (Method::DELETE, "/v1/account"),
+    // Neither can be taken back.
+    (Method::PUT, "/v1/groups/{id}/owner"),
+    (Method::DELETE, "/v1/groups/{id}"),
 ];
 
 fn listed(list: &[(Method, &str)], method: &Method, path: &str) -> bool {

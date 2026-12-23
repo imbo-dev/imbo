@@ -14,7 +14,7 @@ use imbo_proto::api::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Reported, api, api_as, pad, tool_name};
+use super::{IN_THE_APP, Reported, api, api_as, pad, stop, tool_name};
 use crate::adapters::{self, Adapter, Folder};
 use crate::daemon::jobs::{ON_A_PLAN, Place, change_places, on_a_plan};
 use crate::local::env_actor;
@@ -68,14 +68,6 @@ pub enum ProgramCmd {
     Answer { _job: Vec<String> },
     /// End a job now.
     Cancel { job: String },
-}
-
-/// Where the person can show that it is them.
-const IN_THE_APP: &str = "in Imbo on your phone or in the desktop app";
-
-fn stop<T>(why: impl AsRef<str>) -> anyhow::Result<T> {
-    ui::error_line(why.as_ref());
-    Err(Reported.into())
 }
 
 pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {

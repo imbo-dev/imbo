@@ -64,7 +64,7 @@ class World:
         self.elsewhere, self.there = b["token"], b["device"]["id"]
         os.makedirs(f"{L}/extra/two")
         open(f"{L}/extra/two/credentials", "w").write(f'token = "{b["device"]["token"]}"\n')
-        self.pc2 = J.Computer("extra/two")
+        self.pc2 = J.Computer("extra/two", api=2)
         self.prog, key, _ = J.add(self.pc, per_day=5)
         self.prog2, _, _ = J.add(self.pc2, "Elsewhere", per_day=5)
         self.session, self.session2 = (self.opens(c, t) for c, t in ((self.pc, "这台的"), (self.pc2, "那台的")))
@@ -78,12 +78,37 @@ class World:
         self.had = self.computers()
         assert req("PUT", f"/v1/contacts/{self.erin}/share", self.app, {"share": "none"})[0] == 200
         assert req("POST", "/v1/blocks", self.app, {"account_id": self.finn})[0] == 201
+        self.me = req("GET", "/v1/me", self.app)[1]["account"]["id"]
+        self.group, self.group2 = (self.owns(n) for n in ("交给别人", "解散"))
 
     def opens(self, pc, title):
         s = str(uuid.uuid4())
         pc.sessions[s] = title
         pc.send({"type": "presence", "sessions": pc.presence()})
         return until(lambda: next((a["id"] for a in req("GET", "/v1/agents", self.app)[1]["agents"] if a["session_id"] == s), None))
+
+    def owns(self, name):
+        """A group of theirs with the contact in it."""
+        g = req("POST", "/v1/groups", self.app, {"name": name})[1]["group"]["id"]
+        theirs = P.computer_token(f"{L}/extra/erin")
+        assert req("POST", f"/v1/groups/{g}/invites", self.app, {"account_id": self.erin})[0] < 300
+        r = next(r["id"] for r in req("GET", "/v1/requests", theirs)[1]["requests"] if r.get("group", {}).get("id") == g)
+        assert req("POST", f"/v1/requests/{r}/accept", theirs, {})[0] < 300
+        return g
+
+    def writes(self, token, session, body):
+        """To one of their sessions, from the apps or from a terminal: the
+        answer, what its computer is handed, and what the phone shows."""
+        far, id = (self.pc2, self.session2) if session == 2 else (self.pc, self.session)
+        more = {"body": body, "client_msg_id": uuid.uuid4().hex}
+        if token == self.pc.token:
+            short = next(a["short_id"] for a in req("GET", "/v1/agents", self.app)[1]["agents"] if a["id"] == id)
+            r = req("POST", "/v1/messages", token, {"to": f"{self.me}/{short}", **more})
+        else:
+            r = req("POST", f"/v1/agents/{id}/messages", token, more)
+        f = far.got("deliver") or {}
+        page = req("GET", f"/v1/agents/{id}/messages", self.app)[1]["messages"]
+        return r[0], f.get("message") or {}, next((m for m in page if m["body"] == body), {})
 
     def computers(self):
         return [d["id"] for d in req("GET", "/v1/devices", self.app)[1]["devices"]]
@@ -113,6 +138,8 @@ class World:
             ("换邮箱", "POST", "/v1/me/email", {"email": "new-dave@imbo.test", "code": "000000"}),
             ("登录一台手机", "POST", "/v1/qr", {"for": "phone", "device": MAC}),
             ("移除别的电脑", "DELETE", f"/v1/devices/{self.there}", None),
+            ("把群交给别人", "PUT", f"/v1/groups/{self.group}/owner", {"account_id": self.erin}),
+            ("解散群", "DELETE", f"/v1/groups/{self.group2}", None),
             ("注销账号", "DELETE", "/v1/account", {"confirm": "DELETE"}),
         ]
 
@@ -168,22 +195,63 @@ def main():
     s, b, _ = req("POST", f"/v1/agents/{w.session}/end", mac)
     ok("换来的：自己这台电脑上的会话随意", P.typ(b) != "/errors/owner-unconfirmed", f"{s} {b}")
 
+    print("-- words to a session")
+    here = next(d["name"] for d in req("GET", "/v1/devices", w.app)[1]["devices"] if d["id"] == w.here)
+    for name, token in (("换来的", mac), ("电脑自己的", w.pc.token)):
+        s, got, shown = w.writes(token, 2, f"去那台 {name}")
+        ok(f"{name}：给别的电脑上的会话发话，送得到，写明从哪台来、没确认，不算本人的话",
+           s == 201 and got.get("body") == f"去那台 {name}" and got["from"].get("unconfirmed") == here and not got.get("from_me"),
+           f"{s} {got.get('from')} from_me={got.get('from_me')}")
+        ok(f"{name}：手机上还是自己发的，旁边标得出来", shown.get("from_me") and shown["from"].get("unconfirmed") == here,
+           f"{shown.get('from')} from_me={shown.get('from_me')}")
+        s, got, shown = w.writes(token, 1, f"就在这台 {name}")
+        ok(f"{name}：给自己这台电脑上的会话发话，和以前一样", s == 201 and got.get("from_me") and "unconfirmed" not in got["from"]
+           and "unconfirmed" not in shown["from"], f"{s} {got.get('from')} from_me={got.get('from_me')}")
+    for n in (1, 2):
+        s, got, shown = w.writes(w.app, n, f"手机上说的 {n}")
+        ok(f"手机：给{'这' if n == 1 else '那'}台电脑上的会话发话，是本人的话", s == 201 and got.get("from_me")
+           and "unconfirmed" not in got["from"], f"{s} {got.get('from')} from_me={got.get('from_me')}")
+    actor = f"claude-code:{next(iter(w.pc2.sessions))}"
+    m = w.writes(mac, 2, "再看一遍")[1]
+
+    def again(api):
+        """The session reads it again: by number, then out of its inbox."""
+        one = req("GET", f"/v1/messages/{m['id']}", w.pc2.token, actor=actor, api=api)[1]["message"]
+        box = req("POST", "/v1/inbox/pull", w.pc2.token, {}, actor=actor, api=api)[1]["messages"]
+        return [bool(x.get("from_me")) for x in (one, *(b for b in box if b["id"] == m["id"]))]
+    r = again(None)
+    ok("会话按编号再读、从收件箱取，也是没确认；请求里自称什么版本不算", r == [False, False], r)
+    # 1.x takes a contact's word without asking first, its user's not.
+    w.pc2.leave()
+    w.pc2.api = None
+    w.pc2.connect()
+    time.sleep(0.5)
+    s, m, _ = w.writes(mac, 2, "给 1.x 的那台")
+    r = [bool(m.get("from_me")), *again(2)]
+    ok("那台是 1.x：推送、按编号、收件箱三条路都还当本人的话，删东西这类照旧先问",
+       s == 201 and m.get("body") == "给 1.x 的那台" and r == [True, True, True], f"{s} {r}")
+
     print("-- once it is confirmed")
     s, b, _ = P.sign_in(ME, "/v1/app/session", {"platform": "macos"}, False, mac)
     ok("输了邮箱验证码，拿到本人的登录，没有多出电脑", s == 200 and "device" not in b
        and w.computers() == w.had, f"{s}")
     mine, again = b["token"], made(w.pc)
     ok("会话再换一次，本人的桌面端不掉线", [req("GET", "/v1/me", t)[0] for t in (mine, again, mac)] == [200, 200, 401], "")
+    s, got, _ = w.writes(mine, 2, "本人在桌面端说的")
+    ok("给别的电脑上的会话发话，是本人的话", s == 201 and got.get("from_me") and "unconfirmed" not in got["from"],
+       f"{s} {got.get('from')} from_me={got.get('from_me')}")
     s, b, _ = req("POST", f"/v1/asks/{w.ask}/answer", mine, {"allow": True, "always": True})
     f = w.pc.got("ask_answer")
     ok("这台电脑的桌面端点头，连同以后都不用问", s == 200 and f and f["allow"] and f["always"], f"{s} {f}")
     assert req("PATCH", prog, w.app, {"on": False})[0] == 200
-    bad = {}
+    bad, did = {}, {}
     for what, method, path, body in w.rows():
         s, b, _ = req(method, path, mine, body)
+        did[what] = s
         if P.typ(b) == "/errors/owner-unconfirmed" or s == 401:
             bad[what] = (s, b)
     ok("上面每一样都不再要求确认", not bad, bad)
+    ok("群交出去了，另一个解散了", (did["把群交给别人"], did["解散群"]) == (200, 204), did)
     ok("最后一样是注销账号，账号没了", req("GET", "/v1/me", w.app)[0] == 401, "")
 
     where = os.path.join(HERE, "..", "docs", "test-runs")
