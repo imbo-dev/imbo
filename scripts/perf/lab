@@ -1,0 +1,50 @@
+#!/bin/bash
+# 体检用的机器，在 Studio 上跑，用自己的 colima 虚拟机 imbo-perf。照线上那台 t4g.micro 的样子：
+# Ubuntu 24.04 arm64、PostgreSQL 18、服务端和数据库同机，装的是线上同一份 install.sh。
+# 数据放在 docker 卷里，端口只绑 127.0.0.1:18520。
+#   lab up big      还原数据库、造数据用：4 核 3 GB，不限盘
+#   lab up prod     照线上：1 GB 内存加 1 GB 交换，盘 3000 次/秒、125 MB/秒，CPU 见 CPUS（缺省 2 核）
+#   lab down        停机删容器，数据卷留着
+#   lab in …        在里面跑命令
+#   lab side …      另起一个容器跟它共用网络（压测用，自己不占它的处理器）
+#   lab clean       这台的容器和数据卷都删（V=old 删另一台）
+set -eu
+export PATH=/opt/homebrew/bin:$PATH DOCKER_CONTEXT=colima-imbo-perf
+# V=old 是另一台机器：另一套卷、另一个容器，装 0.2.36 和升级前的库。两台不同时开。
+# PF 换一套名字，就是另一套容器和卷（night-try.sh 拿拷贝试跑用）。
+P=${PF:-imbo-pf}; N=$P${V:+-$V}; HERE=$(cd "$(dirname "$0")" && pwd); REL=${REL:-$HERE/rel}; OUT=${OUT:-$HERE/out}
+mkdir -p "$OUT"
+case ${1:-} in
+  up)
+    # 两台共用 18520，所以把另一台也关掉，数据库要关干净，不然下次起来先做恢复。
+    for c in $P $P-old; do
+      if [ -n "$(docker ps -aq -f name="^${c}$")" ]; then docker stop -t 120 $c >/dev/null; docker rm $c >/dev/null; fi
+    done
+    lim=(--cpus 4 --memory 3g)
+    if [ "${2:-big}" = prod ]; then
+      dev=${DEV:-/dev/vdb}
+      lim=(--cpus "${CPUS:-2}" --memory 1g --memory-swap 2g --device-read-iops $dev:3000 --device-write-iops $dev:3000
+           --device-read-bps $dev:125mb --device-write-bps $dev:125mb)
+    fi
+    docker run -d --ulimit nofile=65536:65536 --name $N --hostname imbo-prod --shm-size 256m "${lim[@]}" -p 127.0.0.1:18520:8080 \
+      -v $N-opt:/opt/imbo -v $N-pg:/var/lib/postgresql -v $N-data:/var/lib/imbo -v $N-s3:/s3 -v $N-snap:/snap \
+      -v "$REL":/rel:ro -v "$HERE":/lab -v "$OUT":/out imbo-pf >/dev/null
+    docker exec $N bash -c '
+      cat > /etc/imbo/server.env <<E
+DATABASE_URL=postgres://imbo@%2Fvar%2Frun%2Fpostgresql/imbo
+IMBO_DATA_DIR=/var/lib/imbo
+IMBO_LISTEN=0.0.0.0:8080
+IMBO_MAIL_LOG_ONLY=1
+IMBO_SKIP_CODE_WAIT=1
+IMBO_PUSH_LOG_ONLY=1
+IMBO_WEB_ORIGIN=https://app.imbo.dev
+IMBO_BACKUP_STAMP=/var/lib/imbo/backup.stamp
+E
+      printf "IMBO_BACKUP_BUCKET=imbo-backups\nIMBO_BACKUP_STAMP=/var/lib/imbo/backup.stamp\n" > /etc/imbo/backup.env
+      chgrp imbo /etc/imbo/*.env; chmod 640 /etc/imbo/*.env; chown imbo:imbo /var/lib/imbo'
+    until docker exec $N test -e /run/ready; do /bin/sleep 0.3; done ;;
+  down) docker stop -t 120 $N >/dev/null; docker rm $N >/dev/null ;;
+  in) shift; docker exec -i $N "$@" ;;
+  side) shift; docker run --rm --ulimit nofile=65536:65536 --network container:$N -v "$HERE":/lab -v "$OUT":/out imbo-pf "$@" ;;
+  clean) docker rm -f $N >/dev/null 2>&1 || true; docker volume rm $N-opt $N-pg $N-data $N-s3 $N-snap ;;
+esac

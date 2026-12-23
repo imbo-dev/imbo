@@ -1,0 +1,2 @@
+#!/bin/sh
+exec tail -n 40 /var/log/imbo-server.log

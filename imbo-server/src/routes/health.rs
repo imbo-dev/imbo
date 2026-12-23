@@ -41,9 +41,15 @@ pub async fn health(State(st): State<St>) -> ApiResult<Json<Health>> {
     if ok.is_err() {
         return Err(err(ErrorCode::Unavailable, "Database unavailable."));
     }
+    // From the online sessions' side, and it stops at 1000: this is an alarm,
+    // and what waits for sessions that are gone is never cleared, so starting
+    // at deliveries reads the whole table.
     let stuck: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM deliveries d JOIN agents a ON a.id = d.agent_id
-         WHERE d.state IN ('pending', 'pushed') AND a.online AND d.created_at < now() - interval '5 minutes'",
+        "SELECT count(*) FROM (
+           SELECT 1 FROM deliveries d
+           WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE online))
+             AND d.state IN ('pending', 'pushed') AND d.created_at < now() - interval '5 minutes'
+           LIMIT 1000) x",
     )
     .fetch_one(&st.db)
     .await?;

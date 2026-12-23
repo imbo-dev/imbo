@@ -40,6 +40,15 @@ fn bad_key() -> ApiError {
     )
 }
 
+/// The key is right, but its program can't take a job until the owner does
+/// something. Whoever wrote the program reads this and isn't the owner, so
+/// the title is about the key.
+fn shut(detail: &str) -> ApiError {
+    let mut e = err(ErrorCode::Forbidden, detail);
+    e.0.title = "This key can't start jobs right now".into();
+    e
+}
+
 async fn program(st: &St, headers: &HeaderMap) -> ApiResult<Program> {
     let key = headers
         .get(header::AUTHORIZATION)
@@ -144,15 +153,13 @@ pub async fn start(
         return Err(bad_key());
     };
     if !on {
-        return Err(err(
-            ErrorCode::Forbidden,
-            "The owner of this program turned it off.",
+        return Err(shut(
+            "The owner turned this program off. They can turn it back on in the Imbo app, on their phone or computer.",
         ));
     }
     let Some(device) = device else {
-        return Err(err(
-            ErrorCode::Forbidden,
-            "The computer this program works on is signed out of Imbo.",
+        return Err(shut(
+            "The computer this program works on is signed out of Imbo. The owner needs to sign in there again.",
         ));
     };
     room_today(&st, &mut tx, &p, per_day).await?;

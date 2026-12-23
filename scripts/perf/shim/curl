@@ -1,0 +1,9 @@
+#!/bin/bash
+# curl 的替身：把 GitHub 的发布包、部署脚本和线上域名换成容器里的，其余照旧。
+a=(); for x in "$@"; do
+  case $x in
+    https://raw.githubusercontent.com/imbo-dev/imbo/*/deploy/*) x="file:///rel/$(echo "$x" | cut -d/ -f6)/deploy/${x##*/}" ;;
+    https://github.com/imbo-dev/imbo/releases/download/*) x="file:///rel/${x#https://github.com/imbo-dev/imbo/releases/download/}" ;;
+    https://api.imbo.dev/*) x="http://127.0.0.1:8080/${x#https://api.imbo.dev/}" ;;
+  esac; a+=("$x"); done
+exec /usr/bin/curl "${a[@]}"

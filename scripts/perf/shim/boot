@@ -1,0 +1,11 @@
+#!/bin/sh
+# 开机：建库（只在第一次），起 Postgres，然后等着。服务端由 systemctl 起。
+if [ -n "$FAKE" ]; then exec sleep infinity; fi
+pg_ctlcluster 18 main start || exit 1
+if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='imbo'" | grep -q 1; then
+  runuser -u postgres -- psql -qc "CREATE ROLE imbo LOGIN"
+  runuser -u postgres -- createdb -O imbo imbo
+fi
+trap 'systemctl stop imbo-server; pg_ctlcluster 18 main stop -m fast; exit 0' TERM INT
+touch /run/ready
+while :; do sleep 1 & wait $!; done

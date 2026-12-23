@@ -70,14 +70,8 @@ pub async fn block(
         .bind(target)
         .execute(&mut *tx)
         .await?;
-    // Their deletion committed while we waited: nothing to block. Checked in
-    // its own statement, which sees what committed during the wait.
-    let gone: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM deleted_accounts WHERE id = $1)")
-            .bind(target)
-            .fetch_one(&mut *tx)
-            .await?;
-    if gone {
+    // Their deletion committed while we waited: nothing to block.
+    if deleted(&mut tx, target).await? {
         return Err(err(
             ErrorCode::AccountNotFound,
             format!("No account with ID {target}."),
@@ -125,6 +119,15 @@ pub async fn block(
     );
     let block = block_item(&st, target, created_at).await?;
     Ok((StatusCode::CREATED, Json(BlockResponse { block })))
+}
+
+/// Asked once their row is locked, in a statement of its own, which sees
+/// what committed during the wait.
+async fn deleted(tx: &mut PgConnection, account: i32) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM deleted_accounts WHERE id = $1)")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await
 }
 
 /// Undelivered direct messages between the two, both ways, and the
@@ -372,6 +375,18 @@ pub async fn report(
             Some(me),
             "At most 10 reports a day. Try again tomorrow.",
             3600,
+        ));
+    }
+    // Their deletion waits until the copy is stored, or what they sent would
+    // go from it halfway; one that came first leaves nobody to report.
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR SHARE")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    if deleted(&mut tx, target).await? {
+        return Err(err(
+            ErrorCode::AccountNotFound,
+            format!("No account with ID {target}."),
         ));
     }
     let copy = snapshot(&st, &mut tx, me, target, req.group_id).await?;

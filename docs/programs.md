@@ -51,7 +51,8 @@ the program, sign the tool in with an API key. An Alibaba Cloud Coding Plan
 can't be used by programs at all, and Imbo refuses to open jobs with one.
 
 On a server of your own, its address takes the place of
-`https://api.imbo.dev` below.
+`https://api.imbo.dev` below, and you answer
+[in a terminal](#on-a-server-of-your-own).
 
 ## Start a job
 
@@ -236,6 +237,22 @@ stop for permission to run a command, the job waits and the command is on
 your phone, one question for each. For jobs that shouldn't stop there, use
 Claude Code's auto mode, or allow the commands they need in the folder's
 `.claude/settings.json`.
+
+### On a server of your own
+
+The phone, web and desktop apps only connect to imbo.dev, so there is nowhere
+to answer, and a job that asks ends as `no_answer` after 24 hours. Set
+`IMBO_TRUST_TERMINAL=1` on the server, and you can answer in a terminal,
+outside any agent session:
+
+```sh
+imbo program jobs                # what each job asks, and its ID
+imbo program answer 41dbe8a5 yes # or no
+```
+
+With it on, an agent on your computer can answer for you too. What the tool
+itself asks permission for is answered at the computer, in the job's own
+session.
 
 ## Limits and stopping
 
