@@ -503,6 +503,12 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// `path`, by its real path, when the person already lets this tool work
+    /// in it. A yes counts for that one folder unless the tool says otherwise.
+    fn trusted(&self, path: &Path) -> Option<Folder> {
+        self.folders().into_iter().find(|f| f.path == path)
+    }
+
     /// Let the tool work in `path`, as a yes to its own question about the
     /// folder would. The person has agreed.
     fn trust<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<Folder, String>> {

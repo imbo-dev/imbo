@@ -645,6 +645,30 @@ def case_keys():
     ok("查得太勤会被拦", 429 in s and s[0] == 200, f"第 {s.index(429) + 1 if 429 in s else '-'} 次")
 
 
+def case_folders():
+    """The folders `imbo program add` takes: those the person already lets the
+    tool work in. Inside an AI session it stops after that, at the daemon."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    h = os.path.realpath(L) + "/h"
+    for d in ("app/api", "app-2", "loose", ".codex"):
+        os.makedirs(f"{h}/{d}")
+    yes = {"hasTrustDialogAccepted": True}
+    known = json.dumps({"projects": {h: yes, f"{h}/app": yes}})
+    open(f"{h}/.claude.json", "w").write(known)
+    open(f"{h}/.codex/config.toml", "w").write(f'[projects."{h}/app"]\ntrust_level = "trusted"\n')
+
+    def takes(folder, tool="claude-code"):
+        out = P.imbo("alice", "program", "add", f"{tool} {folder}", "--tool", tool, "--folder", f"{h}/{folder}",
+                     env={"HOME": h, "CODEX_HOME": f"{h}/.codex"})[1]
+        return "You haven't used" not in out
+
+    ok("信任过的文件夹和它里面的都能加", takes("app") and takes("app/api"), "app、app/api")
+    ok("旁边名字开头一样的不算", not takes("app-2"), "app-2")
+    ok("主目录信任过也不算，它里面的也不算", not takes("") and not takes("loose"), "~、~/loose")
+    ok("Codex 的信任只管那一个文件夹", takes("app", "codex") and not takes("app/api", "codex"), "app 能，app/api 不能")
+    ok("不替人补写信任", open(f"{h}/.claude.json").read() == known, ".claude.json 没变")
+
+
 def case_address():
     """What a program's address is sent."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_CALLBACK_PRIVATE="1")

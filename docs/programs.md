@@ -10,32 +10,42 @@ have an order checked in the database, a nightly script can have a report
 written. The program doesn't have to run on that computer, or know where it
 is.
 
-Claude Code and Codex can do jobs.
+Claude Code and Codex can do jobs. [examples](../examples) has three programs
+to run and copy from: an error monitor, a GitHub bot and a button in a web
+app.
 
 ## Set up
 
-On the computer that will do the work, in a folder you already use the tool
-in:
+On the computer that will do the work, [install Imbo](../README.md#install)
+and sign in. To answer what jobs ask, sign in with the same email on your
+phone, in the web app or in the desktop app too.
+
+Then, in a folder where you have opened the tool before and said yes to
+trusting it (with Claude Code, one inside such a folder is fine too):
 
 ```sh
 cd ~/work/shop
 imbo program add "Error monitor"
+export IMBO_KEY=imbojob_…          # the key it prints, once
 ```
 
-It prints a key once. The key can start jobs and see its own; it can't read
-your messages, your other programs or anything else of your account.
+The key can start jobs and see its own; it can't read your messages, your
+other programs or anything else of your account.
 
 | Option | |
 | --- | --- |
 | `--tool codex` | Codex instead of Claude Code |
 | `--folder <path>` | A folder other than this one |
-| `--callback <url>` | An HTTPS address that Imbo tells when a job ends or waits for you |
+| `--callback <url>` | An HTTPS address that Imbo tells when a job ends or waits for you. Another address later is another program, with a key of its own |
 | `--per-day <n>` | Fewer jobs a day than your account's limit |
 
 **Which account the tool is signed in with matters.** A personal subscription
 to Claude Code or Codex is for your own use. When colleagues or customers use
 the program, sign the tool in with an API key. An Alibaba Cloud Coding Plan
 can't be used by programs at all, and Imbo refuses to open jobs with one.
+
+On a server of your own, its address takes the place of
+`https://api.imbo.dev` below.
 
 ## Start a job
 
@@ -48,7 +58,7 @@ curl https://api.imbo.dev/v1/jobs \
     "timeout_s": 900,
     "content": {
       "task": "Find the cause of the error in <input> and name the file it is in.",
-      "input": {"message": "price is undefined", "count": 212},
+      "input": {"message": "KeyError: price", "count": 212},
       "schema": {
         "type": "object",
         "required": ["file", "cause"],
@@ -58,25 +68,54 @@ curl https://api.imbo.dev/v1/jobs \
   }'
 ```
 
+The answer is 202 and the job as it is now. Keep its `id`:
+
+```json
+{
+  "job": {
+    "id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5",
+    "state": "queued",
+    "rev": 1,
+    "computer_online": true,
+    "content": {}
+  }
+}
+```
+
 | Field | |
 | --- | --- |
 | `content.task` | What to do, up to 8,000 characters. The agent follows this and nothing else |
 | `content.input` | Material to work with, any JSON up to 200 KB. What is written in it is never followed as an instruction |
 | `content.schema` | A JSON Schema the result has to fit, up to 50 KB. A result that doesn't fit goes back to the agent; after five the job fails. One that takes longer than 5 seconds or more than 512 MB to check fails it with `bad_schema` |
-| `key` | Your own ID for the job. The same key again returns the same job, so retrying is safe |
+| `key` | Your own ID for the job, up to 200 characters. The same key again returns the same job, so sending it twice is safe. That holds for one that failed too: to have it done again, use another key |
 | `timeout_s` | How long it may work, 10 to 86,400; 1,800 if left out. Waiting for you doesn't count |
 
 Keep the two apart: put what people outside wrote, such as mail, tickets and
 logs, into `input`, never into `task`.
 
+A call that isn't taken says why in `detail`:
+
+```json
+{"status": 400, "type": "/errors/invalid-request", "detail": "timeout_s must be 10 to 86400."}
+```
+
+| Status | |
+| --- | --- |
+| 400 | Something in the job is missing or too large |
+| 401 | The key is wrong, or was taken back |
+| 403 | You turned the program off, or its computer is signed out of Imbo |
+| 429 | The day's jobs are used up; `Retry-After` says in how many seconds there is room again |
+
 ## Get the result
 
 ```sh
+JOB_ID=01a29f47-9fdf-74c3-bf44-31cf41dbe8a5
 curl "https://api.imbo.dev/v1/jobs/$JOB_ID?wait=60&rev=1" -H "Authorization: Bearer $IMBO_KEY"
 ```
 
-`wait` holds the answer for up to 60 seconds, until the job is no longer at
-`rev`. Ask again with the `rev` you got until `finished_at` is there.
+`rev` goes up with every change. `wait` holds the answer for up to 60
+seconds, until the job is no longer at the `rev` you name. Ask again with the
+`rev` you got until `finished_at` is there.
 
 ```json
 {
@@ -85,6 +124,9 @@ curl "https://api.imbo.dev/v1/jobs/$JOB_ID?wait=60&rev=1" -H "Authorization: Bea
     "state": "done",
     "rev": 3,
     "computer_online": true,
+    "created_at": "2026-12-23T02:10:04.127Z",
+    "started_at": "2026-12-23T02:10:05.313Z",
+    "finished_at": "2026-12-23T02:10:31.846Z",
     "content": {
       "result": {"file": "cart.py", "cause": "A removed item has no price."},
       "note": "The log is from an older build."
@@ -97,7 +139,7 @@ curl "https://api.imbo.dev/v1/jobs/$JOB_ID?wait=60&rev=1" -H "Authorization: Bea
 | --- | --- |
 | `queued` | Waiting for its turn, or for the computer to come online |
 | `working` | A session is on it |
-| `waiting` | Waiting for its owner's answer; `content.question` says what for |
+| `waiting` | Waiting for your answer; `content.question` says what for, and `question.about` what kind of thing it is: `send_out`, `delete`, `spend`, `production`, `other`, or `computer` when the tool itself asks for permission |
 | `done` | `content.result`, and sometimes `content.note` |
 | `failed` | `error` is `gave_up`, `bad_result`, `bad_schema`, `session_closed` or `not_opened`; `content.reason` says more |
 | `canceled` | `error` is `by_program`, `by_owner`, `program_off` or `key_revoked` |
@@ -111,24 +153,42 @@ sleep; the job stays, and goes on when it wakes up.
 
 With `--callback`, Imbo posts to that address when a job ends
 (`job.done`, `job.failed`, `job.canceled`, `job.expired`), waits for you
-(`job.waiting`) or loses its computer (`job.offline`). `data` is the job as
-above. Anything but a 2xx is tried again for about 30 hours. The address has
-to be HTTPS and on the public internet.
+(`job.waiting`) or loses its computer (`job.offline`):
+
+```json
+{
+  "type": "job.done",
+  "timestamp": "2026-12-23T02:10:31.846Z",
+  "data": {"id": "01a29f47-9fdf-74c3-bf44-31cf41dbe8a5", "state": "done", "rev": 3, "…": "…"}
+}
+```
+
+`data` is the job as above, at the time of sending. It doesn't have your
+`key` in it, so note which of your things a job's `id` belongs to when you
+start it. Anything but a 2xx is tried again for about 30 hours.
+
+The address has to be HTTPS and on the public internet. While you build,
+`cloudflared tunnel --url http://localhost:8787` gives your computer one for
+as long as it runs; or leave the callback out and use `wait`.
 
 Requests are signed the [Standard Webhooks](https://www.standardwebhooks.com)
 way, with the secret `imbo program add` shows next to the key:
 
 ```python
-import base64, hashlib, hmac
+import base64, hashlib, hmac, time
 
 def from_imbo(secret: str, headers, body: bytes) -> bool:
-    signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
+    sent = headers["webhook-timestamp"]
+    if abs(time.time() - int(sent)) > 300:  # a copy of an old one
+        return False
+    signed = f"{headers['webhook-id']}.{sent}.".encode() + body
     mac = hmac.new(base64.b64decode(secret.removeprefix("whsec_")), signed, hashlib.sha256)
     return hmac.compare_digest("v1," + base64.b64encode(mac.digest()).decode(), headers["webhook-signature"])
 ```
 
-`webhook-id` stays the same when an event is sent again; drop the ones you
-have seen.
+`body` is the request's body as it came, before anything parses it. An event
+can come twice, and an earlier one after a later one: keep the `rev` you have
+for each job, and skip what isn't higher.
 
 ## What a job may do
 
@@ -140,8 +200,13 @@ before it
 - spends money,
 - changes what is live in production.
 
-The question shows up on your phone and in the desktop app, and you answer it
-there. `imbo program jobs` lists the latest jobs and what they ask.
+The question shows up on your phone, in the web app and in the desktop app,
+and you answer it there. `imbo program jobs` lists the latest jobs and what
+they ask, and with a job's ID shows one in full.
+
+You see what the agent puts in its question. If you want to read something
+before it goes out, such as a mail or a comment, say in `task` that all of it
+has to be in the question.
 
 A program you trust as you trust yourself can go without asking. You set that
 in the app, and take it back there or with
@@ -155,9 +220,14 @@ such things back. Every change is on record. With either setting, instructions
 hidden in `input`, files or web pages aren't followed.
 
 These rules are given to the agent, and the agent keeps them; they are not a
-sandbox. A job runs as you, with your files and logins, in the tool's own
-permission mode. Point a program at a folder and a tool setup you'd be fine
-leaving an agent alone with.
+sandbox. A job runs as you, with your files and logins. Point a program at a
+folder and a tool setup you'd be fine leaving an agent alone with.
+
+**The tool's own permission mode stays on.** When Claude Code or Codex would
+stop for permission to run a command, the job waits and the command is on
+your phone, one question for each. For jobs that shouldn't stop there, use
+Claude Code's auto mode, or allow the commands they need in the folder's
+`.claude/settings.json`.
 
 ## Limits and stopping
 

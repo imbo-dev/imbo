@@ -275,7 +275,7 @@ async fn add(
 const FOUR: &str =
     "before files or data go out, anything is deleted, money is spent or production changes";
 
-/// One of the folders the person already uses the tool in.
+/// A folder the person already lets the tool work in.
 fn pick(a: &dyn Adapter, folder: Option<PathBuf>) -> anyhow::Result<Folder> {
     let given = match folder {
         Some(f) => f,
@@ -284,19 +284,15 @@ fn pick(a: &dyn Adapter, folder: Option<PathBuf>) -> anyhow::Result<Folder> {
     let Ok(path) = given.canonicalize() else {
         return stop(format!("There is no folder {}.", given.display()));
     };
-    let known = a.folders();
-    let hit = known
-        .iter()
-        .find(|f| f.path.canonicalize().is_ok_and(|p| p == path));
-    if let Some(f) = hit {
-        return Ok(f.clone());
+    if let Some(f) = a.trusted(&path) {
+        return Ok(f);
     }
     ui::error_line(&format!(
         "You haven't used {} in {} yet. Open it there once and trust the folder, or pick another with --folder.",
         a.name(),
         tilde(&path)
     ));
-    for f in known.iter().take(5) {
+    for f in a.folders().iter().take(5) {
         eprintln!("    {}", tilde(&f.path));
     }
     Err(Reported.into())

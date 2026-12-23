@@ -1,0 +1,26 @@
+[
+  {
+    "id": "A-2041",
+    "customer": "Jonas Weber",
+    "delivered": "2026-12-19",
+    "shipping": 4.9,
+    "items": [
+      { "name": "Teapot, 1.2 l", "price": 39, "final_sale": false },
+      { "name": "Green tea, 100 g", "price": 8.5, "final_sale": false }
+    ]
+  },
+  {
+    "id": "A-1987",
+    "customer": "Inès Moreau",
+    "delivered": "2026-11-02",
+    "shipping": 0,
+    "items": [{ "name": "Linen tablecloth, sand", "price": 64, "final_sale": false }]
+  },
+  {
+    "id": "A-2050",
+    "customer": "Tom Okafor",
+    "delivered": "2026-12-20",
+    "shipping": 4.9,
+    "items": [{ "name": "Mug, set of 4", "price": 32, "final_sale": true }]
+  }
+]
