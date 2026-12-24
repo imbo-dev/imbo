@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""TC-002 to TC-013, TC-048, TC-068, TC-084, TC-108 to TC-110, TC-112, TC-302,
-TC-553, TC-UPDATE-002 and TC-UPDATE-003 (docs/TEST.md): installing Imbo,
-signing up and in, updating and removing it, the way people do on their own
-computer.
+"""TC-002 to TC-013, TC-048, TC-068 to TC-070, TC-084, TC-108 to TC-110,
+TC-112, TC-302, TC-553, TC-UPDATE-002 and TC-UPDATE-003 (docs/TEST.md):
+installing Imbo, signing up and in, updating and removing it, the way people
+do on their own computer.
 
     . crates/scripts/local-env.sh
     python3 crates/scripts/install-tests.py <RUN-ID> [002 003 … UPDATE-002]
@@ -575,6 +575,68 @@ def with_tools(tc, name, *tools):
     return pc
 
 
+def tc069(c):
+    pc = with_tools("069", "gina", "opencode", "mcode", "cursor-agent")
+    os.makedirs(pc.at("Applications/ZCode.app"))
+    pc.write(".cursor/hooks.json", '{"version":1,"hooks":{"stop":[{"command":"notify.sh"}]}}')
+    pc.write(".config/opencode/opencode.json", '{"model":"deepseek/deepseek-flash"}')
+    files = (".config/opencode/opencode.json", ".cursor/mcp.json", ".cursor/hooks.json", ".cursor/cli-config.json", ".minimax/plugins/imbo/.claude-plugin/plugin.json",
+             ".minimax/plugins/imbo/.mcp.json", ".minimax/plugins/imbo/hooks/hooks.json", ".minimax/permission.json", ".zcode/cli/config.json")
+    read = lambda: {f: json.loads(pc.read(f) or "{}") for f in files}
+    names = lambda hooks: {k: [h.get("command") or [x["command"] for x in h["hooks"]] for h in v] for k, v in hooks.items()}
+    code, said = pc.do("setup")
+    tools = {t: line(said, f"{t} connected") for t in ("opencode", "Cursor", "MiniMax Code", "ZCode")}
+    rows = [line(said, t, "~/") for t in tools]
+    c.ok(1, "四个都接上,没装的并成一句", code == 0 and "Signed in as gina" in said and "Imbo also works with Claude Code, Codex, " in said and "not installed" not in said
+         and all(rows) and all(tools.values()) and "restart ZCode" in tools["ZCode"], f"退出码 {code};{line(said, 'also works with')};{rows};{tools}")
+    now = read()
+    d = now[files[0]]
+    at = d.get("mcp", {}).get("servers", {}).get("imbo", {})
+    c.ok(2, "opencode 的设置", at.get("command") == [pc.imbo, "mcp"] and at.get("codemode") is False and at.get("environment", {}).get("IMBO_HOST") == "opencode"
+         and d.get("permission", {}).get("imbo_*") == "allow" and d["model"] == "deepseek/deepseek-flash", d)
+    hooks = now[files[2]]["hooks"]
+    stop = hooks["stop"][-1]
+    c.ok(3, "Cursor 的三份设置", "imbo" in now[files[1]].get("mcpServers", {}) and hooks["stop"][0] == {"command": "notify.sh"} and len(hooks["stop"]) == 2
+         and stop["command"].endswith("imbo hook cursor stop") and stop["timeout"] == 2000000 and "loop_limit" in stop and stop["loop_limit"] is None
+         and [h["matcher"] for h in hooks["preToolUse"]] == ["^MCP:imbo_"] and len(hooks["postToolUse"]) == len(hooks["beforeSubmitPrompt"]) == 1
+         and "Mcp(imbo:*)" in now[files[3]]["permissions"]["allow"], [now[f] for f in files[1:4]])
+    hooks, rules = now[files[6]]["hooks"], now[files[7]]
+    c.ok(4, "MiniMax Code 的插件和允许规则", now[files[4]] and now[files[5]]["mcpServers"]["imbo"]["timeout"] == 840000
+         and sorted(hooks) == ["PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"] and all(x["timeout"] == 10 for v in hooks.values() for h in v for x in h["hooks"])
+         and rules["version"] == 2 and [r["tool_name"] for r in rules["allow"]] == ["bash"] and rules["allow"][0]["matcher"]["pattern"].endswith("imbo wait:*"), [names(hooks), rules])
+    d = now[files[8]]
+    mode = oct(os.stat(pc.at(files[8])).st_mode & 0o777)
+    c.ok(5, "ZCode 的设置", mode == "0o600" and d["mcp"]["servers"]["imbo"]["enabled"] is True and d["hooks"]["enabled"] is True
+         and all(len(d["hooks"]["events"][e]) == 1 and "imbo hook zcode" in json.dumps(d["hooks"]["events"][e]) for e in ("Stop", "UserPromptSubmit"))
+         and {"mcp__imbo__send", "mcp__imbo__inbox"} <= set(d["permission"]["allowedTools"]), f"权限 {mode};{d}")
+    code, said = pc.do("setup")
+    c.ok(6, "再来一次,一处都没多", code == 0 and read() == now, f"退出码 {code};变了的 {[f for f, v in read().items() if v != now[f]]}")
+    code, said = pc.do("uninstall", "--yes")
+    d = read()
+    c.ok(7, "卸载后 Imbo 写的都没了", code == 0 and not os.path.exists(pc.at(".minimax/plugins/imbo")) and d[files[7]].get("allow") == [] and d[files[2]]["hooks"] == {"stop": [{"command": "notify.sh"}]}
+         and d[files[0]] == {"model": "deepseek/deepseek-flash"} and "imbo" not in json.dumps(d[files[8]]), f"退出码 {code};{d}")
+
+
+def tc070(c):
+    pc = with_tools("070", "hana", "mcode", "cursor-agent")
+    with open(f"{pc.bin}/opencode", "w") as f:
+        f.write("#!/bin/sh\necho 1.19.4\n")
+    os.chmod(f"{pc.bin}/opencode", 0o755)
+    broken = '{"version":1,'
+    pc.write(".cursor/hooks.json", broken)
+    pc.write(".minimax/permission.json", '{"allow":["bash(git status:*)"],"deny":[]}')
+    pc.write(".minimax/config.yaml", "permission:\n  storageWriteVersion: 1\n")
+    code, said = pc.do("setup")
+    old = line(said, "opencode 1.19.4 isn't supported; Imbo works with opencode 2")
+    cursor, mini, asks = line(said, "Cursor:", "~/.cursor/hooks.json"), line(said, "MiniMax Code connected"), line(said, "storageWriteVersion")
+    c.ok(1, "旧版不接,坏的报错,没装的只在那一句里", code == 0 and old and not line(said, "opencode", "~/.config/opencode") and cursor and mini and asks
+         and (line(said, "ZCode") or "Imbo also works with").startswith("●  Imbo also works with Claude Code, Codex, "), f"退出码 {code}\n{said}")
+    c.ok(2, "坏的那份没动,opencode 的没建", pc.read(".cursor/hooks.json") == broken and not os.path.exists(pc.at(".config/opencode")), pc.read(".cursor/hooks.json"))
+    d = json.loads(pc.read(".minimax/permission.json"))
+    c.ok(3, "旧格式的允许规则换成新的", d["version"] == 2 and d["allow"][0] == {"tool_name": "bash", "matcher": {"kind": "command", "pattern": "git status:*"}}
+         and d["allow"][1]["matcher"]["pattern"].endswith("imbo wait:*") and len(d["allow"]) == 2 and not d.get("deny"), d)
+
+
 def tc084(c):
     pc = with_tools("084", "ivy", "opencode", "mcode", "cursor-agent")
     os.makedirs(pc.at("Applications/ZCode.app"))
@@ -826,7 +888,7 @@ def tc009(c):
 
 
 # TC-013 looks at what TC-010 installed.
-AT_ONCE = {"109": tc109, "UPDATE-002": update002, "UPDATE-003": update003, "108": tc108, "553": tc553, "010": tc010, "112": tc112, "004": tc004, "302": tc302, "084": tc084, "012": tc012, "068": tc068,
+AT_ONCE = {"109": tc109, "UPDATE-002": update002, "UPDATE-003": update003, "108": tc108, "553": tc553, "010": tc010, "112": tc112, "004": tc004, "302": tc302, "084": tc084, "012": tc012, "068": tc068, "069": tc069, "070": tc070,
            "008": tc008, "005": tc005, "011": tc011, "048": tc048, "003": tc003, "002": tc002, "006": tc006, "007": tc007}
 ALONE = {"110": tc110, "009": tc009}
 DONE = []
