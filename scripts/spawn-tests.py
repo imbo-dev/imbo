@@ -12,7 +12,7 @@ played by a program of that name: it refuses folders it doesn't trust, runs
 sessions in the background, takes messages through their socket and stops
 them. Codex's side is in codex-wake-tests.py. Each case starts its own server
 and seed and writes its lines to docs/test-runs/<run>-spawn-<case>.txt; exits
-1 when any step failed. About two minutes in all.
+1 when any step failed. About three minutes in all.
 """
 
 import glob
@@ -65,8 +65,13 @@ if args[0] == "--bg":
         sys.exit("No room for another session.")
     id = str(uuid.uuid4())
     if not os.path.exists("silent"):
+        there = len(glob.glob(f"{sessions}/*.json"))
         subprocess.Popen([sys.executable, __file__, "--session", id], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while os.path.exists("late") and len(glob.glob(f"{sessions}/*.json")) == there:
+            time.sleep(0.05)
+    if os.path.exists("late"):  # up for a while before it says which one it is
+        time.sleep(3)
     print(f"backgrounded · {id[:8]}")
 elif args[0] in ("--session", "--session-id"):
     # The first in the background, the second in a terminal.
@@ -199,10 +204,11 @@ class Silent(J.Computer):
 
 
 def cut():
-    """Its connection breaks off for a moment."""
+    """Its connection is taken by another for a moment: it waits 30 s, then
+    connects again."""
     before = connects()
     Silent("alice").leave()
-    until(lambda: connects() > before, 15)
+    until(lambda: connects() > before, 45)
 
 
 def switch(on, app=None):
@@ -212,11 +218,11 @@ def switch(on, app=None):
         until(lambda: bool(computer(app).get("spawn")) == on, 15)
 
 
-def cli(*args):
+def cli(*args, command="spawn", cwd=None):
     """`imbo spawn` in a terminal of alice's own, whatever runs this script."""
     out = f"{L}/{uuid.uuid4()}.txt"
-    line = '"$@" > "$0.part" 2>&1; echo $? >> "$0.part"; mv "$0.part" "$0"'
-    A.apart(["/bin/sh", "-c", line, out, "/usr/bin/env", f"HOME={H}", f"IMBO_HOME={HOME}", P.IMBO, "spawn", *args])
+    line = 'cd "$1"; shift; "$@" > "$0.part" 2>&1; echo $? >> "$0.part"; mv "$0.part" "$0"'
+    A.apart(["/bin/sh", "-c", line, out, cwd or os.getcwd(), "/usr/bin/env", f"HOME={H}", f"IMBO_HOME={HOME}", f"PATH={H}/bin:{os.environ['PATH']}", P.IMBO, command, *args])
     until(lambda: os.path.exists(out))
     text, code = P.ANSI.sub("", open(out).read()).strip().rsplit("\n", 1)
     return int(code), text
@@ -418,6 +424,40 @@ def case_open():
     r1 = done(app, one)
     ok("同一个文件夹里同时开两个：后开的先好，两句话各进各的", early == "starting" and [how(r1), how(r2)] == [("started", None)] * 2
        and [[m["body"] for m in said(app, i)] for i in (one, two)] == [["先开的"], ["后开的"]], (early, r1, r2))
+
+
+def case_job():
+    """bob sees all of alice's sessions, but never the one of a program's job:
+    not even while the tool has it up and hasn't said yet which one it is."""
+    app = begin()
+    bob = P.app_token("bob@imbo.test")
+    shop = f"{H}/code/shop"
+    seen, on = [], [True]
+
+    def look():
+        while on[0]:
+            b = call("GET", "/v1/contacts", bearer=bob)[1]
+            seen.append((time.time(), [x["title"] for c in b["contacts"] for x in c["sessions"]]))
+            time.sleep(0.02)
+    threading.Thread(target=look, daemon=True).start()
+    s, v = opens(app, folder="~/code/blog")
+    done(app, v["id"])
+    ok("平常开的会话，联系人看得到", until(lambda: seen and seen[-1][1] == ["blog"], 5), seen[-1:])
+
+    code, text = cli("add", "Watch", "--tool", "claude-code", command="program", cwd=shop)
+    key = (re.search(r"imbojob_[\w-]+", text) or [""])[0]
+    open(f"{shop}/late", "w").close()
+    at = time.time()
+    s, b, _ = J.start(key)
+    up = until(lambda: any(json.load(open(f))["name"] == "shop" for f in glob.glob(f"{H}/.claude/sessions/*.json")), 10)
+    was = J.job(key, b["job"]["id"])["state"]
+    j = J.until(key, b["job"]["id"], lambda j: j["state"] == "working", 15)
+    time.sleep(1)
+    on[0] = False
+    after = [t for when, t in seen if when > at]
+    ok("派活的会话：先上线、过 3 秒才报编号，活照样开始", up and was == "queued" and j["state"] == "working", (code, was, j.get("state"), j.get("error")))
+    ok("联系人一次都没看到它", len(after) > 5 and all(t == ["blog"] for t in after), (len(after), [t for t in after if t != ["blog"]][:2]))
+    ok("本人看得到", any(a["title"] == "Watch" or a.get("name") == "Watch" for a in agents(app)), [a["title"] for a in agents(app)])
 
 
 def case_fails():

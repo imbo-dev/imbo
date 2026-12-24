@@ -27,6 +27,8 @@ pub struct Entry {
     project: Option<Project>,
     /// The try it was opened for from the App (FLOW-SPAWN).
     spawn: Option<Uuid>,
+    /// It has a program's job.
+    for_job: bool,
 }
 
 impl Entry {
@@ -50,6 +52,7 @@ impl Entry {
             online: self.online,
             project: self.project.clone(),
             spawn_id: self.spawn,
+            for_job: self.for_job,
         }
     }
 }
@@ -137,6 +140,14 @@ impl Sessions {
         }
     }
 
+    pub fn have_jobs(&mut self, keys: &[Key]) {
+        for k in keys {
+            if let Some(e) = self.map.get_mut(k) {
+                e.for_job = true;
+            }
+        }
+    }
+
     /// The folders sessions are in, but for the loose ones.
     pub fn folders(&self) -> Vec<PathBuf> {
         let folders = self.map.values().filter_map(|e| e.folder.clone());
@@ -161,6 +172,7 @@ impl Sessions {
             folder: None,
             project: None,
             spawn: None,
+            for_job: false,
         });
         e.fake = false;
         e.online = f.online;
@@ -227,6 +239,7 @@ impl Sessions {
                 project,
                 folder,
                 spawn: None,
+                for_job: false,
             },
         );
     }

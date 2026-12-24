@@ -376,7 +376,8 @@ async fn apply_presence(
             .filter(|id| st.spawns.is_for(caller.device_id, *id));
         let id = opened_for.unwrap_or_else(Uuid::now_v7);
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
+            "WITH a AS (
+             INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
              ON CONFLICT (account_id, tool, session_id) DO UPDATE SET
                device_id = CASE WHEN EXCLUDED.online OR agents.device_id = EXCLUDED.device_id
@@ -388,7 +389,9 @@ async fn apply_presence(
                project_key = coalesce(EXCLUDED.project_key, agents.project_key),
                project_name = coalesce(EXCLUDED.project_name, agents.project_name),
                last_online_at = now()
-             RETURNING id",
+             RETURNING id),
+             j AS (INSERT INTO job_sessions (agent_id) SELECT id FROM a WHERE $11 ON CONFLICT DO NOTHING)
+             SELECT id FROM a",
         )
         .bind(id)
         .bind(caller.account_id)
@@ -400,6 +403,7 @@ async fn apply_presence(
         .bind(item.online)
         .bind(project.as_ref().map(|p| &p.key))
         .bind(project.as_ref().map(|p| &p.name))
+        .bind(item.for_job)
         .fetch_one(&st.db)
         .await?;
         if item.online {

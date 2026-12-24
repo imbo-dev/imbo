@@ -180,10 +180,10 @@ impl Jobs {
         named.chain(unnamed).collect()
     }
 
-    /// Whether this is the session of a job that has begun.
-    pub fn has_begun(&self, (tool, session): &super::Key) -> bool {
-        let mut held = self.held.values();
-        held.any(|h| h.begun && h.tool == *tool && h.session == *session)
+    /// The sessions of the jobs that have begun.
+    pub fn begun(&self) -> Vec<super::Key> {
+        let begun = self.held.values().filter(|h| h.begun);
+        begun.map(|h| (h.tool.clone(), h.session.clone())).collect()
     }
 
     /// Whether the job goes on here.

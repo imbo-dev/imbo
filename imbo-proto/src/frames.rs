@@ -39,6 +39,10 @@ pub struct PresenceItem {
     /// The `spawn` it was opened for, whose ID becomes its `agent_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_id: Option<Uuid>,
+    /// It was opened for a program's job: its owner's contacts don't get to
+    /// see it (RULE-JOB-007).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_job: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -216,7 +216,9 @@ impl Daemon {
         let mut sessions = self.sessions.lock().unwrap();
         let mut hidden = jobs.not_begun(&sessions);
         hidden.extend(spawns.unknown(&sessions));
-        hidden.retain(|k| !jobs.has_begun(k));
+        let begun = jobs.begun();
+        hidden.retain(|k| !begun.contains(k));
+        sessions.have_jobs(&begun);
         list(&mut sessions, &hidden)
     }
 
