@@ -268,10 +268,12 @@ def case_setup():
     code, out = U.run(P.IMBO, "setup")
     ok("只接默认的，说还有哪几个文件夹、怎么一起接", code == 0 and on() == {"~/.claude"} and "keeps settings in 2 more folders" in out and all(d in out for d in more) and "--all-folders" in out, (on(), out))
     code, out = U.run(P.IMBO, "setup", "--all-folders")
+    asked = out[out.index("Changing these"):].split(" connected")[0]
+    ok("动手前把每个目录要改的设置文件都写出来", all(f"the same in {d}/plugins, {d}/settings.json" in asked for d in more), asked)
     ok("带 --all-folders 全接上，一个个写", code == 0 and on() == {"~/.claude", *more} and all(f"connected in {d}" in out for d in more), (on(), out))
     age("默认", "独立")
     code, out = U.run(P.IMBO, "setup")
-    ok("再跑一次，接过的文件夹里插件都换成新的", "0.0.1" not in versions().values(), (out, versions()))
+    ok("再跑一次，接过的文件夹也写进要改的里，插件都换成新的", all(f"the same in {d}/plugins, {d}/settings.json" in out for d in more) and "0.0.1" not in versions().values(), (out, versions()))
     ok("接过的都还接着，也不再提", code == 0 and on() == {"~/.claude", *more} and "more folder" not in out, (on(), out))
 
 

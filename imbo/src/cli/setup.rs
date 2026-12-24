@@ -246,7 +246,8 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             (a, bin, more, also, rest)
         })
         .collect();
-    let changes: Vec<String> = chosen.iter().map(|(a, ..)| changes_of(*a)).collect();
+    let changes = chosen.iter().map(|(a, _, _, also, _)| changes_of(*a, also));
+    let changes: Vec<String> = changes.collect();
     if !changes.is_empty() {
         cliclack::log::info(format!(
             "Changing these so Imbo's tools run without asking each time:\n{}",
@@ -425,13 +426,20 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The files connecting `a` changes, on one line.
-fn changes_of(a: &dyn Adapter) -> String {
+/// The files connecting `a` changes, on one line, and on one more for each
+/// folder of `also` those there: all of them, as they are what is agreed to.
+fn changes_of(a: &dyn Adapter, also: &[Row]) -> String {
     let files = a.changes().into_iter();
     let files: Vec<_> = files
         .map(|(path, what)| format!("{}  {what}", tilde(&path)))
         .collect();
-    format!("{}  {}", a.name(), files.join("; "))
+    let mut lines = vec![format!("{}  {}", a.name(), files.join("; "))];
+    for (h, row) in also.iter().filter_map(|row| Some((a.homes()?, row))) {
+        let there = h.changes_in(&row.dir).into_iter();
+        let there: Vec<_> = there.map(|(path, _)| tilde(&path)).collect();
+        lines.push(format!("  the same in {}", there.join(", ")));
+    }
+    lines.join("\n")
 }
 
 /// Said of a tool whose `more` got no yes.
