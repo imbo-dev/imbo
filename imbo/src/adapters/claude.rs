@@ -21,10 +21,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tracing::{info, warn};
 
+use super::homes::{self, Homes, Row};
 use super::{
     Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
     Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run, run_in, server_env,
+    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run_in, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -584,10 +585,91 @@ impl Adapter for Claude {
     }
 
     fn changes(&self) -> Vec<Change> {
+        self.changes_in(&config_dir())
+    }
+
+    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        self.connect_in(home, bin, &[config_dir()])
+    }
+
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        self.disconnect_in(home, bin, &imbo_dirs(home));
+    }
+
+    fn left(&self, home: &Home) -> Vec<Change> {
+        let market = marketplace_name(home);
+        // The mark of a file goes once it could be edited.
+        let inbound = if inbound_marker(home).exists() {
+            format!(", \"{INBOUND}\"")
+        } else {
+            String::new()
+        };
+        let what = format!(
+            "\"imbo@{market}\", \"{market}\" under {}, \"{CLAUDE_RULE}\"{inbound}",
+            PLUGIN_KEYS[1]
+        );
+        let has = |file: &PathBuf| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            without_imbo(&text, &market, false)
+                .map_or_else(|_| text.contains(CLAUDE_RULE), |new| new.is_some())
+        };
+        let files = imbo_dirs(home).into_iter().map(|d| d.join(SETTINGS));
+        files.filter(has).map(|f| (f, what.clone())).collect()
+    }
+
+    fn homes(&self) -> Option<&dyn Homes> {
+        Some(self)
+    }
+}
+
+impl Homes for Claude {
+    fn var(&self) -> &'static str {
+        "CLAUDE_CONFIG_DIR"
+    }
+
+    fn name(&self) -> &'static str {
+        ".claude"
+    }
+
+    fn settings(&self) -> &'static str {
+        SETTINGS
+    }
+
+    fn own(&self) -> PathBuf {
+        config_dir()
+    }
+
+    fn known(&self) -> Vec<(String, PathBuf)> {
+        super::dirs_by_session(DIRS)
+    }
+
+    /// `~/.claude` keeps `.claude.json` beside it, and other programs keep
+    /// a `settings.json` too.
+    fn is_one(&self, dir: &Path) -> bool {
+        let has = |name: &str| dir.join(name).symlink_metadata().is_ok();
+        has(".claude.json")
+            || has("projects") && (has("history.jsonl") || has("sessions"))
+            || has(SETTINGS)
+                && ["projects", "plugins", "history.jsonl"]
+                    .into_iter()
+                    .any(has)
+    }
+
+    fn switchers(&self) -> &'static [&'static str] {
+        &[".ccs/instances"]
+    }
+
+    fn has_imbo(&self, home: &Home, dir: &Path) -> bool {
+        let text = std::fs::read_to_string(dir.join(SETTINGS)).unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        v[PLUGIN_KEYS[0]][format!("imbo@{}", marketplace_name(home))] == true
+    }
+
+    fn changes_in(&self, dir: &Path) -> Vec<Change> {
         vec![
-            (config_dir().join("plugins"), "plugin imbo".into()),
+            (dir.join("plugins"), "plugin imbo".into()),
             (
-                settings(),
+                dir.join(SETTINGS),
                 format!("{CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it"),
             ),
         ]
@@ -596,13 +678,19 @@ impl Adapter for Claude {
     /// The plugin brings the MCP server and the hooks; the allow rule
     /// lets its tools run without asking (ADR-013), and `crossSessionInbound`
     /// lets Imbo's messages in without asking (ADR-055).
-    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
-        super::remember_dir(DIRS, CONNECTED, &config_dir());
-        add_plugin(home, bin)?;
-        let warning = allow_tools().and_then(|()| accept_inbound(home)).err().map(|e| {
+    fn connect_in(&self, home: &Home, bin: &Path, dirs: &[PathBuf]) -> Result<Connected, String> {
+        // The same settings file, though each can have plugins of its own.
+        for dir in each_plugins(dirs) {
+            super::remember_dir(DIRS, CONNECTED, dir);
+            add_plugin(home, bin, dir)?;
+        }
+        let settings = dirs[0].join(SETTINGS);
+        let set = edit_settings(&settings, edit_allow);
+        let set = set.and_then(|_| accept_inbound(home, &settings));
+        let warning = set.err().map(|e| {
             format!(
                 "Couldn't edit {} ({e})  {}",
-                tilde(&settings()),
+                tilde(&settings),
                 ui::dim(format!(
                     "add \"{CLAUDE_RULE}\" to permissions.allow and set \"{INBOUND}\": \"accept\" there, or Claude Code asks before each Imbo tool and may hold Imbo's messages"
                 ))
@@ -616,49 +704,38 @@ impl Adapter for Claude {
 
     /// Every directory's settings go first: a session opened in one that
     /// still has the plugin on installs it again.
-    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
-        let dirs = imbo_dirs(home);
-        for dir in &dirs {
+    fn disconnect_in(&self, home: &Home, bin: Option<&Path>, dirs: &[PathBuf]) {
+        let of = |dir: &PathBuf| homes::settings_of(self, dir);
+        let going: HashSet<PathBuf> = dirs.iter().map(of).collect();
+        let stays = imbo_dirs(home)
+            .into_iter()
+            .filter(|d| !going.contains(&of(d)) && self.has_imbo(home, d));
+        let used: HashSet<PathBuf> = stays.filter_map(|d| plugins_of(&d)).collect();
+        for dir in dirs {
             if let Err(e) = take_out(home, dir) {
                 warn!(dir = %dir.display(), error = %e, "couldn't edit the settings");
             }
         }
         let Some(bin) = bin else { return };
-        let mut seen = HashSet::new();
-        for dir in dirs {
-            // Profile switchers link this folder to `~/.claude`'s.
-            if std::fs::canonicalize(dir.join("plugins")).is_ok_and(|p| seen.insert(p)) {
-                remove_plugin(home, bin, &dir);
+        for dir in each_plugins(dirs) {
+            if plugins_of(dir).is_some_and(|p| !used.contains(&p)) {
+                remove_plugin(home, bin, dir);
             }
         }
     }
+}
 
-    fn left(&self, home: &Home) -> Option<String> {
-        let market = marketplace_name(home);
-        let has = |file: &PathBuf| {
-            let text = std::fs::read_to_string(file).unwrap_or_default();
-            without_imbo(&text, &market, false)
-                .map_or_else(|_| text.contains(CLAUDE_RULE), |new| new.is_some())
-        };
-        let files = imbo_dirs(home).into_iter().map(|d| d.join("settings.json"));
-        let files: Vec<String> = files.filter(has).map(|f| tilde(&f)).collect();
-        // The mark of a file goes once it could be edited.
-        let inbound = if inbound_marker(home).exists() {
-            format!(", \"{INBOUND}\"")
-        } else {
-            String::new()
-        };
-        (!files.is_empty()).then(|| {
-            format!(
-                "Imbo is still in {}  {}",
-                files.join(", "),
-                ui::dim(format!(
-                    "delete \"imbo@{market}\", \"{market}\" under {}, \"{CLAUDE_RULE}\"{inbound} there",
-                    PLUGIN_KEYS[1]
-                ))
-            )
-        })
-    }
+/// The folder with the plugins of `dir`, by its real path: profile switchers
+/// link it to `~/.claude`'s.
+fn plugins_of(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir.join("plugins")).ok()
+}
+
+/// Those of `dirs` that have plugins of their own, or none yet.
+fn each_plugins(dirs: &[PathBuf]) -> impl Iterator<Item = &PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.iter()
+        .filter(move |d| plugins_of(d).is_none_or(|p| seen.insert(p)))
 }
 
 impl Drafter for Claude {
@@ -931,11 +1008,15 @@ fn record_dirs(session_id: &str) -> Vec<PathBuf> {
     search_dirs(session_id, &known, default_dir(), config_dir())
 }
 
-/// The directories Imbo can be in, each once by its real path: the ones it
-/// was connected in or a session registered from, the default and this
-/// process's own.
+/// The directories Imbo can be in, each once by its real path: every one
+/// there is, and what is noted of those it was connected in.
 fn imbo_dirs(home: &Home) -> Vec<PathBuf> {
     let mut dirs = record_dirs(CONNECTED);
+    dirs.extend(
+        homes::find(&CLAUDE, &CLAUDE, &[])
+            .iter()
+            .flat_map(Row::dirs),
+    );
     // Older versions noted only these when they connected.
     let noted = std::fs::read_to_string(inbound_marker(home)).unwrap_or_default();
     dirs.extend(
@@ -1485,24 +1566,15 @@ fn marketplace_name(home: &Home) -> String {
     }
 }
 
-fn add_plugin(home: &Home, claude: &Path) -> Result<(), String> {
-    let dir = write_marketplace(home).map_err(|e| e.to_string())?;
+/// Add the plugin in the config directory `dir`.
+fn add_plugin(home: &Home, claude: &Path, dir: &Path) -> Result<(), String> {
+    let from = write_marketplace(home).map_err(|e| e.to_string())?;
     let market = marketplace_name(home);
-    let _ = run(claude, &["plugin", "marketplace", "remove", &market]);
-    run(
-        claude,
-        &["plugin", "marketplace", "add", &dir.to_string_lossy()],
-    )?;
-    run(
-        claude,
-        &[
-            "plugin",
-            "install",
-            &format!("imbo@{market}"),
-            "--scope",
-            "user",
-        ],
-    )?;
+    let run = |args: &[&str]| run_in(claude, args, |cmd| in_dir(cmd, dir));
+    let _ = run(&["plugin", "marketplace", "remove", &market]);
+    run(&["plugin", "marketplace", "add", &from.to_string_lossy()])?;
+    let plugin = format!("imbo@{market}");
+    run(&["plugin", "install", &plugin, "--scope", "user"])?;
     Ok(())
 }
 
@@ -1510,7 +1582,7 @@ fn add_plugin(home: &Home, claude: &Path) -> Result<(), String> {
 fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
     let market = marketplace_name(home);
     let plugin = format!("imbo@{market}");
-    let settings = dir.join("settings.json");
+    let settings = dir.join(SETTINGS);
     let was = std::fs::read(&settings).ok();
     for args in [
         &["plugin", "uninstall", &plugin, "--scope", "user"][..],
@@ -1534,9 +1606,8 @@ fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
 /// Claude Code permission rule covering every tool of the imbo plugin's MCP server.
 const CLAUDE_RULE: &str = "mcp__plugin_imbo_imbo";
 
-fn settings() -> PathBuf {
-    config_dir().join("settings.json")
-}
+/// The settings file in a config directory.
+const SETTINGS: &str = "settings.json";
 
 /// Claude Code settings text with `CLAUDE_RULE` added to `permissions.allow`,
 /// everything else kept; `None` when it's there already.
@@ -1576,11 +1647,6 @@ fn edit_json(
     let mut out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some(out))
-}
-
-/// Let Claude Code run Imbo's tools without asking each time (ADR-013).
-fn allow_tools() -> Result<(), String> {
-    edit_settings(&settings(), edit_allow).map(|_| ())
 }
 
 /// Rewrites the settings file at `path` with `edit`; true when it changed.
@@ -1680,12 +1746,12 @@ fn inbound_marker(home: &Home) -> PathBuf {
     home.state().join("claude-inbound")
 }
 
-fn accept_inbound(home: &Home) -> Result<(), String> {
-    if !edit_settings(&settings(), edit_inbound)? {
+fn accept_inbound(home: &Home, settings: &Path) -> Result<(), String> {
+    if !edit_settings(settings, edit_inbound)? {
         return Ok(());
     }
     let marker = inbound_marker(home);
-    let path = settings().to_string_lossy().into_owned();
+    let path = settings.to_string_lossy().into_owned();
     let mut text = std::fs::read_to_string(&marker).unwrap_or_default();
     if !text.lines().any(|l| l == path) {
         text.push_str(&path);
@@ -1697,7 +1763,7 @@ fn accept_inbound(home: &Home) -> Result<(), String> {
 
 /// Take what connecting put in the settings in `dir` out again.
 fn take_out(home: &Home, dir: &Path) -> Result<(), String> {
-    let settings = dir.join("settings.json");
+    let settings = dir.join(SETTINGS);
     let Ok(real) = std::fs::canonicalize(&settings) else {
         return Ok(());
     };

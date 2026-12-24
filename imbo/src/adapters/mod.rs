@@ -14,6 +14,7 @@ pub mod cursor;
 pub mod dsh;
 pub mod grok;
 pub mod hermes;
+pub mod homes;
 pub mod kimi;
 pub mod mcode;
 mod now;
@@ -25,7 +26,6 @@ mod sockets;
 mod told;
 pub mod zcode;
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -255,15 +255,34 @@ pub enum Paste {
     Path(&'static str),
 }
 
-/// Connect Imbo to `a`. The files this changes are kept as they were, under
-/// `~/.imbo/state/before/<tool>/` at the path they have: a tool can have
+/// Connect Imbo to `a`: in `dirs`, of its folders with the same settings
+/// file, or in the one it has. The files this changes are kept as they were,
+/// under `~/.imbo/state/before/<tool>/` at the path they have: a tool can have
 /// several directories, each with a file of the same name.
-pub fn connect(home: &Home, a: &dyn Adapter, bin: &Path) -> Result<Connected, String> {
-    let files = a.changes().into_iter();
+pub fn connect(
+    home: &Home,
+    a: &dyn Adapter,
+    bin: &Path,
+    dirs: &[PathBuf],
+) -> Result<Connected, String> {
+    let own: Vec<PathBuf> = a.homes().iter().map(|h| h.own()).collect();
+    let dirs = if dirs.is_empty() { &own } else { dirs };
+    let of = a.homes().zip(dirs.first());
+    let files = of.map_or_else(|| a.changes(), |(h, dir)| h.changes_in(dir));
     let before: Vec<_> = files
+        .into_iter()
         .filter_map(|(path, _)| Some((std::fs::read(&path).ok()?, path)))
         .collect();
-    let done = a.connect(home, bin);
+    let done = match of {
+        Some((h, dir)) => match homes::trouble(&dir.join(h.settings())) {
+            Some(why) => return Err(why),
+            None => h.connect_in(home, bin, dirs),
+        },
+        None => a.connect(home, bin),
+    };
+    if done.is_ok() {
+        homes::cut(home, a, dirs, false);
+    }
     let dir = home.state().join("before").join(a.id());
     for (was, path) in before {
         if std::fs::read(&path).ok().as_ref() != Some(&was)
@@ -758,10 +777,34 @@ pub trait Adapter: Send + Sync {
     /// Undo `connect`; `bin` is `None` when the tool isn't installed any more.
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
 
-    /// What `disconnect` couldn't take out, and how to do it by hand.
-    fn left(&self, _home: &Home) -> Option<String> {
+    /// The files `disconnect` couldn't change, and what to delete in each by
+    /// hand.
+    fn left(&self, _home: &Home) -> Vec<Change> {
+        let files = self.changes().into_iter();
+        files.filter(|(path, _)| is_stuck(path)).collect()
+    }
+
+    /// For a tool that can keep its settings in more than one folder.
+    fn homes(&self) -> Option<&dyn homes::Homes> {
         None
     }
+}
+
+/// Imbo is in this file, or is it, and it can't be changed.
+fn is_stuck(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if path.is_dir() || name.starts_with("imbo") {
+        return path.exists() && name.starts_with("imbo");
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let broken = match path.extension().and_then(|x| x.to_str()) {
+        Some("json") => serde_json::from_str::<Value>(&text).is_err(),
+        Some("toml") => toml::from_str::<toml::Table>(&text).is_err(),
+        _ => false,
+    };
+    text.contains("imbo") && (broken || !homes::can_write(path))
 }
 
 /// The agent tool process `pid` is part of or was started in, going by the
@@ -774,10 +817,10 @@ pub fn runs_inside(pid: u32) -> Option<&'static str> {
         .map(|a| a.name())
 }
 
-/// How many windows each tool (by ID) has open in terminals here, whether or
-/// not Imbo is connected to it.
-pub fn windows() -> HashMap<&'static str, u32> {
-    let mut n = HashMap::new();
+/// The windows tools have open in terminals here, whether or not Imbo is
+/// connected to them: the tool's ID and its process, one for each.
+pub fn windows() -> Vec<(&'static str, u32)> {
+    let mut all = vec![];
     for pid in crate::procs::pids() {
         if !crate::procs::in_a_terminal(pid) {
             continue;
@@ -785,11 +828,17 @@ pub fn windows() -> HashMap<&'static str, u32> {
         if let Some(a) = program_of(pid) {
             let part = |p: &u32| program_of(*p).is_some_and(|b| b.id() == a.id());
             if !crate::procs::ancestors_of(pid).iter().any(part) {
-                *n.entry(a.id()).or_default() += 1;
+                all.push((a.id(), pid));
             }
         }
     }
-    n
+    all
+}
+
+/// Every process of `a` here, in a terminal or not.
+fn running(a: &dyn Adapter) -> Vec<u32> {
+    let is = |pid: &u32| program_of(*pid).is_some_and(|b| b.id() == a.id());
+    crate::procs::pids().into_iter().filter(is).collect()
 }
 
 /// The tool whose program process `pid` runs.
@@ -1136,6 +1185,13 @@ fn forget(tool: &str, pid: u32, session_id: &str) {
 fn remembered_dirs(file: &str) -> String {
     let path = crate::paths::Home::resolve().state().join(file);
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The same by session, the latest last.
+fn dirs_by_session(file: &str) -> Vec<(String, PathBuf)> {
+    let text = remembered_dirs(file);
+    let lines = text.lines().filter_map(|l| l.split_once(' '));
+    lines.map(|(id, dir)| (id.into(), dir.into())).collect()
 }
 
 fn remember_dir(file: &str, session_id: &str, dir: &Path) {

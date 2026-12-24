@@ -107,8 +107,21 @@ pub fn memory(pid: u32) -> Option<u64> {
 
 /// The arguments `pid` was started with, its program first; empty once the
 /// process is gone.
-#[cfg(target_os = "macos")]
 pub fn args(pid: u32) -> Vec<String> {
+    started_with(pid).0
+}
+
+/// What `pid` was started with in the variable `name`; another person's
+/// processes don't tell.
+pub fn env(pid: u32, name: &str) -> Option<String> {
+    let all = started_with(pid).1;
+    let mut of = all.iter().filter_map(|v| v.split_once('='));
+    of.find(|(k, _)| *k == name).map(|(_, v)| v.into())
+}
+
+/// The arguments and the environment.
+#[cfg(target_os = "macos")]
+fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
     // SAFETY: a null buffer asks for the size; the second call writes at
@@ -124,7 +137,7 @@ pub fn args(pid: u32) -> Vec<String> {
         )
     };
     if sized != 0 {
-        return vec![];
+        return Default::default();
     }
     let mut buf = vec![0u8; size];
     let read = unsafe {
@@ -138,33 +151,36 @@ pub fn args(pid: u32) -> Vec<String> {
         )
     };
     if read != 0 || size < 4 {
-        return vec![];
+        return Default::default();
     }
     buf.truncate(size);
     // The count of arguments, the program's path, padding, then the
-    // arguments, each ended by a zero byte.
+    // arguments and the environment, each ended by a zero byte.
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
     let rest = &buf[4..];
     let path_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
     let rest = &rest[path_end..];
     let start = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
-    rest[start..]
+    let mut all = rest[start..]
         .split(|b| *b == 0)
-        .take(argc)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    let args = all.by_ref().take(argc).collect();
+    (args, all.take_while(|v| !v.is_empty()).collect())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn args(pid: u32) -> Vec<String> {
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return vec![];
+fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
+    let read = |file: &str| {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/{file}")) else {
+            return vec![];
+        };
+        raw.strip_suffix(&[0])
+            .unwrap_or(&raw)
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
     };
-    raw.strip_suffix(&[0])
-        .unwrap_or(&raw)
-        .split(|b| *b == 0)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
+    (read("cmdline"), read("environ"))
 }
 
 #[cfg(target_os = "macos")]

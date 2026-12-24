@@ -129,7 +129,8 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         | LocalRequest::CanResume { .. }
         | LocalRequest::Resume { .. }
         | LocalRequest::TakeResume { .. }
-        | LocalRequest::ConnectTool { .. } => {}
+        | LocalRequest::ConnectTool { .. }
+        | LocalRequest::DisconnectTool { .. } => {}
         _ => return None,
     }
     let who = tokio::task::spawn_blocking(move || {
@@ -287,10 +288,24 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             let found = super::tools::find(d, quick).await;
             LocalResponse::ok(200, serde_json::to_value(found).unwrap_or_default(), None)
         }
-        LocalRequest::ConnectTool { tool, more } => match adapters::get(&tool) {
+        LocalRequest::ConnectTool { tool, home, more } => match adapters::get(&tool) {
             Some(a) => {
-                let how = super::tools::connect(d, a, more).await;
+                let how = super::tools::connect(d, a, home, more).await;
                 LocalResponse::ok(200, serde_json::to_value(how).unwrap_or_default(), None)
+            }
+            None => unknown_tool(&tool),
+        },
+        LocalRequest::DisconnectTool { tool, homes } => match adapters::get(&tool) {
+            Some(a) => {
+                let how = super::tools::disconnect(d, a, homes).await;
+                LocalResponse::ok(200, serde_json::to_value(how).unwrap_or_default(), None)
+            }
+            None => unknown_tool(&tool),
+        },
+        LocalRequest::CheckHome { tool, path } => match adapters::get(&tool) {
+            Some(a) => {
+                let home = super::tools::check_home(d, a, path).await;
+                LocalResponse::ok(200, serde_json::to_value(home).unwrap_or_default(), None)
             }
             None => unknown_tool(&tool),
         },

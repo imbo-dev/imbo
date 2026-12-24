@@ -24,13 +24,14 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
+use super::homes::{self, Homes};
 use super::{
     Adapter, Ask, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch,
     NoDraft, Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window,
-    no_record, on_path, open_elsewhere, run, run_in,
+    no_record, on_path, open_elsewhere, run_in,
 };
-use crate::paths::{Home, exe, tilde, user_home};
-use crate::{render, ui};
+use crate::paths::{Home, exe, user_home};
+use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session seen only through its own tool calls stays online this long:
@@ -508,40 +509,90 @@ impl Adapter for Codex {
     }
 
     fn changes(&self) -> Vec<Change> {
+        self.changes_in(&config_dir())
+    }
+
+    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        self.connect_in(home, bin, &[config_dir()])
+    }
+
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        self.disconnect_in(home, bin, &imbo_homes(home));
+    }
+
+    fn left(&self, home: &Home) -> Vec<Change> {
+        let files = imbo_homes(home).into_iter().map(|d| d.join(CONFIG));
+        let what = "[mcp_servers.imbo] and what is under it";
+        files.map(|f| (f, what.into())).collect()
+    }
+
+    fn homes(&self) -> Option<&dyn Homes> {
+        Some(self)
+    }
+}
+
+impl Homes for Codex {
+    fn var(&self) -> &'static str {
+        "CODEX_HOME"
+    }
+
+    fn name(&self) -> &'static str {
+        ".codex"
+    }
+
+    fn settings(&self) -> &'static str {
+        CONFIG
+    }
+
+    fn own(&self) -> PathBuf {
+        config_dir()
+    }
+
+    fn known(&self) -> Vec<(String, PathBuf)> {
+        super::dirs_by_session(HOMES)
+    }
+
+    fn is_one(&self, dir: &Path) -> bool {
+        let has = |name: &str| dir.join(name).exists();
+        let used = [
+            "sessions",
+            "installation_id",
+            "history.jsonl",
+            "version.json",
+        ];
+        has("auth.json") || has(CONFIG) && used.into_iter().any(has)
+    }
+
+    fn has_imbo(&self, home: &Home, dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join(CONFIG)).is_ok_and(|text| names(&text, home))
+    }
+
+    fn changes_in(&self, dir: &Path) -> Vec<Change> {
         vec![(
-            config_file(),
+            dir.join(CONFIG),
             format!("[mcp_servers.imbo] with {}", keys_text()),
         )]
     }
 
-    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
-        super::remember_dir(HOMES, CONNECTED, &config_dir());
-        add_server(home, bin)?;
+    fn connect_in(&self, home: &Home, bin: &Path, dirs: &[PathBuf]) -> Result<Connected, String> {
+        super::remember_dir(HOMES, CONNECTED, &dirs[0]);
+        add_server(home, bin, &dirs[0])?;
         Ok(Connected {
             detail: "MCP server imbo",
             warning: None,
         })
     }
 
-    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+    fn disconnect_in(&self, _home: &Home, bin: Option<&Path>, dirs: &[PathBuf]) {
         let Some(bin) = bin else { return };
-        for dir in imbo_homes(home) {
-            let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
-                cmd.env("CODEX_HOME", &dir);
-            });
+        let mut seen = BTreeSet::new();
+        for dir in dirs {
+            if seen.insert(homes::settings_of(self, dir)) {
+                let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
+                    cmd.env("CODEX_HOME", dir);
+                });
+            }
         }
-    }
-
-    fn left(&self, home: &Home) -> Option<String> {
-        let files = imbo_homes(home).into_iter().map(|d| d.join("config.toml"));
-        let files: Vec<String> = files.map(|f| tilde(&f)).collect();
-        (!files.is_empty()).then(|| {
-            format!(
-                "Imbo is still in {}  {}",
-                files.join(", "),
-                ui::dim("delete [mcp_servers.imbo] and what is under it there")
-            )
-        })
     }
 }
 
@@ -733,23 +784,12 @@ fn last_home(session_id: &str) -> PathBuf {
         .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home))
 }
 
-/// Every `CODEX_HOME` with Imbo in it: of the ones it was connected in or a
-/// session was seen in, the default and this process's own. Several can share
-/// one `config.toml`; one of those is enough.
+/// Every `CODEX_HOME` with Imbo in it. Several can share one `config.toml`;
+/// one of those is enough.
 fn imbo_homes(home: &Home) -> Vec<PathBuf> {
-    let known = super::remembered_dirs(HOMES);
-    let known = known
-        .lines()
-        .filter_map(|l| Some(l.split_once(' ')?.1.into()));
-    let mut seen = BTreeSet::new();
-    [config_dir(), user_home().join(".codex")]
-        .into_iter()
-        .chain(known)
-        .filter(|dir| {
-            let config = dir.join("config.toml");
-            std::fs::canonicalize(&config).is_ok_and(|real| seen.insert(real))
-                && std::fs::read_to_string(&config).is_ok_and(|text| names(&text, home))
-        })
+    let rows = homes::find(&CODEX, &CODEX, &[]).into_iter();
+    rows.map(|row| row.dir)
+        .filter(|dir| CODEX.has_imbo(home, dir))
         .collect()
 }
 
@@ -868,12 +908,17 @@ fn config_dir() -> PathBuf {
         .unwrap_or_else(|| user_home().join(".codex"))
 }
 
-fn config_file() -> PathBuf {
-    config_dir().join("config.toml")
-}
+/// Its settings file.
+const CONFIG: &str = "config.toml";
 
-fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
-    let _ = run(codex, &["mcp", "remove", "imbo"]);
+/// Add Imbo's MCP server in the `CODEX_HOME` `dir`.
+fn add_server(home: &Home, codex: &Path, dir: &Path) -> Result<(), String> {
+    let run = |args: &[&str]| {
+        run_in(codex, args, |cmd| {
+            cmd.env("CODEX_HOME", dir);
+        })
+    };
+    let _ = run(&["mcp", "remove", "imbo"]);
     let exe = exe().to_string_lossy().into_owned();
     let env = format!("IMBO_HOME={}", home.dir.display());
     let host = format!("IMBO_HOST={}", imbo_proto::TOOL_CODEX);
@@ -882,8 +927,8 @@ fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
         args.extend(["--env", env.as_str()]);
     }
     args.extend(["--", exe.as_str(), "mcp"]);
-    run(codex, &args)?;
-    let config = config_file();
+    run(&args)?;
+    let config = dir.join(CONFIG);
     let text = std::fs::read_to_string(&config).map_err(|e| e.to_string())?;
     let with_keys = add_keys(&text);
     if with_keys != text {

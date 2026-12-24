@@ -170,6 +170,12 @@ impl Home {
         }
     }
 
+    pub fn remove_tool(&self, id: &str) {
+        let mut all = self.tools();
+        all.retain(|t| t != id);
+        self.save_tools(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
     /// Folders to look for commands in besides PATH, one a line: those of
     /// tools installed after the service was set up with the PATH of then.
     pub fn more_path(&self) -> PathBuf {
@@ -286,6 +292,15 @@ pub fn path() -> OsString {
     let more = std::fs::read_to_string(Home::resolve().more_path()).unwrap_or_default();
     let more = more.lines().map(PathBuf::from);
     std::env::join_paths(std::env::split_paths(&own).chain(more)).unwrap_or(own)
+}
+
+/// The path `tilde` wrote as `p`.
+pub fn untilde(p: &str) -> PathBuf {
+    match p.strip_prefix('~') {
+        Some("") => user_home(),
+        Some(rest) if rest.starts_with('/') => user_home().join(&rest[1..]),
+        _ => p.into(),
+    }
 }
 
 /// Find an executable on [`path`].

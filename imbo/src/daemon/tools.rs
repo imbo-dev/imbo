@@ -6,38 +6,68 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use imbo_proto::frames::ClientFrame;
-use imbo_proto::local::{LocalTool, MoreChange, ToolChange, ToolConnected};
+use imbo_proto::local::{
+    LocalTool, MoreChange, ToolChange, ToolConnected, ToolDisconnected, ToolHome, ToolLeft,
+};
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
 use super::D;
+use crate::adapters::homes::{self, Homes, Row};
 use crate::adapters::{self, Adapter, Change, Install, More};
-use crate::paths::{Home, tilde};
+use crate::paths::{Home, tilde, untilde};
+
+/// The IDs of the sessions of each tool Imbo knows to be open.
+type Open = HashMap<String, Vec<String>>;
+
+/// One tool is connected or disconnected at a time: some of them change the
+/// same file.
+static ONE: Mutex<()> = Mutex::const_new(());
 
 /// `quick` looks only in the folders known so far.
 pub async fn find(d: &D, quick: bool) -> Vec<LocalTool> {
     let (home, open) = (d.home.clone(), known(d));
     let found = spawn_blocking(move || {
-        if !quick {
-            learn_folders(&home);
-        }
-        installed(&home, &open)
+        let login = match quick {
+            true => vec![],
+            false => learn_folders(&home),
+        };
+        installed(&home, &open, &login)
     });
     found.await.unwrap_or_default()
 }
 
-/// Connect `a`. `more` is the person's answer to its [`More`], `None` before
-/// they were asked.
-pub async fn connect(d: &D, a: &'static dyn Adapter, more: Option<bool>) -> ToolConnected {
-    // Some of them change the same file.
-    static ONE: Mutex<()> = Mutex::const_new(());
+/// Connect `a`, in the folder `at` of its. `more` is the person's answer to
+/// its [`More`], `None` before they were asked.
+pub async fn connect(
+    d: &D,
+    a: &'static dyn Adapter,
+    at: Option<String>,
+    more: Option<bool>,
+) -> ToolConnected {
     let _one = ONE.lock().await;
     let (home, open) = (d.home.clone(), known(d));
     let how = spawn_blocking(move || {
-        let mut how = connect_one(&home, a, more);
+        let dirs = match (a.homes(), at) {
+            (Some(h), Some(at)) => {
+                let dir = untilde(&at);
+                match row_of(a, h, &dir) {
+                    Some(row) => row.dirs(),
+                    None if h.is_one(&dir) => vec![dir],
+                    None => {
+                        return ToolConnected::Failed {
+                            why: format!("{at} has no settings of {}", a.name()),
+                        };
+                    }
+                }
+            }
+            _ => vec![],
+        };
+        let mut how = connect_one(&home, a, &dirs, more);
         if let ToolConnected::Connected { reopen, .. } = &mut how {
-            *reopen = adapters::windows().get(a.id()) > open.get(a.id());
+            homes::chose(&home, a.id());
+            *reopen = unseen(a, dirs.first(), open.get(a.id()));
         }
         how
     })
@@ -56,19 +86,158 @@ pub async fn connect(d: &D, a: &'static dyn Adapter, more: Option<bool>) -> Tool
     how
 }
 
-/// How many sessions of each tool Imbo knows to be open.
-fn known(d: &D) -> HashMap<String, u32> {
-    let mut open = HashMap::new();
-    let sessions = d.sessions.lock().unwrap().list();
-    for s in sessions.into_iter().filter(|s| s.online) {
-        *open.entry(s.tool).or_default() += 1;
+/// Take Imbo out of `a`: of the folders `at` of its, or of all there are.
+pub async fn disconnect(
+    d: &D,
+    a: &'static dyn Adapter,
+    at: Option<Vec<String>>,
+) -> ToolDisconnected {
+    let _one = ONE.lock().await;
+    let home = d.home.clone();
+    let how = spawn_blocking(move || {
+        let bin = match a.find() {
+            Install::Found(bin) => Some(bin),
+            _ => None,
+        };
+        let Some(h) = a.homes() else {
+            a.disconnect(&home, bin.as_deref());
+            let left = a.left(&home);
+            if left.is_empty() {
+                homes::cut(&home, a, &[], true);
+                home.remove_tool(a.id());
+            }
+            return ToolDisconnected {
+                connected: !left.is_empty(),
+                left: left.into_iter().map(|c| still(c, None)).collect(),
+            };
+        };
+        let mut rows = homes::find(a, h, &[]);
+        if let Some(at) = at {
+            let files = at.iter().map(|at| homes::settings_of(h, &untilde(at)));
+            let files: Vec<PathBuf> = files.collect();
+            rows.retain(|row| files.contains(&homes::settings_of(h, &row.dir)));
+            let dirs: Vec<PathBuf> = rows.iter().flat_map(Row::dirs).collect();
+            h.disconnect_in(&home, bin.as_deref(), &dirs);
+        } else {
+            a.disconnect(&home, bin.as_deref());
+        }
+        for row in rows.iter().filter(|row| !h.has_imbo(&home, &row.dir)) {
+            homes::cut(&home, a, &row.dirs(), true);
+        }
+        let mut left = vec![];
+        for change in a.left(&home) {
+            let file = std::fs::canonicalize(&change.0).unwrap_or_default();
+            let row = rows.iter().find(|r| homes::settings_of(h, &r.dir) == file);
+            left.extend(row.map(|row| still(change, Some(tilde(&row.dir)))));
+        }
+        let all = homes::find(a, h, &[]);
+        let connected = all.iter().any(|row| h.has_imbo(&home, &row.dir));
+        if !connected {
+            home.remove_tool(a.id());
+        }
+        homes::chose(&home, a.id());
+        ToolDisconnected { connected, left }
+    })
+    .await
+    .unwrap_or_default();
+    d.sessions.lock().unwrap().cut_off(a.id());
+    d.flush_presence();
+    match how.left.is_empty() {
+        true => info!(tool = a.id(), still = how.connected, "disconnected"),
+        false => warn!(tool = a.id(), left = ?how.left, "couldn't disconnect all of it"),
+    }
+    if !how.connected {
+        d.send_frame(ClientFrame::Tools {
+            tools: super::link::tools(d),
+        });
+    }
+    how
+}
+
+fn still((path, what): Change, home: Option<String>) -> ToolLeft {
+    let why = homes::trouble(&path).filter(|_| path.is_file());
+    ToolLeft {
+        home,
+        path: tilde(&path),
+        what,
+        why: why.unwrap_or_else(|| format!("Couldn't edit {} (it can't be deleted)", tilde(&path))),
+    }
+}
+
+/// The folder the person says `a` keeps its settings in, as it's listed.
+pub async fn check_home(d: &D, a: &'static dyn Adapter, path: String) -> Option<ToolHome> {
+    let (home, open) = (d.home.clone(), known(d));
+    let row = spawn_blocking(move || {
+        let (h, dir) = (a.homes()?, untilde(&path));
+        let row = row_of(a, h, &dir).or_else(|| {
+            h.is_one(&dir).then(|| Row {
+                dir: dir.clone(),
+                same: vec![],
+            })
+        })?;
+        let ids = open.get(a.id()).map_or(&[][..], Vec::as_slice);
+        let open = sessions_in(h, &adapters::windows(), a, ids);
+        homes::listed(&home, a, h, &[row], &open, false).pop()
+    });
+    row.await.ok().flatten()
+}
+
+/// The one of the tool's folders that `dir` is, by whatever path.
+fn row_of(a: &dyn Adapter, h: &dyn Homes, dir: &std::path::Path) -> Option<Row> {
+    let file = homes::settings_of(h, dir);
+    homes::find(a, h, &[])
+        .into_iter()
+        .find(|row| row.dir == dir || homes::settings_of(h, &row.dir) == file)
+}
+
+/// Windows of `a` are open, in its folder `dir` when it has several, that
+/// Imbo doesn't know: `known` are the sessions it does.
+fn unseen(a: &dyn Adapter, dir: Option<&PathBuf>, known: Option<&Vec<String>>) -> bool {
+    let known = known.map_or(&[][..], Vec::as_slice);
+    let windows = pids(&adapters::windows(), a);
+    match a.homes().zip(dir) {
+        Some((h, dir)) => {
+            let file = homes::settings_of(h, dir);
+            homes::windows(h, &windows).get(&file) > homes::known_open(h, known).get(&file)
+        }
+        None => windows.len() > known.len(),
+    }
+}
+
+fn pids(windows: &[(&'static str, u32)], a: &dyn Adapter) -> Vec<u32> {
+    let of = windows.iter().filter(|(tool, _)| *tool == a.id());
+    of.map(|(_, pid)| *pid).collect()
+}
+
+/// How many sessions are open by settings file. Until Imbo is connected only
+/// some tools say what is open, so windows in terminals count too.
+fn sessions_in(
+    h: &dyn Homes,
+    windows: &[(&'static str, u32)],
+    a: &dyn Adapter,
+    known: &[String],
+) -> HashMap<PathBuf, u32> {
+    let mut open = homes::known_open(h, known);
+    for (file, n) in homes::windows(h, &pids(windows, a)) {
+        let had = open.entry(file).or_default();
+        *had = n.max(*had);
     }
     open
 }
 
-/// The tools installed here, `open` being the sessions Imbo knows of. All are
-/// looked for at once: many are run to tell their version.
-fn installed(home: &Home, open: &HashMap<String, u32>) -> Vec<LocalTool> {
+fn known(d: &D) -> Open {
+    let mut open = Open::new();
+    let sessions = d.sessions.lock().unwrap().list();
+    for s in sessions.into_iter().filter(|s| s.online) {
+        open.entry(s.tool).or_default().push(s.session_id);
+    }
+    open
+}
+
+/// The tools installed here, `open` being the sessions Imbo knows of and
+/// `login` the environment of the person's own terminal. All are looked for
+/// at once: many are run to tell their version.
+fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalTool> {
     let had = home.tools();
     let windows = adapters::windows();
     let look = |a: &'static dyn Adapter| {
@@ -77,17 +246,31 @@ fn installed(home: &Home, open: &HashMap<String, u32>) -> Vec<LocalTool> {
             Install::Missing => return None,
             Install::Unsupported(why) => Some(why),
         };
-        // Until it is connected, only some tools say what is open.
-        let known = open.get(a.id()).copied().unwrap_or(0);
-        let seen = windows.get(a.id()).copied().unwrap_or(0);
-        Some(LocalTool {
+        let had = had.iter().any(|t| t == a.id());
+        let known = open.get(a.id()).map_or(&[][..], Vec::as_slice);
+        let mut tool = LocalTool {
             tool: a.id().into(),
             name: a.name().into(),
-            sessions: known.max(seen),
-            connected: had.iter().any(|t| t == a.id()),
+            // Until it is connected, only some tools say what is open.
+            sessions: known.len().max(pids(&windows, a).len()) as u32,
+            connected: had,
             unsupported,
             changes: a.changes().into_iter().map(shown).collect(),
-        })
+            app_only: false,
+            homes: vec![],
+        };
+        if let Some(h) = a.homes() {
+            let rows = homes::find(a, h, login);
+            let open = sessions_in(h, &windows, a, known);
+            tool.homes = homes::listed(home, a, h, &rows, &open, had);
+            tool.connected = had && tool.homes.iter().any(|x| x.connected);
+            tool.sessions = tool
+                .sessions
+                .max(tool.homes.iter().map(|x| x.sessions).sum());
+            let changes = h.changes_in(&rows[0].dir);
+            tool.changes = changes.into_iter().map(shown).collect();
+        }
+        Some(tool)
     };
     std::thread::scope(|s| {
         let all: Vec<_> = adapters::all()
@@ -102,7 +285,12 @@ fn installed(home: &Home, open: &HashMap<String, u32>) -> Vec<LocalTool> {
 
 /// A tool that can do without its [`More`] is connected first and asked
 /// about after.
-fn connect_one(home: &Home, a: &dyn Adapter, more: Option<bool>) -> ToolConnected {
+fn connect_one(
+    home: &Home,
+    a: &dyn Adapter,
+    dirs: &[PathBuf],
+    more: Option<bool>,
+) -> ToolConnected {
     let bin = match a.find() {
         Install::Found(bin) => bin,
         Install::Missing => return ToolConnected::Missing,
@@ -116,7 +304,7 @@ fn connect_one(home: &Home, a: &dyn Adapter, more: Option<bool>) -> ToolConnecte
             Some(true) => {}
         }
     }
-    let mut warning = match adapters::connect(home, a, &bin) {
+    let mut warning = match adapters::connect(home, a, &bin, dirs) {
         Ok(done) => done.warning,
         Err(why) => return ToolConnected::Failed { why },
     };
@@ -152,11 +340,12 @@ fn shown((path, what): Change) -> ToolChange {
 }
 
 /// Keep the folders the person's own terminal finds commands in and this
-/// process doesn't: a tool installed after Imbo often comes with one.
-fn learn_folders(home: &Home) {
+/// process doesn't: a tool installed after Imbo often comes with one. What
+/// that terminal has of the variables tools go by.
+fn learn_folders(home: &Home) -> Vec<(String, String)> {
     let env = crate::bundle::login_env().unwrap_or_default();
-    let Some((_, login)) = env.into_iter().find(|(k, _)| k == "PATH") else {
-        return;
+    let Some((_, login)) = env.iter().find(|(k, _)| k == "PATH") else {
+        return env;
     };
     let known = crate::paths::path();
     let mut known: Vec<PathBuf> = std::env::split_paths(&known).collect();
@@ -164,12 +353,13 @@ fn learn_folders(home: &Home) {
         .create(true)
         .append(true)
         .open(home.more_path());
-    let Ok(mut file) = file else { return };
-    for dir in std::env::split_paths(&login) {
+    let Ok(mut file) = file else { return env };
+    for dir in std::env::split_paths(login) {
         if dir.is_absolute() && dir.is_dir() && !known.contains(&dir) {
             info!(folder = %dir.display(), "looking for tools here too");
             let _ = writeln!(file, "{}", dir.display());
             known.push(dir);
         }
     }
+    env
 }
