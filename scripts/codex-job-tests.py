@@ -185,7 +185,7 @@ def ask(key):
     """A job that waits for its owner: (id, session)."""
     id = J.start(key, "ASK", content={"schema": SCHEMA})[1]["job"]["id"]
     j = J.until(key, id, lambda j: j.get("state") == "waiting", 60)
-    ok("会话停下来问本人", j["state"] == "waiting", j["state"])
+    ok("会话停下来问本人", j["state"] == "waiting", f"{j['state']} {j.get('error') or ''}")
     return id, held(id)["session"]
 
 
@@ -210,7 +210,7 @@ def case_work():
     def over(task):
         return J.until(key, J.start(key, task, content={"schema": SCHEMA})[1]["job"]["id"], lambda j: j.get("finished_at"), 60)
     j = over("HAND IN 7")
-    ok("交活", (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j['content'].get('result')}")
+    ok("交活", (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j.get('error') or ''} {j['content'].get('result')}")
     j = over("BAD")
     ok("格式不对，退回一次再交", (j["state"], j["rejections"], j["content"].get("result")) == ("done", 1, {"n": 5}), f"{j['state']} 退回 {j['rejections']} 次 {j['content'].get('result')}")
     id, _ = ask(key)

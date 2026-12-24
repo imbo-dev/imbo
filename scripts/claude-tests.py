@@ -39,7 +39,7 @@ P = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(P)
 L, OUT, check = P.L, P.OUT, P.check
 REAL = bool(os.environ.get("KEEP_ANTHROPIC_AUTH_TOKEN"))
-TMUX = ["tmux", "-L", f"imbo-cc-{P.PORT}"]
+TMUX = ["tmux", "-L", f"imbo-cc-{P.PORT}", "-f", f"{L}/tmux.conf"]
 WORK = os.path.realpath(L) + "/work"
 CONFIG = f"{L}/claude"
 PLUGIN = "mcp__plugin_imbo_imbo__"
@@ -143,6 +143,8 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 def sign_in():
     """The variables every `claude` here runs with."""
+    # Or tmux goes as its last window closes, and a window opened that moment isn't.
+    open(f"{L}/tmux.conf", "w").write("set -g exit-empty off\n")
     if REAL:
         signed = P.gateway()
     else:
