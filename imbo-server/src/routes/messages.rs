@@ -7,7 +7,8 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use imbo_proto::api::{
     AccountRef, AgentRef, ConversationRef, GroupRef, InboxItem, InboxResponse, LikesResponse,
-    Mention, MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, SendResponse,
+    Mention, MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, ReceivedRequest,
+    SendResponse,
 };
 use imbo_proto::text::{Address, mentioned, parse_address};
 use imbo_proto::{
@@ -1684,31 +1685,81 @@ pub async fn list_inbox(
 #[derive(Deserialize)]
 pub struct PullQuery {
     via: Option<String>,
+    #[serde(default)]
+    hold: bool,
 }
 
+/// An agent takes its own unread; the person takes the terminal inbox.
 pub async fn pull(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
     Query(q): Query<PullQuery>,
 ) -> ApiResult<Json<PullResponse>> {
-    let via = if q.via.as_deref() == Some("prompt_hook") {
+    let (ids, held_for) = if q.hold {
+        let person = || Uuid::from_u128(c.account_id as u128);
+        let whose = c.actor.as_ref().map_or_else(person, |a| a.id);
+        (untaken(&st, &c).await?, Some(whose))
+    } else {
+        (take(&st, &c, q.via.as_deref(), None).await?, None)
+    };
+    let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
+    if let Some(a) = &c.actor {
+        views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
+        views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
+    }
+    Ok(Json(PullResponse { messages, held_for }))
+}
+
+/// API-NET-001: what a pull with `hold` gave has arrived. Said again, or of a
+/// message taken or canceled meanwhile, it changes nothing.
+pub async fn received(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Body(req): Body<ReceivedRequest>,
+) -> ApiResult<StatusCode> {
+    take(&st, &c, req.via.as_deref(), Some(&req.message_ids)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What [`take`] would take now.
+async fn untaken(st: &St, c: &Caller) -> ApiResult<Vec<i64>> {
+    let ids = sqlx::query_scalar(
+        "SELECT d.message_id
+         FROM deliveries d JOIN agents a ON a.id = d.agent_id
+           JOIN messages m ON m.id = d.message_id JOIN conversations cv ON cv.id = m.conversation_id
+         WHERE d.state IN ('pending', 'pushed') AND ($3 OR cv.kind IN ('direct', 'group'))
+           AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal'))
+         ORDER BY d.message_id",
+    )
+    .bind(c.actor.as_ref().map(|a| a.id))
+    .bind(c.account_id)
+    .bind(c.channels)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(ids)
+}
+
+/// Mark the caller's unread delivered, all of it or `only` these.
+async fn take(st: &St, c: &Caller, via: Option<&str>, only: Option<&[i64]>) -> ApiResult<Vec<i64>> {
+    let via = if via == Some("prompt_hook") {
         "prompt_hook"
     } else {
         "pull"
     };
-    // An agent takes its own unread; the person takes the terminal inbox.
     let taken: Vec<(i64, i64)> = sqlx::query_as(
         "UPDATE deliveries d SET state = 'delivered', delivered_at = now(), via = $3
          FROM agents a, messages m, conversations cv
          WHERE a.id = d.agent_id AND d.state IN ('pending', 'pushed')
            AND m.id = d.message_id AND cv.id = m.conversation_id AND ($4 OR cv.kind IN ('direct', 'group'))
            AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal'))
+           AND ($5::bigint[] IS NULL OR d.message_id = ANY($5))
          RETURNING d.message_id, (extract(epoch FROM now() - m.created_at) * 1000)::bigint",
     )
     .bind(c.actor.as_ref().map(|a| a.id))
     .bind(c.account_id)
     .bind(via)
     .bind(c.channels)
+    .bind(only)
     .fetch_all(&st.db)
     .await?;
     // A session taking its own messages; the person's terminal inbox isn't one.
@@ -1719,12 +1770,7 @@ pub async fn pull(
     }
     let mut ids: Vec<i64> = taken.into_iter().map(|(id, _)| id).collect();
     ids.sort_unstable();
-    let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
-    if let Some(a) = &c.actor {
-        views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
-        views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
-    }
-    Ok(Json(PullResponse { messages }))
+    Ok(ids)
 }
 
 fn no_message(id: i64) -> ApiError {

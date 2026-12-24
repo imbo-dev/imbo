@@ -988,6 +988,19 @@ pub struct InboxResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullResponse {
     pub messages: Vec<MessageView>,
+    /// Asked for with `hold`: they stay unread until API-NET-001 says they
+    /// arrived. Whose they are: the session's ID, or one made of the account's
+    /// for the person's inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_for: Option<Uuid>,
+}
+
+/// API-NET-001.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceivedRequest {
+    pub message_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

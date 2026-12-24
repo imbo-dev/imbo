@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use imbo_proto::api::{Account, PullResponse};
+use imbo_proto::api::{Account, MessageView};
 use imbo_proto::frames::ClientFrame;
 use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse, NoResume};
 use imbo_proto::{ErrorCode, Problem};
@@ -14,6 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
 use super::D;
+use super::inbox::{Handed, pull, settled};
 use crate::adapters::{self, Registration};
 use crate::net;
 use crate::paths::{Credentials, Home};
@@ -41,11 +42,12 @@ pub async fn serve(d: D, listener: UnixListener) {
     }
 }
 
-async fn conn(d: D, stream: UnixStream) {
+pub(super) async fn conn(d: D, stream: UnixStream) {
     let peer = stream.peer_cred().ok().and_then(|c| c.pid());
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        let mut handed = None;
         let res = match serde_json::from_str::<LocalRequest>(&line) {
             Ok(LocalRequest::Shutdown) => {
                 let _ = w
@@ -92,7 +94,7 @@ async fn conn(d: D, stream: UnixStream) {
             }
             Ok(req) => match for_the_owner(&req, peer).await {
                 Some(no) => no,
-                None => handle(&d, req).await,
+                None => handle(&d, req, &mut handed).await,
             },
             Err(e) => LocalResponse::err(Problem::new(
                 ErrorCode::InvalidRequest,
@@ -101,7 +103,11 @@ async fn conn(d: D, stream: UnixStream) {
         };
         let mut out = serde_json::to_vec(&res).unwrap_or_default();
         out.push(b'\n');
-        if w.write_all(&out).await.is_err() {
+        let got = w.write_all(&out).await.is_ok();
+        if let Some(h) = handed {
+            h.done(&d, got);
+        }
+        if !got {
             return;
         }
     }
@@ -157,7 +163,8 @@ fn is_plain(path: &str) -> bool {
     path.starts_with('/') && !["//", "/.", "\\", "%"].iter().any(|s| path.contains(s))
 }
 
-async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
+/// `handed`: the messages the answer brings, if it does.
+async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalResponse {
     match req {
         LocalRequest::Register {
             tool,
@@ -201,6 +208,11 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             picture: None,
         } => {
             let actor = actor.as_deref().map(adapters::current_actor);
+            if method == "POST" && path == "/v1/inbox/pull" {
+                let r;
+                (r, *handed) = pull(d, actor, "pull").await;
+                return r;
+            }
             // Files that went out with a message can't be reused for the next.
             let sent: Vec<uuid::Uuid> = if method == "POST" && path == "/v1/messages" {
                 body.as_ref()
@@ -233,7 +245,7 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             tool,
             session_id,
             limit,
-        } => hook_prompt(d, &tool, &session_id, limit).await,
+        } => hook_prompt(d, &tool, &session_id, limit, handed).await,
         LocalRequest::Listening { tool, session_id } => {
             if adapters::get(&tool).is_none() {
                 return unknown_tool(&tool);
@@ -492,7 +504,31 @@ pub(super) async fn call(
     call_with(d, method, path, Payload::Json(body), actor).await
 }
 
+/// The same, whether or not the server knows what `actor` read.
+pub(super) async fn call_now(
+    d: &D,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    actor: Option<String>,
+) -> LocalResponse {
+    ask(d, method, path, Payload::Json(body), actor).await
+}
+
 async fn call_with(
+    d: &D,
+    method: &str,
+    path: &str,
+    payload: Payload,
+    actor: Option<String>,
+) -> LocalResponse {
+    if let Some(a) = &actor {
+        settled(d, a).await;
+    }
+    ask(d, method, path, payload, actor).await
+}
+
+async fn ask(
     d: &D,
     method: &str,
     path: &str,
@@ -572,14 +608,23 @@ async fn call_with(
     }
 }
 
-/// How long the prompt hook waits for attachments (the hook itself stops at 8 s).
+/// How long the prompt hook waits for messages and their attachments (the hook
+/// itself stops at 8 s), and for the attachments alone.
+const HOOK_BUDGET: Duration = Duration::from_secs(7);
 const HOOK_FILE_BUDGET: Duration = Duration::from_secs(5);
 
 /// API-LOCAL-003. Only sessions without a working insert channel, and
 /// with a delivery sent back to the server, pull here: a message is never
 /// both inserted and handed to the hook, and hooks that run after every
 /// tool call don't ask the server each time.
-async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) -> LocalResponse {
+async fn hook_prompt(
+    d: &D,
+    tool: &str,
+    session_id: &str,
+    limit: Option<usize>,
+    handed: &mut Option<Handed>,
+) -> LocalResponse {
+    let until = tokio::time::Instant::now() + HOOK_BUDGET;
     if adapters::get(tool).is_none() {
         return unknown_tool(tool);
     }
@@ -596,21 +641,17 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
         return LocalResponse::ok(200, json!({ "context": null }), None);
     }
     let actor = format!("{tool}:{session_id}");
-    let r = call(
-        d,
-        "POST",
-        "/v1/inbox/pull?via=prompt_hook",
-        None,
-        Some(actor),
-    )
-    .await;
+    let got = tokio::time::timeout_at(until, pull(d, Some(actor), "prompt_hook")).await;
+    // They wait on the server for the session's next hook.
+    let Ok((r, taken)) = got else {
+        return LocalResponse::ok(200, json!({ "context": null }), None);
+    };
     if !r.ok {
         return r;
     }
-    d.nacked.lock().unwrap().remove(&key);
-    let messages = serde_json::from_value::<PullResponse>(r.body)
-        .map(|p| p.messages)
-        .unwrap_or_default();
+    *handed = taken;
+    let messages: Vec<MessageView> =
+        serde_json::from_value(r.body["messages"].clone()).unwrap_or_default();
     if messages.is_empty() {
         return LocalResponse::ok(200, json!({ "context": null }), None);
     }
@@ -619,6 +660,8 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
     }
     // Download first, but the hook gives up after 8 s: whatever isn't done
     // in 5 s is marked and keeps downloading in the background.
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let budget = left.min(HOOK_FILE_BUDGET);
     let mut files = std::collections::HashMap::new();
     let pending: Vec<_> = messages
         .iter()
@@ -626,7 +669,7 @@ async fn hook_prompt(d: &D, tool: &str, session_id: &str, limit: Option<usize>) 
         .map(|m| {
             let (d, m) = (d.clone(), m.clone());
             tokio::spawn(async move {
-                let f = super::files::fetch_within(&d, &m, HOOK_FILE_BUDGET).await;
+                let f = super::files::fetch_within(&d, &m, budget).await;
                 (m.id, f)
             })
         })

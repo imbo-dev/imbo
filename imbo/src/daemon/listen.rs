@@ -313,7 +313,8 @@ async fn waiting_on_server(d: &D, key: &Key) -> Vec<MessageView> {
         return vec![];
     }
     let messages: Vec<MessageView> = serde_json::from_value::<InboxResponse>(r.body)
-        .map(|i| i.items.into_iter().map(|i| i.message).collect())
+        .map(|i| super::inbox::waiting(d, i.items))
+        .map(|i| i.into_iter().map(|i| i.message).collect())
         .unwrap_or_default();
     if let Some(n) = NOTICES.lock().unwrap().get_mut(key) {
         n.retain(|id, _| messages.iter().any(|m| m.id == *id));
