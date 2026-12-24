@@ -214,29 +214,47 @@ def case_codex():
     ok("别的程序的 config.toml，不当成 Codex 的", desk(op="check_home", tool="codex", path=f"{H}/site") is None)
 
 
+def versions():
+    """The version of Imbo's plugin in each folder with plugins of its own."""
+    at = {n: f"{CC[n]}/plugins/installed_plugins.json" for n in ("默认", "独立")}
+    got = {n: [v[0]["version"] for p, v in json.load(open(f))["plugins"].items() if p.startswith("imbo@")] for n, f in at.items() if os.path.exists(f)}
+    return {n: v[0] for n, v in got.items() if v}
+
+
+def age(*names):
+    """Leave the plugin there as the version before did."""
+    for n in names:
+        f = f"{CC[n]}/plugins/installed_plugins.json"
+        d = json.load(open(f))
+        for p, at in d["plugins"].items():
+            if p.startswith("imbo@"):
+                at[0]["version"] = "0.0.1"
+        json.dump(d, open(f, "w"))
+
+
 def case_update():
     P.up("alice:bob")
     os.makedirs(f"{H}/.claude-profiles")
     os.makedirs(f"{H}/elsewhere")
     U.lay()
+    # In the home folder ~/.claude is also the settings of the project there,
+    # which Claude Code's own commands change along with those they are told to.
+    os.chdir(H)
     restart()
+    on = lambda: {k for k, h in homes().items() if h.get("connected")}
     code, out = U.run(P.IMBO, "setup", "--reconnect")
-    ok("什么都没接过，升级时不去碰", code == 0 and "reconnected" not in out and not any(h.get("connected") for h in homes().values()), out)
-    for n in ("默认", "独立"):
-        desk(op="connect_tool", tool="claude-code", home=short(CC[n]))
-    old = {}
-    for n in ("默认", "独立"):
-        # As the version before left it.
-        f = f"{CC[n]}/plugins/installed_plugins.json"
-        old[n] = json.load(open(f))
-        for p, at in old[n]["plugins"].items():
-            if p.startswith("imbo@"):
-                at[0]["version"] = "0.0.1"
-        json.dump(old[n], open(f, "w"))
+    ok("什么都没接过，升级时不去碰", code == 0 and "reconnected" not in out and not on(), out)
+    both = {short(CC[n]) for n in ("默认", "独立")}
+    for d in both:
+        desk(op="connect_tool", tool="claude-code", home=d)
+    age("默认", "独立")
     code, out = U.run(P.IMBO, "setup", "--reconnect")
-    now = {n: next(v[0]["version"] for p, v in json.load(open(f"{CC[n]}/plugins/installed_plugins.json"))["plugins"].items() if p.startswith("imbo@")) for n in old}
-    ok("升级时接过的两个目录都重接，插件都换成新的", code == 0 and all(f"reconnected in {short(CC[n])}" in out for n in old) and "0.0.1" not in now.values(), (out, now))
-    ok("没接的还是没接", {k for k, h in homes().items() if h.get("connected")} == {short(CC[n]) for n in old}, homes())
+    ok("升级时接过的两个目录都重接，插件都换成新的", code == 0 and all(f"reconnected in {d}" in out for d in both) and len(versions()) == 2 and "0.0.1" not in versions().values(), (out, versions()))
+    ok("在主目录里重接，两个都还开着；没接的还是没接", on() == both, homes())
+    r = desk(op="disconnect_tool", tool="claude-code", homes=[short(CC["独立"])])
+    ok("断开自己有插件的那个，默认的还接着", r == {"connected": True} and on() == {"~/.claude"}, (r, on()))
+    code, out = U.run(P.IMBO, "setup", "--reconnect")
+    ok("断开的，下次升级不接回来", code == 0 and on() == {"~/.claude"}, (out, on()))
 
 
 def case_setup():
@@ -268,6 +286,7 @@ def main():
         except Exception as e:  # noqa: BLE001 - the next case still runs
             line = e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0
             ok("没跑完", False, f"{type(e).__name__}: {e} @ line {line}")
+        os.chdir(HERE)
         U.tmux("kill-server")
         if os.path.isdir(where):
             head = os.environ.get("RUN_HEADER")

@@ -928,12 +928,16 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
     run_in(cmd, args, |_| ())
 }
 
-/// `run`, with the environment `set` gives it.
+/// `run`, with the environment `set` gives it. Not in the folder we are in:
+/// to Claude Code a `.claude` there is a project's, so in the home directory
+/// it takes a plugin out of `~/.claude` too when told to in another folder.
 fn run_in(cmd: &Path, args: &[&str], set: impl FnOnce(&mut Command)) -> Result<String, String> {
     const LIMIT: Duration = Duration::from_secs(60);
     let mut cmd = Command::new(cmd);
     // A script's interpreter can be in the same new folder as the tool.
-    cmd.args(args).env("PATH", crate::paths::path());
+    cmd.args(args)
+        .env("PATH", crate::paths::path())
+        .current_dir("/");
     set(&mut cmd);
     match crate::service::within(cmd, LIMIT) {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
