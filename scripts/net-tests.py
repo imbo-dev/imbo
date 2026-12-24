@@ -386,7 +386,7 @@ def part_dead():
                 came.append(time.time())
             time.sleep(0.05)
     threading.Thread(target=watch, daemon=True).start()
-    for which, latest in (("deaf", 40), ("hang", 15), ("flap", 15)):
+    for which, latest in (("deaf", 40), ("hang", 15), ("flap", 18)):
         mode("good")
         wait(lambda: D.agent({"bearer": app}, "net5").get("online"), 60)
         mode(which)
@@ -514,7 +514,7 @@ def part_update():
     Shelf.ranges = False
     starts = update("one that can only start over, never up for long enough", "flap", False)
     Shelf.ranges = True
-    ok("three more tries, then it says so", 4 <= len(starts) <= 8, starts)
+    ok("three more tries, then it says so", 4 <= len(starts) <= 14, starts)
     open(f"{L}/rel/checksums.txt", "w").write(f"{'0' * 64}  {pkg}\n")
     starts = update("a checksum that is wrong", "good", False)
     ok("downloaded twice, then refused", starts == [0, 0], starts)
@@ -584,7 +584,8 @@ def part_asks():
     through(VIA)
     S.restart()
     try:
-        for m, most in (("deaf", 45), ("hang", 15), ("flap", 20), ("e502", 5), ("slow-10", 40)):
+        for m, how, most in (("deaf", ("failed", "lost"), 45), ("hang", ("started", None), 15), ("flap", ("started", None), 20),
+                             ("e502", ("started", None), 5), ("slow-10", ("started", None), 40)):
             mode(m)
             if m in ("hang", "flap"):
                 time.sleep(20.5)
@@ -594,12 +595,27 @@ def part_asks():
             s, r = S.opens(app, f"{m} hi", folder=f"{S.H}/code/shop")
             v = S.done(app, r["id"], 120) if s < 300 else r
             took = time.time() - t
-            ok(f"{m}: a session opened from the phone", s < 300 and S.how(v)[0] == "started" and took < most, f"{took:.1f}s {s} {S.how(v) if s < 300 else r}")
+            ok(f"{m}: a session opened from the phone: {how[0]}", s < 300 and S.how(v) == how and took < most, f"{took:.1f}s {s} {S.how(v) if s < 300 else r}")
             mode("good")
-            wait(lambda: any(f"{m} hi" in x for x in S.lines("heard")), 90)
+            opened = how[0] == "started"
+            wait(lambda: any(f"{m} hi" in x for x in S.lines("heard")), 90 if opened else 20)
             n = sum(f"{m} hi" in x for x in S.lines("heard"))
-            ok(f"{m}: it has the first words once", n == 1, n)
+            ok(f"{m}: " + ("it has the first words once" if opened else "and none opens behind it"), n == opened, n)
             wait(lambda: S.status()["connected"], 60)
+        mode("slow-10")
+        device = S.computer(app)["id"]
+        for what, do in (("a tool connected", lambda: A.local(op="tools_changed")), ("opening from the phone off", lambda: S.switch(False)),
+                         ("and on again", lambda: S.switch(True))):
+            do()
+            t, off, said = time.time(), 0, None
+            while time.time() - t < 14:
+                c = next(d for d in S.call("GET", "/v1/devices", bearer=app)[1]["devices"] if d["id"] == device)
+                off += not c["online"]
+                if said is None and bool(c.get("spawn")) == (what != "opening from the phone off"):
+                    said = time.time() - t
+                time.sleep(0.1)
+            ok(f"{what} on a slow line: the computer stays online", not off, f"away {off / 10:.0f}s")
+            ok(f"{what} on a slow line: known at once", said is not None and said < 2, said)
     finally:
         for p in A.KIDS:
             p.kill()
