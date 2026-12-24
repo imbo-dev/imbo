@@ -270,10 +270,10 @@ def came(session, *words):
     return []
 
 
-def daemon(who, **env):
+def daemon(who, how=signal.SIGTERM, **env):
     """`who`'s daemon again, with `env`."""
     pid = int(open(f"{L}/{who}/daemon.pid").read())
-    os.kill(pid, signal.SIGTERM)
+    os.kill(pid, how)
 
     def gone():
         try:
@@ -635,8 +635,8 @@ def closed(title, web):
     return s, mine(web, title)
 
 
-def woken():
-    daemon("bob", **{k: v for k, v in ENV.items() if k not in ("IMBO_HOME", "CODEX_HOME")})
+def woken(how=signal.SIGTERM):
+    daemon("bob", how, **{k: v for k, v in ENV.items() if k not in ("IMBO_HOME", "CODEX_HOME")})
     return pages("bob")
 
 
@@ -767,6 +767,15 @@ def tc374():
     shut("front", "back")
 
 
+def put_away():
+    """Closes every window and session. Claude Code's background service goes
+    too: left running it would answer for the next run, which has other keys."""
+    tmux("kill-server")
+    if ENV:
+        subprocess.run(["claude", "daemon", "stop", "--any"], env=ENV, capture_output=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+
+
 CASES = [n[2:] for n in globals() if re.fullmatch(r"tc\d+", n)]
 
 
@@ -794,7 +803,6 @@ if __name__ == "__main__":
     try:
         main()
     finally:
-        tmux("kill-server")
-        subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+        put_away()
     print("failed steps:", P.FAILS)
     sys.exit(1 if P.FAILS else 0)

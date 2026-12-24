@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Jobs in Codex sessions that Codex itself has put to sleep: it unloads a
-session nobody has open a minute after its last turn.
+"""Jobs in Codex sessions: a whole one (TC-JOB-020), and those Codex itself has
+put to sleep, as it unloads a session nobody has open a minute after its last
+turn.
 
     . crates/scripts/local-env.sh
     python3 crates/scripts/codex-job-tests.py <RUN-ID> [case ...]
@@ -10,13 +11,14 @@ played by this script, so no sign-in is needed or touched. Codex's minute is
 set to 8 seconds, and in `days` a session counts as online for 10 seconds
 after its last Imbo call instead of 30 minutes. Lines go to
 docs/test-runs/<run>-codex-jobs-<case>.txt; exits 1 when any step failed.
-About five minutes in all.
+About six minutes in all.
 """
 
 import http.server
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -30,6 +32,7 @@ spec.loader.exec_module(J)
 P, L, OUT, ok = J.P, J.L, J.OUT, J.ok
 CODEX, WORK = f"{L}/codex-home", f"{L}/work"
 UNLOAD = 8
+NAP = 100 + int(P.PORT) % 800 / 1000  # a length of its own, to find it by
 SCHEMA = {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
 HEARD = []
 
@@ -51,6 +54,8 @@ def reply(items):
         return ({"action": "done", "result": {"n": 9}} if done == 2 else
                 {"tool": "exec_command", "cmd": f"touch {WORK}/mark-{done}.txt", "yield_time_ms": 20000,
                  "sandbox_permissions": "require_escalated", "justification": "Leave a mark"}), None
+    if "BAD" in last and done < 2:
+        return {"action": "done", "result": {"n": 5 if done else "x"}}, None
     if done:
         return None, "ok"
     HEARD.append(last)
@@ -58,6 +63,10 @@ def reply(items):
         return {"action": "done", "result": {"n": 9}}, None
     if "still open" in last:
         return {"action": "fail", "reason": "reminded"}, None
+    if x := re.search(r"HAND IN (\d+)", last):
+        return {"action": "done", "result": {"n": int(x[1])}}, None
+    if "LONG" in last:
+        return {"tool": "exec_command", "cmd": f"sleep {NAP}", "yield_time_ms": 60000}, None
     if "ASK" in last:
         return {"action": "ask", "about": "delete", "question": "Delete old.log?"}, None
     return None, "I am done."
@@ -191,6 +200,32 @@ def goes_on(key, id):
 
 
 # ---- Cases ----
+
+
+def case_work():
+    """Handing in, handing in what doesn't fit, a question, and being stopped half way."""
+    key, app = up()
+
+    def over(task):
+        return J.until(key, J.start(key, task, content={"schema": SCHEMA})[1]["job"]["id"], lambda j: j.get("finished_at"), 60)
+    j = over("HAND IN 7")
+    ok("交活", (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j['content'].get('result')}")
+    j = over("BAD")
+    ok("格式不对，退回一次再交", (j["state"], j["rejections"], j["content"].get("result")) == ("done", 1, {"n": 5}), f"{j['state']} 退回 {j['rejections']} 次 {j['content'].get('result')}")
+    id, _ = ask(key)
+    ok("本人回答", (c := say_yes(app, id)) == 200, c)
+    goes_on(key, id)
+    naps = lambda: subprocess.run(["pgrep", "-f", f"sleep {NAP}"], env=os.environ | {"LC_ALL": "C"}, capture_output=True, text=True).stdout.split()
+    id = J.start(key, "LONG", content={"schema": SCHEMA})[1]["job"]["id"]
+    end = time.time() + 40
+    while not naps() and time.time() < end:
+        time.sleep(0.3)
+    before = len(naps())
+    J.req("POST", f"/v1/jobs/{id}/cancel", key)
+    end = time.time() + 15
+    while (naps() or os.path.exists(f"{L}/bob/state/jobs/{id}.json")) and time.time() < end:
+        time.sleep(0.3)
+    ok("做到一半取消，它跑的命令也停了", before and not naps() and J.job(key, id)["state"] == "canceled", f"取消前 {before} 个，取消后 {len(naps())} 个")
 
 
 def case_minute():
