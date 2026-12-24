@@ -256,7 +256,7 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
             connected: had,
             unsupported,
             changes: a.changes().into_iter().map(shown).collect(),
-            app_only: false,
+            app_only: a.app_only(),
             homes: vec![],
         };
         if let Some(h) = a.homes() {

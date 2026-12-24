@@ -750,6 +750,11 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
+    /// Whether its App is here and its command isn't: the App brings one.
+    fn app_only(&self) -> bool {
+        false
+    }
+
     /// How its processes are told from others, whatever its version: the
     /// names of its commands and programs and those they give themselves,
     /// or, starting with `/`, a part of the path only its programs have.
@@ -1109,6 +1114,18 @@ fn on_path(name: &str) -> Install {
         Some(p) => Install::Found(p),
         None => Install::Missing,
     }
+}
+
+/// What an App brings along: `on_mac` in one of the two Applications
+/// folders, or `on_linux` where its packages put it.
+fn in_app(root: &Path, home: &Path, on_mac: &str, on_linux: &str) -> Option<PathBuf> {
+    [
+        root.join("Applications").join(on_mac),
+        home.join("Applications").join(on_mac),
+        root.join(on_linux),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
 }
 
 /// Where the session each process of `tool` has open is kept, as its hooks

@@ -4,7 +4,7 @@
 
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn alive(pid: u32) -> bool {
     if pid == 0 {
@@ -337,25 +337,42 @@ pub fn open_files(pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether a process holds a `flock` on `path`. Asked without taking it: the
-/// tool it belongs to may want it at that moment.
+/// Those of `files` a process holds a `flock` on. Asked without taking it:
+/// the tool it belongs to may want it at that moment.
 #[cfg(target_os = "macos")]
-pub fn locked(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // SAFETY: F_GETLK only fills in `lock`.
-    unsafe {
-        let mut lock: libc::flock = std::mem::zeroed();
-        lock.l_type = libc::F_WRLCK;
-        libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0 && lock.l_type != libc::F_UNLCK
-    }
+pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files.retain(|path| {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        // SAFETY: F_GETLK only fills in `lock`.
+        unsafe {
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK;
+            libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0
+                && lock.l_type != libc::F_UNLCK
+        }
+    });
+    files
 }
 
-/// Linux doesn't tell.
+/// By inode alone: on btrfs the device `/proc/locks` names isn't the one
+/// `stat` gives.
 #[cfg(not(target_os = "macos"))]
-pub fn locked(_path: &Path) -> bool {
-    false
+pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if files.is_empty() {
+        return files;
+    }
+    let all = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let held: std::collections::HashSet<u64> = all
+        .lines()
+        .filter(|l| l.contains("FLOCK"))
+        .filter_map(|l| l.split_whitespace().find(|w| w.matches(':').count() == 2))
+        .filter_map(|file| file.rsplit(':').next()?.parse().ok())
+        .collect();
+    files.retain(|path| path.metadata().is_ok_and(|m| held.contains(&m.ino())));
+    files
 }
 
 /// The file this process's standard output goes to, when it is a file.
@@ -381,18 +398,18 @@ pub fn stdout_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_lock_is_seen_without_taking_it() {
         use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!("imbo-lock-{}", std::process::id()));
-        assert!(!super::locked(&path));
+        let locked = || !super::locked(vec![path.clone()]).is_empty();
+        assert!(!locked());
         let file = std::fs::File::create(&path).unwrap();
-        assert!(!super::locked(&path));
+        assert!(!locked());
         unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
-        assert!(super::locked(&path));
+        assert!(locked());
         drop(file);
-        assert!(!super::locked(&path));
+        assert!(!locked());
         std::fs::remove_file(path).unwrap();
     }
 
