@@ -1,5 +1,7 @@
 //! What was typed, and what counts as finding it.
 
+use std::ops::Range;
+
 use crate::fold::{self, BREAK, Unit};
 use crate::table;
 
@@ -276,7 +278,9 @@ pub struct Mark {
     /// 0 is the best
     pub rank: u8,
     /// What to light up, in bytes, in order and apart from each other
-    pub spans: Vec<std::ops::Range<usize>>,
+    pub spans: Vec<Range<usize>>,
+    /// How well each word fits
+    grades: Vec<Grade>,
 }
 
 impl Mark {
@@ -323,38 +327,10 @@ impl Query {
     pub fn judge(&self, text: &str) -> Option<Mark> {
         let units = fold::units(text);
         let codes: Vec<u16> = units.iter().map(Unit::kept).collect();
-        let mut worst = EXACT;
-        let mut spans = Vec::new();
-        for w in &self.words {
-            let mut found: Vec<(usize, Fit)> = Vec::new();
-            let mut at = 0;
-            while at < codes.len() {
-                match w.fits(&codes, at) {
-                    Some(f) => {
-                        found.push((at, f));
-                        at += if f.grade <= INSIDE { f.len } else { 1 };
-                    }
-                    None => at += 1,
-                }
-            }
-            if found.is_empty() {
-                found = w.nearly(&codes);
-            }
-            let best = found.iter().map(|f| f.1.grade).min()?;
-            worst = worst.max(best);
-            for (at, f) in found.into_iter().filter(|f| f.1.grade == best) {
-                let (a, z) = (units[at], units[at + f.len - 1]);
-                spans.push(a.at as usize..z.at as usize + usize::from(z.len));
-            }
-        }
-        spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-        let mut apart: Vec<std::ops::Range<usize>> = Vec::new();
-        for s in spans {
-            match apart.last_mut() {
-                Some(l) if s.start < l.end => l.end = l.end.max(s.end),
-                _ => apart.push(s),
-            }
-        }
+        let all: Vec<_> = self.words.iter().map(|w| w.places(&codes)).collect();
+        let grades = all.iter().map(|l| l.iter().map(|f| f.1.grade).min());
+        let grades: Vec<Grade> = grades.collect::<Option<_>>()?;
+        let worst = grades.iter().copied().max().unwrap_or(EXACT);
         let written = worst <= INSIDE && has(&fold::level(text), &self.typed);
         let rank = match worst {
             EXACT if written => 0,
@@ -362,8 +338,42 @@ impl Query {
             INSIDE if written => 2,
             g => g + 2,
         };
-        Some(Mark { rank, spans: apart })
+        Some(Mark {
+            rank,
+            spans: spans(&units, all, &grades),
+            grades,
+        })
     }
+
+    /// What to light up in a piece of the text `mark` is of: each word wherever it fits as well as
+    /// it does in the whole.
+    pub fn light(&self, mark: &Mark, piece: &str) -> Vec<Range<usize>> {
+        let units = fold::units(piece);
+        let codes: Vec<u16> = units.iter().map(Unit::kept).collect();
+        let all = self.words.iter().map(|w| w.places(&codes)).collect();
+        spans(&units, all, &mark.grades)
+    }
+}
+
+/// Where to light up, in bytes, in order and apart. Written out inside a longer word is written out.
+fn spans(units: &[Unit], all: Vec<Vec<(usize, Fit)>>, grades: &[Grade]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (found, best) in all.into_iter().zip(grades) {
+        let well = |f: &(usize, Fit)| f.1.grade.max(INSIDE) == (*best).max(INSIDE);
+        for (at, f) in found.into_iter().filter(well) {
+            let (a, z) = (units[at], units[at + f.len - 1]);
+            out.push(a.at as usize..z.at as usize + usize::from(z.len));
+        }
+    }
+    out.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut apart: Vec<Range<usize>> = Vec::new();
+    for s in out {
+        match apart.last_mut() {
+            Some(l) if s.start < l.end => l.end = l.end.max(s.end),
+            _ => apart.push(s),
+        }
+    }
+    apart
 }
 
 fn has(text: &[char], part: &[char]) -> bool {
@@ -371,6 +381,25 @@ fn has(text: &[char], part: &[char]) -> bool {
 }
 
 impl Word {
+    /// Everywhere it fits, with slips only when it fits nowhere without.
+    fn places(&self, text: &[u16]) -> Vec<(usize, Fit)> {
+        let mut out: Vec<(usize, Fit)> = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            match self.fits(text, at) {
+                Some(f) => {
+                    out.push((at, f));
+                    at += if f.grade <= INSIDE { f.len } else { 1 };
+                }
+                None => at += 1,
+            }
+        }
+        if out.is_empty() {
+            out = self.nearly(text);
+        }
+        out
+    }
+
     /// Where it stands but for a slip or two, best first.
     pub fn nearly(&self, text: &[u16]) -> Vec<(usize, Fit)> {
         let mut out = Vec::new();
