@@ -86,6 +86,10 @@ impl Home {
     pub fn socket(&self) -> PathBuf {
         self.dir.join("daemon.sock")
     }
+    /// The process ID of the daemon that runs.
+    pub fn pid_file(&self) -> PathBuf {
+        self.dir.join("daemon.pid")
+    }
     pub fn credentials_path(&self) -> PathBuf {
         self.dir.join("credentials")
     }

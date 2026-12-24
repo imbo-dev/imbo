@@ -248,7 +248,8 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Pings<T> {
     }
 }
 
-/// API-LOCAL-001, repeated so a restarted daemon learns the session again.
+/// API-LOCAL-001, repeated so a restarted daemon learns the session again:
+/// every 15 seconds, and soon after another daemon started.
 async fn heartbeat(local: Arc<Local>, tool: &str, r: Registration) {
     let req = LocalRequest::Register {
         tool: tool.into(),
@@ -258,9 +259,16 @@ async fn heartbeat(local: Arc<Local>, tool: &str, r: Registration) {
         pid: r.pid,
         config_dir: r.config_dir,
     };
+    let daemon = || std::fs::read(crate::paths::Home::resolve().pid_file()).ok();
     loop {
+        let known = daemon();
         let _ = local.send_with(&req, Duration::from_secs(2)).await;
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if daemon().is_some_and(|now| Some(now) != known) {
+                break;
+            }
+        }
     }
 }
 

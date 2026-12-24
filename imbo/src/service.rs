@@ -274,7 +274,7 @@ fn wait_unloaded(service: &str) {
 
 /// Ask a running daemon (if any) to exit and wait briefly for it.
 fn stop_running(home: &Home) {
-    let pid_file = home.dir.join("daemon.pid");
+    let pid_file = home.pid_file();
     if let Some(pid) = std::fs::read_to_string(&pid_file)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())

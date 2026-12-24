@@ -478,7 +478,7 @@ pub async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    std::fs::write(home.dir.join("daemon.pid"), std::process::id().to_string())?;
+    std::fs::write(home.pid_file(), std::process::id().to_string())?;
     crate::files::sweep_outbox(&home);
     resume::sweep(&home);
     let daemon = Arc::new(Daemon {
@@ -525,7 +525,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
     info!("imbo daemon stopping");
     let _ = std::fs::remove_file(home.socket());
-    let _ = std::fs::remove_file(home.dir.join("daemon.pid"));
+    let _ = std::fs::remove_file(home.pid_file());
     Ok(())
 }
 
