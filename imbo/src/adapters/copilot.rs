@@ -1,10 +1,11 @@
 //! GitHub Copilot CLI: an extension Imbo writes joins each open session,
 //! offers Imbo's tools, opens a socket that messages go through and says
 //! what the session is at and what it asks for. Extensions only run in Copilot CLI's experimental
-//! mode.
+//! mode. The Copilot in VS Code reads the same folder and runs them without.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, AskContent, MessageView, Step};
@@ -15,12 +16,15 @@ use super::sockets::{Sockets, extension};
 use super::told::Told;
 use super::{
     Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, changed,
-    command, edit_json, env, now, on_path, other, read_json, run, write_text,
+    command, edit_json, env, in_app, now, on_path, other, read_json, run, write_text,
 };
 use crate::paths::{Home, tilde, user_home};
 
 /// The oldest version Imbo was tried with.
 const MIN_VERSION: [u32; 3] = [1, 0, 129];
+/// The same of VS Code: its Copilot has a number of its own, which people
+/// don't get to see.
+const MIN_VS_CODE: [u32; 3] = [1, 151, 0];
 /// Copilot CLI's name for the extension, in the user's own folder.
 const EXTENSION: &str = "user:imbo";
 
@@ -160,23 +164,35 @@ impl Adapter for Copilot {
         Err("Copilot CLI sessions send pasted images by path, in files.".into())
     }
 
-    /// AWS has a `copilot` command too.
     fn find(&self) -> Install {
-        let Install::Found(bin) = on_path("copilot") else {
-            return Install::Missing;
-        };
-        let Ok(text) = run(&bin, &["--version"]) else {
-            return Install::Missing;
-        };
-        match version(&text) {
-            None => Install::Missing,
-            Some(v) if v >= MIN_VERSION => Install::Found(bin),
-            Some(v) => Install::Unsupported(format!(
-                "GitHub Copilot CLI {} is too old; Imbo works with {} or later",
-                dotted(v),
-                dotted(MIN_VERSION)
-            )),
+        match cli() {
+            Install::Missing => in_vs_code("/".as_ref(), &user_home()),
+            found => found,
         }
+    }
+
+    fn listed(&self) -> &'static str {
+        match in_vs_code("/".as_ref(), &user_home()) {
+            Install::Found(_) => "GitHub Copilot",
+            _ => self.name(),
+        }
+    }
+
+    fn app(&self) -> Option<&'static str> {
+        let here = !matches!(in_vs_code("/".as_ref(), &user_home()), Install::Missing);
+        (here && matches!(cli(), Install::Missing)).then_some("VS Code")
+    }
+
+    fn allow_in(&self) -> Vec<String> {
+        let vs_code = in_vs_code("/".as_ref(), &user_home());
+        let mut asks = vec![];
+        if self.app().is_none() {
+            asks.push("Copilot CLI".into());
+        }
+        if matches!(vs_code, Install::Found(_)) {
+            asks.push("VS Code".into());
+        }
+        asks
     }
 
     fn processes(&self) -> &'static [&'static str] {
@@ -184,7 +200,7 @@ impl Adapter for Copilot {
     }
 
     fn more(&self, _home: &Home) -> Option<More> {
-        (!experimental(&settings())).then(|| More {
+        (self.app().is_none() && !experimental(&settings())).then(|| More {
             question: "Turn on GitHub Copilot CLI's experimental mode? Imbo runs in it as an extension. It also turns on what else GitHub is still trying out, such as cloud sessions, on-device models, MCP Apps and password prompts".into(),
             change: (settings(), "experimental: true".into()),
             optional: false,
@@ -193,13 +209,14 @@ impl Adapter for Copilot {
     }
 
     fn changes(&self) -> Vec<Change> {
-        vec![
-            (extension_dir(), "extension imbo".into()),
-            (settings(), "experimental: true".into()),
-        ]
+        let mut all = vec![(extension_dir(), "extension imbo".into())];
+        if self.app().is_none() {
+            all.push((settings(), "experimental: true".into()));
+        }
+        all
     }
 
-    /// Copilot CLI asks before it runs an extension for the first time.
+    /// Both ask before they run an extension for the first time.
     fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {
         let path = extension_dir().join("extension.mjs");
         write_text(
@@ -207,9 +224,23 @@ impl Adapter for Copilot {
             &extension(include_str!("copilot.mjs"), home, self.id()),
         )
         .map_err(|e| format!("Couldn't write {} ({e})", tilde(&path)))?;
-        turn_on(&settings(), &saved(home))?;
+        let cli = self.app().is_none();
+        if cli {
+            turn_on(&settings(), &saved(home))?;
+        }
+        let vs_code = matches!(in_vs_code("/".as_ref(), &user_home()), Install::Found(_));
         Ok(Connected {
-            detail: "extension imbo: tools + messages; when Copilot CLI asks about it, allow it in any repository or folder",
+            detail: match (cli, vs_code) {
+                (true, true) => {
+                    "extension imbo: tools + messages; when Copilot CLI asks about it, allow it in any repository or folder; when VS Code asks \"Allow Extension imbo?\", open the menu next to Allow Once and choose Always Allow"
+                }
+                (true, false) => {
+                    "extension imbo: tools + messages; when Copilot CLI asks about it, allow it in any repository or folder"
+                }
+                _ => {
+                    "in VS Code, extension imbo: tools + messages; when it asks \"Allow Extension imbo?\", open the menu next to Allow Once and choose Always Allow"
+                }
+            },
             warning: None,
         })
     }
@@ -310,9 +341,82 @@ fn step(name: &str, args: &Value) -> Option<Step> {
     })
 }
 
+/// The command. AWS has a `copilot` too, and VS Code brings one that only
+/// says GitHub's isn't installed.
+fn cli() -> Install {
+    // Asked several times over while it is connected; the file may be the
+    // same after an update.
+    static SAID: Mutex<Option<(Instant, PathBuf, Option<[u32; 3]>)>> = Mutex::new(None);
+    let Install::Found(bin) = on_path("copilot") else {
+        return Install::Missing;
+    };
+    let mut said = SAID.lock().unwrap();
+    let v = match &*said {
+        Some((at, of, v)) if *of == bin && at.elapsed() < Duration::from_secs(5) => *v,
+        _ => {
+            let v = run(&bin, &["--version"]).ok().and_then(|t| version(&t));
+            *said = Some((Instant::now(), bin.clone(), v));
+            v
+        }
+    };
+    match v {
+        None => Install::Missing,
+        Some(v) if v >= MIN_VERSION => Install::Found(bin),
+        Some(v) => Install::Unsupported(format!(
+            "GitHub Copilot CLI {} is too old; Imbo works with {} or later",
+            dotted(v),
+            dotted(MIN_VERSION)
+        )),
+    }
+}
+
+/// The Copilot VS Code brings along. It doesn't tell its version, and isn't
+/// run by Imbo.
+fn in_vs_code(root: &Path, home: &Path) -> Install {
+    let mut old = None;
+    for (mac, linux) in [
+        ("Visual Studio Code.app", "usr/share/code"),
+        (
+            "Visual Studio Code - Insiders.app",
+            "usr/share/code-insiders",
+        ),
+    ] {
+        let mac = format!("{mac}/Contents/Resources/app");
+        let linux = format!("{linux}/resources/app");
+        let Some(app) = in_app(root, home, &mac, &linux) else {
+            continue;
+        };
+        let about = read_json(&app.join("package.json")).unwrap_or_default();
+        let Some(v) = about["version"].as_str().and_then(numbers) else {
+            continue;
+        };
+        if v < MIN_VS_CODE {
+            old = old.max(Some(v));
+            continue;
+        }
+        let all = std::fs::read_dir(app.join("node_modules.asar.unpacked/@microsoft"));
+        let mut all = all.into_iter().flatten().flatten();
+        let ours = |name: &str| name.starts_with("copilot-sdk-");
+        if let Some(sdk) = all.find(|e| e.file_name().to_str().is_some_and(ours)) {
+            return Install::Found(sdk.path());
+        }
+    }
+    old.map_or(Install::Missing, |v| {
+        Install::Unsupported(format!(
+            "Visual Studio Code {} is too old; Imbo works with the Copilot in {} or later",
+            dotted(v),
+            dotted(MIN_VS_CODE)
+        ))
+    })
+}
+
 /// From `GitHub Copilot CLI 1.0.129.`
 fn version(text: &str) -> Option<[u32; 3]> {
-    let v = text.trim().strip_prefix("GitHub Copilot CLI ")?;
+    numbers(text.trim().strip_prefix("GitHub Copilot CLI ")?)
+}
+
+/// From `1.0.129.`, `1.1.0-2` or `1.152.0-insider`.
+fn numbers(v: &str) -> Option<[u32; 3]> {
     let mut parts = v.split(['.', '-', '\n', ' ']).map(|p| p.parse().ok());
     Some([parts.next()??, parts.next()??, parts.next()??])
 }
@@ -395,6 +499,40 @@ mod tests {
         assert_eq!(version("GitHub Copilot CLI 1.0.129.\n"), Some([1, 0, 129]));
         assert_eq!(version("GitHub Copilot CLI 1.1.0-2"), Some([1, 1, 0]));
         assert_eq!(version("copilot version: v1.34.1"), None);
+    }
+
+    #[test]
+    fn the_copilot_in_vs_code_does_for_people_without_the_command() {
+        let dir = std::env::temp_dir().join(format!("imbo-copilot-{}", uuid::Uuid::new_v4()));
+        let (root, home) = (dir.join("root"), dir.join("home"));
+        let find = || in_vs_code(&root, &home);
+        let put = |app: PathBuf, version: &str, sdk: &str| {
+            let about = json!({ "name": "Code", "version": version }).to_string();
+            write_text(&app.join("package.json"), &about).unwrap();
+            let sdk = app.join("node_modules.asar.unpacked").join(sdk);
+            std::fs::create_dir_all(&sdk).unwrap();
+            sdk
+        };
+        assert!(matches!(find(), Install::Missing));
+
+        // As 1.147 is, whose Copilot goes by another name.
+        let linux = root.join("usr/share/code/resources/app");
+        put(linux.clone(), "1.147.0", "@github/copilot-sdk-linux-arm64");
+        let Install::Unsupported(why) = find() else {
+            panic!("an old one");
+        };
+        assert!(why.starts_with("Visual Studio Code 1.147.0 is too old"));
+
+        let mac = "Applications/Visual Studio Code - Insiders.app/Contents/Resources/app";
+        let sdk = "@microsoft/copilot-sdk-darwin-arm64";
+        let insiders = put(home.join(mac), "1.152.0-insider", sdk);
+        assert!(matches!(find(), Install::Found(p) if p == insiders));
+
+        // The one most people have goes first.
+        let sdk = "@microsoft/copilot-sdk-linux-arm64";
+        let stable = put(linux, "1.151.1", sdk);
+        assert!(matches!(find(), Install::Found(p) if p == stable));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

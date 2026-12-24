@@ -1316,7 +1316,45 @@ def deletions():
     ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
 
 
-CASES = [channels, group_order, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions]
+def passages():
+    """What someone's reply quotes goes with the account that said it, also for
+    accounts gone before that was so. Restarts the server."""
+    people("quin", "rex")
+    g, _ = group("pa", "bob", "quin", "rex")
+    c = channel(g, "c")
+    kept = lambda *ms: [sql("SELECT quote_text FROM messages WHERE id = %s", m)[0][0] for m in ms]
+    shown = lambda m: next(x["quote"] for x in page("bob", c) if x["id"] == m)
+    his, hers, rex = said("quin", c, "meet at the pier at noon"), said("alice", c, "bring the red folder"), said("rex", c, "rex has a plan")
+    a, b = said("bob", c, "ok", quote=his, quote_text="at the pier"), said("bob", c, "will do", quote=hers, quote_text="the red folder")
+    ok("a passage is kept with the reply", kept(a, b) == ["at the pier", "the red folder"] and shown(a)["text"] == "at the pier", [kept(a, b), shown(a)])
+    # He leaves first, so nothing in the channel keeps his account from going.
+    do("DELETE", f"/v1/groups/{g}/members/me", "quin")
+    got = {}
+    goes = threading.Thread(target=lambda: got.update(gone=ask("DELETE", "/v1/account", "quin", {"confirm": "DELETE"})))
+    late = threading.Thread(target=lambda: got.update(late=say("bob", c, "wait", quote=his, quote_text="at noon")))
+    with database() as held:
+        held.execute("LOCK TABLE account_deletions")
+        goes.start()
+        until(lambda: sql("SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'account_deletions'::regclass"))
+        late.start()
+        waited = until(lambda: sql("SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'transactionid'"))
+    goes.join(), late.join()
+    ok("his goes with him, hers stays", got["gone"][0] == 204 and kept(a, b) == [None, "the red folder"] and shown(a) == {"id": his} and shown(b)["text"] == "the red folder", [got, kept(a, b), shown(a)])
+    left = sql("SELECT count(*) FROM messages WHERE quote = %s AND quote_text IS NOT NULL", his)[0][0]
+    ok("one quoting him while he goes waits, and is refused", waited and code(got["late"]) == (422, "reply-not-found") and left == 0, [bool(waited), got["late"], left])
+
+    # As an account gone before the migration left it.
+    d = said("bob", c, "nice", quote=rex, quote_text="a plan")
+    do("DELETE", "/v1/account", "rex", {"confirm": "DELETE"})
+    sql("UPDATE messages SET quote_text = 'a plan' WHERE id = %s", d)
+    sql("DROP INDEX messages_quote")
+    sql("DELETE FROM _sqlx_migrations WHERE version = 44")
+    n = sql("SELECT count(*) FROM messages")[0][0]
+    subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "server"], check=True, capture_output=True)
+    ok("what was left of those gone before is cleared, nothing else", kept(d, b) == [None, "the red folder"] and sql("SELECT count(*) FROM messages")[0][0] == n and shown(b)["text"] == "the red folder", kept(d, b))
+
+
+CASES = [channels, group_order, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions, passages]
 
 
 def main():

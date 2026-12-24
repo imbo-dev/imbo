@@ -4,7 +4,7 @@
 
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn alive(pid: u32) -> bool {
     if pid == 0 {
@@ -107,8 +107,21 @@ pub fn memory(pid: u32) -> Option<u64> {
 
 /// The arguments `pid` was started with, its program first; empty once the
 /// process is gone.
-#[cfg(target_os = "macos")]
 pub fn args(pid: u32) -> Vec<String> {
+    started_with(pid).0
+}
+
+/// What `pid` was started with in the variable `name`; another person's
+/// processes don't tell.
+pub fn env(pid: u32, name: &str) -> Option<String> {
+    let all = started_with(pid).1;
+    let mut of = all.iter().filter_map(|v| v.split_once('='));
+    of.find(|(k, _)| *k == name).map(|(_, v)| v.into())
+}
+
+/// The arguments and the environment.
+#[cfg(target_os = "macos")]
+fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
     // SAFETY: a null buffer asks for the size; the second call writes at
@@ -124,7 +137,7 @@ pub fn args(pid: u32) -> Vec<String> {
         )
     };
     if sized != 0 {
-        return vec![];
+        return Default::default();
     }
     let mut buf = vec![0u8; size];
     let read = unsafe {
@@ -138,33 +151,36 @@ pub fn args(pid: u32) -> Vec<String> {
         )
     };
     if read != 0 || size < 4 {
-        return vec![];
+        return Default::default();
     }
     buf.truncate(size);
     // The count of arguments, the program's path, padding, then the
-    // arguments, each ended by a zero byte.
+    // arguments and the environment, each ended by a zero byte.
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
     let rest = &buf[4..];
     let path_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
     let rest = &rest[path_end..];
     let start = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
-    rest[start..]
+    let mut all = rest[start..]
         .split(|b| *b == 0)
-        .take(argc)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    let args = all.by_ref().take(argc).collect();
+    (args, all.take_while(|v| !v.is_empty()).collect())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn args(pid: u32) -> Vec<String> {
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return vec![];
+fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
+    let read = |file: &str| {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/{file}")) else {
+            return vec![];
+        };
+        raw.strip_suffix(&[0])
+            .unwrap_or(&raw)
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
     };
-    raw.strip_suffix(&[0])
-        .unwrap_or(&raw)
-        .split(|b| *b == 0)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
+    (read("cmdline"), read("environ"))
 }
 
 #[cfg(target_os = "macos")]
@@ -321,25 +337,42 @@ pub fn open_files(pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether a process holds a `flock` on `path`. Asked without taking it: the
-/// tool it belongs to may want it at that moment.
+/// Those of `files` a process holds a `flock` on. Asked without taking it:
+/// the tool it belongs to may want it at that moment.
 #[cfg(target_os = "macos")]
-pub fn locked(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // SAFETY: F_GETLK only fills in `lock`.
-    unsafe {
-        let mut lock: libc::flock = std::mem::zeroed();
-        lock.l_type = libc::F_WRLCK;
-        libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0 && lock.l_type != libc::F_UNLCK
-    }
+pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files.retain(|path| {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        // SAFETY: F_GETLK only fills in `lock`.
+        unsafe {
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK;
+            libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) == 0
+                && lock.l_type != libc::F_UNLCK
+        }
+    });
+    files
 }
 
-/// Linux doesn't tell.
+/// By inode alone: on btrfs the device `/proc/locks` names isn't the one
+/// `stat` gives.
 #[cfg(not(target_os = "macos"))]
-pub fn locked(_path: &Path) -> bool {
-    false
+pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if files.is_empty() {
+        return files;
+    }
+    let all = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let held: std::collections::HashSet<u64> = all
+        .lines()
+        .filter(|l| l.contains("FLOCK"))
+        .filter_map(|l| l.split_whitespace().find(|w| w.matches(':').count() == 2))
+        .filter_map(|file| file.rsplit(':').next()?.parse().ok())
+        .collect();
+    files.retain(|path| path.metadata().is_ok_and(|m| held.contains(&m.ino())));
+    files
 }
 
 /// The file this process's standard output goes to, when it is a file.
@@ -365,18 +398,18 @@ pub fn stdout_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_lock_is_seen_without_taking_it() {
         use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!("imbo-lock-{}", std::process::id()));
-        assert!(!super::locked(&path));
+        let locked = || !super::locked(vec![path.clone()]).is_empty();
+        assert!(!locked());
         let file = std::fs::File::create(&path).unwrap();
-        assert!(!super::locked(&path));
+        assert!(!locked());
         unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
-        assert!(super::locked(&path));
+        assert!(locked());
         drop(file);
-        assert!(!super::locked(&path));
+        assert!(!locked());
         std::fs::remove_file(path).unwrap();
     }
 

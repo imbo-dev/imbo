@@ -220,7 +220,7 @@ async fn handle(
                     min_client_version: st.cfg.min_client_version.clone(),
                 },
             );
-            let online = apply_presence(st, caller, &sessions).await?;
+            let (online, _) = apply_presence(st, caller, &sessions).await?;
             // Sessions this device no longer reports are offline.
             let keep: Vec<Uuid> = online.clone();
             sqlx::query(
@@ -249,8 +249,9 @@ async fn handle(
                 .await?;
         }
         ClientFrame::Presence { sessions } => {
-            let online = apply_presence(st, caller, &sessions).await?;
+            let (online, opened) = apply_presence(st, caller, &sessions).await?;
             st.wakes.online(&online);
+            delivery::due_now(st, &opened).await?;
             delivery::kick(st, online);
             if sessions.iter().any(|s| !s.online) {
                 crate::wake::just_missed(st, caller.device_id).await?;
@@ -374,13 +375,15 @@ fn clean_project(p: &Project) -> Option<Project> {
     })
 }
 
-/// Upsert reported sessions; returns the ids of sessions now online.
+/// Upsert reported sessions; returns the ids of sessions now online, and of
+/// those that weren't before.
 async fn apply_presence(
     st: &St,
     caller: &Caller,
     items: &[PresenceItem],
-) -> anyhow::Result<Vec<Uuid>> {
+) -> anyhow::Result<(Vec<Uuid>, Vec<Uuid>)> {
     let mut online = vec![];
+    let mut opened = vec![];
     let mut stuck = vec![];
     let mut seen = HashSet::new();
     for item in items {
@@ -401,7 +404,7 @@ async fn apply_presence(
             .spawn_id
             .filter(|id| st.spawns.is_for(caller.device_id, *id));
         let id = opened_for.unwrap_or_else(Uuid::now_v7);
-        let id: Uuid = sqlx::query_scalar(
+        let (id, before): (Uuid, bool) = sqlx::query_as(
             "WITH a AS (
              INSERT INTO agents (id, account_id, device_id, tool, session_id, short_id, title, online, last_online_at, project_key, project_name)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
@@ -417,7 +420,7 @@ async fn apply_presence(
                last_online_at = now()
              RETURNING id),
              j AS (INSERT INTO job_sessions (agent_id) SELECT id FROM a WHERE $11 ON CONFLICT DO NOTHING)
-             SELECT id FROM a",
+             SELECT id, coalesce((SELECT b.online FROM agents b WHERE b.id = a.id), false) FROM a",
         )
         .bind(id)
         .bind(caller.account_id)
@@ -434,10 +437,13 @@ async fn apply_presence(
         .await?;
         if item.online {
             online.push(id);
+            if !before {
+                opened.push(id);
+            }
         } else if st.activities.closed(id) {
             stuck.push(id);
         }
     }
     jobs::session_waits(st, caller.account_id, &stuck).await?;
-    Ok(online)
+    Ok((online, opened))
 }

@@ -14,6 +14,7 @@ pub mod cursor;
 pub mod dsh;
 pub mod grok;
 pub mod hermes;
+pub mod homes;
 pub mod kimi;
 pub mod mcode;
 mod now;
@@ -25,7 +26,6 @@ mod sockets;
 mod told;
 pub mod zcode;
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -244,6 +244,11 @@ pub enum Install {
     Missing,
     /// Installed, but a version Imbo doesn't work with; the text says why.
     Unsupported(String),
+    /// Only its App is, which Imbo can't connect; it can the command.
+    NeedsCli {
+        app: &'static str,
+        cli: &'static str,
+    },
 }
 
 /// How an agent hands over pictures pasted into its session (ADR-014). The
@@ -255,15 +260,34 @@ pub enum Paste {
     Path(&'static str),
 }
 
-/// Connect Imbo to `a`. The files this changes are kept as they were, under
-/// `~/.imbo/state/before/<tool>/` at the path they have: a tool can have
+/// Connect Imbo to `a`: in `dirs`, of its folders with the same settings
+/// file, or in the one it has. The files this changes are kept as they were,
+/// under `~/.imbo/state/before/<tool>/` at the path they have: a tool can have
 /// several directories, each with a file of the same name.
-pub fn connect(home: &Home, a: &dyn Adapter, bin: &Path) -> Result<Connected, String> {
-    let files = a.changes().into_iter();
+pub fn connect(
+    home: &Home,
+    a: &dyn Adapter,
+    bin: &Path,
+    dirs: &[PathBuf],
+) -> Result<Connected, String> {
+    let own: Vec<PathBuf> = a.homes().iter().map(|h| h.own()).collect();
+    let dirs = if dirs.is_empty() { &own } else { dirs };
+    let of = a.homes().zip(dirs.first());
+    let files = of.map_or_else(|| a.changes(), |(h, dir)| h.changes_in(dir));
     let before: Vec<_> = files
+        .into_iter()
         .filter_map(|(path, _)| Some((std::fs::read(&path).ok()?, path)))
         .collect();
-    let done = a.connect(home, bin);
+    let done = match of {
+        Some((h, dir)) => match homes::trouble(&dir.join(h.settings())) {
+            Some(why) => return Err(why),
+            None => h.connect_in(home, bin, dirs),
+        },
+        None => a.connect(home, bin),
+    };
+    if done.is_ok() {
+        homes::cut(home, a, dirs, false);
+    }
     let dir = home.state().join("before").join(a.id());
     for (was, path) in before {
         if std::fs::read(&path).ok().as_ref() != Some(&was)
@@ -508,6 +532,12 @@ pub trait Adapter: Send + Sync {
         Ok(())
     }
 
+    /// Whether a message has to wait for the turn the session is at: put in
+    /// now, it would be gone should the session close before the turn ends.
+    fn occupied(&self, _session_id: &str) -> bool {
+        false
+    }
+
     /// Messages go to the session's listener (FLOW-LISTEN) instead of
     /// `deliver`.
     fn listens(&self) -> bool {
@@ -741,6 +771,31 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
+    /// The name in the list of tools on this computer, where what is here can
+    /// be more than its command.
+    fn listed(&self) -> &'static str {
+        self.name()
+    }
+
+    /// The App that brings its command along, by name, when that isn't here
+    /// by itself.
+    fn app(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The programs that ask whether to allow Imbo the first time a session
+    /// opens in them, where the person has to say it is for good.
+    fn allow_in(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Its App, while that is open and the folders `dirs` being connected
+    /// are its own: it read its settings when it started, so it has to be
+    /// quit and opened again.
+    fn restart(&self, _dirs: &[PathBuf]) -> Option<&'static str> {
+        None
+    }
+
     /// How its processes are told from others, whatever its version: the
     /// names of its commands and programs and those they give themselves,
     /// or, starting with `/`, a part of the path only its programs have.
@@ -768,10 +823,34 @@ pub trait Adapter: Send + Sync {
     /// Undo `connect`; `bin` is `None` when the tool isn't installed any more.
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
 
-    /// What `disconnect` couldn't take out, and how to do it by hand.
-    fn left(&self, _home: &Home) -> Option<String> {
+    /// The files `disconnect` couldn't change, and what to delete in each by
+    /// hand.
+    fn left(&self, _home: &Home) -> Vec<Change> {
+        let files = self.changes().into_iter();
+        files.filter(|(path, _)| is_stuck(path)).collect()
+    }
+
+    /// For a tool that can keep its settings in more than one folder.
+    fn homes(&self) -> Option<&dyn homes::Homes> {
         None
     }
+}
+
+/// Imbo is in this file, or is it, and it can't be changed.
+fn is_stuck(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if path.is_dir() || name.starts_with("imbo") {
+        return path.exists() && name.starts_with("imbo");
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let broken = match path.extension().and_then(|x| x.to_str()) {
+        Some("json") => serde_json::from_str::<Value>(&text).is_err(),
+        Some("toml") => toml::from_str::<toml::Table>(&text).is_err(),
+        _ => false,
+    };
+    text.contains("imbo") && (broken || !homes::can_write(path))
 }
 
 /// The agent tool process `pid` is part of or was started in, going by the
@@ -784,10 +863,10 @@ pub fn runs_inside(pid: u32) -> Option<&'static str> {
         .map(|a| a.name())
 }
 
-/// How many windows each tool (by ID) has open in terminals here, whether or
-/// not Imbo is connected to it.
-pub fn windows() -> HashMap<&'static str, u32> {
-    let mut n = HashMap::new();
+/// The windows tools have open in terminals here, whether or not Imbo is
+/// connected to them: the tool's ID and its process, one for each.
+pub fn windows() -> Vec<(&'static str, u32)> {
+    let mut all = vec![];
     for pid in crate::procs::pids() {
         if !crate::procs::in_a_terminal(pid) {
             continue;
@@ -795,11 +874,11 @@ pub fn windows() -> HashMap<&'static str, u32> {
         if let Some(a) = program_of(pid) {
             let part = |p: &u32| program_of(*p).is_some_and(|b| b.id() == a.id());
             if !crate::procs::ancestors_of(pid).iter().any(part) {
-                *n.entry(a.id()).or_default() += 1;
+                all.push((a.id(), pid));
             }
         }
     }
-    n
+    all
 }
 
 /// The tool whose program process `pid` runs.
@@ -1078,6 +1157,18 @@ fn on_path(name: &str) -> Install {
     }
 }
 
+/// What an App brings along: `on_mac` in one of the two Applications
+/// folders, or `on_linux` where its packages put it.
+fn in_app(root: &Path, home: &Path, on_mac: &str, on_linux: &str) -> Option<PathBuf> {
+    [
+        root.join("Applications").join(on_mac),
+        home.join("Applications").join(on_mac),
+        root.join(on_linux),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+}
+
 /// Where the session each process of `tool` has open is kept, as its hooks
 /// last reported it (API-LOCAL-001). On disk, so commands run in that
 /// session and a restarted daemon find it.
@@ -1146,6 +1237,13 @@ fn forget(tool: &str, pid: u32, session_id: &str) {
 fn remembered_dirs(file: &str) -> String {
     let path = crate::paths::Home::resolve().state().join(file);
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The same by session, the latest last.
+fn dirs_by_session(file: &str) -> Vec<(String, PathBuf)> {
+    let text = remembered_dirs(file);
+    let lines = text.lines().filter_map(|l| l.split_once(' '));
+    lines.map(|(id, dir)| (id.into(), dir.into())).collect()
 }
 
 fn remember_dir(file: &str, session_id: &str, dir: &Path) {

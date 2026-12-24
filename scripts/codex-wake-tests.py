@@ -291,13 +291,15 @@ def case_reasons():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "CODEX_HOME": C.CODEX})
     time.sleep(5)
     s.send("why-4")
-    ok("开在不经后台服务的窗口里", (d := s.failed()) == "It's open in a window that isn't connected to Imbo.", d)
+    time.sleep(3)
+    ok("开在不经后台服务的窗口里、正忙：算在线，信先不交给它", s.view()["online"] and not heard("why-4"), (s.view()["online"], heard("why-4")))
     window.wait(40)
+    until(lambda: not s.view()["online"], 12)
     s.send("why-5")
     ok("那个窗口关了就能叫醒，两条都送到", until(lambda: heard("why-4") and heard("why-5"), 40) is not None, f"{heard('why-4')} 次、{heard('why-5')} 次")
     s.offline()
 
-    subprocess.run(["codex", "app-server", "daemon", "stop"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=30)
+    subprocess.run(["codex", "app-server", "daemon", "stop"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=120)
     s.send("why-6")
     ok("Codex 的后台服务停了，照样叫醒", until(lambda: heard("why-6"), 40) is not None, f"{heard('why-6')} 次")
     s.offline()
@@ -363,7 +365,7 @@ def case_home():
     other = C.CODEX + "-b"
     os.makedirs(other)
     shutil.copy(f"{C.CODEX}/config.toml", other)
-    subprocess.run(["codex", "app-server", "daemon", "start"], capture_output=True, env={**os.environ, "CODEX_HOME": other}, timeout=30)
+    subprocess.run(["codex", "app-server", "daemon", "start"], capture_output=True, env={**os.environ, "CODEX_HOME": other}, timeout=120)
     first, C.CODEX = C.CODEX, other
     try:
         w = M.Window()

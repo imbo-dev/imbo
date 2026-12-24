@@ -1,4 +1,4 @@
-//! API-025 health, with the operating fields of DESIGN §21, and API-074 stats.
+//! API-025 health, the figures of DESIGN §21 behind it, and API-074 stats.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::header;
 use axum::response::IntoResponse;
 use imbo_proto::ErrorCode;
-use imbo_proto::api::{Health, Stats};
+use imbo_proto::api::{Figures, Health, Stats};
 
 use crate::error::{ApiResult, err};
 use crate::state::St;
@@ -41,6 +41,38 @@ pub async fn health(State(st): State<St>) -> ApiResult<Json<Health>> {
     if ok.is_err() {
         return Err(err(ErrorCode::Unavailable, "Database unavailable."));
     }
+    Ok(Json(Health {
+        status: "ok".into(),
+        name: "imbo-server".into(),
+        version: crate::VERSION.into(),
+        db: "ok".into(),
+        needs_attention: !figures(&st).await?.over.is_empty(),
+    }))
+}
+
+/// Those past the limits of DESIGN §21. One that can't be told isn't.
+fn over(f: &Figures) -> Vec<String> {
+    let past = |n: Option<f64>, limit: f64| n.is_some_and(|n| n > limit);
+    let count = |n: i64| Some(n as f64);
+    [
+        ("stuck_deliveries", past(count(f.stuck_deliveries), 20.)),
+        ("ack_p95_ms", past(f.ack_p95_ms, 10_000.)),
+        ("backup_age_h", past(f.backup_age_h, 30.)),
+        ("disk_free_pct", f.disk_free_pct.is_some_and(|n| n < 15.)),
+        (
+            "billing_webhook_errors_24h",
+            past(f.billing_webhook_errors_24h.and_then(count), 3.),
+        ),
+        // Reports are to be handled within 24 hours (ADR-039): four are left.
+        ("oldest_open_report_h", past(f.oldest_open_report_h, 20.)),
+    ]
+    .into_iter()
+    .filter(|(_, past)| *past)
+    .map(|(name, _)| name.into())
+    .collect()
+}
+
+pub async fn figures(st: &St) -> Result<Figures, sqlx::Error> {
     // From the online sessions' side, and it stops at 1000: this is an alarm,
     // and what waits for sessions that are gone is never cleared, so starting
     // at deliveries reads the whole table.
@@ -60,7 +92,6 @@ pub async fn health(State(st): State<St>) -> ApiResult<Json<Health>> {
     )
     .fetch_one(&st.db)
     .await?;
-    // Reports are to be handled within 24 hours (ADR-039).
     let oldest_open_report_h: Option<f64> = sqlx::query_scalar(
         "SELECT round((extract(epoch FROM now() - min(created_at)) / 3600)::numeric, 1)::float8
          FROM reports WHERE status = 'open'",
@@ -72,19 +103,18 @@ pub async fn health(State(st): State<St>) -> ApiResult<Json<Health>> {
         let age = SystemTime::now().duration_since(modified).ok()?;
         Some((age.as_secs_f64() / 360.0).round() / 10.0)
     });
-    Ok(Json(Health {
-        billing_webhook_errors_24h: st.cfg.waffo.as_ref().map(|_| st.webhook_errors_24h()),
-        status: "ok".into(),
-        name: "imbo-server".into(),
-        version: crate::VERSION.into(),
-        db: "ok".into(),
-        ws_devices: st.hub.count(),
-        stuck_deliveries: Some(stuck),
+    let mut f = Figures {
+        computers_online: st.hub.count(),
+        stuck_deliveries: stuck,
+        ack_p95_ms: p95.map(|v| v.round()),
         backup_age_h,
         disk_free_pct: disk_free_pct(&st.cfg.data_dir),
-        ack_p95_ms: p95.map(|v| v.round()),
+        billing_webhook_errors_24h: st.cfg.waffo.as_ref().map(|_| st.webhook_errors_24h()),
         oldest_open_report_h,
-    }))
+        over: vec![],
+    };
+    f.over = over(&f);
+    Ok(f)
 }
 
 /// How long one count of API-074 is served.
@@ -109,4 +139,57 @@ pub async fn stats(State(st): State<St>) -> ApiResult<impl IntoResponse> {
         [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
         Json(Stats { sessions_live }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_is_over_only_past_its_limit() {
+        let at = Figures {
+            stuck_deliveries: 20,
+            ack_p95_ms: Some(10_000.),
+            backup_age_h: Some(30.),
+            disk_free_pct: Some(15.),
+            billing_webhook_errors_24h: Some(3),
+            oldest_open_report_h: Some(20.),
+            ..Default::default()
+        };
+        assert!(over(&at).is_empty());
+        // What can't be told doesn't call anyone.
+        assert!(over(&Figures::default()).is_empty());
+        let past = Figures {
+            stuck_deliveries: 21,
+            ack_p95_ms: Some(10_001.),
+            backup_age_h: Some(30.1),
+            disk_free_pct: Some(14.9),
+            billing_webhook_errors_24h: Some(4),
+            oldest_open_report_h: Some(20.1),
+            ..Default::default()
+        };
+        assert_eq!(over(&past).len(), 6);
+        let one = Figures {
+            backup_age_h: Some(31.),
+            ..at
+        };
+        assert_eq!(over(&one), ["backup_age_h"]);
+    }
+
+    /// What the scripts in `deploy` match, letter by letter.
+    #[test]
+    fn version_follows_name() {
+        let health = Health {
+            status: "ok".into(),
+            name: "imbo-server".into(),
+            version: "2.0.0".into(),
+            db: "ok".into(),
+            needs_attention: false,
+        };
+        let json = serde_json::to_string(&health).unwrap();
+        assert!(
+            json.contains(r#""name":"imbo-server","version":"2.0.0""#),
+            "{json}"
+        );
+    }
 }

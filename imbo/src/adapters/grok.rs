@@ -412,12 +412,15 @@ pub(super) fn is_grok(path: &Path) -> bool {
     version(&super::run(path, &["--version"]).unwrap_or_default()).is_some()
 }
 
-/// Grok Build's installer takes over `cursor-agent` and `agent`. A session
-/// Imbo connected as the Cursor CLI stops working the moment it does, and
-/// the command's name doesn't show it, so `imbo status` says which name
-/// changed hands.
+/// Grok Build's installer takes over `cursor-agent` and `agent`. Sessions
+/// opened with that name aren't connected from then on when only the Cursor
+/// CLI was, and the name doesn't show it, so `imbo status` and the desktop
+/// App say so until Grok Build is connected: which name changed hands.
 pub fn took_over() -> Option<&'static str> {
-    super::cursor::connected().then_some(())?;
+    let hooks = read_json(&hooks_file()).unwrap_or_default();
+    let had = hooks["hooks"].as_object();
+    let had = had.is_some_and(|h| h.values().any(|v| ours(v, &Home::resolve())));
+    (super::cursor::connected() && !had).then_some(())?;
     ["cursor-agent", "agent"]
         .into_iter()
         .find(|name| crate::paths::which(name).is_some_and(|p| is_grok(&p)))

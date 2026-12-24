@@ -347,6 +347,11 @@ impl Daemon {
         files::fetch(self, &d.message, None).await
     }
 
+    fn is_canceled(&self, d: &Delivery) -> bool {
+        let id = (d.message.id, d.agent_id);
+        self.canceled.lock().unwrap().contains(&id)
+    }
+
     /// Canceled or already put in: nothing to deliver (acked when it was put
     /// in before).
     fn settled(&self, d: &Delivery) -> bool {
@@ -365,6 +370,10 @@ impl Daemon {
     /// One queue per session so its messages go in one at a time, in order.
     async fn worker(self: Arc<Self>, key: Key, mut rx: mpsc::UnboundedReceiver<Delivery>) {
         while let Some(d) = rx.recv().await {
+            let tool = adapters::get(&key.0);
+            while tool.is_some_and(|t| t.occupied(&key.1)) && !self.is_canceled(&d) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             if self.settled(&d) {
                 continue;
             }
