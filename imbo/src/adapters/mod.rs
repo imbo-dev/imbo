@@ -31,6 +31,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use imbo_proto::text::visible;
 use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
 use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
 use serde::{Deserialize, Serialize};
@@ -887,50 +888,6 @@ fn shown(text: &str) -> (String, Option<u32>) {
     }
 }
 
-/// `text` with every character that can't be seen, or that turns the rest
-/// around, written as `⟨U+202E⟩`: the person allows what they read, and the
-/// tool does what is there.
-fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut before = None;
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        // Emoji and several scripts are written with the joiners; next to an
-        // ASCII character they join nothing.
-        let ascii = |c: Option<char>| c.is_none_or(|c| c.is_ascii());
-        let joins_nothing =
-            matches!(c, '\u{200C}' | '\u{200D}') && (ascii(before) || ascii(rest.peek().copied()));
-        if unseen(c) || joins_nothing {
-            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
-        } else {
-            out.push(c);
-        }
-        before = Some(c);
-    }
-    out
-}
-
-fn unseen(c: char) -> bool {
-    match c {
-        '\n' | '\t' => false,
-        '\u{AD}'
-        | '\u{61C}'
-        | '\u{115F}'
-        | '\u{1160}'
-        | '\u{180E}'
-        | '\u{200B}'
-        | '\u{200E}'
-        | '\u{200F}'
-        | '\u{2028}'..='\u{202E}'
-        | '\u{2060}'..='\u{206F}'
-        | '\u{3164}'
-        | '\u{FEFF}'
-        | '\u{FFA0}'
-        | '\u{E0000}'..='\u{E007F}' => true,
-        _ => c.is_control(),
-    }
-}
-
 /// A changed file and its lines, `path` as people write it from `folder`.
 fn changed(path: &Path, folder: Option<&Path>, before: &str, after: &str) -> AskFile {
     let (removed, added) = lines_changed(before, after);
@@ -1588,21 +1545,7 @@ mod tests {
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
 
     #[test]
-    fn what_cannot_be_seen_is_written_out() {
-        for (text, seen) in [
-            ("rm -rf build\n\tmake", "rm -rf build\n\tmake"),
-            ("echo \u{202E}cod.sh", "echo ⟨U+202E⟩cod.sh"),
-            (
-                "a\u{200B}b\u{FEFF}\u{2066}c\u{E0041}",
-                "a⟨U+200B⟩b⟨U+FEFF⟩⟨U+2066⟩c⟨U+E0041⟩",
-            ),
-            ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
-            ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
-            ("npm i lod\u{200D}ash", "npm i lod⟨U+200D⟩ash"),
-            ("می\u{200C}خواهم", "می\u{200C}خواهم"),
-        ] {
-            assert_eq!(super::visible(text), seen);
-        }
+    fn a_long_command_is_cut_and_says_how_much_is_left() {
         let (start, more) = super::shown(&"\u{200B}".repeat(super::SHOWN + 5));
         assert_eq!(
             (start.matches("⟨U+200B⟩").count(), more),

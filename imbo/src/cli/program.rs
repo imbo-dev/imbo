@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use imbo_proto::text::visible;
 use imbo_proto::api::{
     ACCESS_ASK_FIRST, ACCESS_FULL, ASK_COMPUTER, JobResponse, JobView, JobsResponse,
     ProgramCreated, ProgramResponse, ProgramView, ProgramsResponse,
@@ -470,14 +471,14 @@ async fn jobs() -> anyhow::Result<()> {
         println!(
             "{}  {}  {}  {}",
             short(j.id),
-            pad(who, 16),
+            pad(&visible(who), 16),
             pad(&state(j), 24),
             ui::dim(ui::ago(j.created_at))
         );
         if let Some(q) = &j.content.question {
-            println!("          {q}");
+            super::indented("          ", &visible(q));
             if let Some(c) = &j.content.command {
-                println!("          $ {c}");
+                super::indented("          $ ", &visible(c));
             }
             // What the tool itself asks is in the app while it has a card.
             let hint = match &j.question {
@@ -495,16 +496,19 @@ async fn jobs() -> anyhow::Result<()> {
 
 fn show(j: &JobView) -> anyhow::Result<()> {
     let who = j.program.as_ref().map_or("", |p| p.name.as_str());
-    println!("{}  {}  {}", ui::heading(who), state(j), ui::dim(j.id));
+    println!(
+        "{}  {}  {}",
+        ui::heading(visible(who)),
+        state(j),
+        ui::dim(j.id)
+    );
     if let Some(a) = &j.access {
         println!("  {}", ui::dim(access_text(a)));
     }
     let part = |name: &str, text: Option<String>| {
         if let Some(t) = text {
             println!("{}", ui::heading(name));
-            for l in t.lines() {
-                println!("  {l}");
-            }
+            super::indented("  ", &visible(&t));
         }
     };
     let data = |v: &Option<Value>| {

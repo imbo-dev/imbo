@@ -11,7 +11,7 @@ use imbo_proto::api::{
     GroupSearchResponse, GroupView, GroupsResponse, InviteBody, MemberRef, Mention,
     MySessionsResponse, RequestItem, RequestResponse, SessionsBody,
 };
-use imbo_proto::text::validate_group_name;
+use imbo_proto::text::{clean_note, validate_group_name};
 use imbo_proto::{ErrorCode, MAX_NOTE_CHARS, TOOL_TERMINAL};
 use rand::Rng;
 use serde::Deserialize;
@@ -1007,19 +1007,12 @@ pub async fn apply(
     c.require_person()?;
     crate::billing::require_active(&st, c.account_id, "API-088").await?;
     let gid = parse_gid(&raw)?;
-    let note = req
-        .note
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-    if note
-        .as_ref()
-        .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
-    {
-        return Err(err(
+    let note = clean_note(&req.note.unwrap_or_default(), MAX_NOTE_CHARS).map_err(|max| {
+        err(
             ErrorCode::InvalidRequest,
-            "The note can be at most 200 characters.",
-        ));
-    }
+            format!("The note can be at most {max} characters."),
+        )
+    })?;
     let mut tx = st.db.begin().await?;
     lock_group(&mut tx, gid).await?;
     let name: Option<String> = sqlx::query_scalar(

@@ -9,6 +9,7 @@ use imbo_proto::api::{
     BlockItem, BlockRequest, BlockResponse, BlocksResponse, Profile, ReportCreated,
     ReportCreatedResponse, ReportRequest,
 };
+use imbo_proto::text::clean_note;
 use imbo_proto::{ErrorCode, MAX_BODY_CHARS};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -313,19 +314,12 @@ pub async fn report(
             "reason must be spam, harassment, inappropriate_avatar or other.",
         ));
     }
-    let note = req
-        .note
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-    if note
-        .as_ref()
-        .is_some_and(|n| n.chars().count() > MAX_REPORT_NOTE)
-    {
-        return Err(err(
+    let note = clean_note(&req.note.unwrap_or_default(), MAX_REPORT_NOTE).map_err(|max| {
+        err(
             ErrorCode::InvalidRequest,
-            "The note can be at most 500 characters.",
-        ));
-    }
+            format!("The note can be at most {max} characters."),
+        )
+    })?;
     if views::account_ref(&st.db, target).await?.is_none() {
         return Err(err(
             ErrorCode::AccountNotFound,

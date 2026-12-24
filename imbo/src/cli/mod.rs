@@ -168,6 +168,48 @@ pub async fn api_as<T: DeserializeOwned>(
     })
 }
 
+/// Someone else's writing, printed under `indent`: every line of it is
+/// indented, and a line too long for the terminal is folded here rather
+/// than by the terminal, which would wrap it back to the left edge. Both
+/// keep what they wrote out of the leftmost column, where it could pass for
+/// a line of Imbo's own.
+pub fn indented(indent: &str, text: &str) {
+    let room = room_for(indent);
+    for line in text.lines() {
+        for piece in folded(line, room) {
+            println!("{indent}{piece}");
+        }
+    }
+}
+
+/// Columns left for text after `indent`, never fewer than 20.
+fn room_for(indent: &str) -> usize {
+    let wide = console::Term::stdout()
+        .size_checked()
+        .map_or(80, |(_, w)| usize::from(w));
+    wide.saturating_sub(console::measure_text_width(indent))
+        .max(20)
+}
+
+/// `line` in pieces of at most `room` columns.
+fn folded(line: &str, room: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let (mut piece, mut wide) = (String::new(), 0);
+    for c in line.chars() {
+        let w = console::measure_text_width(&c.to_string());
+        if wide + w > room && !piece.is_empty() {
+            out.push(std::mem::take(&mut piece));
+            wide = 0;
+        }
+        piece.push(c);
+        wide += w;
+    }
+    if out.is_empty() || !piece.is_empty() {
+        out.push(piece);
+    }
+    out
+}
+
 /// Pad to a display width (CJK counts as two columns).
 pub fn pad(s: &str, width: usize) -> String {
     let w = console::measure_text_width(s);
@@ -212,5 +254,17 @@ pub async fn group_id(g: &str) -> anyhow::Result<i32> {
             ));
             Err(Reported.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_long_line_is_folded_by_us_not_by_the_terminal() {
+        assert_eq!(super::folded("", 20), [""]);
+        assert_eq!(super::folded("abc", 20), ["abc"]);
+        assert_eq!(super::folded("abcdef", 4), ["abcd", "ef"]);
+        // CJK takes two columns, so five of them don't fit in a row of 8.
+        assert_eq!(super::folded("一二三四五", 8), ["一二三四", "五"]);
     }
 }

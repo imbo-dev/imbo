@@ -8,6 +8,7 @@ use imbo_proto::api::{
 };
 use serde_json::json;
 
+use imbo_proto::text::{one_line, visible};
 use super::{Reported, api, api_as, pad, tool_name};
 use crate::ui;
 
@@ -86,7 +87,7 @@ async fn list() -> anyhow::Result<()> {
         return Ok(());
     }
     for c in &r.contacts {
-        println!("{}  {}", ui::heading(&c.name), ui::dim(c.id));
+        println!("{}  {}", ui::heading(visible(&c.name)), ui::dim(c.id));
         if c.sessions.is_empty() {
             println!("  {}", ui::dim("no sessions"));
         }
@@ -101,8 +102,11 @@ async fn list() -> anyhow::Result<()> {
             println!(
                 "  {} {}  {}  {}",
                 ui::dot(s.online),
-                ui::s(ui::text(), pad(&format!("{}/{}", c.name, s.short_id), 18)),
-                pad(&s.title, 24),
+                ui::s(
+                    ui::text(),
+                    pad(&visible(&format!("{}/{}", c.name, s.short_id)), 18)
+                ),
+                pad(&visible(&s.title), 24),
                 ui::dim(format!("{}{when}", tool_name(&s.tool)))
             );
         }
@@ -223,7 +227,8 @@ async fn requests(out: bool, all: bool) -> anyhow::Result<()> {
     for q in &r.requests {
         println!("{}", request_line(q, out));
         if let Some(n) = &q.note {
-            println!("      {}", ui::s(ui::text(), format!("“{n}”")));
+            let note = format!("“{}”", one_line(n));
+            super::indented("      ", &ui::s(ui::text(), note).to_string());
         }
         if !out && q.status == "pending" {
             let hint = if q.kind == "group" {
