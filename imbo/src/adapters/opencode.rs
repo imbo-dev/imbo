@@ -535,7 +535,9 @@ impl Opencode {
     /// into the history. A turn stopped without resuming, or a service
     /// restart before the turn began, leaves it waiting: once the session is
     /// idle it is posted again with the same ID, which adds nothing and only
-    /// starts a turn. Gone from both means the user took it back.
+    /// starts a turn. opencode 2.6 does nothing for an ID it has; there a
+    /// waiting message that turns into a steering one starts the turn. Gone
+    /// from both means the user took it back.
     async fn recheck(&self, busy: &BTreeSet<String>) {
         let list = std::mem::take(&mut *self.posted.lock().unwrap());
         let mut keep = vec![];
@@ -579,6 +581,11 @@ impl Opencode {
                 info!(session = %sid, "message still waits in the opencode inbox; posting it again");
                 let path = format!("/api/session/{sid}/prompt");
                 let _ = api(Some(&sid), "POST", &path, Some(&p.body)).await;
+                let path = format!("/api/session/{sid}/inbox/{id}");
+                for delivery in ["queue", "steer"] {
+                    let body = json!({ "delivery": delivery });
+                    let _ = api(Some(&sid), "PATCH", &path, Some(&body)).await;
+                }
                 p.last = Instant::now();
             }
             keep.push(p);
