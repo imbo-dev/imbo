@@ -134,9 +134,13 @@ impl Sessions {
         mine.map(|e| e.session_id.clone()).collect()
     }
 
-    pub fn opened_for(&mut self, key: &Key, spawn: Uuid) {
+    /// Until the tool names it, it goes by `name`.
+    pub fn opened_for(&mut self, key: &Key, spawn: Uuid, name: String) {
         if let Some(e) = self.map.get_mut(key) {
             e.spawn = Some(spawn);
+            if e.title.is_empty() {
+                e.title = name;
+            }
         }
     }
 
@@ -486,10 +490,26 @@ mod tests {
         s.apply("codex", vec![found("a", ""), found("b", "")]);
         let there = Path::new("/work");
         assert_eq!(s.new_in("codex", there, &before).len(), 2);
-        s.opened_for(&("codex".into(), "a".into()), Uuid::nil());
+        let a = ("codex".to_string(), "a".to_string());
+        s.opened_for(&a, Uuid::nil(), "Fix the login page".into());
         let hidden = s.new_in("codex", there, &before);
         assert_eq!(hidden, [("codex".to_string(), "b".to_string())]);
         assert_eq!(s.changes(&hidden)[0].session_id, "a");
+    }
+
+    #[test]
+    fn one_opened_from_the_app_goes_by_its_first_words_until_it_has_a_name() {
+        let mut s = Sessions::default();
+        let a = ("codex".to_string(), "a".to_string());
+        s.apply("codex", vec![found("a", "")]);
+        s.opened_for(&a, Uuid::nil(), "Fix the login page".into());
+        assert_eq!(s.changes(&[])[0].title, "Fix the login page");
+        s.apply("codex", vec![found("a", "")]);
+        assert!(s.changes(&[]).is_empty());
+        s.apply("codex", vec![found("a", "Login page")]);
+        assert_eq!(s.changes(&[])[0].title, "Login page");
+        s.opened_for(&a, Uuid::nil(), "Fix the login page".into());
+        assert!(s.changes(&[]).is_empty());
     }
 
     #[test]

@@ -964,10 +964,12 @@ fn read(path: &std::path::Path) -> Option<SessionFile> {
 }
 
 /// Session title for a running Claude Code process, from its config
-/// directory `dir`.
+/// directory `dir`. A background session has its job's ID for a name until
+/// Claude Code names it.
 fn title(pid: u32, dir: &Path) -> Option<String> {
     let f = read(&dir.join("sessions").join(format!("{pid}.json")))?;
-    f.name.filter(|n| !n.trim().is_empty())
+    f.name
+        .filter(|n| !n.trim().is_empty() && f.job_id.as_ref() != Some(n))
 }
 
 /// The session a Claude Code process has open now, from its session file:
@@ -2445,6 +2447,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(title(4242, &dir), None);
+        for (name, called) in [("4bd3790c", None), ("Dotra", Some("Dotra"))] {
+            let session = serde_json::json!({ "name": name, "jobId": "4bd3790c" });
+            std::fs::write(&file, session.to_string()).unwrap();
+            assert_eq!(title(4242, &dir).as_deref(), called);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -87,7 +87,7 @@ elif args[0] in ("--session", "--session-id"):
     id, me = args[1], os.getpid()
     file, path = f"{sessions}/{me}.json", f"{home}/{me}.sock"
     os.makedirs(sessions, exist_ok=True)
-    json.dump({"pid": me, "sessionId": id, "name": os.path.basename(cwd),
+    json.dump({"pid": me, "sessionId": id, "name": id[:8] if os.path.exists("unnamed") else os.path.basename(cwd),
                **({} if os.path.exists("quiet") else {"status": "idle", "statusUpdatedAt": int(time.time() * 1000)}),
                **({"jobId": id[:8]} if args[0] == "--session" else {})}, open(file, "w"))
 
@@ -429,6 +429,19 @@ def case_open():
     s, v = opens(app, "看看这个", folder="~/code/blog", files=[upload(app)])
     r = done(app, v["id"])
     ok("第一句话能带文件", r["state"] == "started" and [x["name"] for x in said(app, v["id"])[0]["files"]] == ["a.bin"], r)
+
+    unnamed = f"{H}/code/blog/unnamed"
+    open(unnamed, "w").close()
+    s, v = opens(app, "登录页改一下，按钮太小", folder="~/code/blog")
+    r = done(app, v["id"])
+    a = agent(app, v["id"])
+    ok("工具还没给它起名，先用第一句话的头一个短句", r["state"] == "started" and a["title"] == "登录页改一下", (r["state"], a.get("title")))
+    for f in glob.glob(f"{H}/.claude/sessions/*.json"):
+        was = json.load(open(f))
+        if was["sessionId"] == a["session_id"]:
+            json.dump({**was, "name": "登录页"}, open(f, "w"))
+    ok("起了名就换成它的", until(lambda: agent(app, v["id"])["title"] == "登录页", 10), agent(app, v["id"]).get("title"))
+    os.remove(unnamed)
 
     slow = f"{H}/code/shop/slow"
     open(slow, "w").close()

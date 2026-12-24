@@ -380,7 +380,8 @@ pub fn begin(d: D, o: SpawnOrder) {
         };
         if let Some(s) = &session_id {
             let key = (o.tool.clone(), s.clone());
-            d.sessions.lock().unwrap().opened_for(&key, o.spawn_id);
+            let mut sessions = d.sessions.lock().unwrap();
+            sessions.opened_for(&key, o.spawn_id, first_words(&o.body));
         }
         let frame = ClientFrame::Spawned {
             spawn_id: o.spawn_id,
@@ -401,6 +402,38 @@ pub fn begin(d: D, o: SpawnOrder) {
         d.flush_presence();
         d.send_frame(frame);
     });
+}
+
+/// The first short phrase of what was said, as the clients call a session
+/// that isn't open yet (RULE-CHANNEL-011).
+fn first_words(said: &str) -> String {
+    let said = said.replace(['*', '`'], "");
+    let marks = |c: char| c.is_whitespace() || matches!(c, '#' | '>' | '-');
+    let mut lines = said.lines().map(|l| l.trim_start_matches(marks).trim_end());
+    let line = lines.find(|l| !l.is_empty()).unwrap_or_default();
+    let ends = |(at, c): &(usize, char)| match c {
+        '，' | '。' | '？' | '！' | '；' => true,
+        ',' | '.' | '?' | '!' => !line[at + 1..].starts_with(|c: char| !c.is_whitespace()),
+        _ => false,
+    };
+    let end = line.char_indices().find(ends).map_or(line.len(), |e| e.0);
+    let first = match line[..end].trim() {
+        "" => line,
+        first => first,
+    };
+    let mut wide = 0;
+    let over = first.char_indices().find(|(_, c)| {
+        wide += if *c <= '\u{24f}' { 1 } else { 2 };
+        wide > 32
+    });
+    let Some((at, next)) = over else {
+        return first.into();
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let name = &first[..at];
+    let cut = name.ends_with(word) && word(next);
+    let whole = name.rfind(' ').filter(|_| cut).map(|at| &name[..at]);
+    whole.unwrap_or(name).trim_end().into()
 }
 
 /// The new session and the command that joins it in a terminal. `at` is the
@@ -599,4 +632,29 @@ pub(super) async fn online(d: &D, a: &'static dyn Adapter, id: &str) -> Option<S
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_words;
+
+    #[test]
+    fn a_session_is_called_by_the_first_short_phrase_said_to_it() {
+        for (said, name) in [
+            ("登录页改一下，按钮太小", "登录页改一下"),
+            ("把版本升到 2.0.1 再发", "把版本升到 2.0.1 再发"),
+            ("Fix the login page, then ship it", "Fix the login page"),
+            ("修复：支付回调重试", "修复：支付回调重试"),
+            (
+                "Look into why the build keeps failing",
+                "Look into why the build keeps",
+            ),
+            ("迁移 migration_0042_add_index_on_orders", "迁移"),
+            ("\n## **先停写**，再迁移", "先停写"),
+            ("？这是什么", "？这是什么"),
+            ("", ""),
+        ] {
+            assert_eq!(first_words(said), name);
+        }
+    }
 }
