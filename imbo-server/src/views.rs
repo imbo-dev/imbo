@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::avatar;
 use crate::forwards::{self, Part};
+use crate::markdown;
 use crate::state::St;
 
 /// A session's picture as the apps name it.
@@ -153,6 +154,22 @@ pub enum Client {
 /// conversation is the "peer". Clients from before 2.0 see a group's main
 /// channel as the group, and never get here with a message of another channel.
 pub async fn messages(
+    st: &St,
+    ids: &[i64],
+    viewer: i32,
+    client: Client,
+) -> Result<Vec<MessageView>, sqlx::Error> {
+    let mut messages = plain(st, ids, viewer, client).await?;
+    if client == Client::OldApp {
+        for m in &mut messages {
+            m.body = markdown::for_old_apps(std::mem::take(&mut m.body));
+        }
+    }
+    Ok(messages)
+}
+
+/// The same for where a message is shown as plain text, not read as Markdown.
+pub async fn plain(
     st: &St,
     ids: &[i64],
     viewer: i32,

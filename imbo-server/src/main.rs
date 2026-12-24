@@ -18,6 +18,7 @@ mod hub;
 mod jobs;
 mod limits;
 mod mail;
+mod markdown;
 mod media;
 mod notify;
 mod pay;

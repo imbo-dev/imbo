@@ -143,7 +143,7 @@ pub async fn list(
     });
     rows.truncate(200);
     let last_ids: Vec<i64> = rows.iter().filter_map(|r| r.last_id).collect();
-    let mut last = views::messages(&st, &last_ids, c.account_id, c.old_client()).await?;
+    let mut last = views::plain(&st, &last_ids, c.account_id, c.old_client()).await?;
     let peers: Vec<i32> = rows.iter().filter_map(|r| r.peer_id).collect();
     let mut avatars = safety::avatars(&st.db, &st.cfg, &peers).await?;
     let conversations = rows
