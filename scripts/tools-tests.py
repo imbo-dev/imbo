@@ -180,6 +180,39 @@ def case_connect():
     ok("都记着", until(lambda: set(told(app)) == {"cursor", "qwen-code", "kimi-code", "claude-code"}), told(app))
 
 
+def cut(tool, **more):
+    return desk(op="disconnect_tool", tool=tool, **more)
+
+
+def case_disconnect():
+    app = begin()
+    os.makedirs(f"{H}/.cursor")
+    json.dump({"mcpServers": {"mine": {"command": "true"}}}, open(f"{H}/.cursor/mcp.json", "w"))
+    os.makedirs(f"{H}/.kimi-code")
+    open(f"{H}/.kimi-code/config.toml", "w").write('theme = "dark"\n')
+    for tool, more in (("cursor", None), ("kimi-code", True)):
+        connect(tool, more)
+    until(lambda: set(told(app)) == {"cursor", "kimi-code"})
+    n = files()
+    r = A.inside(op="disconnect_tool", tool="cursor")
+    ok("会话断不了工具", r["problem"]["type"] == "/errors/forbidden" and files() == n, r)
+    r = cut("kimi-code")
+    ok("断开一个：它的设置和接之前一样，别的工具不动", r == {"connected": False} and open(f"{H}/.kimi-code/config.toml").read() == 'theme = "dark"\n' and "imbo" in read(".cursor/mcp.json")["mcpServers"], r)
+    ok("手机上看得到少了一个", until(lambda: told(app) == ["cursor"]), told(app))
+    os.chmod(f"{H}/.cursor/mcp.json", 0o444)
+    os.chmod(f"{H}/.cursor", 0o555)
+    r = cut("cursor")
+    left = r.get("left", [{}])
+    ok("文件夹只读：没断干净，说是哪个、为什么、手工删什么", r["connected"] and "~/.cursor/mcp.json" in [x["path"] for x in left] and "can't be written" in left[0]["why"] and left[0]["what"] == "mcpServers.imbo" and "home" not in left[0], r)
+    ok("它还算接着", told(app) == ["cursor"] and found()["cursor"]["connected"])
+    os.chmod(f"{H}/.cursor", 0o755)
+    os.chmod(f"{H}/.cursor/mcp.json", 0o644)
+    r = cut("cursor")
+    ok("能写了再断一次，用户自己的留着", r == {"connected": False} and list(read(".cursor/mcp.json")["mcpServers"]) == ["mine"] and until(lambda: told(app) == []), r)
+    ok("没接过的、不认识的", cut("qwen-code") == {"connected": False} and cut("no-such-tool")["problem"]["type"] == "/errors/invalid-request")
+    ok("没有目录可选的工具，不能加目录", desk(op="check_home", tool="cursor", path=f"{H}/.cursor") is None and "homes" not in found()["cursor"])
+
+
 def case_asks():
     app = begin()
     os.makedirs(f"{H}/.copilot")
