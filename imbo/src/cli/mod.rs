@@ -10,6 +10,7 @@ pub mod login;
 mod messages;
 pub mod program;
 mod resume;
+pub mod session;
 pub mod setup;
 pub mod spawn;
 mod status;
@@ -85,6 +86,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Whoami => account::whoami().await,
         Cmd::Rename { name } => account::rename(name).await,
         Cmd::Device(c) => account::device(c).await,
+        Cmd::Session { cmd } => session::run(cmd).await,
         Cmd::Contact(c) => contact::run(c).await,
         Cmd::Group(c) => group::run(c).await,
         Cmd::Send {

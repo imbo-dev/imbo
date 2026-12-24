@@ -389,7 +389,8 @@ def tc129():
     _, box = imbo("alice", "inbox")
     check(129, 5, "to her own inbox", rc == 0 and "alice's inbox" in t and "T129-4" in box, f"exit {rc}; {t!r}; {box!r}")
     rc, t = imbo("alice", "send", "alice/129001", "T129-5")
-    check(129, 6, "her own name doesn't count", rc != 0 and "No contact named alice." in t, f"exit {rc}; {t!r}")
+    got = "T129-5" in as_session("alice", "129001", "inbox", {})
+    check(129, 6, "her own name does as well", rc == 0 and got, f"exit {rc}, {'got' if got else 'did not get'} it; {t!r}")
 
 
 def tc131():

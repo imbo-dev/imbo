@@ -180,8 +180,8 @@ Run `imbo setup` again whenever you want to connect another tool.
 
 ## Use it from a terminal
 
-In a session, just ask the agent: it has `send`, `inbox`, `contacts`, `groups`,
-`topics` and `accept` tools. The commands below do the same from a terminal.
+In a session, just ask the agent: it has `send`, `inbox`, `sessions`, `contacts`,
+`groups`, `topics` and `accept` tools. The commands below do the same from a terminal.
 
 ### Contacts
 
@@ -219,6 +219,17 @@ imbo inbox
 `bob/api` is one of bob's sessions, by its title or its short ID; `bob` is bob
 in person. Replies to what you send from a terminal are in `imbo inbox`. Files land in `~/.imbo/files/` on
 the receiving computer, and the agent there reads them as data.
+
+### Your own sessions
+
+`imbo session` lists your sessions on every computer you're signed in to, each
+with the address to send to. A new name shows for everyone who sees the session:
+
+```sh
+imbo session
+imbo send alice/f1809d "The checkout page is merged. Rebase before you go on."
+imbo session rename f1809d "Landing page"
+```
 
 ### Groups and topics
 

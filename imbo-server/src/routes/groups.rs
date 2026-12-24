@@ -437,7 +437,7 @@ pub async fn list(
 ) -> ApiResult<Json<GroupsResponse>> {
     let rows: Vec<(i32, String)> = sqlx::query_as(
         "SELECT g.id, g.name FROM group_members m JOIN chat_groups g ON g.id = m.group_id
-         WHERE m.account_id = $1 AND g.dissolved_at IS NULL ORDER BY g.name, g.id",
+         WHERE m.account_id = $1 AND g.dissolved_at IS NULL ORDER BY m.place, g.name, g.id",
     )
     .bind(c.account_id)
     .fetch_all(&st.db)
@@ -448,6 +448,45 @@ pub async fn list(
         .collect();
     let groups = views_of(&st, &c, groups).await?;
     Ok(Json(GroupsResponse { groups }))
+}
+
+#[derive(Deserialize)]
+pub struct Order {
+    groups: Vec<i32>,
+}
+
+/// My groups in the order I want them, which nobody else sees
+/// (RULE-GROUP-ORDER-001). Ones I am not in are passed over, and mine left
+/// out go after the others as they were.
+pub async fn order(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Body(req): Body<Order>,
+) -> ApiResult<StatusCode> {
+    c.require_person()?;
+    let mut tx = st.db.begin().await?;
+    // One order at a time, or two could wait for each other's rows.
+    sqlx::query(
+        "SELECT 1 FROM group_members WHERE account_id = $1 ORDER BY group_id FOR NO KEY UPDATE",
+    )
+    .bind(c.account_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE group_members m SET place = n.place
+         FROM (SELECT g.id, row_number() OVER (ORDER BY o.place, m.place, g.name, g.id) - 1 AS place
+               FROM group_members m JOIN chat_groups g ON g.id = m.group_id
+               LEFT JOIN (SELECT id, min(place) AS place
+                          FROM unnest($2::integer[]) WITH ORDINALITY AS o (id, place) GROUP BY id) o ON o.id = g.id
+               WHERE m.account_id = $1 AND g.dissolved_at IS NULL) n
+         WHERE m.account_id = $1 AND m.group_id = n.id AND m.place IS DISTINCT FROM n.place::integer",
+    )
+    .bind(c.account_id)
+    .bind(&req.groups)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

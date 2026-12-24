@@ -82,6 +82,7 @@ pub fn router(st: St) -> Router {
         )
         .route("/v1/groups", post(groups::create).get(groups::list))
         .route("/v1/groups/search", get(groups::search))
+        .route("/v1/groups/order", put(groups::order))
         .route("/v1/groups/{id}/join-requests", post(groups::apply))
         .route(
             "/v1/groups/{id}/admins/{account_id}",
