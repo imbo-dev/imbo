@@ -179,7 +179,11 @@ impl Finder {
                     let row = rows.iter().find(|r| (r.0, r.3) == (e.id, e.kind))?;
                     Some(row.4.clone())
                 };
-                let shown = best(&q, &wanted(most, &|_| true, &boost), found.collect(), text);
+                let want = Want {
+                    threads: 1,
+                    ..wanted(most, &|_| true, &boost)
+                };
+                let shown = best(&q, &want, found.collect(), text);
                 let rows: Vec<_> = shown
                     .iter()
                     .map(|(e, m)| {

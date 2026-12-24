@@ -336,23 +336,60 @@ pub fn names<'a>(q: &Query, list: impl IntoIterator<Item = &'a str>) -> Vec<(usi
     out
 }
 
-/// Of what a search came up with, each once with what to light up in it, best first.
+/// `f` of each in a list, in order. Whichever of the threads is free takes the next.
+pub fn each<T: Sync, R: Send>(threads: usize, list: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(x) = list.get(i) else { return out };
+            out.push((i, f(x)));
+        }
+    };
+    let mut out = std::thread::scope(|s| {
+        let all: Vec<_> = (1..threads.min(list.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let mut out = work();
+        for t in all {
+            out.extend(t.join().expect("no thread panics"));
+        }
+        out
+    });
+    out.sort_unstable_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// Of what a search came up with, each once with what to light up in it, best first. Nothing once
+/// it is stopped.
 pub fn best(
     q: &Query,
     want: &Want,
     found: Vec<Found>,
     mut read: impl FnMut(&Entry) -> Option<String>,
 ) -> Vec<(Entry, Mark)> {
-    let mut out: Vec<(Entry, Mark)> = Vec::new();
-    for f in found {
-        if !out
-            .iter()
-            .any(|o| o.0.id == f.entry.id && o.0.kind == f.entry.kind)
-            && let Some(m) = read(&f.entry).and_then(|t| q.judge(&t))
+    let stopped = || want.stop.is_some_and(|s| s.load(Relaxed));
+    let mut texts: Vec<(Entry, String)> = Vec::new();
+    for Found { entry: e, .. } in found {
+        if stopped() {
+            return Vec::new();
+        }
+        if !texts.iter().any(|(o, _)| (o.id, o.kind) == (e.id, e.kind))
+            && let Some(t) = read(&e)
         {
-            out.push((f.entry, m));
+            texts.push((e, t));
         }
     }
+    // With many found this takes as long as the search: each is gone through letter by letter
+    let marks = each(want.threads, &texts, |(_, t)| {
+        (!stopped()).then(|| q.judge(t)).flatten()
+    });
+    if stopped() {
+        return Vec::new();
+    }
+    let out = texts.into_iter().zip(marks);
+    let mut out: Vec<(Entry, Mark)> = out.filter_map(|((e, _), m)| Some((e, m?))).collect();
     out.sort_by_key(|(e, m)| (m.rank, std::cmp::Reverse((want.when(e), e.id))));
     out.truncate(want.most);
     out
@@ -881,6 +918,59 @@ mod tests {
         let found = Parts::new(parts.iter().map(Stream::part).collect()).search(&q, &want);
         let ids: Vec<i64> = found.iter().map(|f| f.entry.id).collect();
         assert_eq!(ids, [399, 397, 395, 393, 391]);
+    }
+
+    #[test]
+    fn each_is_done_once_and_kept_in_order() {
+        let list: Vec<u64> = (0..300).collect();
+        let twice: Vec<u64> = list.iter().map(|n| n * 2).collect();
+        let slow = |n: &u64| {
+            if n.is_multiple_of(50) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            n * 2
+        };
+        for threads in [0, 1, 3, 8] {
+            assert_eq!(each(threads, &list, slow), twice);
+        }
+        assert_eq!(each(4, &list[..0], slow), []);
+    }
+
+    #[test]
+    fn stopped_while_picking_it_reads_no_further() {
+        let q = Query::new("灰度").unwrap();
+        let entry = |id| Entry {
+            id,
+            ..Entry::default()
+        };
+        let found = || {
+            (0..200).map(|id| Found {
+                entry: entry(id),
+                grade: EXACT,
+            })
+        };
+        let stop = AtomicBool::new(false);
+        let want = Want {
+            most: 50,
+            keep: &|_| true,
+            boost: &|_| 0,
+            threads: 4,
+            stop: Some(&stop),
+        };
+        let mut read = 0;
+        let mut pick = |halt_at| {
+            read = 0;
+            stop.store(false, Relaxed);
+            let out = best(&q, &want, found().collect(), |_| {
+                read += 1;
+                stop.store(read == halt_at, Relaxed);
+                Some("今天灰度发布".into())
+            });
+            (out.len(), read)
+        };
+        assert_eq!(pick(0), (50, 200));
+        assert_eq!(pick(3), (0, 3));
+        assert_eq!(pick(200), (0, 200));
     }
 
     #[test]
