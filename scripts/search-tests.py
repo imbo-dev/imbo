@@ -212,6 +212,8 @@ def refused():
     people("tess")
     bad = [asked("tess", ""), asked("tess", "  "), asked("tess", "字" * 101), asked("tess", "x", limit=0), asked("tess", "x", limit=51)]
     ok("nothing or too much typed, or too many wanted", [code(r) for r in bad] == [(400, "invalid-request")] * 5, bad)
+    web = P.call("GET", "/v1/search?q=x", cookie=P.web_cookie("tess@imbo.test"))
+    ok("on the web too", web[0] == 200 and web[1]["messages"]["found"] == [], web[:2])
     ok("signs only find nothing", asked("tess", "。。")[1]["messages"]["found"] == [])
     r = ask("GET", "/v1/search?q=x", None, actor="a1")
     ok("not for a session", code(r) == (403, "forbidden"), r)
@@ -224,4 +226,5 @@ C.CASES = [finds, hidden, gone, full, fresh, large, refused]
 C.NAME = "search"
 
 if __name__ == "__main__":
+    os.environ["IMBO_WEB_ORIGIN"] = P.ORIGIN
     C.main()

@@ -160,7 +160,7 @@ pub fn asks(dir: &str) {
     let list = load(dir);
     let mut d = Dice::new(0xfeed_beef_1234_5677);
     let mut out = String::new();
-    let mut run = |d: &mut Dice, n: usize, ok: fn(char) -> bool| -> String {
+    let run = |d: &mut Dice, n: usize, ok: fn(char) -> bool| -> String {
         loop {
             let text: Vec<char> = list[d.below(list.len())].body.chars().collect();
             let at = d.below(text.len());
@@ -201,7 +201,7 @@ pub fn asks(dir: &str) {
         put("1 char", run(d, 1, is_han));
         put("2 chars", run(d, 2, is_han));
         put("4 chars", run(d, 4, is_han));
-        let mut full = |d: &mut Dice, n| loop {
+        let full = |d: &mut Dice, n| loop {
             let w = run(d, n, is_han);
             if let Some(s) = w.chars().map(said).collect::<Option<Vec<_>>>() {
                 return s;

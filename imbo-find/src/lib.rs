@@ -11,4 +11,4 @@ pub mod table;
 
 pub use fold::{Unit, codes, units};
 pub use query::{Mark, Query};
-pub use stream::{Entry, Found, Part, Parts, Stream, Want, best};
+pub use stream::{Entry, Found, Part, Parts, Stream, Want, best, names};

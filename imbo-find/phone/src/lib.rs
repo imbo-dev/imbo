@@ -13,12 +13,15 @@
 //! | Sent | Answered |
 //! | --- | --- |
 //! | `{"do":"add","rows":[[id,chat,from,at,kind,text],…]}` | `{"count":…,"bytes":…}` |
-//! | `{"do":"find","q":…,"most":50,"kinds":[…],"chats":[…],"from":[…],"not":[…],"since":…,"until":…}` | `{"rows":[[id,kind],…]}`, more than `most` |
-//! | `{"do":"mark","q":…,"most":50,"rows":[[id,at,kind,text],…]}` | `{"rows":[[id,kind,[[from,to],…]],…]}`, best first |
+//! | `{"do":"find","q":…,"most":50,"me":…,"kinds":[…],"chats":[…],"from":[…],"not":[…],"direct":[…],"since":…,"until":…}` | `{"rows":[[id,kind],…]}`, more than `most` |
+//! | `{"do":"mark","q":…,"most":50,"me":…,"rows":[[id,chat,at,kind,text],…]}` | `{"rows":[[id,kind,[[from,to],…],rank],…]}`, best first |
 //! | `{"do":"names","q":…,"names":[…]}` | `{"rows":[[place,[[from,to],…]],…]}`, best first |
 //!
-//! `at` is in seconds, `kind` and `from` are whatever numbers the app gives them, and `not` are
-//! those left out. A row given twice counts once. Whatever goes wrong comes back as `{"error":…}`.
+//! `at` is in seconds, `kind` and `from` are whatever numbers the app gives them. `not` are left
+//! out, except in the chats named in `direct`. `me` is who is asking: a chat they say more in counts
+//! as newer, as on the server. Rows can be added in any order, and one given twice counts once. To
+//! show what the server found among what is here, give both to one `mark`. A name with a slip in it
+//! is given only when there is no other. Whatever goes wrong comes back as `{"error":…}`.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
@@ -43,7 +46,8 @@ enum Ask {
         q: String,
         #[serde(default = "most")]
         most: usize,
-        rows: Vec<(i64, u32, u32, String)>,
+        me: Option<u32>,
+        rows: Vec<(i64, u32, u32, u32, String)>,
     },
     Names {
         q: String,
@@ -56,11 +60,14 @@ struct Find {
     q: String,
     #[serde(default = "most")]
     most: usize,
+    me: Option<u32>,
     kinds: Option<HashSet<u32>>,
     chats: Option<HashSet<u32>>,
     from: Option<HashSet<u32>>,
     #[serde(default)]
     not: HashSet<u32>,
+    #[serde(default)]
+    direct: HashSet<u32>,
     #[serde(default)]
     since: u32,
     #[serde(default = "never")]
@@ -75,11 +82,15 @@ fn never() -> u32 {
     u32::MAX
 }
 
-fn wanted<'a>(most: usize, keep: &'a (dyn Fn(&Entry) -> bool + Sync)) -> Want<'a> {
+fn wanted<'a>(
+    most: usize,
+    keep: &'a (dyn Fn(&Entry) -> bool + Sync),
+    boost: &'a (dyn Fn(u32) -> u32 + Sync),
+) -> Want<'a> {
     Want {
         most,
         keep,
-        boost: &|_| 0,
+        boost,
         threads: 2,
         stop: None,
     }
@@ -125,21 +136,31 @@ impl Finder {
                     among(&f.kinds, e.kind)
                         && among(&f.chats, e.chat)
                         && among(&f.from, e.from)
-                        && !f.not.contains(&e.from)
+                        && (!f.not.contains(&e.from) || f.direct.contains(&e.chat))
                         && (f.since..=f.until).contains(&e.at)
                 };
                 let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                let hits = Parts::new(vec![s.part()]).hits(&q, &wanted(f.most, &keep));
+                let parts = Parts::new(vec![s.part()]);
+                let newer = f.me.map(|me| parts.newer(me)).unwrap_or_default();
+                let boost = |chat| newer.get(&chat).copied().unwrap_or(0);
+                let hits = parts.hits(&q, &wanted(f.most, &keep, &boost));
                 let rows: Vec<_> = hits.iter().map(|h| (h.entry.id, h.entry.kind)).collect();
                 json!({ "rows": rows })
             }
-            Ask::Mark { q, most, rows } => {
+            Ask::Mark { q, most, me, rows } => {
                 let Some(q) = Query::new(&q) else {
                     return nothing();
                 };
-                let found = rows.iter().map(|(id, at, kind, _)| Found {
+                let newer = me.map(|me| {
+                    let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    Parts::new(vec![s.part()]).newer(me)
+                });
+                let newer = newer.unwrap_or_default();
+                let boost = |chat| newer.get(&chat).copied().unwrap_or(0);
+                let found = rows.iter().map(|(id, chat, at, kind, _)| Found {
                     entry: Entry {
                         id: *id,
+                        chat: *chat,
                         at: *at,
                         kind: *kind,
                         ..Entry::default()
@@ -147,13 +168,16 @@ impl Finder {
                     grade: 0,
                 });
                 let text = |e: &Entry| {
-                    let row = rows.iter().find(|r| (r.0, r.2) == (e.id, e.kind))?;
-                    Some(row.3.clone())
+                    let row = rows.iter().find(|r| (r.0, r.3) == (e.id, e.kind))?;
+                    Some(row.4.clone())
                 };
-                let shown = best(&q, &wanted(most, &|_| true), found.collect(), text);
+                let shown = best(&q, &wanted(most, &|_| true, &boost), found.collect(), text);
                 let rows: Vec<_> = shown
                     .iter()
-                    .map(|(e, m)| (e.id, e.kind, m.utf16(&text(e).unwrap_or_default())))
+                    .map(|(e, m)| {
+                        let at = m.utf16(&text(e).unwrap_or_default());
+                        (e.id, e.kind, at, m.rank)
+                    })
                     .collect();
                 json!({ "rows": rows })
             }
@@ -161,13 +185,11 @@ impl Finder {
                 let Some(q) = Query::new(&q) else {
                     return nothing();
                 };
-                let mut found: Vec<_> = names
+                let found = imbo_find::names(&q, names.iter().map(String::as_str));
+                let rows: Vec<_> = found
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| Some((q.judge(n)?, i, n)))
+                    .map(|(i, m)| (i, m.utf16(&names[*i])))
                     .collect();
-                found.sort_by_key(|(m, i, _)| (m.rank, *i));
-                let rows: Vec<_> = found.iter().map(|(m, i, n)| (i, m.utf16(n))).collect();
                 json!({ "rows": rows })
             }
         }
@@ -239,8 +261,27 @@ mod tests {
         assert_eq!(found, json!({ "rows": [[3, 0], [2, 2], [1, 0]] }));
         let some = json!({ "do": "find", "q": "灰度", "kinds": [0], "chats": [7, 8], "not": [3], "until": 150 });
         assert_eq!(call(f, some), json!({ "rows": [[1, 0]] }));
-        let mark = json!({ "do": "mark", "q": "hdfb", "rows": [[1, 100, 0, "👍 今天灰度发布"]] });
-        assert_eq!(call(f, mark), json!({ "rows": [[1, 0, [[5, 9]]]] }));
+        let mark =
+            json!({ "do": "mark", "q": "hdfb", "rows": [[1, 7, 100, 0, "👍 今天灰度发布"]] });
+        assert_eq!(call(f, mark), json!({ "rows": [[1, 0, [[5, 9]], 6]] }));
+        // 1 says everything here in 9, and nobody else is heard there but the one in person
+        let add = json!({ "do": "add", "rows": [
+            [4, 9, 1, 250, 0, "灰度先停"],
+            [5, 10, 3, 240, 0, "灰度继续"],
+        ]});
+        assert_eq!(call(f, add)["count"], 6);
+        let mine =
+            json!({ "do": "find", "q": "灰度", "kinds": [0], "me": 1, "not": [3], "direct": [10] });
+        assert_eq!(call(f, mine), json!({ "rows": [[4, 0], [1, 0], [5, 0]] }));
+        let mark = json!({ "do": "mark", "q": "灰度", "me": 1, "rows": [
+            [3, 8, 300, 0, "灰度先不发"],
+            [4, 9, 250, 0, "灰度先停"],
+            [4, 9, 250, 0, "灰度先停"],
+        ]});
+        assert_eq!(
+            call(f, mark),
+            json!({ "rows": [[4, 0, [[0, 2]], 0], [3, 0, [[0, 2]], 0]] })
+        );
         let names = json!({ "do": "names", "q": "zs", "names": ["李四", "张三", "zs-bot"] });
         assert_eq!(
             call(f, names),

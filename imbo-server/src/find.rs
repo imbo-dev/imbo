@@ -405,15 +405,8 @@ impl Finder {
             } else {
                 chats.iter().flat_map(Snapshot::said).collect()
             };
-            // One where they say everything counts as two weeks newer.
-            let mut of: HashMap<u32, (u32, u32)> = HashMap::new();
-            for e in parts.iter().flat_map(Part::entries) {
-                let (own, all) = of.entry(e.chat).or_default();
-                *own += u32::from(e.from == look.who as u32);
-                *all += 1;
-            }
-            let newer = |(own, all)| (14. * 86400. * f64::from(own) / f64::from(all)) as u32;
-            let newer: HashMap<u32, u32> = of.into_iter().map(|(c, n)| (c, newer(n))).collect();
+            let parts = Parts::new(parts);
+            let newer = parts.newer(look.who as u32);
             let boost = |chat: u32| newer.get(&chat).copied().unwrap_or(0);
             let want = Want {
                 most: look.most,
@@ -422,7 +415,7 @@ impl Finder {
                 threads: 1,
                 stop: Some(&stop),
             };
-            let found = Parts::new(parts).hits(&look.q, &want);
+            let found = parts.hits(&look.q, &want);
             Hits { found, newer }
         });
         Ok(found.await?)

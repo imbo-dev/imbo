@@ -5,6 +5,7 @@
 //! [`Stream`] takes messages in; [`Part`] is what a search goes through, one in memory or one that
 //! was written out and mapped back; [`Parts`] searches several at once.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
@@ -323,6 +324,18 @@ impl Want<'_> {
     }
 }
 
+/// Which names of a list `q` finds, as places in it, best first and otherwise in the list's order.
+/// A list is short, so one with a slip in it only counts when nothing is found as typed.
+pub fn names<'a>(q: &Query, list: impl IntoIterator<Item = &'a str>) -> Vec<(usize, Mark)> {
+    let list = list.into_iter().enumerate();
+    let mut out: Vec<(usize, Mark)> = list.filter_map(|(i, n)| Some((i, q.judge(n)?))).collect();
+    if out.iter().any(|(_, m)| !m.slipped()) {
+        out.retain(|(_, m)| !m.slipped());
+    }
+    out.sort_by_key(|(i, m)| (m.rank, *i));
+    out
+}
+
 /// Of what a search came up with, each once with what to light up in it, best first.
 pub fn best(
     q: &Query,
@@ -355,6 +368,19 @@ impl<'a> Parts<'a> {
         }
         let all = parts.iter().map(|p| p.code.len()).sum::<usize>().max(1);
         Self { parts, often, all }
+    }
+
+    /// Seconds by which each chat counts as newer for someone: two weeks where only they speak, and
+    /// less the more others do.
+    pub fn newer(&self, who: u32) -> HashMap<u32, u32> {
+        let mut said: HashMap<u32, (u32, u32)> = HashMap::new();
+        for e in self.parts.iter().flat_map(Part::entries) {
+            let (own, all) = said.entry(e.chat).or_default();
+            *own += u32::from(e.from == who);
+            *all += 1;
+        }
+        let part = |(own, all)| (14. * 86_400. * f64::from(own) / f64::from(all)) as u32;
+        said.into_iter().map(|(c, n)| (c, part(n))).collect()
     }
 
     /// The best and newest with what to light up in each, best first. `read` gives a text.
@@ -855,5 +881,18 @@ mod tests {
         let found = Parts::new(parts.iter().map(Stream::part).collect()).search(&q, &want);
         let ids: Vec<i64> = found.iter().map(|f| f.entry.id).collect();
         assert_eq!(ids, [399, 397, 395, 393, 391]);
+    }
+
+    #[test]
+    fn a_name_with_a_slip_only_when_there_is_no_other() {
+        let list = ["rest", "Test bot", "张三", "tset"];
+        let found = |typed: &str| -> Vec<usize> {
+            let q = Query::new(typed).unwrap();
+            names(&q, list).into_iter().map(|(i, _)| i).collect()
+        };
+        assert_eq!(found("test"), [1]);
+        assert_eq!(found("zs"), [2]);
+        assert_eq!(found("yest"), [0, 1]);
+        assert_eq!(found("wang"), [0; 0]);
     }
 }
