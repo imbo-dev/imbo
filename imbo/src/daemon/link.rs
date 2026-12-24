@@ -43,6 +43,15 @@ fn crowded(waited: Duration, held: Duration) -> Duration {
     }
 }
 
+/// How long to wait after a connection that `held` this long, and the seconds
+/// to wait after the next one.
+fn again(held: Duration, backoff: u64) -> (Duration, u64) {
+    if held >= HELD {
+        return (Duration::from_millis(500), 1);
+    }
+    (Duration::from_secs(backoff), (backoff * 2).min(8))
+}
+
 pub async fn run(d: D) {
     let mut backoff = 1u64;
     let mut waited = Duration::ZERO;
@@ -107,14 +116,8 @@ pub async fn run(d: D) {
                     }
                 }
                 if !replaced {
-                    let pause = if since.elapsed() >= HELD {
-                        backoff = 1;
-                        Duration::from_millis(500)
-                    } else {
-                        let pause = Duration::from_secs(backoff);
-                        backoff = (backoff * 2).min(60);
-                        pause
-                    };
+                    let pause;
+                    (pause, backoff) = again(since.elapsed(), backoff);
                     tokio::select! {
                         _ = tokio::time::sleep(pause) => {}
                         _ = reload.changed() => backoff = 1,
@@ -433,6 +436,18 @@ mod tests {
             }
         };
         assert_eq!(lasts("slow", slow).await, 300);
+    }
+
+    #[test]
+    fn a_line_that_drops_every_few_seconds_is_tried_again_within_8() {
+        let mut backoff = 1;
+        let mut waits = |held| {
+            let pause;
+            (pause, backoff) = again(Duration::from_secs(held), backoff);
+            pause.as_secs_f32()
+        };
+        assert_eq!([3; 6].map(&mut waits), [1.0, 2.0, 4.0, 8.0, 8.0, 8.0]);
+        assert_eq!([12, 3, 3].map(waits), [0.5, 1.0, 2.0]);
     }
 
     /// Two computers taking turns: when each came on, in seconds.
