@@ -294,6 +294,27 @@ def case_apps():
     ok("断开，扩展删掉，设置还原", cut("copilot-cli") == {"connected": False} and not os.path.exists(ours) and read(".copilot/settings.json") == {}, read(".copilot/settings.json"))
 
 
+def case_renamed():
+    """The Cursor CLI's `agent` becomes Grok Build under someone who only connected Cursor."""
+    begin()
+    def said():
+        env = {**os.environ, "HOME": H, "IMBO_HOME": HOME, "PATH": f"{H}/bin:/usr/bin:/bin"}
+        return subprocess.run([P.IMBO, "status"], env=env, capture_output=True, text=True).stdout
+    marked = lambda: found().get("grok", {}).get("replaces")
+    connect("cursor")
+    program(f"{H}/bin/grok", "#!/bin/sh\necho 'grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]'\n")
+    ok("多装了一个 Grok，Cursor 的命令没变：不提", marked() is None and "is Grok Build now" not in said())
+    os.symlink(f"{H}/bin/grok", f"{H}/bin/agent")
+    ok("agent 换成了 Grok：Grok 那一行标出来，状态里也说", marked() == "cursor" and "`agent` is Grok Build now" in said(), (found()["grok"], said()))
+    ok("只提醒，没替他接", not found()["grok"]["connected"] and not os.path.exists(f"{H}/.grok"))
+    connect("grok")
+    ok("接上 Grok 以后不再说，Cursor 还接着", marked() is None and "is Grok Build now" not in said() and found()["cursor"]["connected"], (found()["grok"], said()))
+    cut("grok")
+    ok("断开 Grok 又提醒", marked() == "cursor")
+    cut("cursor")
+    ok("Cursor 也断开就不提了", marked() is None and "is Grok Build now" not in said())
+
+
 def case_fails():
     app = begin()
     os.makedirs(f"{H}/.cursor")

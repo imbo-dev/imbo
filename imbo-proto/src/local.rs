@@ -430,6 +430,11 @@ pub struct LocalTool {
     /// Imbo can't connect that App; it can the tool's command, which this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_cli: Option<String>,
+    /// The connected tool whose command starts this one now, by ID, while
+    /// this one isn't connected: `cursor`. Sessions opened with that command
+    /// no longer reach Imbo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// The folders it keeps its settings in, in the order to list them: new
     /// ones first, copies last. Empty for a tool with one place for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

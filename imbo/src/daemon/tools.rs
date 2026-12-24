@@ -262,6 +262,10 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
             app_only: app.is_some(),
             app: app.map(Into::into),
             needs_cli,
+            replaces: (a.id() == imbo_proto::TOOL_GROK)
+                .then(adapters::grok::took_over)
+                .flatten()
+                .map(|_| imbo_proto::TOOL_CURSOR.into()),
             homes: vec![],
         };
         if let Some(h) = a.homes() {
