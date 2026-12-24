@@ -2,7 +2,7 @@
 //! and `imbo update` (REQ-046, REQ-047, ADR-026).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -12,10 +12,13 @@ use crate::paths::{Home, exe, tilde};
 use crate::ui;
 
 const DEFAULT_BASE: &str = "https://github.com/imbo-dev/imbo/releases/latest/download";
-/// `imbo update` tries a failed download this many more times, like install.sh:
-/// connections to GitHub sometimes drop mid-way.
-const RETRIES: u32 = 3;
-const RETRY_GAP: Duration = Duration::from_secs(2);
+/// `imbo update` tries a failed download again after each of these, like
+/// install.sh: connections to GitHub sometimes drop mid-way, or for a while.
+const GAPS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
 
 /// Where releases are downloaded from; `IMBO_DOWNLOAD_BASE` as in install.sh.
 pub fn base() -> String {
@@ -65,43 +68,65 @@ pub fn is_trial(v: &str) -> bool {
     v.contains('-')
 }
 
-fn curl(args: &[&str], retries: u32) -> anyhow::Result<Vec<u8>> {
-    let mut tried = 0;
+fn curl(args: &[&str]) -> anyhow::Result<Output> {
+    // Given up only when it stalls: the package takes minutes on a slow line.
+    Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "30"])
+        .args(["--speed-limit", "1000", "--speed-time", "30"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("run curl")
+}
+
+fn why(out: &Output) -> anyhow::Error {
+    let said = String::from_utf8_lossy(&out.stderr);
+    anyhow::anyhow!("{}", said.trim().trim_start_matches("curl: "))
+}
+
+/// Download `url` to `to`. One that broke off goes on from there, and is given
+/// up when the tries after all of `gaps` bring no more of it.
+fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
+    let have = || std::fs::metadata(to).map_or(0, |m| m.len());
+    let (mut most, mut left) = (0, gaps.iter());
     loop {
-        // Given up only when it stalls: the package takes minutes on a slow line.
-        let out = Command::new("curl")
-            .args(["-fsSL", "--connect-timeout", "30"])
-            .args(["--speed-limit", "1000", "--speed-time", "30"])
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .context("run curl")?;
+        let out = curl(&["-C", "-", "-o", &to.to_string_lossy(), url])?;
         if out.status.success() {
-            return Ok(out.stdout);
+            return Ok(());
         }
-        if tried == retries {
-            bail!(
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-                    .trim()
-                    .trim_start_matches("curl: ")
-            );
+        if have() > most {
+            (most, left) = (have(), gaps.iter());
+        } else if matches!(out.status.code(), Some(22 | 33 | 36)) {
+            // The server can't go on from there.
+            let _ = std::fs::remove_file(to);
         }
-        tried += 1;
-        std::thread::sleep(RETRY_GAP);
+        let Some(gap) = left.next() else {
+            return Err(why(&out)).with_context(|| format!("download {url}"));
+        };
+        std::thread::sleep(*gap);
     }
 }
 
 /// The daemon's daily check: one try, a failure waits for the next day.
 pub fn fetch_latest() -> anyhow::Result<String> {
-    latest(0)
+    latest(&[])
 }
 
 /// The latest released version, read from the release's `version` file.
-fn latest(retries: u32) -> anyhow::Result<String> {
+fn latest(gaps: &[Duration]) -> anyhow::Result<String> {
     let url = format!("{}/version", base());
-    let body = curl(&[&url], retries).with_context(|| format!("download {url}"))?;
-    let v = String::from_utf8_lossy(&body).trim().to_string();
+    let mut left = gaps.iter();
+    let out = loop {
+        let out = curl(&[&url])?;
+        if out.status.success() {
+            break out;
+        }
+        let Some(gap) = left.next() else {
+            return Err(why(&out)).with_context(|| format!("download {url}"));
+        };
+        std::thread::sleep(*gap);
+    };
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if parse(&v).is_none() {
         bail!("{url} doesn't hold a version number");
     }
@@ -154,25 +179,39 @@ fn platform() -> anyhow::Result<String> {
     Ok(format!("{os}-{arch}"))
 }
 
+/// Download `pkg` into `into` and check it.
+fn package(base: &str, pkg: &str, into: &Path, gaps: &[Duration]) -> anyhow::Result<PathBuf> {
+    let (at, list) = (into.join(pkg), into.join("checksums.txt"));
+    let mut again = true;
+    loop {
+        fetch(&format!("{base}/{pkg}"), &at, gaps)?;
+        fetch(&format!("{base}/checksums.txt"), &list, gaps)?;
+        let sums = std::fs::read_to_string(&list).context("read checksums.txt")?;
+        let want = sums
+            .lines()
+            .find_map(|l| l.strip_suffix(&format!(" {pkg}")))
+            .map(|h| h.trim().to_string())
+            .with_context(|| format!("checksum mismatch: {pkg} is not listed in checksums.txt"))?;
+        let packed = std::fs::read(&at).with_context(|| format!("read {}", tilde(&at)))?;
+        let got = hex::encode(Sha256::digest(&packed));
+        if want == got {
+            return Ok(at);
+        }
+        if !again {
+            bail!("checksum mismatch for {pkg} (expected {want}, got {got})");
+        }
+        // Once more, all of it: a newer version may have come out between two
+        // parts of the download.
+        again = false;
+        let _ = std::fs::remove_file(&at);
+        let _ = std::fs::remove_file(&list);
+    }
+}
+
 /// Download, check and unpack the package; returns the new program's path.
 fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
     let pkg = format!("imbo-{}.tar.gz", platform()?);
-    let packed = curl(&[&format!("{base}/{pkg}")], RETRIES)
-        .with_context(|| format!("download {base}/{pkg}"))?;
-    let sums = curl(&[&format!("{base}/checksums.txt")], RETRIES)
-        .with_context(|| format!("download {base}/checksums.txt"))?;
-    let sums = String::from_utf8_lossy(&sums);
-    let want = sums
-        .lines()
-        .find_map(|l| l.strip_suffix(&format!(" {pkg}")))
-        .map(|h| h.trim().to_string())
-        .with_context(|| format!("checksum mismatch: {pkg} is not listed in checksums.txt"))?;
-    let got = hex::encode(Sha256::digest(&packed));
-    if want != got {
-        bail!("checksum mismatch for {pkg} (expected {want}, got {got})");
-    }
-    let at = into.join(&pkg);
-    std::fs::write(&at, packed).with_context(|| format!("write {}", tilde(&at)))?;
+    let at = package(base, &pkg, into, &GAPS)?;
     let out = Command::new("tar")
         .arg("-xzf")
         .arg(&at)
@@ -250,7 +289,7 @@ fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
 /// `imbo update`.
 pub async fn update() -> anyhow::Result<()> {
     let base = base();
-    let latest = latest(RETRIES).map_err(|e| failed(&e))?;
+    let latest = latest(&GAPS).map_err(|e| failed(&e))?;
     if !newer(&latest, crate::VERSION) {
         save_latest(&Home::resolve(), &latest);
         ui::ok_line(&format!("imbo {} is the latest version", crate::VERSION));
@@ -290,6 +329,137 @@ fn failed(e: &anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A place to download from that breaks every answer off after `most`
+    /// bytes. Its address, and where each request for the package started.
+    fn site(
+        most: usize,
+        ranges: bool,
+        file: impl Fn(&str, usize) -> Vec<u8> + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<usize>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(vec![]));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = BufReader::new(s.unwrap());
+                let mut head = vec![];
+                loop {
+                    let mut line = String::new();
+                    s.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push(line.to_lowercase());
+                }
+                let from = head.iter().find_map(|l| l.strip_prefix("range: bytes="));
+                let from = from.map_or(0, |r| r.trim().trim_end_matches('-').parse().unwrap());
+                let path = head[0].split(' ').nth(1).unwrap().to_string();
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    if path == "/p" {
+                        seen.push(from);
+                    }
+                    seen.len()
+                };
+                let all = file(&path, n);
+                let from = if ranges { from } else { 0 };
+                let (size, rest) = (all.len(), &all[from..]);
+                let status = match from {
+                    0 => "200 OK".to_string(),
+                    _ => format!(
+                        "206 Partial\r\ncontent-range: bytes {from}-{}/{size}",
+                        size - 1
+                    ),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                    rest.len()
+                );
+                let s = s.get_mut();
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&rest[..rest.len().min(most)]);
+            }
+        });
+        (at, asked)
+    }
+
+    fn sums(p: &[u8]) -> Vec<u8> {
+        format!("{}  p\n", hex::encode(Sha256::digest(p))).into_bytes()
+    }
+
+    /// What `package` gets from there, and how it asked.
+    fn got(
+        name: &str,
+        site: (String, Arc<Mutex<Vec<usize>>>),
+    ) -> (Result<Vec<u8>, String>, Vec<usize>) {
+        let into = std::env::temp_dir().join(format!("imbo-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&into);
+        std::fs::create_dir_all(&into).unwrap();
+        let r = package(&site.0, "p", &into, &[Duration::ZERO; 3]);
+        let r = r.map(|at| std::fs::read(at).unwrap());
+        std::fs::remove_dir_all(&into).unwrap();
+        (
+            r.map_err(|e| format!("{e:#}")),
+            site.1.lock().unwrap().clone(),
+        )
+    }
+
+    #[test]
+    fn a_download_that_keeps_breaking_off_goes_on_from_there() {
+        let all: Vec<u8> = (0..700_000).map(|n| (n % 251) as u8).collect();
+        let file = all.clone();
+        let site = site(100_000, true, move |path, _| match path {
+            "/p" => file.clone(),
+            _ => sums(&file),
+        });
+        let (r, asked) = got("on", site);
+        assert!(r == Ok(all));
+        assert_eq!(asked, [0, 1, 2, 3, 4, 5, 6].map(|n| n * 100_000));
+    }
+
+    #[test]
+    fn it_starts_over_where_that_is_not_possible() {
+        let site = site(100_000, false, |_, n| match n {
+            // The rest came through on the third try.
+            ..3 => vec![7; 200_000],
+            _ => vec![7; 100_000],
+        });
+        let (r, asked) = got("over", site);
+        assert!(r.unwrap_err().contains("checksums.txt"));
+        assert_eq!(asked[..3], [0, 100_000, 0]);
+    }
+
+    #[test]
+    fn one_that_changed_halfway_is_downloaded_once_more() {
+        // Version 2 came out after the first part of version 1.
+        let version = |n: usize| {
+            if n < 2 {
+                vec![1; 150_000]
+            } else {
+                vec![2; 150_000]
+            }
+        };
+        let new = site(100_000, true, move |path, n| match path {
+            "/p" => version(n),
+            _ => sums(&version(9)),
+        });
+        assert_eq!(
+            got("new", new),
+            (Ok(vec![2; 150_000]), vec![0, 100_000, 0, 100_000])
+        );
+        let wrong = site(100_000, true, move |path, n| match path {
+            "/p" => version(n),
+            _ => sums(b"another"),
+        });
+        let (r, asked) = got("wrong", wrong);
+        assert!(r.unwrap_err().contains("checksum mismatch"));
+        assert_eq!(asked.len(), 4);
+    }
 
     #[test]
     fn compares_versions() {

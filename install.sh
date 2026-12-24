@@ -54,27 +54,42 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/imbo-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 pkg="imbo-$platform.tar.gz"
 
-# A failed download is tried 3 more times, 2 seconds apart: connections to
-# GitHub sometimes drop mid-way.
+# A download that breaks off goes on from there, and is given up when 3 more
+# tries, 2 to 10 seconds apart, bring nothing new: connections to GitHub
+# sometimes drop mid-way, or for a while.
 fetch() { # <url> <file> <curl options>…
-  url=$1 file=$2 tried=0
+  url=$1 file=$2 tried=0 most=0
   shift 2
-  until curl "$@" -o "$file" "$url"; do
-    [ $tried -lt 3 ] || return 1
+  until curl "$@" -C - -o "$file" "$url"; do
+    code=$? have=0
+    [ ! -f "$file" ] || have=$(($(wc -c < "$file")))
+    if [ $have -gt $most ]; then
+      most=$have tried=0
+    else
+      # The server can't go on from there.
+      case $code in 22 | 33 | 36) rm -f "$file" ;; esac
+    fi
+    case $tried in 0) wait=2 ;; 1) wait=5 ;; 2) wait=10 ;; *) return 1 ;; esac
     tried=$((tried + 1))
-    sleep 2
+    sleep $wait
   done
 }
 
 say "${D}downloading $BASE/$pkg${N}"
 if [ -t 2 ]; then progress="-#"; else progress="-s"; fi
-fetch "$BASE/$pkg" "$tmp/$pkg" -fL $progress || die "download failed: $BASE/$pkg"
-fetch "$BASE/checksums.txt" "$tmp/checksums.txt" -fsSL || die "download failed: $BASE/checksums.txt"
+for round in 1 2; do
+  fetch "$BASE/$pkg" "$tmp/$pkg" -fL $progress || die "download failed: $BASE/$pkg"
+  fetch "$BASE/checksums.txt" "$tmp/checksums.txt" -fsSL || die "download failed: $BASE/checksums.txt"
 
-want="$(grep " $pkg\$" "$tmp/checksums.txt" | cut -d' ' -f1 | head -n1)"
-[ -n "$want" ] || die "checksum mismatch: $pkg is not listed in checksums.txt"
-got="$(sha "$tmp/$pkg")"
-[ "$want" = "$got" ] || die "checksum mismatch for $pkg (expected $want, got $got); nothing was installed"
+  want="$(grep " $pkg\$" "$tmp/checksums.txt" | cut -d' ' -f1 | head -n1)"
+  [ -n "$want" ] || die "checksum mismatch: $pkg is not listed in checksums.txt"
+  got="$(sha "$tmp/$pkg")"
+  [ "$want" != "$got" ] || break
+  [ $round = 1 ] || die "checksum mismatch for $pkg (expected $want, got $got); nothing was installed"
+  # Once more, all of it: a newer version may have come out between two parts
+  # of the download.
+  rm -f "$tmp/$pkg" "$tmp/checksums.txt"
+done
 ok "checksum ok"
 
 tar -xzf "$tmp/$pkg" -C "$tmp"
