@@ -33,6 +33,10 @@ use crate::paths::{Home, exe, tilde, user_home};
 use crate::{render, ui};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// What someone waits for, a session opened or a job handed over, isn't given
+/// up on before this: on a busy computer Codex's server is that slow to start
+/// and to answer.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A session seen only through its own tool calls stays online this long:
 /// nothing tells when it closes.
 const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
@@ -970,23 +974,33 @@ pub fn socket_path(home: &Path) -> PathBuf {
 pub struct Rpc {
     ws: WebSocketStream<UnixStream>,
     next: u64,
+    /// How long one answer may take.
+    within: Duration,
 }
 
 impl Rpc {
     pub async fn connect(home: &Path) -> Result<Self, String> {
+        Self::connect_within(home, CALL_TIMEOUT).await
+    }
+
+    async fn connect_within(home: &Path, within: Duration) -> Result<Self, String> {
         let path = socket_path(home);
         let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&path))
             .await
             .map_err(|_| "connect timed out".to_string())?
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let (ws, _) = tokio::time::timeout(
-            CALL_TIMEOUT,
+            within,
             tokio_tungstenite::client_async("ws://localhost/", stream),
         )
         .await
         .map_err(|_| "handshake timed out".to_string())?
         .map_err(|e| format!("handshake: {e}"))?;
-        let mut rpc = Rpc { ws, next: 1 };
+        let mut rpc = Rpc {
+            ws,
+            next: 1,
+            within,
+        };
         rpc.call(
             "initialize",
             json!({
@@ -1036,7 +1050,7 @@ impl Rpc {
             }
             Err("app-server closed the connection".to_string())
         };
-        tokio::time::timeout(CALL_TIMEOUT, wait)
+        tokio::time::timeout(self.within, wait)
             .await
             .map_err(|_| format!("{method} timed out"))?
     }
@@ -1261,11 +1275,11 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
         .env("PATH", crate::paths::path())
         .stdin(std::process::Stdio::null())
         .output();
-    tokio::time::timeout(Duration::from_secs(20), started)
+    tokio::time::timeout(SERVE_TIMEOUT, started)
         .await
         .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
         .map_err(|e| format!("Codex's server didn't start: {e}"))?;
-    Rpc::connect(home).await
+    Rpc::connect_within(home, SERVE_TIMEOUT).await
 }
 
 /// `home` is the thread's `CODEX_HOME` when known; otherwise `codex` uses
