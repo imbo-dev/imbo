@@ -307,6 +307,9 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         cliclack::log::remark(ui::dim(
             "Sessions that were already open pick Imbo up after a restart.",
         ))?;
+        for app in chosen.iter().filter_map(|(a, ..)| a.restart()) {
+            cliclack::log::remark(format!("{app} is open. Quit it and open it again."))?;
+        }
     }
     if let Some(line) = path_line() {
         cliclack::log::warning(format!(

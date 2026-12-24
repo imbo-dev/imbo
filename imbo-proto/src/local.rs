@@ -506,6 +506,10 @@ pub enum ToolConnected {
         /// again.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reopen: bool,
+        /// The App that is open, like `ChatGPT`: its sessions work with
+        /// Imbo once it is quit and opened again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<String>,
         /// The programs that ask whether to allow Imbo the first time a
         /// session opens in them, like `VS Code`: the person picks what
         /// allows it for good.

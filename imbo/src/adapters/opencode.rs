@@ -3,9 +3,10 @@
 //! turn, an idle one starts a turn (ADR-017).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -152,8 +153,8 @@ impl Adapter for Opencode {
 
     /// Sessions in the TUI's windows and the App's, those Imbo opened without
     /// one, the busy ones, and those that called within `CALLED_TTL`, as the service
-    /// knows them. Archived, deleted and ended ones are left out. When the
-    /// service isn't running, only the sessions that called.
+    /// knows them. Archived, deleted and ended ones are left out. Those on no
+    /// service are listed for having called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
             let called: Vec<(String, Option<u32>)> = {
@@ -161,16 +162,19 @@ impl Adapter for Opencode {
                 c.retain(|_, (t, _)| t.elapsed() < CALLED_TTL);
                 c.iter().map(|(id, (_, pid))| (id.clone(), *pid)).collect()
             };
+            let served = |(id, _): &(String, _)| service_of(Some(id)).is_some();
+            let (called, alone): (Vec<_>, Vec<_>) = called.into_iter().partition(served);
+            let mut list: Vec<Found> = alone
+                .into_iter()
+                .map(|(session_id, pid)| Found {
+                    session_id,
+                    title: String::new(),
+                    online: true,
+                    folder: pid.and_then(crate::procs::cwd),
+                })
+                .collect();
             if service_of(None).is_none() {
-                return Ok(called
-                    .into_iter()
-                    .map(|(session_id, pid)| Found {
-                        session_id,
-                        title: String::new(),
-                        online: true,
-                        folder: pid.and_then(crate::procs::cwd),
-                    })
-                    .collect());
+                return Ok(list);
             }
             let mut ids: BTreeSet<String> = in_windows().into_iter().collect();
             ids.extend(in_the_app());
@@ -186,7 +190,6 @@ impl Adapter for Opencode {
             self.recheck(&busy).await;
             ids.extend(busy.iter().cloned());
             let mut seen = BTreeSet::new();
-            let mut list = vec![];
             for id in ids {
                 let Some(s) = root_info(&id).await? else {
                     continue;
@@ -690,21 +693,54 @@ fn in_the_app() -> Vec<String> {
 }
 
 /// The sessions in the tabs an App keeps in `db`; those on another computer
-/// have another server.
+/// have another server. Read again only once the App has written to it.
 fn tabs_in(db: &Path) -> Vec<String> {
-    let sql = "SELECT value FROM state WHERE name GLOB 'opencode.window.*' AND key = 'tabs'";
-    let rows = || {
-        let db = open_ro(db)?;
+    type Stamp = [Option<(SystemTime, u64)>; 2];
+    static READ: Mutex<BTreeMap<PathBuf, (Stamp, Vec<String>)>> = Mutex::new(BTreeMap::new());
+    let wal = db.with_extension("sqlite-wal");
+    let stamp = || -> Stamp {
+        [db, &wal].map(|f| {
+            let about = std::fs::metadata(f).ok()?;
+            Some((about.modified().ok()?, about.len()))
+        })
+    };
+    let mut read = READ.lock().unwrap();
+    let now = stamp();
+    let before = read.get(db);
+    if let Some((_, tabs)) = before.filter(|(at, _)| *at == now) {
+        return tabs.clone();
+    }
+    // Written to meanwhile, the copy may be of neither state.
+    let Some(tabs) = copied_tabs(db, &wal).filter(|_| stamp() == now) else {
+        return before.map_or(vec![], |(_, tabs)| tabs.clone());
+    };
+    read.insert(db.into(), (now, tabs.clone()));
+    tabs
+}
+
+/// The App lets no other program into its database, so this reads a copy.
+fn copied_tabs(db: &Path, wal: &Path) -> Option<Vec<String>> {
+    let dir = std::env::temp_dir().join(format!("imbo-tabs-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    let copy = dir.join("db");
+    let tabs = || {
+        std::fs::copy(db, &copy).ok()?;
+        std::fs::copy(wal, dir.join("db-wal")).ok()?;
+        let db = open_ro(&copy)?;
+        let sql = "SELECT value FROM state WHERE name GLOB 'opencode.window.*' AND key = 'tabs'";
         let mut all = db.prepare(sql).ok()?;
         let rows = all.query_map([], |r| r.get::<_, String>(0)).ok()?;
-        Some(rows.flatten().collect::<Vec<_>>())
+        rows.collect::<Result<Vec<_>, _>>().ok()
     };
-    let tabs = rows().unwrap_or_default().into_iter();
-    tabs.filter_map(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+    let tabs = tabs();
+    let _ = std::fs::remove_dir_all(&dir);
+    let tabs = tabs?.into_iter();
+    let ids = tabs
+        .filter_map(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
         .flatten()
         .filter(|t| t["server"] == "sidecar")
-        .filter_map(|t| t["sessionId"].as_str().map(String::from))
-        .collect()
+        .filter_map(|t| t["sessionId"].as_str().map(String::from));
+    Some(ids.collect())
 }
 
 fn no_program() -> NoResume {
@@ -854,10 +890,11 @@ fn services() -> Vec<Service> {
 }
 
 /// The service a session runs on: the one whose process ran its calls,
-/// else the first. `None` when no service runs, or when the calls came from
-/// an opencode process that isn't one.
+/// else, or once that is gone, the first. `None` when no service runs, or
+/// when the calls came from an opencode process that isn't one.
 fn service_of(session_id: Option<&str>) -> Option<Service> {
     let pid = session_id.and_then(|s| OPENCODE.called.lock().unwrap().get(s)?.1);
+    let pid = pid.filter(|p| crate::procs::alive(*p));
     let mut all = services().into_iter();
     match pid {
         Some(pid) => all.find(|s| s.pid == pid),
@@ -1136,7 +1173,9 @@ mod tests {
 
     #[test]
     fn the_tabs_of_the_app_are_its_open_sessions() {
-        let db = std::env::temp_dir().join(format!("imbo-opencode-{}.db", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("imbo-opencode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("opencode.sqlite");
         assert!(tabs_in(&db).is_empty());
         let tabs = json!([
             { "type": "session", "server": "sidecar", "sessionId": "ses_1" },
@@ -1144,8 +1183,12 @@ mod tests {
             { "type": "session", "server": "https://far.example", "sessionId": "ses_2" },
         ]);
         let made = rusqlite::Connection::open(&db).unwrap();
-        made.execute_batch("CREATE TABLE state (name TEXT, key TEXT, value TEXT)")
-            .unwrap();
+        // As the App has it: no other program gets in.
+        made.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL;
+             CREATE TABLE state (name TEXT, key TEXT, value TEXT)",
+        )
+        .unwrap();
         let row = "INSERT INTO state VALUES (?1, ?2, ?3)";
         for (name, key, value) in [
             ("opencode.window.a1.dat", "tabs", tabs.to_string()),
@@ -1156,8 +1199,14 @@ mod tests {
             made.execute(row, [name, key, &value]).unwrap();
         }
         assert_eq!(tabs_in(&db), ["ses_1"]);
+        made.execute(
+            "DELETE FROM state WHERE name = 'opencode.window.a1.dat'",
+            [],
+        )
+        .unwrap();
+        assert!(tabs_in(&db).is_empty());
         drop(made);
-        std::fs::remove_file(db).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

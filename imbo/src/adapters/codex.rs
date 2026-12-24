@@ -483,6 +483,14 @@ impl Adapter for Codex {
         in_app().filter(|_| !on_path).map(|_| "ChatGPT")
     }
 
+    /// New sessions in it have Imbo's tools at once, those from before don't.
+    fn restart(&self) -> Option<&'static str> {
+        let codex = real(&in_app()?);
+        let runs = |pid| crate::procs::exe(pid).is_some_and(|exe| exe == codex);
+        let mut pids = crate::procs::pids().into_iter();
+        pids.any(runs).then_some("ChatGPT")
+    }
+
     fn processes(&self) -> &'static [&'static str] {
         &["codex", "/@openai/codex/"]
     }

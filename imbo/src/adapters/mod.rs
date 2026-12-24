@@ -779,6 +779,12 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// Its App, while that is open: it read its settings when it started, so
+    /// it has to be quit and opened again.
+    fn restart(&self) -> Option<&'static str> {
+        None
+    }
+
     /// How its processes are told from others, whatever its version: the
     /// names of its commands and programs and those they give themselves,
     /// or, starting with `/`, a part of the path only its programs have.
