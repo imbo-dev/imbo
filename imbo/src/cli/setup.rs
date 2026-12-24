@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
+use imbo_proto::{TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE};
 
 use super::Reported;
 use super::login::{choose_server, need_terminal, reload_daemon, sign_in};
@@ -159,17 +160,24 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     // changes shown next is what they agree to (ADR-013). Otherwise every
     // installed tool is connected.
     let mut chosen: Vec<(&dyn Adapter, PathBuf)> = vec![];
+    let mut missing = vec![];
     for a in adapters::all() {
         match a.find() {
             Install::Found(bin) => chosen.push((*a, bin)),
-            Install::Missing => cliclack::log::warning(format!(
-                "{} not installed, skipped  {}",
-                a.name(),
-                ui::dim("install it, then run `imbo setup` again")
-            ))?,
+            Install::Missing => missing.push(*a),
             Install::Unsupported(why) => {
                 cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(why)))?
             }
+        }
+    }
+    let again = ui::dim("Install one, then run `imbo setup` again.");
+    match (names_of(missing), chosen.is_empty()) {
+        (None, _) => {}
+        (Some(names), true) => cliclack::log::warning(format!(
+            "Nothing to connect on this computer yet.\nImbo works with {names}.\n{again}"
+        ))?,
+        (Some(names), false) => {
+            cliclack::log::info(format!("Imbo also works with {names}.\n{again}"))?
         }
     }
     if !chosen.is_empty() && console::Term::stderr().is_term() {
@@ -234,6 +242,11 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     if !connected.is_empty() {
         cliclack::log::remark(ui::dim(
             "Sessions that were already open pick Imbo up after a restart.",
+        ))?;
+    }
+    if let Some(line) = path_line() {
+        cliclack::log::warning(format!(
+            "`imbo` isn't on your PATH yet. Add it, then open a new terminal:\n{line}"
         ))?;
     }
     cliclack::outro(format!(
@@ -395,6 +408,45 @@ fn reconnect(home: &Home) -> bool {
         }
     }
     reconnected
+}
+
+/// Tools in one line: the best known by name, the others as a number.
+fn names_of(mut tools: Vec<&dyn Adapter>) -> Option<String> {
+    let known = [TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE];
+    tools.sort_by_key(|t| {
+        known
+            .iter()
+            .position(|k| *k == t.id())
+            .unwrap_or(known.len())
+    });
+    let more = format!("{} more", tools.len().saturating_sub(3));
+    let mut names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+    if names.len() > 4 {
+        names.splice(3.., [more.as_str()]);
+    }
+    (!names.is_empty()).then(|| and_list(&names))
+}
+
+/// What to add to the shell for `imbo` to be found there, `None` when it is:
+/// the installer says it too, by now a screen or two up. The App's own copy
+/// isn't for typing.
+fn path_line() -> Option<String> {
+    let exe = exe();
+    let dir = exe.parent()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found =
+        std::env::split_paths(&path).any(|p| p.canonicalize().ok() == dir.canonicalize().ok());
+    if found || crate::bundle::app().is_some() {
+        return None;
+    }
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let export = format!("export PATH=\"{}:$PATH\"", dir.display());
+    Some(match shell.rsplit('/').next() {
+        Some("zsh") => format!("echo '{export}' >> ~/.zshrc"),
+        Some("bash") => format!("echo '{export}' >> ~/.bashrc"),
+        Some("fish") => format!("fish_add_path {}", dir.display()),
+        _ => export,
+    })
 }
 
 /// "A", "A and B", "A, B and C".
