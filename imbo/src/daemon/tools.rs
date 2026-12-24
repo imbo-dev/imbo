@@ -77,9 +77,7 @@ pub async fn connect(
         ToolConnected::Failed { why } => warn!(tool = a.id(), %why, "couldn't connect"),
         ToolConnected::Connected { warning, .. } => {
             info!(tool = a.id(), ?warning, "connected");
-            d.send_frame(ClientFrame::Tools {
-                tools: super::link::tools(d),
-            });
+            tell(d);
         }
         _ => {}
     }
@@ -147,11 +145,22 @@ pub async fn disconnect(
         false => warn!(tool = a.id(), left = ?how.left, "couldn't disconnect all of it"),
     }
     if !how.connected {
+        tell(d);
+    }
+    how
+}
+
+/// Tell the server which tools are connected now. While they can be opened
+/// from elsewhere, which ones can is said in a hello, so this says a new one.
+/// Offline, the next hello says it.
+pub(super) fn tell(d: &D) {
+    if super::spawn::allowed(&d.home) {
+        d.reload_creds();
+    } else {
         d.send_frame(ClientFrame::Tools {
             tools: super::link::tools(d),
         });
     }
-    how
 }
 
 fn still((path, what): Change, home: Option<String>) -> ToolLeft {

@@ -136,6 +136,8 @@ def restart():
     until(lambda: subprocess.run(["kill", "-0", pid], capture_output=True).returncode != 0, 10)
     path = ":".join(d for d in os.environ["PATH"].split(":") if not os.path.exists(f"{d}/hc"))
     os.makedirs(f"{L}/no-hc", exist_ok=True)
+    # Only connected ones can be opened.
+    open(f"{L}/bob/state/tools", "w").write("codex\n")
     before = connects()
     subprocess.run(["sh", P.ENV, "daemon", "bob"], env={**os.environ, "HOME": f"{L}/no-hc", "PATH": path}, check=True)
     until(lambda: connects() > before, 15)

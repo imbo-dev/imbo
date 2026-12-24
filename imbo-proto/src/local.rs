@@ -591,6 +591,9 @@ pub struct DaemonStatus {
     /// Tools new sessions can be opened of here, whether or not `phone`.
     #[serde(default)]
     pub opens: Vec<SpawnTool>,
+    /// IDs of the tools connected here. `None` from daemons that don't say.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub folder_asks: Vec<FolderAsk>,
 }

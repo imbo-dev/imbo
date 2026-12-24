@@ -5,7 +5,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use imbo_proto::api::{Account, MessageView};
-use imbo_proto::frames::ClientFrame;
 use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse, NoResume};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::{Value, json};
@@ -367,16 +366,14 @@ async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalR
                 min_version: link.outdated.clone(),
                 free_folders: super::asks::free(&d.home).into_iter().collect(),
                 phone: super::spawn::allowed(&d.home),
-                opens: super::spawn::opens(),
+                opens: super::spawn::opens(&d.home),
+                tools: Some(d.home.tools()),
                 folder_asks,
             };
             LocalResponse::ok(200, serde_json::to_value(status).unwrap_or_default(), None)
         }
         LocalRequest::ToolsChanged => {
-            // Not connected: the next hello says it.
-            d.send_frame(ClientFrame::Tools {
-                tools: super::link::tools(d),
-            });
+            super::tools::tell(d);
             LocalResponse::ok(200, Value::Null, None)
         }
         LocalRequest::Reload => {

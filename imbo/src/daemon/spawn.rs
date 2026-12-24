@@ -308,11 +308,14 @@ pub fn is_said(d: &D, key: &Key, m: &MessageView) -> bool {
     at.map(|i| spawns.said.remove(i)).is_some()
 }
 
-/// Tools new sessions can be opened of on this computer.
-pub fn opens() -> Vec<SpawnTool> {
+/// Tools new sessions can be opened of on this computer: connected ones, as a
+/// session of any other never tells Imbo it has opened.
+pub fn opens(home: &Home) -> Vec<SpawnTool> {
     let terminals = hc::find().is_some();
+    let connected = home.tools();
     let found = adapters::all().iter().filter(|a| {
         a.opens()
+            && connected.iter().any(|t| t == a.id())
             && (terminals || a.opens_quietly())
             && matches!(a.find(), adapters::Install::Found(_))
     });
@@ -325,7 +328,7 @@ pub fn opens() -> Vec<SpawnTool> {
 
 /// Those that may be opened from elsewhere; empty while it is off.
 pub fn offer(home: &Home) -> Vec<SpawnTool> {
-    if allowed(home) { opens() } else { vec![] }
+    if allowed(home) { opens(home) } else { vec![] }
 }
 
 /// Tools besides Claude Code whose closed sessions the owner can open again

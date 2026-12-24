@@ -184,6 +184,8 @@ def begin(on=True, **programs):
     open(f"{H}/code/notes.txt", "w").write("x")
     trusted = {f"{os.path.realpath(H)}/code/{f}": {"hasTrustDialogAccepted": True, "kept": 1} for f in ("shop", "blog")}
     json.dump({"numStartups": 7, "projects": trusted}, open(f"{H}/.claude.json", "w"))
+    # Only connected ones can be opened.
+    open(f"{HOME}/state/tools", "w").write("claude-code\n" + "codex\n" * ("codex" in programs))
     restart()
     app = P.app_token("alice@imbo.test")
     if on:
@@ -744,6 +746,20 @@ def case_here():
     ok("电脑刚连上、还没报到时开的，不当成丢了", s == 202 and pc.got("spawn") and pc.got("welcome") and how(spawn(desk, v["id"])) == ("starting", None),
        (s, spawn(desk, v["id"])))
     pc.leave()
+
+
+def case_unconnected():
+    """One that isn't connected opens, but never says so: it isn't offered."""
+    app = begin()
+    names = lambda v: [t["tool"] for t in v]
+    offered = lambda: (names(computer(app).get("spawn", [])), names(status()["opens"]))
+    ok("接上的，手机上和这台电脑上都能开", offered() == (["claude-code"], ["claude-code"]), offered())
+    tools = f"{HOME}/state/tools"
+    for text, n in (("", 0), ("claude-code\n", 1)):
+        open(tools, "w").write(text)
+        A.local(op="tools_changed")
+        want = (["claude-code"] * n,) * 2
+        ok("断开以后两处都不列" if not n else "再接上，两处又有了", until(lambda: offered() == want, 15), offered())
 
 
 def case_terminal():
