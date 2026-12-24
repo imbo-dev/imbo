@@ -185,6 +185,19 @@ async fn push_due(st: &St) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// What waits for sessions that were opened again is due at once, however
+/// often it failed before they closed.
+pub async fn due_now(st: &St, agents: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deliveries SET next_push_at = now()
+         WHERE agent_id = ANY($1) AND state = 'pending' AND next_push_at > now()",
+    )
+    .bind(agents)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
 /// Push in the background (after a send or when a session comes online).
 pub fn kick(st: &St, agents: impl IntoIterator<Item = Uuid>) {
     for agent in agents {

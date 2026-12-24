@@ -8,7 +8,7 @@ mod asks;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -192,6 +192,18 @@ impl Adapter for Codex {
         Box::pin(self.open_in(self.homes()))
     }
 
+    /// `codex queue` keeps a message until the turn is over, and a
+    /// `codex exec` is over with its turn.
+    fn occupied(&self, session_id: &str) -> bool {
+        match self.home_of(session_id) {
+            Where::Loaded(_) | Where::Called(None) => false,
+            Where::Elsewhere(home) | Where::Called(Some(home)) => {
+                is_held(&home, session_id)
+                    && (in_turn(&home, session_id) || by_exec(&lock_of(&home, session_id)))
+            }
+        }
+    }
+
     fn channel(&self, session_id: &str) -> &'static str {
         if self.state.lock().unwrap().loaded.contains_key(session_id) {
             "inject"
@@ -251,8 +263,9 @@ impl Adapter for Codex {
         })
     }
 
+    /// Codex's background server doesn't start from the copy in its App.
     fn opens(&self) -> bool {
-        true
+        self.app().is_none()
     }
 
     /// Trust covers this folder only.
@@ -631,7 +644,10 @@ impl Codex {
         } = &mut *st;
         adopted.retain(|id, a| {
             let open_now = loaded.contains_key(id) || elsewhere.contains_key(id);
-            let closed = before.contains_key(id) || open.contains_key(id);
+            // One that has its threads locked says when they close.
+            let home = a.home.as_ref().filter(|h| h.join(LOCKS).exists());
+            let unlocked = home.is_some_and(|h| !is_held(h, id));
+            let closed = unlocked || before.contains_key(id) || open.contains_key(id);
             a.at.elapsed() < ttl && (open_now || !closed)
         });
         let mut titles = HashMap::new();
@@ -928,6 +944,62 @@ fn lock_of(home: &Path, thread: &str) -> PathBuf {
 
 fn is_held(home: &Path, thread: &str) -> bool {
     !crate::procs::locked(vec![lock_of(home, thread)]).is_empty()
+}
+
+/// Whether a `codex exec` has the thread of this lock open. It is over with
+/// its turn, and what is queued for it by then is never seen.
+fn by_exec(lock: &Path) -> bool {
+    let lock = real(lock);
+    let exec = |pid: &u32| {
+        let args = crate::procs::args(*pid);
+        args.iter().skip(1).any(|a| a == "exec" || a == "e")
+    };
+    let mut pids = crate::procs::pids().into_iter().filter(exec);
+    pids.any(|pid| crate::procs::open_files(pid).contains(&lock))
+}
+
+/// Whether the program that has the thread open is at a turn of it. Codex
+/// touches the lock when it opens a thread, which tells a turn it is at from
+/// one that ended with the program before.
+fn in_turn(home: &Path, thread: &str) -> bool {
+    const TAIL: u64 = 256 << 10;
+    let opened = std::fs::metadata(lock_of(home, thread)).and_then(|m| m.modified());
+    let Some((opened, mut file)) = opened
+        .ok()
+        .zip(record(home, thread).and_then(|p| std::fs::File::open(p).ok()))
+    else {
+        return false;
+    };
+    type Time = chrono::DateTime<chrono::Utc>;
+    let opened = Time::from(opened) - chrono::Duration::seconds(1);
+    let about = file.metadata().ok();
+    let size = about.as_ref().map_or(0, |m| m.len());
+    let mut tail = vec![];
+    let _ = file.seek(SeekFrom::Start(size.saturating_sub(TAIL)));
+    let _ = file.read_to_end(&mut tail);
+    let tail = String::from_utf8_lossy(&tail);
+    let lines = tail.lines().rev();
+    let mut lines = lines
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .peekable();
+    let at = |v: &Value| v["timestamp"].as_str()?.parse::<Time>().ok();
+    let last = match lines.peek() {
+        Some(v) => at(v),
+        // One line longer than that.
+        None => about.and_then(|m| m.modified().ok()).map(Time::from),
+    };
+    if last.is_none_or(|at| at < opened) {
+        return false;
+    }
+    let mark = lines
+        .take_while(|v| at(v).is_some_and(|at| at >= opened))
+        .find_map(|v| match v["payload"]["type"].as_str()? {
+            "task_started" | "turn_started" => Some(true),
+            "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
+            _ => None,
+        });
+    // The end of a turn is near the end of the file, its start need not be.
+    mark.unwrap_or(size > TAIL)
 }
 
 /// The threads any program has open in `home`. A program that was killed
@@ -1313,8 +1385,10 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
     // and keep it unseen until someone opens the thread.
     let closed = match &at {
         Where::Loaded(_) => true,
-        Where::Elsewhere(home) => !is_held(home, thread),
-        Where::Called(_) => false,
+        Where::Elsewhere(_) | Where::Called(_) => {
+            home.join(LOCKS).exists()
+                && (!is_held(&home, thread) || by_exec(&lock_of(&home, thread)))
+        }
     };
     if closed {
         return Err("Codex closed the session".into());
@@ -1601,6 +1675,41 @@ mod tests {
         let home = PathBuf::from("/nonexistent/codex-home");
         let r = deliver("t1", "hi", Where::Loaded(home)).await;
         assert_eq!(r, Err("Codex closed the session".into()));
+    }
+
+    #[test]
+    fn a_turn_cut_short_isnt_taken_for_one_it_is_at() {
+        const THREAD: &str = "01a29e39-36d3-76b1-bca1-cdc1373075d8";
+        let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("archived_sessions")).unwrap();
+        std::fs::create_dir_all(home.join(LOCKS)).unwrap();
+        let record = home.join(format!("archived_sessions/rollout-{THREAD}.jsonl"));
+        let now = chrono::Utc::now();
+        let line = |secs: i64, kind: &str, more: usize| {
+            let at = (now + chrono::Duration::seconds(secs)).to_rfc3339();
+            let payload = json!({ "type": kind, "text": "x".repeat(more) });
+            json!({ "timestamp": at, "payload": payload }).to_string() + "\n"
+        };
+        let busy = |lines: &[String]| {
+            std::fs::write(&record, lines.concat()).unwrap();
+            in_turn(&home, THREAD)
+        };
+        let cut = line(-60, "task_started", 0);
+        assert!(!busy(std::slice::from_ref(&cut)), "not open anywhere");
+        std::fs::write(lock_of(&home, THREAD), "").unwrap();
+        assert!(!busy(&[]));
+        assert!(!busy(std::slice::from_ref(&cut)), "the program was killed");
+        let started = line(1, "task_started", 0);
+        assert!(busy(&[cut.clone(), started.clone()]));
+        // What it has done since is more than what is read.
+        let long = line(2, "function_call_output", 300 << 10);
+        assert!(busy(&[started.clone(), long.clone()]));
+        for end in ["task_complete", "turn_aborted"] {
+            let end = line(3, end, 0);
+            let after = line(4, "token_count", 0);
+            assert!(!busy(&[started.clone(), long.clone(), end, after]));
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

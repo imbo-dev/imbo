@@ -532,6 +532,12 @@ pub trait Adapter: Send + Sync {
         Ok(())
     }
 
+    /// Whether a message has to wait for the turn the session is at: put in
+    /// now, it would be gone should the session close before the turn ends.
+    fn occupied(&self, _session_id: &str) -> bool {
+        false
+    }
+
     /// Messages go to the session's listener (FLOW-LISTEN) instead of
     /// `deliver`.
     fn listens(&self) -> bool {
