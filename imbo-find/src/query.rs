@@ -327,7 +327,11 @@ impl Query {
     pub fn judge(&self, text: &str) -> Option<Mark> {
         let units = fold::units(text);
         let codes: Vec<u16> = units.iter().map(Unit::kept).collect();
-        let all: Vec<_> = self.words.iter().map(|w| w.places(&codes)).collect();
+        let all: Vec<_> = self
+            .words
+            .iter()
+            .map(|w| w.places(&codes, &units))
+            .collect();
         let grades = all.iter().map(|l| l.iter().map(|f| f.1.grade).min());
         let grades: Vec<Grade> = grades.collect::<Option<_>>()?;
         let worst = grades.iter().copied().max().unwrap_or(EXACT);
@@ -350,7 +354,11 @@ impl Query {
     pub fn light(&self, mark: &Mark, piece: &str) -> Vec<Range<usize>> {
         let units = fold::units(piece);
         let codes: Vec<u16> = units.iter().map(Unit::kept).collect();
-        let all = self.words.iter().map(|w| w.places(&codes)).collect();
+        let all = self
+            .words
+            .iter()
+            .map(|w| w.places(&codes, &units))
+            .collect();
         spans(&units, all, &mark.grades)
     }
 }
@@ -381,12 +389,16 @@ fn has(text: &[char], part: &[char]) -> bool {
 }
 
 impl Word {
-    /// Everywhere it fits, with slips only when it fits nowhere without.
-    fn places(&self, text: &[u16]) -> Vec<(usize, Fit)> {
+    /// Everywhere it fits, with slips only when it fits nowhere without. First letters read within
+    /// a clause: in 21 分钟：错误率, `zc` is nothing.
+    fn places(&self, text: &[u16], units: &[Unit]) -> Vec<(usize, Fit)> {
+        let across = |at: usize, f: &Fit| {
+            f.grade == FIRST && units[at + 1..at + f.len].iter().any(|u| u.clause)
+        };
         let mut out: Vec<(usize, Fit)> = Vec::new();
         let mut at = 0;
         while at < text.len() {
-            match self.fits(text, at) {
+            match self.fits(text, at).filter(|f| !across(at, f)) {
                 Some(f) => {
                     out.push((at, f));
                     at += if f.grade <= INSIDE { f.len } else { 1 };
