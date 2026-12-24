@@ -1520,7 +1520,12 @@ fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
     }
     if std::fs::read(&settings).ok() != was {
         // It leaves the keys the plugin and its marketplace were under.
-        let _ = edit_settings(&settings, without_empty);
+        let _ = edit_settings(&settings, |text| {
+            edit_json(text, |root| {
+                drop_empty(root);
+                Ok(())
+            })
+        });
     }
     // The files stay: a session that is open runs its hooks from there, and
     // shows an error at every prompt without them.
@@ -1610,12 +1615,10 @@ const PLUGIN_KEYS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
 fn without_imbo(text: &str, market: &str, inbound: bool) -> Result<Option<String>, String> {
     edit_json(text, |root| {
         let plugin = format!("imbo@{market}");
+        let mut found = false;
         for (key, name) in PLUGIN_KEYS.into_iter().zip([plugin.as_str(), market]) {
-            if let Some(Value::Object(of)) = root.get_mut(key)
-                && of.shift_remove(name).is_some()
-                && of.is_empty()
-            {
-                root.shift_remove(key);
+            if let Some(Value::Object(of)) = root.get_mut(key) {
+                found |= of.shift_remove(name).is_some();
             }
         }
         // The plugin of another Imbo home goes by the same rule.
@@ -1628,6 +1631,7 @@ fn without_imbo(text: &str, market: &str, inbound: bool) -> Result<Option<String
             && let Some(Value::Array(allow)) = perms.get_mut("allow")
             && allow.iter().any(|r| r == CLAUDE_RULE)
         {
+            found = true;
             allow.retain(|r| r != CLAUDE_RULE);
             if allow.is_empty() {
                 perms.shift_remove("allow");
@@ -1637,22 +1641,23 @@ fn without_imbo(text: &str, market: &str, inbound: bool) -> Result<Option<String
             }
         }
         if inbound && root.get(INBOUND).is_some_and(|x| x == "accept") {
+            found = true;
             root.shift_remove(INBOUND);
+        }
+        if found {
+            drop_empty(root);
         }
         Ok(())
     })
 }
 
-/// Claude Code settings text without `PLUGIN_KEYS` that have nothing in them.
-fn without_empty(text: &str) -> Result<Option<String>, String> {
-    edit_json(text, |root| {
-        for key in PLUGIN_KEYS {
-            if root.get(key).is_some_and(|v| *v == json!({})) {
-                root.shift_remove(key);
-            }
+/// Take out those of `PLUGIN_KEYS` that have nothing in them.
+fn drop_empty(root: &mut Map<String, Value>) {
+    for key in PLUGIN_KEYS {
+        if root.get(key).is_some_and(|v| *v == json!({})) {
+            root.shift_remove(key);
         }
-        Ok(())
-    })
+    }
 }
 
 /// Claude Code setting for messages from other sessions. Imbo's daemon isn't
@@ -2387,13 +2392,17 @@ mod tests {
     }
 
     #[test]
-    fn keys_the_uninstall_leaves_empty_go() {
-        let left = r#"{"model":"sonnet","enabledPlugins":{},"extraKnownMarketplaces":{"shop":{}}}"#;
-        let v = json(&without_empty(left).unwrap().unwrap());
-        assert_eq!(
-            v,
-            json!({ "model": "sonnet", "extraKnownMarketplaces": { "shop": {} } })
-        );
+    fn keys_an_uninstall_left_empty_go_with_the_rest() {
+        let left = json!({
+            "enabledPlugins": {},
+            "extraKnownMarketplaces": { "shop": {} },
+            "permissions": { "allow": [CLAUDE_RULE] }
+        });
+        let out = |v: &Value| without_imbo(&v.to_string(), "imbo", false).unwrap();
+        let v = json(&out(&left).unwrap());
+        assert_eq!(v, json!({ "extraKnownMarketplaces": { "shop": {} } }));
+        // Nothing of Imbo's in it: not touched.
+        assert_eq!(out(&json!({ "enabledPlugins": {} })), None);
     }
 
     #[test]

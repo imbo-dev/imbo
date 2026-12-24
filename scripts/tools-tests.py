@@ -58,9 +58,15 @@ def begin():
     # Installed after Imbo, with what runs it in the same folder.
     program(f"{LATE}/own-node", '#!/bin/sh\necho "qwen $(PATH=/bin:/usr/bin basename "$1")" >> "$HOME/ran"\necho 0.31.2\n')
     program(f"{LATE}/qwen", "#!/usr/bin/env own-node\n")
-    program(f"{H}/login", f'#!/bin/sh\necho hello\nexport PATH="{LATE}:/nowhere:$PATH"\nexec /bin/sh -c "$2"\n')
+    login()
     restart()
     return P.app_token("alice@imbo.test")
+
+
+def login(sleep=0):
+    """The person's shell, which takes `sleep` seconds to start."""
+    # Ended with the shell when that is given up.
+    program(f"{H}/login", f'#!/bin/sh\necho hello\n{"exec sleep 60" if sleep > 15 else f"sleep {sleep}"}\nexport PATH="{LATE}:/nowhere:$PATH"\nexec /bin/sh -c "$2"\n')
 
 
 def restart():
@@ -123,6 +129,28 @@ def case_find():
     restart()
     ok("后台重启以后，不问也还找得到", "qwen-code" in found())
     ok("会话也能看，只是接不了", A.inside(op="find_tools")["ok"])
+
+
+def case_shell():
+    begin()
+    login(6)
+    t0 = time.time()
+    t = {x["tool"] for x in desk(op="find_tools", quick=True)}
+    took = round(time.time() - t0, 1)
+    ok("登录 shell 要 6 秒：先看认得的文件夹，不等它", took < 5 and "cursor" in t and "qwen-code" not in t, (took, sorted(t)))
+    t0 = time.time()
+    t = found()
+    took = round(time.time() - t0, 1)
+    ok("再等它答，多找到它知道的那个", "qwen-code" in t and 6 <= took < 12, (took, sorted(t)))
+    ok("下一次不等也找得到了", "qwen-code" in {x["tool"] for x in desk(op="find_tools", quick=True)})
+    login(60)
+    said = os.path.getsize(f"{HOME}/daemon.log")
+    t0 = time.time()
+    again = found()
+    took = round(time.time() - t0, 1)
+    log = P.ANSI.sub("", open(f"{HOME}/daemon.log").read()[said:])
+    ok("一直不答的，等到 15 秒为止，列出上次找到的", set(again) == set(t) and 14 < took < 19, (took, sorted(again)))
+    ok("认得的文件夹没丢，日志里写了", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""] and "login shell didn't say" in log and "15 seconds" in log, log)
 
 
 def case_connect():

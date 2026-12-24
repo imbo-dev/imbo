@@ -280,6 +280,17 @@ def again(m):
     m.ok("an older App, or a command line updated meanwhile: the newer one stays", said and m.status()["version"] == NEXT and m.daemons() == pid, r)
 
 
+def slow(m):
+    """The person's shell takes six seconds to start."""
+    rc = f"{m.user}/.zshrc"
+    was = open(rc).read()
+    open(rc, "w").write("sleep 6\n" + was)
+    m.put_app()
+    said, r = m.open_app()
+    env = m.registered()[1]
+    m.ok("the App waits for it, and the daemon finds what the terminal finds", said and f"{m.user}/bin" in env["PATH"].split(":") and env.get("CLAUDE_CONFIG_DIR") == f"{m.user}/cc", (r, env))
+
+
 def moved(m):
     """The App goes somewhere else, and the computer starts anew."""
     m.put_app()
@@ -394,7 +405,7 @@ def places(m):
     os.chmod(shut, 0o755)
 
 
-CASES = {takeover: None, again: None, moved: None, deleted: "app-gone", first: "app-gone", places: "app-gone"}
+CASES = {takeover: None, again: None, slow: None, moved: None, deleted: "app-gone", first: "app-gone", places: "app-gone"}
 
 
 def play(case, fault):

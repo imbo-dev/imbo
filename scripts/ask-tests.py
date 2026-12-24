@@ -100,7 +100,7 @@ def local(**req):
 def answer_file(start, req):
     out = f"{L}/{uuid.uuid4()}.json"
     start([sys.executable, "-c", TALK, f"{HOME}/daemon.sock", json.dumps(req), out])
-    until(lambda: os.path.exists(out) and os.path.getsize(out))
+    until(lambda: os.path.exists(out) and os.path.getsize(out), 20)
     return json.load(open(out))
 
 
