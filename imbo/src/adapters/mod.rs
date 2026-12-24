@@ -877,15 +877,24 @@ pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
 /// Characters of a command shown to the person who allows it.
 const SHOWN: usize = 8000;
 
+/// Bytes of it once the characters nobody can see are written out. Each of
+/// those takes up to 13, and the server drops a card over 64 KB without a
+/// word; 8000 characters of any other kind fit in this.
+const WRITTEN: usize = 4 * SHOWN;
+
 /// The start of `text`, and how many characters are left out.
 fn shown(text: &str) -> (String, Option<u32>) {
-    match text.char_indices().nth(SHOWN) {
-        Some((at, _)) => (
-            visible(&text[..at]),
-            Some(text[at..].chars().count().try_into().unwrap_or(u32::MAX)),
-        ),
-        None => (visible(text), None),
+    let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+    let ends: Vec<usize> = ends.take(SHOWN).collect();
+    let mut start = visible(&text[..ends.last().copied().unwrap_or(0)]);
+    let mut fit = ends.len();
+    if start.len() > WRITTEN {
+        fit = ends.partition_point(|&at| visible(&text[..at]).len() <= WRITTEN);
+        start = visible(&text[..fit.checked_sub(1).map_or(0, |last| ends[last])]);
     }
+    let more = text.chars().count() - fit;
+    let more = (more > 0).then(|| more.try_into().unwrap_or(u32::MAX));
+    (start, more)
 }
 
 /// A changed file and its lines, `path` as people write it from `folder`.
@@ -940,10 +949,9 @@ fn typed(folder: &Path) -> String {
 const REFUSED: &str =
     "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
-/// Characters of a tool's own words about a command. Its explanation can run
-/// to a hundred thousand characters (Claude Code writes the whole plan into
-/// one), and a card the server will not take means nobody learns the session
-/// is waiting at all, so this one is cut short rather than counted.
+/// Characters of a tool's own words about a command. They can run to tens of
+/// thousands, and a card the server will not take means nobody learns the
+/// session is waiting at all, so they are cut short rather than counted.
 const WHY_SHOWN: usize = 2000;
 
 /// Why a command is run, in the tool's words, short enough to leave the card
@@ -1559,9 +1567,8 @@ mod tests {
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
 
-    /// The tool's own words about a command can be a whole plan. The card
-    /// has to reach the account at all, so they are cut; the command itself
-    /// is not.
+    /// The card has to reach the account at all, so the tool's own words
+    /// about a command are cut without a count.
     #[test]
     fn a_long_explanation_is_cut_so_the_card_still_fits() {
         let (_, content) = super::command("ls", Some(&"长".repeat(super::WHY_SHOWN + 5)));
@@ -1573,12 +1580,28 @@ mod tests {
     }
 
     #[test]
-    fn a_long_command_is_cut_and_says_how_much_is_left() {
+    fn a_command_nobody_can_see_is_cut_by_its_size_once_written_out() {
         let (start, more) = super::shown(&"\u{200B}".repeat(super::SHOWN + 5));
-        assert_eq!(
-            (start.matches("⟨U+200B⟩").count(), more),
-            (super::SHOWN, Some(5))
-        );
+        let marks = super::WRITTEN / "⟨U+200B⟩".len();
+        assert_eq!(start, "⟨U+200B⟩".repeat(marks));
+        assert_eq!(more, Some((super::SHOWN + 5 - marks) as u32));
+        // Four bytes each, the most a character people can see takes.
+        let emoji = "😀".repeat(super::SHOWN);
+        assert_eq!(super::shown(&emoji), (emoji, None));
+        assert_eq!(super::shown(""), (String::new(), None));
+    }
+
+    /// The most a card can come to: marks of 13 bytes, and quotes, which
+    /// JSON writes with two.
+    #[test]
+    fn a_card_always_fits_what_the_server_takes() {
+        let tags = "\u{E0041}".repeat(super::SHOWN);
+        let mixed = "\u{E0041}".repeat(2000) + &"\"".repeat(6000);
+        for text in [&tags, &mixed] {
+            let (_, content) = super::command(text, Some(&tags));
+            let size = serde_json::to_string(&content).unwrap().len();
+            assert!(size <= 64 * 1024, "{size}");
+        }
     }
 
     #[test]
