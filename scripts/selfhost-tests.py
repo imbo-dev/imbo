@@ -47,7 +47,7 @@ L, PORT, IMBO, OUT, check, imbo, typ, ids = P.L, P.PORT, P.IMBO, P.OUT, P.check,
 RELEASE = os.environ.get("RELEASE_IMBO") or os.path.join(os.path.dirname(HERE), "target/release/imbo")
 ORDER = ["318", "515", "647", "067", "043", "554", "039", "040", "103", "JOB-022"]
 # What runs while TC-318 waits, and the seconds each takes at most.
-MEANWHILE = {"554": 50, "039": 20, "040": 10, "103": 20, "JOB-022": 6}
+MEANWHILE = {"554": 70, "039": 20, "040": 10, "103": 20, "JOB-022": 6}
 TODO = []
 RUN = ""
 SHARED = False
@@ -464,10 +464,10 @@ def tc554():
     at = [datetime.datetime.fromisoformat(l.split()[0].replace("Z", "+00:00")) for l in tries]
     gap = (at[-1] - at[0]).total_seconds() if at else 0
     check(554, 4, "日志里试了两次", [re.search(r"attempt=(\d)", l).group(1) for l in tries] == ["1", "2"]
-          and all("TLS handshake timed out" in l for l in tries) and 5.5 <= gap <= 7, f"{len(tries)} 行,相隔 {gap:.1f} 秒;{[l.split('failed', 1)[1].strip() for l in tries]}")
+          and all("TLS handshake timed out" in l for l in tries) and 6.5 <= gap <= 8, f"{len(tries)} 行,相隔 {gap:.1f} 秒;{[l.split('failed', 1)[1].strip() for l in tries]}")
     through(f"http://127.0.0.1:{port}")
     took, rc, out = timed("whoami")
-    check(554, 5, "连上了没有回音", 20 <= took <= 22 and rc != 0 and "Cannot reach the Imbo server" in out and "no answer within 10 seconds" in out,
+    check(554, 5, "连上了没有回音", 30 <= took <= 32 and rc != 0 and "The Imbo server is slow to answer" in out and "didn't answer within 30 seconds" in out,
           f"{took:.1f} 秒,退出码 {rc};{out}")
     stall.kill()
     stall.wait()
