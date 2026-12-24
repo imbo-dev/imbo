@@ -12,7 +12,8 @@ played by a program of that name: it refuses folders it doesn't trust, runs
 sessions in the background, takes messages through their socket and stops
 them. Codex's side is in codex-wake-tests.py. Each case starts its own server
 and seed and writes its lines to docs/test-runs/<run>-spawn-<case>.txt; exits
-1 when any step failed. About three minutes in all.
+1 when any step failed. About four minutes in all; three cases run only when
+named, as they wait for real: `limit` ten minutes, `nudge` six, `hour` an hour.
 """
 
 import glob
@@ -43,6 +44,7 @@ A, J = load("ask-tests.py"), load("job-tests.py")
 P, L, OUT, HOME, until = A.P, A.L, A.OUT, A.HOME, A.until
 H = f"{L}/h"
 CASE, STEP = "", 0
+LONG = ("limit", "nudge", "hour")
 
 CLAUDE = r'''#!/usr/bin/env python3
 import glob, json, os, signal, socket, subprocess, sys, threading, time, uuid
@@ -116,6 +118,12 @@ elif args[0] == "stop":
             sys.exit()
     sys.exit("No such session.")
 '''
+
+# A tool that takes 13 seconds to tidy up when told to close.
+LINGERS = """import os, signal, time
+signal.signal(signal.SIGTERM, lambda *_: (time.sleep(13), os._exit(0)))
+print("up", flush=True)
+time.sleep(600)"""
 
 # Herdr Core: terminals are processes, each with a file about it.
 HC = r'''#!/usr/bin/env python3
@@ -281,6 +289,15 @@ def opens(token, words="hello", device=None, tool="claude-code", **more):
     return s, (b.get("spawn") or b)
 
 
+def upload(token):
+    data = b"\x00\x01hello"
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=10)
+    c.request("POST", "/v1/files", data, {"authorization": f"Bearer {token}", "content-type": "application/octet-stream",
+                                          "imbo-file-name": "a.bin", "imbo-file-sha256": hashlib.sha256(data).hexdigest()})
+    f = json.loads(c.getresponse().read())
+    return f.get("file", f)["id"]
+
+
 def spawn(token, id):
     s, b, _ = call("GET", f"/v1/spawns/{id}", bearer=token)
     return b["spawn"] if s == 200 else {"state": s}
@@ -405,12 +422,7 @@ def case_open():
     until(lambda: not agent(app, v4["id"]).get("project") and agent(app, v4["id"]).get("online"), 20)
     ok("后台程序重启后还是不算项目", not agent(app, v4["id"]).get("project"), agent(app, v4["id"]))
 
-    data = b"\x00\x01hello"
-    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=10)
-    c.request("POST", "/v1/files", data, {"authorization": f"Bearer {app}", "content-type": "application/octet-stream",
-                                          "imbo-file-name": "a.bin", "imbo-file-sha256": hashlib.sha256(data).hexdigest()})
-    f = json.loads(c.getresponse().read())
-    s, v = opens(app, "看看这个", folder="~/code/blog", files=[f.get("file", f)["id"]])
+    s, v = opens(app, "看看这个", folder="~/code/blog", files=[upload(app)])
     r = done(app, v["id"])
     ok("第一句话能带文件", r["state"] == "started" and [x["name"] for x in said(app, v["id"])[0]["files"]] == ["a.bin"], r)
 
@@ -424,6 +436,76 @@ def case_open():
     r1 = done(app, one)
     ok("同一个文件夹里同时开两个：后开的先好，两句话各进各的", early == "starting" and [how(r1), how(r2)] == [("started", None)] * 2
        and [[m["body"] for m in said(app, i)] for i in (one, two)] == [["先开的"], ["后开的"]], (early, r1, r2))
+
+
+def case_unsent():
+    """The session opens, but the first message can't go in."""
+    app = begin()
+    f, key = upload(app), str(uuid.uuid4())
+    first = {"words": "看看这个", "folder": "~/code/new", "files": [f], "client_msg_id": key}
+    s, v = opens(app, **first)
+    waiting()
+    J.sql(f"UPDATE files SET created_at = created_at - interval '1 hour' WHERE id = '{f}'")
+    A.desktop(op="answer_folder", id=v["id"], allow=True)
+    r = done(app, v["id"])
+    ok("带着文件等了一小时才有人点允许：文件已经清掉，没开成，写的是第一句话没送进去和为什么", how(r) == ("failed", "unsent")
+       and r["detail"] == "A file was uploaded more than an hour ago and has been cleared. Upload it again." and "message_id" not in r, r)
+    a = agent(app, v["id"])
+    ok("会话开着，列表里看得到，里面一句话都没有", a.get("online") and said(app, v["id"]) == [] and heard(a["session_id"]) == [], (a.get("online"), said(app, v["id"])))
+    ok("同一个请求再发一次，还是这一次，不多开一个", opens(app, **first)[1] == r and len(agents(app)) == 1, len(agents(app)))
+    s, b, _ = call("POST", f"/v1/agents/{v['id']}/messages", {"body": "看看这个", "files": [upload(app)], "client_msg_id": key}, bearer=app)
+    ok("文件重新传，这句话再发给它，就收到了", s == 201 and until(lambda: len(heard(a["session_id"])) == 1) and "看看这个" in heard(a["session_id"])[0], (s, b))
+
+
+def case_limit():
+    """Ten new sessions in ten minutes."""
+    app = begin()
+    device, got = computer(app)["id"], []
+    start = time.time()
+    many = [threading.Thread(target=lambda: got.append(opens(app, device=device, folder="~/code/shop"))) for _ in range(14)]
+    for t in many:
+        t.start()
+    for t in many:
+        t.join()
+    ids, no = [b["id"] for s, b in got if s == 202], [b for s, b in got if s == 429]
+    ok("14 个一起来，正好收 10 个", (len(ids), len(no)) == (10, 4), [s for s, _ in got])
+    wait = no[0]["retry_after_s"]
+    ok("别的被拒，写着 10 分钟里开得太多、多久后再试", all(P.typ(b) == "/errors/rate-limited" and 585 < b["retry_after_s"] <= 600
+       and b["detail"] == "Too many new sessions in the last 10 minutes. Try again later." for b in no), no[0])
+    ok("收了的都开好，没有多的", [how(done(app, i, 60)) for i in ids] == [("started", None)] * 10 and len(agents(app)) == 10, len(agents(app)))
+    time.sleep(start + wait - 10 - time.time())
+    s, b = opens(app, folder="~/code/shop")
+    ok("差 10 秒满 10 分钟，还是不行", s == 429 and b["retry_after_s"] <= 11, (s, b))
+    time.sleep(b["retry_after_s"] + 1)
+    s, v = opens(app, folder="~/code/shop")
+    ok("到了写着的时间就又能开", s == 202 and done(app, v["id"], 60)["state"] == "started", (s, v))
+
+
+def case_nudge():
+    """A session that stopped with its job open is reminded twice."""
+    begin()
+    key = re.search(r"imbojob_[\w-]+", cli("add", "Watch", "--tool", "claude-code", command="program", cwd=f"{H}/code/shop")[1])[0]
+    id = J.start(key)[1]["job"]["id"]
+    J.until(key, id, lambda j: j["state"] == "working", 60)
+    file = glob.glob(f"{H}/.claude/sessions/*.json")[0]
+    v = json.load(open(file))
+    stopped = time.time()
+
+    def nudged(n, secs):
+        """Seconds from when it stopped to its nth reminder."""
+        got = until(lambda: len(heard(v["sessionId"])) > n and time.time() - stopped, secs)
+        return got and round(got), heard(v["sessionId"])[1:]
+    took, got = nudged(1, 60)
+    ok("会话停了没交，30 秒后催一次", took and 24 < took < 45 and "Your job is still open and your turn has ended." in got[0], (took, got))
+    for state in ("busy", "idle"):
+        json.dump({**v, "status": state}, open(file + ".new", "w"))
+        os.rename(file + ".new", file)
+        stopped = time.time()
+        time.sleep(7 if state == "busy" else 0)
+    took, got = nudged(2, 400)
+    ok("它又做了一阵、停下来还没交，再过 5 分钟催第二次，话一样", took and 290 < took < 345 and len(got) == 2 and got[0] == got[1], (took, len(got)))
+    time.sleep(60)
+    ok("之后不再催，活还在做，等它自己到时限", len(nudged(2, 0)[1]) == 2 and J.job(key, id)["state"] == "working", J.job(key, id)["state"])
 
 
 def case_job():
@@ -593,6 +675,23 @@ def case_asks():
     ok("从头到尾只开了三个", len(agents(app)) == 3, len(agents(app)))
 
 
+def case_hour():
+    """Nobody at the computer answers for an hour."""
+    app = begin()
+    start = time.time()
+    ids = [opens(app, folder=f)[1]["id"] for f in ("~/code/new", "~/code/a")]
+    at = lambda: ([how(spawn(app, i)) for i in ids], len(status()["folder_asks"]))  # noqa: E731
+    ok("两个没用过的文件夹，电脑上都在问", until(lambda: at() == ([("asking", None)] * 2, 2)), at())
+    time.sleep(start + 3570 - time.time())
+    ok("差半分钟满一小时，都还在等", at() == ([("asking", None)] * 2, 2), at())
+    until(lambda: at()[1] == 0, 60)
+    took = round(time.time() - start)
+    ok("满一小时没人点：没开成，写的是没人点，电脑上的两条也收走", at() == ([("failed", "unanswered")] * 2, 0) and 3595 < took < 3615, (at(), took))
+    r = A.desktop(op="answer_folder", id=ids[0], allow=True)
+    ok("这时再点允许，说已经不等了", r["problem"]["type"].endswith("request-closed"), r)
+    ok("一个会话都没开，文件夹也没记成用过", agents(app) == [] and "~/code/new" not in names(app, find=""), agents(app))
+
+
 def case_here():
     """The desktop App on the same computer needs no switch and no yes."""
     app = begin(on=False)
@@ -689,6 +788,24 @@ def case_end():
     ok("终端里开着的 Claude Code：它退出了", (s, r) == (200, {"ended": True}) and x.tool.wait(3) == -signal.SIGTERM, (s, r))
     ok("手机上马上显示已关闭", not agent(app, a["id"])["online"], agent(app, a["id"]))
 
+    x = A.Session("收尾慢的", folder="slow")
+    x.tool.kill()
+    x.tool.wait()
+    x.tool = subprocess.Popen([sys.executable, "-c", LINGERS], cwd=x.folder, stdout=subprocess.PIPE)
+    A.KIDS.append(x.tool)
+    x.tool.stdout.readline()
+    threading.Thread(target=x.tool.wait).start()
+    x.state("busy")
+    x.registers()
+    a = until(lambda: next((a for a in agents(app) if a["session_id"] == x.id and a["online"]), None))
+    began = time.time()
+    s, r = end(app, a["id"])
+    took = time.time() - began
+    ok("终端里的 10 秒没关掉：没结束，写着为什么，会话还在线", (s, r) == (200, {"ended": False, "reason": "other", "detail": "Claude Code didn't close within 10 seconds."})
+       and 10 <= took < 15 and agent(app, a["id"])["online"], (s, r, round(took, 1)))
+    ok("过几秒它真的退出了，手机上跟着变成已关闭", x.tool.wait(10) == 0 and until(lambda: not agent(app, a["id"])["online"], 10), agent(app, a["id"]))
+    ok("这时再结束一次，算结束了", end(app, a["id"]) == (200, {"ended": True}), "")
+
     other = str(uuid.uuid4())
     A.local(op="fake_session", tool="grok", session_id=other, title="别的工具")
     a = until(lambda: next((a for a in agents(app) if a["session_id"] == other), None))
@@ -710,7 +827,7 @@ def main():
     run, *want = sys.argv[1:] or sys.exit(__doc__)
     cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
     where = os.path.join(HERE, "..", "docs", "test-runs")
-    for name in want or cases:
+    for name in want or [n for n in cases if n not in LONG]:
         CASE, STEP = name, 0
         OUT.clear()
         try:

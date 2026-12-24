@@ -9,11 +9,12 @@ is sent to a program's address, and who sees what.
 The computer is played by this script, over the daemon's own connection, so
 no tool is needed. Each case starts its own server and seed the way
 parity-tests.py does and writes its lines to
-docs/test-runs/<run>-jobs-<case>.txt; exits 1 when any step failed. About a
-minute in all.
+docs/test-runs/<run>-jobs-<case>.txt; exits 1 when any step failed. About five
+minutes in all.
 """
 
 import base64
+import datetime
 import hashlib
 import hmac
 import http.client
@@ -66,6 +67,12 @@ def req(method, path, token, body=None, actor=None, api=None):
     raw = r.read()
     c.close()
     return r.status, (json.loads(raw) if raw else {}), dict(r.getheaders())
+
+
+def sql(q):
+    port = open(f"{L}/server/pg/pgdata/postmaster.pid").read().splitlines()[3].strip()
+    return subprocess.run(["psql", "-qXAt", "-v", "ON_ERROR_STOP=1", f"postgres://postgres@127.0.0.1:{port}/postgres"],
+                          input=q, check=True, capture_output=True, text=True).stdout.strip()
 
 
 class Computer:
@@ -647,6 +654,129 @@ def case_stop():
     ok("一键全停", s == 204 and all(not p["on"] and p["open"] == 0 for p in left), f"{s}")
 
 
+def case_day():
+    """The 50 of a day, and what comes back the next day."""
+    os.environ.pop("IMBO_JOBS_PER_DAY", None)
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    pc = Computer(home())
+    _, key, _ = add(pc)
+    ids = [start(key, **more)[1]["job"]["id"] for more in [{"key": "order-1"}] + [{}] * 49]
+    for i in ids[1:4]:
+        req("POST", f"/v1/jobs/{i}/cancel", key)
+    s, r, h = start(key)
+    ok("默认一天 50 件，取消的也算；第 51 件被拒，写明多久后能再派", s == 429 and r["detail"] == "This program can start 50 jobs in 24 hours."
+       and int(h.get("retry-after", 0)) == r["retry_after_s"] and 86000 < r["retry_after_s"] <= 86400, f"{s} {r}")
+    s, r, _ = start(key, "Something else.", key="order-1")
+    n = sql("SELECT count(*) FROM jobs")
+    ok("件数用完了，用原来的 key 再派还是原来那件，不算新的一件", s == 202 and r["job"]["id"] == ids[0] and n == "50", f"{s} 共 {n} 件")
+    sql(f"UPDATE jobs SET created_at = now() - interval '24 hours' + interval '4 seconds' WHERE id = '{ids[1]}'")
+    s, r, _ = start(key)
+    wait = r.get("retry_after_s", 0)
+    time.sleep(wait + 0.5)
+    s1, s2 = start(key)[0], start(key)[0]
+    ok("最早的一件差 4 秒满 24 小时，写的就是等这几秒；过了又能派一件，也只有一件", s == 429 and 1 <= wait <= 4 and (s1, s2) == (202, 429), f"{s} 等 {wait} 秒，再派 {s1} {s2}")
+    back = lambda i: sql(f"UPDATE jobs SET created_at = created_at - interval '1 day' WHERE id = '{i}'")  # noqa: E731
+    back(ids[0])
+    s, r, _ = start(key, key="order-1")
+    s1, s2 = start(key)[0], start(key)[0]
+    ok("昨天那件的 key 再派也还是它，空出来的一件没被它用掉", s == 202 and r["job"]["id"] == ids[0] and (s1, s2) == (202, 429), f"{s} {s1} {s2}")
+    odd = []
+    for i in ids[4:34]:
+        back(i)
+        got = []
+
+        def grab():
+            began = time.time()
+            s, r, _ = start(key)
+            got.append((s, r.get("detail", ""), time.time() - began))
+        many = [threading.Thread(target=grab) for _ in range(8)]
+        for t in many:
+            t.start()
+        for t in many:
+            t.join()
+        if [s for s, _, _ in sorted(got)] != [202] + [429] * 7 or max(t for _, _, t in got) > 2 or any("50 jobs" not in d for s, d, _ in got if s == 429):
+            odd.append(got)
+    ok("8 个一起抢空出来的一件，30 次都正好一个派成", not odd, odd[:1] or "30 次")
+
+
+def case_late():
+    """Nobody starts it, or nobody answers it, for 24 hours."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
+    pc = Computer(home())
+    _, key, _ = add(pc)
+    app = P.app_token("dave@imbo.test")
+
+    def left(j):
+        return (datetime.datetime.fromisoformat(j["due_at"]) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+
+    def later(id, by):
+        sql(f"UPDATE jobs SET created_at = created_at - interval '{by}', due_at = due_at - interval '{by}' WHERE id = '{id}'")
+        time.sleep(3)
+        return job(key, id)
+    id, actor = begin(pc, key)
+    pc.report(id, actor, "ask", "spend", question="Buy?")
+    secs, j = left(job(key, id)), later(id, "23 hours 59 minutes")
+    ok("问了本人，给 24 小时；差一分钟满的时候还在等", 86380 < secs <= 86400 and j["state"] == "waiting", f"{secs:.0f} 秒 {j['state']}")
+    j = later(id, "1 minute")
+    ok("满了没人答：过期，写的是没人回答，会话关掉", (j["state"], j.get("error")) == ("expired", "no_answer") and pc.got("job_stop", id), f"{j['state']} {j.get('error')}")
+    s, r, _ = req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": 1, "allow": True, "content": {}})
+    ok("这时再答，说已经结束了", s == 409 and P.typ(r) == "/errors/request-closed" and not pc.got("job_answer", id, 1), f"{s} {r.get('detail')}")
+    pc.leave()
+    id = start(key)[1]["job"]["id"]
+    secs, j = left(job(key, id)), later(id, "23 hours 59 minutes")
+    ok("电脑不在，派的排着，也给 24 小时；差一分钟满的时候还排着", 86380 < secs <= 86400 and j["state"] == "queued", f"{secs:.0f} 秒 {j['state']}")
+    j = later(id, "1 minute")
+    ok("满了还没开始：过期，写的是一直没开始", (j["state"], j.get("error")) == ("expired", "never_started"), f"{j['state']} {j.get('error')}")
+    pc.connect()
+    ok("电脑这时回来，不再发给它", not pc.got("job", id, 3), "3 秒")
+
+
+def case_month():
+    """What is left of a job when it has been over for 30 days."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_CALLBACK_PRIVATE="1")
+    pc, at = Computer(home()), Address()
+    pid, key, _ = add(pc, callback=at.url)
+    app = P.app_token("dave@imbo.test")
+    subprocess.run([os.environ["S"], "dev", "seed", "--homes", f"{L}/extra", "--names", "dave,erin", "--contacts", "dave:erin"],
+                   check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
+    erin = P.app_token("erin@imbo.test")
+    pc.sessions[str(uuid.uuid4())] = "Plain one"
+    done = []
+    for n in range(2):
+        id, actor = begin(pc, key, key=f"k{n}", content={"input": {"n": n}, "schema": {"type": "object"}})
+        pc.report(id, actor, "ask", "delete", question="Delete it?", command="rm x")
+        req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": 1, "allow": True, "content": {"answer": "go"}})
+        pc.report(id, actor, "done", result={"n": n}, note="ok")
+        done.append((id, actor.split(":")[1]))
+    (old, _), (new, _) = done
+    at.wait(4)
+    kept = lambda i: sql("SELECT " + ", ".join(f"(SELECT count(*) FROM {t} WHERE {c} = '{i}')" for t, c in  # noqa: E731
+                                                (("jobs", "id"), ("job_contents", "job_id"), ("job_questions", "job_id"), ("job_calls", "job_id"))))
+    before = kept(old), kept(new)
+    sql(f"UPDATE jobs SET finished_at = now() - interval '30 days' + interval '1 hour' * (id = '{new}')::int WHERE finished_at IS NOT NULL")
+    # It looks for old ones as it starts, and every hour.
+    subprocess.run(["sh", P.ENV, "server"], check=True, capture_output=True)
+    pc.connect()
+    end = time.time() + 10
+    while kept(old)[0] != "0" and time.time() < end:
+        time.sleep(0.2)
+    gone = req("GET", f"/v1/jobs/{old}", key)[0], req("GET", f"/v1/programs/jobs/{old}", app)[0]
+    listed = [j["id"] for j in req("GET", "/v1/programs/jobs", app)[1]["jobs"]]
+    ok("结束满 30 天的：任务、材料、问答、结果和通知记录都删了，程序和本人都查不到", before[0] == "1|8|1|2" and kept(old) == "0|0|0|0" and gone == (404, 404) and old not in listed,
+       f"{before[0]} 变 {kept(old)}，查 {gone}")
+    ok("差一小时满的，一样没少", kept(new) == before[1] and job(key, new)["content"]["result"] == {"n": 1} and listed == [new], f"{before[1]} 变 {kept(new)}")
+    end = time.time() + 8
+    while time.time() < end:
+        mine = {a["session_id"] for a in req("GET", "/v1/agents", app)[1]["agents"] if a["online"]}
+        if len(mine) == 3:
+            break
+        time.sleep(0.2)
+    seen = [x["title"] for c in req("GET", "/v1/contacts", erin)[1]["contacts"] for x in c["sessions"]]
+    ok("那个会话还开着：本人的列表里有它，联系人仍看不到", {x for _, x in done} < mine and seen == ["Plain one"], f"本人有 {len(mine)} 个，联系人看到 {seen}")
+    s, b, _ = start(key, key="k0")
+    ok("程序和钥匙都在，用那件的 key 再派是新的一件", s == 202 and b["job"]["id"] != old and [p["id"] for p in req("GET", "/v1/programs", app)[1]["programs"]] == [pid], f"{s}")
+
+
 def case_keys():
     """What each kind of key opens, and what stays shut to it."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)
@@ -748,6 +878,28 @@ def case_address():
     calls = req("GET", f"/v1/programs/jobs/{id}", pc.token)[1]["job"]["calls"]
     ok("有了新的，旧的不再补送", kinds == ["job.waiting", "job.failed"] and calls[0]["state"] == "overtaken" and calls[1]["state"] == "delivered",
        f"{kinds} {[c['state'] for c in calls]}")
+    at.got.clear()
+    at.answers = [500] * 20
+    id, actor = begin(pc, key)
+    pc.report(id, actor, "done", result={"n": 2})
+    waits = []
+    for n in range(1, 21):
+        end = time.time() + 15
+        while (now := sql(f"SELECT attempts, round(extract(epoch FROM next_at - now())) FROM job_calls WHERE job_id = '{id}'").split("|"))[0] != str(n) and time.time() < end:
+            time.sleep(0.1)
+        waits.append(now[1] and int(now[1]))
+        # The next try comes now, not then.
+        sql(f"UPDATE job_calls SET next_at = now() WHERE job_id = '{id}' AND next_at IS NOT NULL")
+    plan = [5, 30, 120, 600, 1800] + [7200] * 14
+    ok("一直没收下：隔 5 秒、30 秒、2、10、30 分钟，之后每 2 小时再送，加起来约 29 小时", waits[-1] == "" and all(w - 2 <= g <= w for w, g in zip(plan, waits)), str(waits))
+    time.sleep(3)
+    call = req("GET", f"/v1/programs/jobs/{id}", app)[1]["job"]["calls"][-1]
+    ok("送满 20 次就放弃，都是同一个编号，本人看得到为什么", len(at.got) == 20 and len({h.get("webhook-id") for _, h, _ in at.got}) == 1
+       and (call["state"], call["attempts"], call["error"]) == ("given_up", 20, "answered 500"), f"收到 {len(at.got)} 次 {call}")
+    ok("结果还能来取", job(key, id)["content"]["result"] == {"n": 2}, job(key, id)["state"])
+    id, actor = begin(pc, key)
+    pc.report(id, actor, "done", result={"n": 3})
+    ok("地址好了，下一件照常送到", at.wait(21)[20:] == ["job.done"] and json.loads(at.got[-1][2])["data"]["id"] == id, f"共收到 {len(at.got)} 次")
 
 
 def private_refused(pc):

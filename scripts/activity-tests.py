@@ -8,7 +8,7 @@ of a session: busy with what, idle since when, waiting at the computer.
 The daemon is the real one. Claude Code is played the way ask-tests.py does,
 Codex is real with a played model (codex-ask-tests.py). Writes its lines to
 docs/test-runs/<run>-activity-<case>.txt; exits 1 when any step failed.
-About a minute and a half.
+About three minutes.
 """
 
 import datetime
@@ -224,6 +224,37 @@ def case_claude():
     dump = subprocess.run(["pg_dump", "--data-only", f"postgres://postgres@127.0.0.1:{port}/postgres"], capture_output=True, text=True)
     ok("服务端的数据库和日志里没有这些字", dump.returncode == 0 and "支付重构" in dump.stdout and "AddressForm" not in dump.stdout
        and "AddressForm" not in open(P.LOG, errors="replace").read(), dump.stderr)
+
+
+def case_away():
+    """The computer's connection breaks, and comes back by itself."""
+    A.up()
+    app = P.app_token("alice@imbo.test")
+    x, y = A.Session(), A.Session("查日志", folder="logs")
+    uses(x, "Edit", file_path=f"{x.folder}/AddressForm.tsx", old_string="a", new_string="b")
+    y.state("idle")
+    busy, _ = sees(app, x.id, "busy", step("edit", "AddressForm.tsx"))
+    A.until(lambda: agent(app, y.id).get("state_at") and not agent(app, y.id).get("state"))
+    both = lambda: [agent(app, s.id) for s in (x, y)]  # noqa: E731
+    was = both()
+    ok("一个会话在改文件，一个闲着", busy and at(was[1]) == (None,) * 3 and was[1].get("state_at"), [at(a) for a in was])
+    me = Live(app)
+    # Another connection takes its place and goes; the daemon tries again after 30 seconds.
+    S = load("spawn")
+    before = S.connects()
+    S.Silent("alice").leave()
+    began = time.time()
+    A.until(lambda: not any(a["online"] for a in both()), 10)
+    took, d = time.time() - began, both()
+    ok("连接一断，两个会话都不在线，在做什么、从什么时候起马上都没了", took < 3 and all(not a["online"] and at(a) == (None,) * 3 and "state_at" not in a for a in d),
+       [round(took, 1), [at(a) for a in d]])
+    f = me.frames(1)
+    ok("开着的手机当时就收到，知道要重取列表", {"type": "changed", "area": "agents"} in f, f)
+    A.until(lambda: S.connects() > before, 45)
+    A.until(lambda: all(a["online"] and a.get("state_at") for a in both()))
+    d = both()
+    ok("电脑自己连回来，又都报上来，从什么时候起跟断开前一样", all(a["online"] for a in d) and [(at(a), a.get("state_at")) for a in d] == [(at(a), a["state_at"]) for a in was],
+       [(at(a), a.get("state_at")) for a in d])
 
 
 def case_codex():
