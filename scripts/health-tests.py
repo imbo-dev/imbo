@@ -56,6 +56,7 @@ def health():
     server = lambda: P.call("GET", "/v1/admin/stats", cookie=cookie["carol"])[1]["server"]
     built = subprocess.run([os.environ["S"], "--version"], capture_output=True, text=True).stdout.split()[-1]
     well = {"status": "ok", "name": "imbo-server", "version": built, "db": "ok", "needs_attention": False}
+    C.until(lambda: server()["computers_online"] >= 3, 30)  # they come back after the restart
     h, f = public(), server()
     ok("anyone hears how it is, no figures", h == well, h)
     ok("an admin sees the figures", {"computers_online", "stuck_deliveries", "backup_age_h", "disk_free_pct", "over"} <= set(f) and f["over"] == [] and f["backup_age_h"] == 1.0 and f["computers_online"] >= 3 and "billing_webhook_errors_24h" not in f, f)
