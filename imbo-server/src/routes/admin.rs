@@ -670,6 +670,7 @@ pub async fn stats(State(st): State<St>) -> ApiResult<Json<StatsResponse>> {
         paid,
         messages_today,
         days,
+        server: super::health::figures(&st).await?,
     }))
 }
 

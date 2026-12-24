@@ -271,6 +271,14 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
             .bind(me)
             .fetch_all(&mut *tx)
             .await?;
+    // Replies to his messages stay, without the passages of his they quote.
+    sqlx::query(
+        "UPDATE messages r SET quote_text = NULL FROM messages m
+         WHERE m.from_account = $1 AND r.quote = m.id AND r.quote_text IS NOT NULL",
+    )
+    .bind(me)
+    .execute(&mut *tx)
+    .await?;
     // Others' messages to one of his sessions stay, without the session.
     sqlx::query(
         "UPDATE messages SET to_agent_id = NULL
