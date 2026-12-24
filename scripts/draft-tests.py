@@ -585,9 +585,11 @@ def handed():
         mac.opens(f"{w}1")
         sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, 'member')", g, A[w])
         topics.append(opened(main, w, f"{w}1"))
+    gap = 0.004  # how long after the ask the computer goes: it closes in on the moment the two meet, however slow the machine
     for n in range(18):
         w, mac, t = (x[n % 2] for x in (who, macs, topics))
-        (r, _), _ = C.together(lambda: (time.sleep(0.003), draft(w, t))[1], lambda: (time.sleep(n // 2 / 1000), mac.leave()), spread=0)
+        (r, _), _ = C.together(lambda: (time.sleep(0.003), draft(w, t))[1], lambda: (time.sleep(gap), mac.leave()), spread=0)
+        gap *= 0.6 if r[0] == 201 else 1.6
         time.sleep(0.1)
         mac.connect()
         v = seen(w, t) if r[0] != 201 else over(w, t, r[1]["draft"]["id"])

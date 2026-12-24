@@ -326,11 +326,11 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     }
     let opens = spawn::Opens::new(d, a.id(), &folder.path);
     d.jobs.lock().unwrap().unnamed.insert(o.job_id, opens);
-    let launched = a.launch_quiet(&folder).await;
-    let q = {
+    let launched = spawn::quiet(d, a, &folder).await;
+    let (q, opening) = {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.unnamed.remove(&o.job_id);
-        let q = launched.map_err(no)?;
+        let (q, opening) = launched.map_err(no)?;
         let held = Held {
             tool: place.tool,
             folder: folder.clone(),
@@ -347,8 +347,9 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
         };
         jobs.held.insert(o.job_id, held);
         jobs.change(o.job_id, |_| ());
-        q
+        (q, opening)
     };
+    opening.over();
     let session = spawn::online(d, a, &q.session_id)
         .await
         .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds.".into()))?;
@@ -384,16 +385,7 @@ async fn close(d: D, id: Uuid) {
             break;
         }
     }
-    for _ in 0..3 {
-        match a.close(&h.folder, &h.session).await {
-            Ok(()) => {
-                info!(session = %h.session, "job session closed");
-                break;
-            }
-            Err(e) => warn!(session = %h.session, error = %e, "job session not closed"),
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
+    spawn::shut(a, &h.folder, &h.session).await;
     // One the server never heard of stays unheard of until it is gone.
     let until = Instant::now() + Duration::from_secs(15);
     let key = (h.tool, h.session);

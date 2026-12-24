@@ -230,8 +230,11 @@ IMBO_HOST = "codex"
     took = lambda: next((x for x in P.ANSI.sub("", open(f"{L}/bob/daemon.log").read()).splitlines() if "delivered into Codex session" in x and s in x), "")
     x = until(took, 10)
     check("779", 5, "it goes in as a new turn", c == 0 and 'how="start"' in x, (out, x))
-    r = subprocess.run([*RPC, home, "thread/turns/list", json.dumps({"threadId": s, "limit": 1})], capture_output=True, text=True).stdout
-    first = next((i["content"][0]["text"] for i in json.loads(r)["result"]["data"][0]["items"] if i["type"] == "userMessage"), "")
+
+    def said():
+        r = subprocess.run([*RPC, home, "thread/turns/list", json.dumps({"threadId": s, "limit": 1})], capture_output=True, text=True).stdout
+        return next((i["content"][0]["text"] for i in json.loads(r)["result"]["data"][0]["items"] if i["type"] == "userMessage"), "")
+    first = until(said, 10)  # Codex writes the message down a moment after it takes the turn
     check("779", 6, "the turn starts with who it is from", first.startswith("[from alice") and "PING-779" in first, first[:200])
     server.terminate()
     server.wait()

@@ -343,7 +343,11 @@ impl Adapter for Opencode {
         })
     }
 
-    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+    fn launch_quiet<'a>(
+        &'a self,
+        folder: &'a Folder,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let service = spawn::serve().await?;
             let opencode = program().ok_or("opencode isn't on this computer.")?;

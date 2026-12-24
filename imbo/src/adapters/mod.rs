@@ -643,12 +643,22 @@ pub trait Adapter: Send + Sync {
     }
 
     /// Open a new session without a terminal, on computers with no Herdr
-    /// Core.
-    fn launch_quiet<'a>(&'a self, _folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+    /// Core. `key` names this one opening.
+    fn launch_quiet<'a>(
+        &'a self,
+        _folder: &'a Folder,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(std::future::ready(Err(format!(
             "Opening {} needs Herdr Core on this computer.",
             self.name()
         ))))
+    }
+
+    /// The session a `launch_quiet` opened that a daemon which stopped
+    /// meanwhile never heard of.
+    fn half_open<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(None))
     }
 
     /// Whether `launch_quiet` works; programs' jobs open no other way.

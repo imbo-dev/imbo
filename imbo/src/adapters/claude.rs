@@ -380,28 +380,43 @@ impl Adapter for Claude {
     }
 
     /// `claude --bg` picks the session's ID itself and prints its start.
-    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+    fn launch_quiet<'a>(
+        &'a self,
+        folder: &'a Folder,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
-            let f = folder.clone();
+            let (f, key) = (folder.clone(), key.to_string());
             let text = tokio::task::spawn_blocking(move || {
-                background(
-                    &f.config,
-                    &f.path,
-                    &plugin_args(),
-                    &uuid::Uuid::new_v4().to_string(),
-                )
+                background(&f.config, &f.path, &plugin_args(), &key)
             })
             .await
             .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
-            let short = text
-                .lines()
-                .find_map(|l| l.strip_prefix("backgrounded · "))
-                .and_then(|l| l.split_whitespace().next())
-                .ok_or("Claude Code opened it but didn't say which session it is.")?;
+            let short =
+                opened(&text).ok_or("Claude Code opened it but didn't say which session it is.")?;
             Ok(Quiet {
                 session_id: short.into(),
                 attach: format!("claude attach {short}"),
             })
+        })
+    }
+
+    /// `claude --bg` goes on without the daemon that ran it, and says which
+    /// session it is in its output file.
+    fn half_open<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let log = output(key);
+            let until = std::time::Instant::now() + OPENS_WITHIN;
+            let short = loop {
+                let text = std::fs::read_to_string(&log).ok()?;
+                let short = opened(&text).map(String::from);
+                if short.is_some() || std::time::Instant::now() > until {
+                    break short;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            let _ = std::fs::remove_file(&log);
+            short
         })
     }
 
@@ -1446,14 +1461,28 @@ fn project_dir(path: &Path) -> String {
         .collect()
 }
 
+/// `claude --bg` hands a session to the background service within this time.
+const OPENS_WITHIN: Duration = Duration::from_secs(20);
+
+/// The output file of the `claude --bg` called `label`.
+fn output(label: &str) -> PathBuf {
+    crate::paths::Home::resolve()
+        .state()
+        .join(format!("wake-{label}.log"))
+}
+
+/// The start of the ID of the session `claude --bg` said it opened.
+fn opened(text: &str) -> Option<&str> {
+    let said = text.lines().find_map(|l| l.strip_prefix("backgrounded · "));
+    said?.split_whitespace().next()
+}
+
 /// Run `claude --bg` with `args` in `cwd` and return what it printed, once it
 /// has handed the session to Claude Code's background service. `label` names
 /// its output file.
 fn background(dir: &Path, cwd: &Path, args: &[String], label: &str) -> Result<String, String> {
     let claude = claude_bin().ok_or("Claude Code isn't installed where Imbo can find it.")?;
-    let log = crate::paths::Home::resolve()
-        .state()
-        .join(format!("wake-{label}.log"));
+    let log = output(label);
     let out = std::fs::File::create(&log).map_err(|e| format!("Imbo couldn't open it: {e}"))?;
     let err = out
         .try_clone()
@@ -1473,7 +1502,7 @@ fn background(dir: &Path, cwd: &Path, args: &[String], label: &str) -> Result<St
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() < Duration::from_secs(20) => {
+            Ok(None) if start.elapsed() < OPENS_WITHIN => {
                 std::thread::sleep(Duration::from_millis(200))
             }
             _ => {

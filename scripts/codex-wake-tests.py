@@ -258,13 +258,17 @@ def case_missed():
     C.asleep(s.id, 80)
     alice.send(s.id, "missed-contact")
     ok("刚卸掉时联系人发的不叫醒", until(lambda: not s.view()["online"], 12) is not None and not s.view().get("wake") and wakes() == 0, f"叫醒 {wakes()} 次")
-    s.send("missed-2")
-    until(lambda: heard("missed-2"), 40)
-    C.asleep(s.id, 80)
-    now = s.view()["online"]
+    for n in range(3):  # on a busy computer Imbo may see it first
+        s.send(f"missed-2-{n}")
+        until(lambda: heard(f"missed-2-{n}"), 40)
+        C.asleep(s.id, 80)
+        if now := s.view()["online"]:
+            break
+        until(lambda: not s.view()["online"], 12)
+    before = wakes()
     s.send("missed-3")
-    ok("刚卸掉、手机上还显示在线时，手机发一条", now, f"online={now}")
-    ok("会话离线后自己又上线", (t := until(lambda: wakes() == 2 and s.view()["online"], 30)) is not None, f"{t} 秒，叫醒 {wakes()} 次")
+    ok("刚卸掉、手机上还显示在线时，手机发一条", now, f"online={now}，第 {n + 1} 次赶上")
+    ok("会话离线后自己又上线", (t := until(lambda: wakes() == before + 1 and s.view()["online"], 30)) is not None, f"{t} 秒，又叫醒 {wakes() - before} 次")
     ok("这条送到，只送一次", (t := until(lambda: heard("missed-3"), 45)) is not None and heard("missed-3") == 1, f"{t} 秒，{heard('missed-3')} 次")
 
 

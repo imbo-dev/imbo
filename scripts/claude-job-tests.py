@@ -17,6 +17,7 @@ Lines go to docs/test-runs/<run>-tc-job-NNN.txt; exits 1 when any step
 failed. About four minutes in all.
 """
 
+import contextlib
 import glob
 import http.server
 import importlib.util
@@ -196,8 +197,12 @@ def sessions():
 
 
 def held():
-    """The jobs on this computer: {id: what is kept of it}."""
-    return {os.path.basename(f)[:-5]: json.load(open(f)) for f in glob.glob(f"{L}/bob/state/jobs/*.json")}
+    """The jobs on this computer: {id: what is kept of it}. One that ends meanwhile takes its file away."""
+    kept = {}
+    for f in glob.glob(f"{L}/bob/state/jobs/*.json"):
+        with contextlib.suppress(FileNotFoundError):
+            kept[os.path.basename(f)[:-5]] = json.load(open(f))
+    return kept
 
 
 def session(id):
@@ -454,6 +459,22 @@ def tc017():
     j = over(key, id)
     time.sleep(12)
     check("017", 5, "killed while it opens the session: done, no session left", n(j) == ("done", 3) and not sessions(), (n(j), sessions()))
+
+    # A claude that takes its time to end once the session is open.
+    slow, real, open_ = f"{L}/slow", shutil.which("claude", path=C.ENV["PATH"]), f"{L}/slow/opened"
+    os.makedirs(slow, exist_ok=True)
+    with open(f"{slow}/claude", "w") as f:
+        f.write(f'#!/bin/sh\n"{real}" "$@"; r=$?\n[ "$1" = --bg ] && {{ touch {open_}; sleep 5; }}\nexit $r\n')
+    os.chmod(f"{slow}/claude", 0o755)
+    C.ENV["PATH"] = f"{slow}:{C.ENV['PATH']}"
+    C.woken()
+    C.ENV["PATH"] = C.ENV["PATH"].removeprefix(f"{slow}:")
+    id = go(2, 5)
+    named = C.until(lambda: os.path.exists(open_), 30, 0.05)
+    C.woken(signal.SIGKILL)
+    j = over(key, id)
+    none = C.until(lambda: not sessions(), 30, 1)
+    check("017", 7, "killed with the session open and not known here yet: done, no session left", named and n(j) == ("done", 5) and none, (bool(named), n(j), sessions()))
 
     id = go(5, 4)
     state(key, id, "working")

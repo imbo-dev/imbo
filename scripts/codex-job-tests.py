@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -120,6 +121,7 @@ def up(**env):
 model = "fake"
 model_provider = "fake"
 approval_policy = "never"
+check_for_update_on_startup = false
 [model_providers.fake]
 name = "fake"
 base_url = "http://127.0.0.1:{MODEL.server_port}/v1"
@@ -184,7 +186,7 @@ def ask(key):
     """A job that waits for its owner: (id, session)."""
     id = J.start(key, "ASK", content={"schema": SCHEMA})[1]["job"]["id"]
     j = J.until(key, id, lambda j: j.get("state") == "waiting", 60)
-    ok("会话停下来问本人", j["state"] == "waiting", j["state"])
+    ok("会话停下来问本人", j["state"] == "waiting", f"{j['state']} {j.get('error') or ''}")
     return id, held(id)["session"]
 
 
@@ -209,7 +211,7 @@ def case_work():
     def over(task):
         return J.until(key, J.start(key, task, content={"schema": SCHEMA})[1]["job"]["id"], lambda j: j.get("finished_at"), 60)
     j = over("HAND IN 7")
-    ok("交活", (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j['content'].get('result')}")
+    ok("交活", (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j.get('error') or ''} {j['content'].get('result')}")
     j = over("BAD")
     ok("格式不对，退回一次再交", (j["state"], j["rejections"], j["content"].get("result")) == ("done", 1, {"n": 5}), f"{j['state']} 退回 {j['rejections']} 次 {j['content'].get('result')}")
     id, _ = ask(key)
@@ -257,6 +259,28 @@ def case_server():
     ok("Codex 的后台服务停了", not codex("thread/loaded/list").get("result"), "")
     ok("本人回答", (c := say_yes(app, id)) == 200, c)
     goes_on(key, id)
+
+
+def case_busy():
+    """Codex's server has started and says nothing for the next eight seconds, as on a busy computer: the job opens all the same, in one session."""
+    slow, real = f"{L}/slow", shutil.which("codex")
+    key, app = up(PATH=f"{slow}:{os.environ['PATH']}")
+    os.makedirs(slow)
+    open(f"{slow}/codex", "w").write(f"""#!/bin/sh
+"{real}" "$@"; rc=$?
+if [ "$1 $2 $3" = "app-server daemon start" ] && mkdir "{slow}/once" 2>/dev/null; then
+  pid=$(sed 's/[^0-9]*\\([0-9]*\\).*/\\1/;q' "{CODEX}/app-server-daemon/daemon.pid")
+  kill -STOP $pid; (sleep 8; kill -CONT $pid) >/dev/null 2>&1 &
+fi
+exit $rc
+""")
+    os.chmod(f"{slow}/codex", 0o755)
+    id = J.start(key, "HAND IN 7", content={"schema": SCHEMA})[1]["job"]["id"]
+    j = J.until(key, id, lambda j: j.get("finished_at"), 60)
+    ok("Codex 忙得 8 秒不出声，活照样开、照样交", os.path.exists(f"{slow}/once") and (j["state"], j["content"].get("result")) == ("done", {"n": 7}), f"{j['state']} {j.get('error') or ''} {j['content'].get('reason') or j['content'].get('result')}")
+    time.sleep(3)
+    n = sum(len((codex("thread/list", archived=a).get("result") or {}).get("data", [])) for a in (False, True))
+    ok("只开了一个会话", n == 1, n)
 
 
 def case_gone():

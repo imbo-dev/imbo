@@ -427,6 +427,63 @@ def case_card():
     ok("卡片收了、终端里还问着：还是同一问，2.0 手机这时才响，1.x 不再响", now == "waiting" and "ask_id" not in q and rung(there, a) == before + 2, f"{now} 多响 {rung(there, a) - before} 次")
 
 
+def case_push():
+    """What the owner's phones are told while a job waits: whose, in which words, and nothing of the job itself."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_PUSH_LOG_ONLY="1")
+    pc = Computer(home())
+    pid, key, _ = add(pc, "报错监控")
+    app = P.app_token("dave@imbo.test")
+    me = req("GET", "/v1/me", app)[1]["account"]["id"]
+    for who, name, locale in (("dave", "zh", "zh-Hans"), ("dave", "en", "en"), ("bob", "bob", "zh-Hans")):
+        token = app if name == "zh" else P.app_token(f"{who}@imbo.test")
+        assert req("PUT", "/v1/app/push", token, {"push_token": f"ExponentPushToken[push-{name}]", "locale": locale})[0] < 300
+    read = 0
+
+    def told():
+        """What went to Expo since the last look: to the owner or not, and the note."""
+        nonlocal read
+        time.sleep(1)
+        lines = [l for l in open(P.LOG, errors="replace") if 'event="push_logged"' in l]
+        lines, read = lines[read:], len(lines)
+        return [(f"account_id={me} " in l, json.JSONDecoder().raw_decode(l, l.index(" expo=") + 6)[0]) for l in lines]
+
+    def both(notes, zh, en, data):
+        return (sorted(n["body"] for _, n in notes) == sorted((zh, en))
+                and all(mine and (n["title"], n["data"]) == ("报错监控", data) for mine, n in notes))
+
+    id, actor = begin(pc, key)
+    for n, (about, zh, en) in enumerate((
+            ("send_out", "想往外发文件或数据，等你点头。", "Wants to send files or data out. Waiting for your OK."),
+            ("delete", "想删东西，等你点头。", "Wants to delete something. Waiting for your OK."),
+            ("spend", "想花钱，等你点头。", "Wants to spend money. Waiting for your OK."),
+            ("production", "想动线上环境，等你点头。", "Wants to change production. Waiting for your OK."),
+            ("other", "有个问题等你回答。", "Has a question for you.")), 1):
+        pc.report(id, actor, "ask", about, question=f"Secret question {about}", command="rm secret")
+        notes = told()
+        ok(f"问 {about}：两台手机各一条，一中一英，不带原文", both(notes, zh, en, {"program_id": pid, "job_id": id}) and "ecret" not in str(notes), notes)
+        req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": n, "allow": True})
+        told()
+    pc.send({"type": "job_stuck", "job_id": id, "content": {"question": "Claude Code: approve Bash"}})
+    notes = told()
+    ok("工具停在电脑上：两台各一条，要人去电脑前", both(notes, "卡在电脑上了，要你去电脑前处理。", "Needs you at the computer.", {"program_id": pid, "job_id": id}), notes)
+    mac = {"platform": "macos", "device": {"name": "Mac", "platform": "macos", "os": "macOS 27.2", "client_version": "2.0.0"}}
+    _, mac, _ = P.sign_in("dave@imbo.test", "/v1/app/session", mac, False)
+    path = f"/v1/programs/{pid}"
+    told()
+    req("PATCH", path, mac["token"], {"access": "full"})
+    notes = told()
+    ok("在桌面端升档：两台各一条，不带活", both(notes, "现在做事不再先问你。这是在电脑上改的，不是你改的就马上调回去。",
+       "No longer asks you first. This was set on a computer; if it wasn't you, set it back now.", {"program_id": pid}), notes)
+    req("PATCH", path, mac["token"], {"access": "ask_first"})
+    req("PATCH", path, app, {"access": "full"})
+    req("PATCH", path, app, {"access": "ask_first"})
+    notes = told()
+    ok("降档，和在 App 里升档：一条也没有", not notes, notes)
+    read = 0
+    everything = told()
+    ok("别的账号那台手机一条也没有", len(everything) == 14 and all(mine for mine, _ in everything), len(everything))
+
+
 def case_results():
     """What doesn't fit, what is given up, what can't be opened."""
     P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN)

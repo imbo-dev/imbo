@@ -37,8 +37,8 @@ impl Adapter for CmdCode {
         "Command Code"
     }
 
-    /// The mod gives the MCP server the session; Command Code gives it to
-    /// shell commands.
+    /// The mod gives the MCP server the session. Command Code doesn't give
+    /// it to shell commands.
     fn session(&self, _meta: &[&Map<String, Value>]) -> Option<String> {
         env("COMMANDCODE_SESSION_ID")
     }

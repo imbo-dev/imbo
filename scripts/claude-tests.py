@@ -39,7 +39,7 @@ P = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(P)
 L, OUT, check = P.L, P.OUT, P.check
 REAL = bool(os.environ.get("KEEP_ANTHROPIC_AUTH_TOKEN"))
-TMUX = ["tmux", "-L", f"imbo-cc-{P.PORT}"]
+TMUX = ["tmux", "-L", f"imbo-cc-{P.PORT}", "-f", f"{L}/tmux.conf"]
 WORK = os.path.realpath(L) + "/work"
 CONFIG = f"{L}/claude"
 PLUGIN = "mcp__plugin_imbo_imbo__"
@@ -143,6 +143,8 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 def sign_in():
     """The variables every `claude` here runs with."""
+    # Or tmux goes as its last window closes, and a window opened that moment isn't.
+    open(f"{L}/tmux.conf", "w").write("set -g exit-empty off\n")
     if REAL:
         signed = P.gateway()
     else:
@@ -369,6 +371,7 @@ def tc022():
     code, said = P.imbo("alice", "send", "bob/T22 联调", "收到请回复 PONG-22")
     check("022", 2, "sent to one session while it works", going and code == 0 and "1 session" in said, said)
     got = inbox("alice", "PONG-22", limit=60)
+    until(lambda: any(k == "gets" and "went to alice's inbox" in t for k, t in record(s)), 10)  # what the tool answered is on record a moment after alice has it
     all_ = list(record(s))
     at = next((i for i, (k, t) in enumerate(all_) if k == "told" and "PONG-22" in t), None)
     sent = next((i for i, (k, t) in enumerate(all_) if k == "calls" and "__send" in t and "PONG-22" in t), None)

@@ -7,9 +7,9 @@ minute later, and from then on it is offline and its messages wait.
 
 The Codex, the model and the computer are those of codex-job-tests.py, with
 Codex's minute set to 8 seconds. An open window is a client that stays
-connected to the session. Lines go to
-docs/test-runs/<run>-codex-messages-<case>.txt; exits 1 when any step failed.
-About two minutes.
+connected to the session; `window` opens real ones in tmux and waits the real
+minute. Lines go to docs/test-runs/<run>-codex-messages-<case>.txt; exits 1
+when any step failed. About four minutes.
 """
 
 import glob
@@ -249,6 +249,40 @@ def case_busy():
     t = until(lambda: alice.arrived(m) and heard("busy-4"), 45)
     ok("再打开，上次没做完的那轮不算忙，信送到了", t is not None and heard("busy-4") == 1, f"{t} 秒，{how(m, 'busy-4')}")
     tmux("kill-session", "-t", "w")
+
+
+def case_window():
+    """The same with Codex as it comes: a real window, closed, and a real minute."""
+    spec = importlib.util.spec_from_file_location("codextests", os.path.join(HERE, "codex-tests.py"))
+    X = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(X)
+    C.up()
+    config = f"{C.CODEX}/config.toml"
+    kept = [x for x in open(config) if not x.startswith("thread_unload_delay_secs")]
+    open(config, "w").writelines(kept)
+    subprocess.run(["codex", "app-server", "daemon", "start"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=30)
+    alice = Alice()
+    s = X.opened()
+    X.typed("CALL")
+    ok("真的窗口，会话用过 Imbo，对方看到在线", until(lambda: alice.online(s), 15) is not None, alice.online(s))
+    time.sleep(70)
+    m = alice.send(s, "open-1")
+    took = until(lambda: alice.arrived(m) and "open-1" in X.screen() and heard("open-1"), 10)
+    ok("窗口开着闲了 70 秒，还在线，发的消息出现在窗口里", alice.online(s) is True and took is not None and heard("open-1") == 1, f"{alice.online(s)} {took} 秒")
+    time.sleep(5)
+    X.closed()
+    began = time.time()
+    time.sleep(40)
+    still = alice.online(s)
+    gone = until(lambda: alice.online(s) is False, 50) is not None and round(time.time() - began)
+    ok("关掉窗口，满一分钟才离线", still is True and gone and 55 <= gone <= 80, f"40 秒时 {still}，{gone} 秒时离线")
+    m = alice.send(s, "closed-1")
+    time.sleep(15)
+    ok("离线后发的先等着", not alice.arrived(m) and not heard("closed-1") and queued(s) == 0, f"{alice.arrived(m)} {heard('closed-1')} 次")
+    X.tmux("new-session", "-d", "-s", "w", "-x", "150", "-y", "50", "-c", C.WORK, f"codex resume {s}")
+    took = until(lambda: alice.arrived(m) and "closed-1" in X.screen() and heard("closed-1"), 40)
+    ok("在窗口里接着开这个会话，消息送到，只送一次", took is not None and heard("closed-1") == 1 and alice.online(s) is True, f"{took} 秒，{heard('closed-1')} 次，在线 {alice.online(s)}")
+    X.closed()
 
 
 def main():

@@ -34,6 +34,10 @@ use crate::paths::{Home, exe, user_home};
 use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// What someone waits for, a session opened or a job handed over, isn't given
+/// up on before this: on a busy computer Codex's server is that slow to start
+/// and to answer.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A session seen only through its own tool calls stays online this long:
 /// nothing tells when it closes.
 const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
@@ -338,7 +342,11 @@ impl Adapter for Codex {
     }
 
     /// A thread begun in the app-server itself.
-    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+    fn launch_quiet<'a>(
+        &'a self,
+        folder: &'a Folder,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let mut rpc = serve(&folder.config).await?;
             let r = rpc
@@ -1093,6 +1101,9 @@ const CONFIG: &str = "config.toml";
 
 /// Add Imbo's MCP server in the `CODEX_HOME` `dir`.
 fn add_server(home: &Home, codex: &Path, dir: &Path) -> Result<(), String> {
+    // Codex makes `~/.codex` the first time it runs, but turns down a
+    // `CODEX_HOME` that isn't there.
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let run = |args: &[&str]| {
         run_in(codex, args, |cmd| {
             cmd.env("CODEX_HOME", dir);
@@ -1191,23 +1202,33 @@ pub fn socket_path(home: &Path) -> PathBuf {
 pub struct Rpc {
     ws: WebSocketStream<UnixStream>,
     next: u64,
+    /// How long one answer may take.
+    within: Duration,
 }
 
 impl Rpc {
     pub async fn connect(home: &Path) -> Result<Self, String> {
+        Self::connect_within(home, CALL_TIMEOUT).await
+    }
+
+    async fn connect_within(home: &Path, within: Duration) -> Result<Self, String> {
         let path = socket_path(home);
         let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&path))
             .await
             .map_err(|_| "connect timed out".to_string())?
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let (ws, _) = tokio::time::timeout(
-            CALL_TIMEOUT,
+            within,
             tokio_tungstenite::client_async("ws://localhost/", stream),
         )
         .await
         .map_err(|_| "handshake timed out".to_string())?
         .map_err(|e| format!("handshake: {e}"))?;
-        let mut rpc = Rpc { ws, next: 1 };
+        let mut rpc = Rpc {
+            ws,
+            next: 1,
+            within,
+        };
         rpc.call(
             "initialize",
             json!({
@@ -1257,7 +1278,7 @@ impl Rpc {
             }
             Err("app-server closed the connection".to_string())
         };
-        tokio::time::timeout(CALL_TIMEOUT, wait)
+        tokio::time::timeout(self.within, wait)
             .await
             .map_err(|_| format!("{method} timed out"))?
     }
@@ -1489,11 +1510,11 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
         .env("PATH", crate::paths::path())
         .stdin(std::process::Stdio::null())
         .output();
-    tokio::time::timeout(Duration::from_secs(20), started)
+    tokio::time::timeout(SERVE_TIMEOUT, started)
         .await
         .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
         .map_err(|e| format!("Codex's server didn't start: {e}"))?;
-    Rpc::connect(home).await
+    Rpc::connect_within(home, SERVE_TIMEOUT).await
 }
 
 async fn queue(thread: &str, text: &str, home: &Path) -> Result<&'static str, String> {
