@@ -227,6 +227,8 @@ def measure():
         ("收了尾的话题", "GET", f"/v1/groups/{most}/topics?state=closed"),
         ("补 200 条新消息", "GET", f"/v1/messages?after={late}&limit=200"),
         ("从头补 200 条", "GET", "/v1/messages?after=0&limit=200"),
+        ("往回补 200 条，从最近", "GET", f"/v1/messages?before={MESSAGES}&limit=200"),
+        ("往回补 200 条，从中间", "GET", f"/v1/messages?before={MESSAGES // 2}&limit=200"),
         ("最大的频道：最新一页", "GET", f"/v1/conversations/{big}/messages?limit=50"),
         ("最大的频道：中间一页", "GET", f"/v1/conversations/{big}/messages?limit=50&before={middle}"),
         ("最大的话题：最新一页", "GET", f"/v1/conversations/{topic}/messages?limit=50"),
