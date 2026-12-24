@@ -46,7 +46,7 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let (mut handed, mut confirm) = (None, false);
+        let (mut handed, mut confirm, mut sending) = (None, false, None);
         let res = match serde_json::from_str::<LocalRequest>(&line) {
             Ok(LocalRequest::Shutdown) => {
                 let _ = w
@@ -91,12 +91,34 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
                     _ => super::asks::serve(&d, ask, lines, w).await,
                 };
             }
-            Ok(req) => {
+            Ok(mut req) => {
                 confirm = matches!(&req, LocalRequest::Call { confirm: true, .. });
-                match for_the_owner(&req, peer).await {
-                    Some(no) => no,
-                    None => handle(&d, req, &mut handed).await,
+                sending = d.sends.lock().unwrap().start(&mut req);
+                let answer = async {
+                    match for_the_owner(&req, peer).await {
+                        Some(no) => no,
+                        None => handle(&d, req, &mut handed).await,
+                    }
+                };
+                let mut res = match &sending {
+                    None => answer.await,
+                    Some(s) => {
+                        tokio::pin!(answer);
+                        tokio::select! {
+                            r = &mut answer => r,
+                            // Nobody asks the next thing before the answer:
+                            // whoever sent this is gone.
+                            _ = lines.next_line() => {
+                                d.sends.lock().unwrap().left(s);
+                                answer.await
+                            }
+                        }
+                    }
+                };
+                if let Some(s) = &sending {
+                    s.tell(&mut res);
                 }
+                res
             }
             Err(e) => LocalResponse::err(Problem::new(
                 ErrorCode::InvalidRequest,
@@ -106,6 +128,9 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
         let mut out = serde_json::to_vec(&res).unwrap_or_default();
         out.push(b'\n');
         let got = w.write_all(&out).await.is_ok();
+        if let Some(s) = sending {
+            d.sends.lock().unwrap().done(&s, &res, got);
+        }
         if let Some(h) = handed {
             let got = got && (!confirm || matches!(lines.next_line().await, Ok(Some(_))));
             h.done(&d, got);

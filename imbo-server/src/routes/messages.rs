@@ -541,6 +541,7 @@ pub async fn existing_result(
         terminal: terminal && mentioned.is_empty(),
         inactive_members: None,
         mentioned,
+        repeated: true,
     }))
 }
 
@@ -992,6 +993,7 @@ pub async fn finish(st: &St, c: &Caller, w: Written) -> ApiResult<SendResponse> 
         terminal: w.terminal,
         inactive_members: w.inactive_members,
         mentioned: w.mentioned,
+        repeated: false,
     })
 }
 

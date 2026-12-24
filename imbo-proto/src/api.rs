@@ -634,6 +634,9 @@ pub struct SendResponse {
     /// it instead (RULE-015). Not counted in `recipients`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned: Vec<AccountRef>,
+    /// The server had this message already, from the first time it was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
 }
 
 /// Who sent a message, as determined by the server.

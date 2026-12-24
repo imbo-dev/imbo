@@ -860,7 +860,7 @@ impl Imbo {
                 } else {
                     format!(" with {} file(s)", ids.len())
                 };
-                let text = match render::destination(&r.conversation) {
+                let mut text = match render::destination(&r.conversation) {
                     Some(there) => format!(
                         "Sent to {there}: message #{}{with}, {} receiving session(s){}.",
                         r.message_id,
@@ -892,6 +892,9 @@ impl Imbo {
                         }
                     }
                 };
+                if r.repeated {
+                    text = format!("{} {text}", render::REPEATED);
+                }
                 Ok((text, unread))
             }
             "inbox" => {

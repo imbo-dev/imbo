@@ -14,6 +14,10 @@ use imbo_proto::text::{strip_control, truncate_chars};
 use crate::files::{human_size, inner};
 use crate::mcp::local_offset;
 
+/// Under a send that the server had already (`SendResponse::repeated`).
+pub const REPEATED: &str =
+    "The one you sent before had arrived after all, so this didn't go out a second time.";
+
 /// "alice · Kando 主 Agent", plus " @ " and where it was said for messages
 /// that aren't direct.
 pub fn sender(m: &MessageView) -> String {

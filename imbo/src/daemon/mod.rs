@@ -14,6 +14,7 @@ pub mod jobs;
 mod link;
 pub mod listen;
 pub mod resume;
+mod sends;
 mod sessions;
 mod socket;
 pub mod spawn;
@@ -59,6 +60,7 @@ pub struct Daemon {
     /// the prompt hooks (API-LOCAL-003).
     pub nacked: Mutex<HashSet<Key>>,
     taking: Mutex<inbox::Taking>,
+    sends: Mutex<sends::Sends>,
     /// The server heard, or won't, of messages that arrived.
     told: Notify,
     /// Closed sessions being opened, each by one at a time.
@@ -94,6 +96,7 @@ impl Daemon {
             lost_acks: Mutex::new(HashSet::new()),
             nacked: Mutex::new(HashSet::new()),
             taking: Mutex::default(),
+            sends: Mutex::default(),
             told: Notify::new(),
             opening: Mutex::default(),
             uploads: Mutex::new(HashMap::new()),

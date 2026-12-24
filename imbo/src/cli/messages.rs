@@ -122,6 +122,9 @@ pub async fn send(
         1 => " with 1 file".into(),
         n => format!(" with {n} files"),
     };
+    if r.repeated {
+        println!("{}", ui::dim(render::REPEATED));
+    }
     match render::place(&r.conversation) {
         Some(place) => ui::ok_line(&format!(
             "Sent #{}{with} to {} {}  {}",
