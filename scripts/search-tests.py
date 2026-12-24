@@ -87,7 +87,9 @@ def finds():
     b = said("bob", c, "灰度的比例先放 5%", files=[upload("bob", "灰度计划.pdf"), upload("bob", "截图 1.PNG"), upload("bob", "huidu-demo.mp4")])
     t = do("POST", "/v1/temps", "bob", {"title": "碰头", "body": "那就灰度吧", "client_msg_id": cid(), "accounts": [A["alice"]]})["conversation"]["id"]
     m = find("alice", "灰度")
-    ok("every conversation I read, newest first", best(m)[-2:] == [b, dm] and len(best(m)) == 3 and m["messages"][0]["conversation"]["id"] == t and not m["has_more"], [best(m), t, b, dm])
+    h = m["messages"][0]["id"]
+    ok("every conversation I read, newest first", [x["id"] for x in m["messages"]] == [h, b, dm] and m["messages"][0]["conversation"]["id"] == t and not m["has_more"], m["messages"])
+    ok("the best of them where I say more", best(m) == [dm, h, b], best(m))
     m = find("alice", "huidu")
     ok("the letters before the pinyin", best(m)[0] == a and set(best(m)[1:]) >= {b, dm} and lit(m) == ["huidu"] and lit(m, best(m).index(dm)) == ["灰度"], best(m))
     m = find("alice", "hdfb")

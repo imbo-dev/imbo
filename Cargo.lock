@@ -1768,6 +1768,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "imbo-find",
  "imbo-proto",
  "lettre",
  "libc",
