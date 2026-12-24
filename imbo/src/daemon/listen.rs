@@ -308,13 +308,13 @@ pub async fn serve(
 /// waiting are dropped.
 async fn waiting_on_server(d: &D, key: &Key) -> Vec<MessageView> {
     let actor = format!("{}:{}", key.0, key.1);
-    let r = super::socket::call(d, "GET", "/v1/inbox", None, Some(actor)).await;
+    let mut r = super::socket::call(d, "GET", "/v1/inbox", None, Some(actor)).await;
     if !r.ok {
         return vec![];
     }
+    super::inbox::listed(d, &mut r.body, false);
     let messages: Vec<MessageView> = serde_json::from_value::<InboxResponse>(r.body)
-        .map(|i| super::inbox::waiting(d, i.items))
-        .map(|i| i.into_iter().map(|i| i.message).collect())
+        .map(|i| i.items.into_iter().map(|i| i.message).collect())
         .unwrap_or_default();
     if let Some(n) = NOTICES.lock().unwrap().get_mut(key) {
         n.retain(|id, _| messages.iter().any(|m| m.id == *id));

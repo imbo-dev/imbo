@@ -252,7 +252,10 @@ async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalR
                 vec![]
             };
             let send = method == "POST" && path == "/v1/messages";
-            let r = call(d, &method, &path, body, actor.clone()).await;
+            let mut r = call(d, &method, &path, body, actor.clone()).await;
+            if method == "GET" && matches!(&*path, "/v1/inbox" | "/v1/inbox?all=true") {
+                super::inbox::listed(d, &mut r.body, path.contains('?'));
+            }
             if r.ok && !sent.is_empty() {
                 super::files::forget(d, &sent);
             }

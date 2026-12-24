@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use imbo_proto::api::{InboxItem, ReceivedRequest};
+use imbo_proto::TOOL_TERMINAL;
+use imbo_proto::api::ReceivedRequest;
 use imbo_proto::local::LocalResponse;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -171,11 +172,28 @@ pub async fn settled(d: &D, actor: &str) {
     let _ = tokio::time::timeout(HEARD, wait).await;
 }
 
-/// Without what this computer handed over already.
-pub fn waiting(d: &D, items: Vec<InboxItem>) -> Vec<InboxItem> {
+/// A list of unread messages (API-016), as the server has it once it hears
+/// what this computer handed over already: read, so only with `all` in it.
+pub fn listed(d: &D, body: &mut Value, all: bool) {
+    let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // What the person takes is held for the account (`held_for`), not for the
+    // terminal in the list.
+    let person = d.creds().map(|c| Uuid::from_u128(c.account_id as u128));
     let handed = d.dedupe.lock().unwrap();
-    let new = |i: &InboxItem| !handed.contains(i.message.id, i.agent.id);
-    items.into_iter().filter(new).collect()
+    items.retain_mut(|i| {
+        let whose = match i["agent"]["tool"] == TOOL_TERMINAL {
+            true => person,
+            false => i["agent"]["id"].as_str().and_then(|a| a.parse().ok()),
+        };
+        let id = i["message"]["id"].as_i64();
+        let read = id.zip(whose).is_some_and(|(m, w)| handed.contains(m, w));
+        if read {
+            i["state"] = json!("delivered");
+        }
+        all || !read
+    });
 }
 
 #[cfg(test)]
@@ -204,6 +222,17 @@ mod tests {
     impl Server {
         fn answer(&self, path: &str, body: &str) -> Value {
             let mut taken = self.taken.lock().unwrap();
+            if path.starts_with("/v1/inbox?") || path == "/v1/inbox" {
+                let item = |(m, tool, agent): (i64, &str, u128)| {
+                    json!({
+                        "message": { "id": m },
+                        "agent": { "id": Uuid::from_u128(agent), "tool": tool },
+                        "state": "pending",
+                    })
+                };
+                let all = [(1, "terminal", 9), (2, "codex", 7), (3, "terminal", 9)];
+                return json!({ "items": all.map(item) });
+            }
             if path == "/v1/inbox/received" {
                 let r: ReceivedRequest = serde_json::from_str(body).unwrap();
                 taken.extend(r.message_ids);
@@ -378,6 +407,37 @@ mod tests {
         *server.loses.lock().unwrap() = None;
         assert_eq!(take(&d).await, Ok((vec![], 0)));
         until(|| server.taken.lock().unwrap().len() == 2).await;
+    }
+
+    #[tokio::test]
+    async fn what_was_just_shown_is_not_listed_as_waiting() {
+        let (d, _server) = computer("listed", Server::default()).await;
+        {
+            let mut handed = d.dedupe.lock().unwrap();
+            // To the person, whose terminal has an id of its own in the list,
+            // and to a session.
+            handed.add(1, Uuid::from_u128(1));
+            handed.add(2, Uuid::from_u128(7));
+        }
+        let list = async |path: &str| {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            tokio::spawn(socket::conn(d.clone(), theirs));
+            let mut mine = BufReader::new(mine);
+            let ask = json!({ "op": "call", "method": "GET", "path": path });
+            mine.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            mine.read_line(&mut line).await.unwrap();
+            let r: Value = serde_json::from_str(&line).unwrap();
+            let items = r["body"]["items"].as_array().unwrap().clone();
+            let one =
+                |i: &Value| format!("{} {}", i["message"]["id"], i["state"].as_str().unwrap());
+            items.iter().map(one).collect::<Vec<_>>()
+        };
+        assert_eq!(list("/v1/inbox").await, ["3 pending"]);
+        assert_eq!(
+            list("/v1/inbox?all=true").await,
+            ["1 delivered", "2 delivered", "3 pending"]
+        );
     }
 
     #[tokio::test]
