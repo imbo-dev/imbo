@@ -283,8 +283,8 @@ async fn handle(d: &D, req: LocalRequest) -> LocalResponse {
             Ok(c) => LocalResponse::ok(200, serde_json::to_value(c).unwrap_or_default(), None),
             Err(no) => cannot_resume(no),
         },
-        LocalRequest::FindTools => {
-            let found = super::tools::find(d).await;
+        LocalRequest::FindTools { quick } => {
+            let found = super::tools::find(d, quick).await;
             LocalResponse::ok(200, serde_json::to_value(found).unwrap_or_default(), None)
         }
         LocalRequest::ConnectTool { tool, more } => match adapters::get(&tool) {

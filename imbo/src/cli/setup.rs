@@ -327,7 +327,9 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
             _ => None,
         };
         a.disconnect(&home, bin.as_deref());
-        if bin.is_some() {
+        if let Some(how) = a.left(&home) {
+            ui::warn_line(&format!("{}: {how}", a.name()));
+        } else if bin.is_some() {
             ui::ok_line(&format!("{} disconnected", a.name()));
         }
     }

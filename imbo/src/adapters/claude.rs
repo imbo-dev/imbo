@@ -2,7 +2,7 @@
 //! token with the daemon; the daemon writes an auth line and a user line.
 //! The socket format is not in Claude Code's public docs (risk in DESIGN §28).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,9 +22,9 @@ use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft, Paste,
-    PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run, server_env,
+    Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
+    Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
+    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run, run_in, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -597,8 +597,9 @@ impl Adapter for Claude {
     /// lets its tools run without asking (ADR-013), and `crossSessionInbound`
     /// lets Imbo's messages in without asking (ADR-055).
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        super::remember_dir(DIRS, CONNECTED, &config_dir());
         add_plugin(home, bin)?;
-        let warning = allow_tools(true).and_then(|()| accept_inbound(home)).err().map(|e| {
+        let warning = allow_tools().and_then(|()| accept_inbound(home)).err().map(|e| {
             format!(
                 "Couldn't edit {} ({e})  {}",
                 tilde(&settings()),
@@ -613,12 +614,50 @@ impl Adapter for Claude {
         })
     }
 
+    /// Every directory's settings go first: a session opened in one that
+    /// still has the plugin on installs it again.
     fn disconnect(&self, home: &Home, bin: Option<&Path>) {
-        if let Some(bin) = bin {
-            remove_plugin(home, bin);
+        let dirs = imbo_dirs(home);
+        for dir in &dirs {
+            if let Err(e) = take_out(home, dir) {
+                warn!(dir = %dir.display(), error = %e, "couldn't edit the settings");
+            }
         }
-        let _ = allow_tools(false);
-        revert_inbound(home);
+        let Some(bin) = bin else { return };
+        let mut seen = HashSet::new();
+        for dir in dirs {
+            // Profile switchers link this folder to `~/.claude`'s.
+            if std::fs::canonicalize(dir.join("plugins")).is_ok_and(|p| seen.insert(p)) {
+                remove_plugin(home, bin, &dir);
+            }
+        }
+    }
+
+    fn left(&self, home: &Home) -> Option<String> {
+        let market = marketplace_name(home);
+        let has = |file: &PathBuf| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            without_imbo(&text, &market, false)
+                .map_or_else(|_| text.contains(CLAUDE_RULE), |new| new.is_some())
+        };
+        let files = imbo_dirs(home).into_iter().map(|d| d.join("settings.json"));
+        let files: Vec<String> = files.filter(has).map(|f| tilde(&f)).collect();
+        // The mark of a file goes once it could be edited.
+        let inbound = if inbound_marker(home).exists() {
+            format!(", \"{INBOUND}\"")
+        } else {
+            String::new()
+        };
+        (!files.is_empty()).then(|| {
+            format!(
+                "Imbo is still in {}  {}",
+                files.join(", "),
+                ui::dim(format!(
+                    "delete \"imbo@{market}\", \"{market}\" under {}, \"{CLAUDE_RULE}\"{inbound} there",
+                    PLUGIN_KEYS[1]
+                ))
+            )
+        })
     }
 }
 
@@ -858,7 +897,8 @@ fn pid_for(session_id: &str) -> Option<u32> {
         .filter(|pid| alive(*pid))
 }
 
-/// The config directory each session registered from.
+/// The config directory each session registered from, and those Imbo was
+/// connected in.
 const DIRS: &str = "claude-dirs";
 
 /// `~/.claude`, where Claude Code keeps its files when `CLAUDE_CONFIG_DIR`
@@ -891,6 +931,23 @@ fn record_dirs(session_id: &str) -> Vec<PathBuf> {
     search_dirs(session_id, &known, default_dir(), config_dir())
 }
 
+/// The directories Imbo can be in, each once by its real path: the ones it
+/// was connected in or a session registered from, the default and this
+/// process's own.
+fn imbo_dirs(home: &Home) -> Vec<PathBuf> {
+    let mut dirs = record_dirs(CONNECTED);
+    // Older versions noted only these when they connected.
+    let noted = std::fs::read_to_string(inbound_marker(home)).unwrap_or_default();
+    dirs.extend(
+        noted
+            .lines()
+            .filter_map(|f| Some(Path::new(f).parent()?.into())),
+    );
+    let mut seen = HashSet::new();
+    dirs.retain(|d| std::fs::canonicalize(d).is_ok_and(|real| seen.insert(real)));
+    dirs
+}
+
 /// The config directory and transcript of a session, closed or not.
 fn find_transcript(session_id: &str) -> Option<(PathBuf, PathBuf)> {
     find_in(record_dirs(session_id), session_id)
@@ -898,7 +955,7 @@ fn find_transcript(session_id: &str) -> Option<(PathBuf, PathBuf)> {
 
 fn find_in(dirs: Vec<PathBuf>, session_id: &str) -> Option<(PathBuf, PathBuf)> {
     let name = format!("{session_id}.jsonl");
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for dir in dirs {
         let projects = dir.join("projects");
         let Ok(real) = std::fs::canonicalize(&projects) else {
@@ -1103,7 +1160,7 @@ fn in_dir(cmd: &mut std::process::Command, dir: &Path) {
 fn trusted_folders() -> Vec<Folder> {
     let known = super::remembered_dirs(DIRS);
     let mut found: BTreeMap<PathBuf, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for dir in search_dirs("", &known, default_dir(), config_dir())
         .into_iter()
         .filter(|d| seen.insert(d.clone()))
@@ -1449,19 +1506,22 @@ fn add_plugin(home: &Home, claude: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_plugin(home: &Home, claude: &Path) {
+/// Take the plugin out of the `plugins` folder of `dir`.
+fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
     let market = marketplace_name(home);
-    let _ = run(
-        claude,
-        &[
-            "plugin",
-            "uninstall",
-            &format!("imbo@{market}"),
-            "--scope",
-            "user",
-        ],
-    );
-    let _ = run(claude, &["plugin", "marketplace", "remove", &market]);
+    let plugin = format!("imbo@{market}");
+    let settings = dir.join("settings.json");
+    let was = std::fs::read(&settings).ok();
+    for args in [
+        &["plugin", "uninstall", &plugin, "--scope", "user"][..],
+        &["plugin", "marketplace", "remove", &market],
+    ] {
+        let _ = run_in(claude, args, |cmd| in_dir(cmd, dir));
+    }
+    if std::fs::read(&settings).ok() != was {
+        // It leaves the keys the plugin and its marketplace were under.
+        let _ = edit_settings(&settings, without_empty);
+    }
     // The files stay: a session that is open runs its hooks from there, and
     // shows an error at every prompt without them.
 }
@@ -1473,53 +1533,58 @@ fn settings() -> PathBuf {
     config_dir().join("settings.json")
 }
 
-/// Claude Code settings text with `CLAUDE_RULE` added to (or removed from)
-/// `permissions.allow`, everything else kept; `None` when nothing changes.
-fn edit_allow(text: &str, add: bool) -> Result<Option<String>, String> {
-    let mut v: Value = if text.trim().is_empty() {
+/// Claude Code settings text with `CLAUDE_RULE` added to `permissions.allow`,
+/// everything else kept; `None` when it's there already.
+fn edit_allow(text: &str) -> Result<Option<String>, String> {
+    edit_json(text, |root| {
+        let allow = root
+            .entry("permissions")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("`permissions` isn't an object")?
+            .entry("allow")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("`permissions.allow` isn't a list")?;
+        if !allow.iter().any(|r| r == CLAUDE_RULE) {
+            allow.push(json!(CLAUDE_RULE));
+        }
+        Ok(())
+    })
+}
+
+/// Settings text with `edit` done to it; `None` when that changes nothing.
+fn edit_json(
+    text: &str,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let was: Value = if text.trim().is_empty() {
         json!({})
     } else {
         serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?
     };
-    let root = v.as_object_mut().ok_or("not a JSON object")?;
-    if !add && !root.contains_key("permissions") {
+    let mut v = was.clone();
+    edit(v.as_object_mut().ok_or("not a JSON object")?)?;
+    if v == was {
         return Ok(None);
-    }
-    let perms = root
-        .entry("permissions")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("`permissions` isn't an object")?;
-    if !add && !perms.contains_key("allow") {
-        return Ok(None);
-    }
-    let allow = perms
-        .entry("allow")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("`permissions.allow` isn't a list")?;
-    match (add, allow.iter().any(|r| r == CLAUDE_RULE)) {
-        (true, false) => allow.push(json!(CLAUDE_RULE)),
-        (false, true) => allow.retain(|r| r != CLAUDE_RULE),
-        _ => return Ok(None),
     }
     let mut out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some(out))
 }
 
-/// Let Claude Code run Imbo's tools without asking each time (ADR-013), or
-/// take that back.
-fn allow_tools(add: bool) -> Result<(), String> {
-    edit_settings(|text| edit_allow(text, add)).map(|_| ())
+/// Let Claude Code run Imbo's tools without asking each time (ADR-013).
+fn allow_tools() -> Result<(), String> {
+    edit_settings(&settings(), edit_allow).map(|_| ())
 }
 
-/// Rewrites Claude Code's settings with `edit`; true when they changed.
+/// Rewrites the settings file at `path` with `edit`; true when it changed.
+/// A link stays one: what it points to is written.
 fn edit_settings(
+    path: &Path,
     edit: impl FnOnce(&str) -> Result<Option<String>, String>,
 ) -> Result<bool, String> {
-    let path = settings();
-    let text = match std::fs::read_to_string(&path) {
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.to_string()),
@@ -1530,8 +1595,64 @@ fn edit_settings(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, new).map_err(|e| e.to_string())?;
+    std::fs::write(path, new).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Where Claude Code's settings have the plugins that are on, and the
+/// marketplaces they come from.
+const PLUGIN_KEYS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
+
+/// Claude Code settings text without what connecting put there: the plugin,
+/// its marketplace `market`, the allow rule, and with `inbound`
+/// `crossSessionInbound` while it's still `accept`. What that leaves empty
+/// goes too; `None` when nothing changes.
+fn without_imbo(text: &str, market: &str, inbound: bool) -> Result<Option<String>, String> {
+    edit_json(text, |root| {
+        let plugin = format!("imbo@{market}");
+        for (key, name) in PLUGIN_KEYS.into_iter().zip([plugin.as_str(), market]) {
+            if let Some(Value::Object(of)) = root.get_mut(key)
+                && of.shift_remove(name).is_some()
+                && of.is_empty()
+            {
+                root.shift_remove(key);
+            }
+        }
+        // The plugin of another Imbo home goes by the same rule.
+        let other = root
+            .get(PLUGIN_KEYS[0])
+            .and_then(Value::as_object)
+            .is_some_and(|on| on.keys().any(|k| k.starts_with("imbo@")));
+        if !other
+            && let Some(Value::Object(perms)) = root.get_mut("permissions")
+            && let Some(Value::Array(allow)) = perms.get_mut("allow")
+            && allow.iter().any(|r| r == CLAUDE_RULE)
+        {
+            allow.retain(|r| r != CLAUDE_RULE);
+            if allow.is_empty() {
+                perms.shift_remove("allow");
+            }
+            if perms.is_empty() {
+                root.shift_remove("permissions");
+            }
+        }
+        if inbound && root.get(INBOUND).is_some_and(|x| x == "accept") {
+            root.shift_remove(INBOUND);
+        }
+        Ok(())
+    })
+}
+
+/// Claude Code settings text without `PLUGIN_KEYS` that have nothing in them.
+fn without_empty(text: &str) -> Result<Option<String>, String> {
+    edit_json(text, |root| {
+        for key in PLUGIN_KEYS {
+            if root.get(key).is_some_and(|v| *v == json!({})) {
+                root.shift_remove(key);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Claude Code setting for messages from other sessions. Imbo's daemon isn't
@@ -1540,27 +1661,12 @@ fn edit_settings(
 const INBOUND: &str = "crossSessionInbound";
 
 /// Claude Code settings text with `crossSessionInbound` set to `accept` when
-/// it's unset (`add`), or removed while it's still `accept`; `None` when
-/// nothing changes.
-fn edit_inbound(text: &str, add: bool) -> Result<Option<String>, String> {
-    let mut v: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?
-    };
-    let root = v.as_object_mut().ok_or("not a JSON object")?;
-    match (add, root.get(INBOUND)) {
-        (true, None) => {
-            root.insert(INBOUND.into(), json!("accept"));
-        }
-        (false, Some(x)) if x == "accept" => {
-            root.shift_remove(INBOUND);
-        }
-        _ => return Ok(None),
-    }
-    let mut out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    out.push('\n');
-    Ok(Some(out))
+/// it's unset; `None` when it's set.
+fn edit_inbound(text: &str) -> Result<Option<String>, String> {
+    edit_json(text, |root| {
+        root.entry(INBOUND).or_insert_with(|| json!("accept"));
+        Ok(())
+    })
 }
 
 /// Settings files where Imbo set `crossSessionInbound` itself, one path a
@@ -1570,7 +1676,7 @@ fn inbound_marker(home: &Home) -> PathBuf {
 }
 
 fn accept_inbound(home: &Home) -> Result<(), String> {
-    if !edit_settings(|text| edit_inbound(text, true))? {
+    if !edit_settings(&settings(), edit_inbound)? {
         return Ok(());
     }
     let marker = inbound_marker(home);
@@ -1584,26 +1690,30 @@ fn accept_inbound(home: &Home) -> Result<(), String> {
     Ok(())
 }
 
-fn revert_inbound(home: &Home) {
+/// Take what connecting put in the settings in `dir` out again.
+fn take_out(home: &Home, dir: &Path) -> Result<(), String> {
+    let settings = dir.join("settings.json");
+    let Ok(real) = std::fs::canonicalize(&settings) else {
+        return Ok(());
+    };
     let marker = inbound_marker(home);
-    let path = settings().to_string_lossy().into_owned();
-    let Ok(text) = std::fs::read_to_string(&marker) else {
-        return;
-    };
-    if !text.lines().any(|l| l == path) {
-        return;
-    }
-    let _ = edit_settings(|text| edit_inbound(text, false));
-    let rest: String = text
+    let noted = std::fs::read_to_string(&marker).unwrap_or_default();
+    let (ours, rest): (Vec<&str>, Vec<&str>) = noted
         .lines()
-        .filter(|l| *l != path)
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let _ = if rest.is_empty() {
-        std::fs::remove_file(&marker)
-    } else {
-        std::fs::write(&marker, rest)
-    };
+        .partition(|f| std::fs::canonicalize(f).is_ok_and(|f| f == real));
+    let market = marketplace_name(home);
+    edit_settings(&settings, |text| {
+        without_imbo(text, &market, !ours.is_empty())
+    })?;
+    if !ours.is_empty() {
+        let rest: String = rest.iter().map(|f| format!("{f}\n")).collect();
+        let _ = if rest.is_empty() {
+            std::fs::remove_file(&marker)
+        } else {
+            std::fs::write(&marker, rest)
+        };
+    }
+    Ok(())
 }
 
 fn registration(session_id: String) -> Registration {
@@ -2192,56 +2302,132 @@ mod tests {
         ));
     }
 
+    fn json(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
     #[test]
-    fn claude_allow_rule_is_added_once_and_removed() {
+    fn claude_allow_rule_is_added_once() {
         let before =
             r#"{"model":"sonnet","permissions":{"allow":["Bash(ls:*)"],"deny":[]},"hooks":{}}"#;
-        let added = edit_allow(before, true).unwrap().unwrap();
-        let v: Value = serde_json::from_str(&added).unwrap();
+        let added = edit_allow(before).unwrap().unwrap();
+        let v = json(&added);
         assert_eq!(
             v["permissions"]["allow"],
             json!(["Bash(ls:*)", "mcp__plugin_imbo_imbo"])
         );
         let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["model", "permissions", "hooks"]);
-        assert_eq!(edit_allow(&added, true).unwrap(), None);
-
-        let removed = edit_allow(&added, false).unwrap().unwrap();
-        let v: Value = serde_json::from_str(&removed).unwrap();
-        assert_eq!(v, serde_json::from_str::<Value>(before).unwrap());
-        assert_eq!(edit_allow(&removed, false).unwrap(), None);
-
-        let fresh = edit_allow("", true).unwrap().unwrap();
+        assert_eq!(edit_allow(&added).unwrap(), None);
         assert_eq!(
-            serde_json::from_str::<Value>(&fresh).unwrap(),
+            json(&edit_allow("").unwrap().unwrap()),
             json!({ "permissions": { "allow": ["mcp__plugin_imbo_imbo"] } })
         );
-        assert_eq!(edit_allow("", false).unwrap(), None);
-        assert!(edit_allow("{ not json", true).is_err());
+        assert!(edit_allow("{ not json").is_err());
     }
 
     #[test]
-    fn inbound_is_set_only_when_unset_and_taken_back_only_while_accept() {
-        let before = r#"{"model":"sonnet","hooks":{}}"#;
-        let added = edit_inbound(before, true).unwrap().unwrap();
-        let v: Value = serde_json::from_str(&added).unwrap();
+    fn inbound_is_set_only_when_unset() {
+        let added = edit_inbound(r#"{"model":"sonnet","hooks":{}}"#)
+            .unwrap()
+            .unwrap();
+        let v = json(&added);
         assert_eq!(v["crossSessionInbound"], "accept");
         let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["model", "hooks", "crossSessionInbound"]);
-        assert_eq!(edit_inbound(&added, true).unwrap(), None);
-
-        let removed = edit_inbound(&added, false).unwrap().unwrap();
-        let v: Value = serde_json::from_str(&removed).unwrap();
-        assert_eq!(v, serde_json::from_str::<Value>(before).unwrap());
-
-        let held = r#"{"crossSessionInbound":"hold"}"#;
-        assert_eq!(edit_inbound(held, true).unwrap(), None);
-        assert_eq!(edit_inbound(held, false).unwrap(), None);
+        assert_eq!(edit_inbound(&added).unwrap(), None);
         assert_eq!(
-            serde_json::from_str::<Value>(&edit_inbound("", true).unwrap().unwrap()).unwrap(),
+            edit_inbound(r#"{"crossSessionInbound":"hold"}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            json(&edit_inbound("").unwrap().unwrap()),
             json!({ "crossSessionInbound": "accept" })
         );
-        assert!(edit_inbound("[]", true).is_err());
+        assert!(edit_inbound("[]").is_err());
+    }
+
+    /// What connecting makes of a settings file.
+    fn connected(text: &str) -> String {
+        let mut v = json(text);
+        v["enabledPlugins"]["imbo@imbo"] = json!(true);
+        v["extraKnownMarketplaces"]["imbo"] = json!({ "source": { "source": "directory" } });
+        let text = edit_allow(&v.to_string()).unwrap().unwrap();
+        edit_inbound(&text).unwrap().unwrap_or(text)
+    }
+
+    #[test]
+    fn only_what_connecting_put_in_the_settings_is_taken_out() {
+        let theirs = r#"{"model":"sonnet","enabledPlugins":{"mine@shop":true},
+            "extraKnownMarketplaces":{"shop":{}},"permissions":{"allow":["Bash(ls:*)"]},"hooks":{}}"#;
+        let out = |text: &str, inbound| without_imbo(text, "imbo", inbound).unwrap();
+        for before in [theirs, "{}", r#"{"permissions":{"deny":[]}}"#] {
+            let after = out(&connected(before), true).unwrap();
+            assert_eq!(json(&after), json(before));
+            assert_eq!(out(&after, true), None);
+        }
+        let v = json(&out(&connected(theirs), true).unwrap());
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys[..2], ["model", "enabledPlugins"]);
+
+        // Their own `accept` stays, and so does one they changed since.
+        let own = r#"{"crossSessionInbound":"accept"}"#;
+        assert_eq!(json(&out(&connected(own), false).unwrap()), json(own));
+        assert_eq!(out(r#"{"crossSessionInbound":"hold"}"#, true), None);
+
+        // The plugin of another home still needs the rule.
+        let mut both = json(&connected("{}"));
+        both["enabledPlugins"]["imbo@imbo-ab12"] = json!(true);
+        let v = json(&out(&both.to_string(), true).unwrap());
+        assert_eq!(v["enabledPlugins"], json!({ "imbo@imbo-ab12": true }));
+        assert_eq!(v["permissions"]["allow"], json!(["mcp__plugin_imbo_imbo"]));
+
+        assert_eq!(out("", true), None);
+        assert!(without_imbo("{ not json", "imbo", true).is_err());
+    }
+
+    #[test]
+    fn keys_the_uninstall_leaves_empty_go() {
+        let left = r#"{"model":"sonnet","enabledPlugins":{},"extraKnownMarketplaces":{"shop":{}}}"#;
+        let v = json(&without_empty(left).unwrap().unwrap());
+        assert_eq!(
+            v,
+            json!({ "model": "sonnet", "extraKnownMarketplaces": { "shop": {} } })
+        );
+    }
+
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let at = std::env::temp_dir().join(format!("imbo-takeout-{}", std::process::id()));
+        let home = Home {
+            dir: at.join("imbo"),
+        };
+        let (own, linked, gone) = (at.join("own"), at.join("linked"), at.join("gone"));
+        for d in [&home.state(), &own, &linked] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = own.join("settings.json");
+        let link = linked.join("settings.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let market = marketplace_name(&home);
+        let text = connected(r#"{"model":"sonnet"}"#).replace("@imbo", &format!("@{market}"));
+        std::fs::write(&file, text).unwrap();
+        let marker = inbound_marker(&home);
+        let other = "/elsewhere/settings.json";
+        // Connected under the one name, disconnected under the other.
+        std::fs::write(&marker, format!("{}\n{other}\n", file.display())).unwrap();
+
+        take_out(&home, &gone).unwrap();
+        assert!(!gone.exists());
+        take_out(&home, &linked).unwrap();
+        assert!(link.is_symlink());
+        let now = json(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(now["crossSessionInbound"], Value::Null);
+        assert_eq!(now.get("enabledPlugins"), None);
+        assert_eq!(now.get("permissions"), None);
+        let noted = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(noted, format!("{other}\n"));
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

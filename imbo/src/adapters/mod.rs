@@ -255,8 +255,9 @@ pub enum Paste {
     Path(&'static str),
 }
 
-/// Connect Imbo to `a`. The files this changes are kept as they were, in
-/// `~/.imbo/state/before/<tool>/`.
+/// Connect Imbo to `a`. The files this changes are kept as they were, under
+/// `~/.imbo/state/before/<tool>/` at the path they have: a tool can have
+/// several directories, each with a file of the same name.
 pub fn connect(home: &Home, a: &dyn Adapter, bin: &Path) -> Result<Connected, String> {
     let files = a.changes().into_iter();
     let before: Vec<_> = files
@@ -266,11 +267,12 @@ pub fn connect(home: &Home, a: &dyn Adapter, bin: &Path) -> Result<Connected, St
     let dir = home.state().join("before").join(a.id());
     for (was, path) in before {
         if std::fs::read(&path).ok().as_ref() != Some(&was)
-            && let Some(name) = path.file_name()
+            && let Ok(name) = path.strip_prefix("/")
         {
-            let kept = std::fs::create_dir_all(&dir)
+            let copy = dir.join(name);
+            let kept = std::fs::create_dir_all(copy.parent().unwrap_or(&dir))
                 .map_err(Into::into)
-                .and_then(|()| crate::paths::write_private(&dir.join(name), &was));
+                .and_then(|()| crate::paths::write_private(&copy, &was));
             if let Err(e) = kept {
                 tracing::warn!(file = %path.display(), error = %e, "couldn't keep a copy");
             }
@@ -755,6 +757,11 @@ pub trait Adapter: Send + Sync {
 
     /// Undo `connect`; `bin` is `None` when the tool isn't installed any more.
     fn disconnect(&self, home: &Home, bin: Option<&Path>);
+
+    /// What `disconnect` couldn't take out, and how to do it by hand.
+    fn left(&self, _home: &Home) -> Option<String> {
+        None
+    }
 }
 
 /// The agent tool process `pid` is part of or was started in, going by the
@@ -839,10 +846,16 @@ pub fn fault(tool: &str) -> bool {
 
 /// Run a tool's command; the error is the last line it printed.
 fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
+    run_in(cmd, args, |_| ())
+}
+
+/// `run`, with the environment `set` gives it.
+fn run_in(cmd: &Path, args: &[&str], set: impl FnOnce(&mut Command)) -> Result<String, String> {
     const LIMIT: Duration = Duration::from_secs(60);
     let mut cmd = Command::new(cmd);
     // A script's interpreter can be in the same new folder as the tool.
     cmd.args(args).env("PATH", crate::paths::path());
+    set(&mut cmd);
     match crate::service::within(cmd, LIMIT) {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
@@ -1107,6 +1120,9 @@ fn remembered_all(tool: &str) -> Vec<(u32, String)> {
     out
 }
 
+/// In place of a session ID in `remembered_dirs`.
+const CONNECTED: &str = "-";
+
 /// Process `pid` of `tool` no longer has `session_id` open.
 fn forget(tool: &str, pid: u32, session_id: &str) {
     if remembered(tool, pid).as_deref() == Some(session_id) {
@@ -1116,6 +1132,7 @@ fn forget(tool: &str, pid: u32, session_id: &str) {
 
 /// Where a tool's sessions keep their records, one `<session id> <dir>` line
 /// each in `state/<file>`, so a closed one can be found again (FLOW-WAKE).
+/// A directory Imbo was connected in has one with `CONNECTED` for the ID.
 fn remembered_dirs(file: &str) -> String {
     let path = crate::paths::Home::resolve().state().join(file);
     std::fs::read_to_string(path).unwrap_or_default()

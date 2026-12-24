@@ -186,8 +186,12 @@ pub enum LocalRequest {
         pid: u32,
     },
     /// The tools installed on this computer, looked for anew. The body is a
-    /// list of `LocalTool`.
-    FindTools,
+    /// list of `LocalTool`. A login shell is asked first where else commands
+    /// are, which can take 15 seconds; `quick` leaves that out.
+    FindTools {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quick: bool,
+    },
     /// Connect one of them. `more` is the person's answer about its
     /// `MoreChange`, left out until they gave one. The body is a
     /// `ToolConnected`.

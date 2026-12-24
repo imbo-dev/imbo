@@ -15,10 +15,13 @@ use super::D;
 use crate::adapters::{self, Adapter, Change, Install, More};
 use crate::paths::{Home, tilde};
 
-pub async fn find(d: &D) -> Vec<LocalTool> {
+/// `quick` looks only in the folders known so far.
+pub async fn find(d: &D, quick: bool) -> Vec<LocalTool> {
     let (home, open) = (d.home.clone(), known(d));
     let found = spawn_blocking(move || {
-        learn_folders(&home);
+        if !quick {
+            learn_folders(&home);
+        }
         installed(&home, &open)
     });
     found.await.unwrap_or_default()
@@ -151,7 +154,7 @@ fn shown((path, what): Change) -> ToolChange {
 /// Keep the folders the person's own terminal finds commands in and this
 /// process doesn't: a tool installed after Imbo often comes with one.
 fn learn_folders(home: &Home) {
-    let env = crate::bundle::login_env();
+    let env = crate::bundle::login_env().unwrap_or_default();
     let Some((_, login)) = env.into_iter().find(|(k, _)| k == "PATH") else {
         return;
     };
