@@ -9,6 +9,14 @@ mod simd;
 mod stream;
 pub mod table;
 
+/// The terms that the data behind this crate comes under. Every program built with it has to show
+/// them somewhere.
+pub const NOTICE: &str = concat!(
+    include_str!("../../NOTICE"),
+    "\n\n",
+    include_str!("../../LICENSE")
+);
+
 pub use fold::{Unit, codes, units};
 pub use query::{Mark, Query};
 pub use stream::{Entry, Found, Part, Parts, Stream, Want, best, names};
