@@ -1528,6 +1528,42 @@ pub struct MessagesPage {
     pub has_more: bool,
 }
 
+/// API-086, and either half of API-SEARCH-001: `messages` newest first,
+/// `found` what to light up in each, best first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub messages: Vec<MessageView>,
+    pub has_more: bool,
+    #[serde(default)]
+    pub found: Vec<FoundIn>,
+}
+
+/// Where in a message something was found: from and to, in UTF-16 units.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FoundIn {
+    pub id: MessageId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FoundFile>,
+}
+
+/// The same in the name of one of its files, the `n`th from 0.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FoundFile {
+    pub n: u32,
+    pub name: Vec<(u32, u32)>,
+}
+
+/// API-SEARCH-001. A half that wasn't asked for is missing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<SearchPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<SearchPage>,
+}
+
 /// API-044: how many replies were marked read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadResponse {

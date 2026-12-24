@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["imbo-proto", "imbo-server", "imbo"]
+members = ["imbo-proto", "imbo-find", "imbo-find/phone", "imbo-server", "imbo"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
@@ -12,6 +12,7 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 imbo-proto = { path = "imbo-proto" }
+imbo-find = { path = "imbo-find" }
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }

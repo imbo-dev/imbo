@@ -1,0 +1,280 @@
+# kind	typed	wanted, all of them in the first ten; the first one first when followed by !	never
+exact	灰度发布	1!
+exact	回归用例	3!
+exact	验证码	32,33
+exact	缓存	36,37
+exact	缓存命中率	36!
+exact	合同	43,44
+exact	管理员	41,42
+exact	批准	41,42
+exact	方案	56,57
+exact	头像	34!
+exact	发版	3!
+exact	退款	31!	14
+exact	圈复杂度	53!
+exact	查收	70!
+exact	纪要	69,70
+exact	定时任务	82!
+exact	地铁	74!
+exact	今天天气	64!
+exact	第一名	78!
+exact	三个小时	29!
+char	灰	84!,1,2
+char	圈	53,54
+char	裁	34,7
+char	骑	80!
+char	寄	43!
+char	绿	51!
+char	仙	56!
+char	蓝	30!
+char	税			1,2,3
+latin	refund	14!
+latin	REFUND	14!
+latin	typeerror	15!
+latin	coupon	15,22
+latin	authentication	16!
+latin	auth	16!
+latin	middleware	16!
+latin	redis	46!
+latin	flaky	47!
+latin	deploy	47!
+latin	retro	48!
+latin	figma	85!
+latin	readme	86!
+latin	docker compose	23!
+latin	health check	47!
+latin	charged twice	14!
+latin	cafe	68!
+latin	café	68!
+latin	qps	71!
+latin	pnpm	24!
+latin	kube	45!
+name	user id	17,18
+name	user_id	17!
+name	userId	18!
+name	userid	17,18
+name	user profiles	19!
+name	userprofiles	19!
+name	getUserById	17!
+name	getuser	17!
+name	byid	17!
+name	max retries	87,88
+name	max_retries	87!
+name	maxretries	87,88
+name	retrycount	87!
+name	couponfield	22!
+name	CouponField.tsx	22!
+name	OrderService	89!
+name	nullpointer	89!
+name	order service	89!
+name	eresolve	24!
+address	github.com/imbo-dev	20!
+address	imbo/pull/482	20!
+address	pull/482	20!
+address	/var/log	21!
+address	nginx/error.log	21!
+address	error.log	21!
+address	components/Checkout	22!
+address	src/components	22!
+address	figma.com/file	85!
+address	v2.14.3	26!
+address	2.14	26!
+address	8000ms	25!
+address	1.31	45!
+address	482	20!
+address	88213	14!
+full	huidufabu	1!
+full	huidu	1!
+full	chongqing	4!
+full	zhongqing	4!
+full	hangzhang	5!
+full	yinhang	5!
+full	yinhanghangzhang	5!
+full	huanqian	6!
+full	guanbi	6!
+full	changcheng	7!
+full	yuedui	8!
+full	yinyuehui	8!
+full	chaoyang	9!
+full	pandian	9!
+full	chanyu	10!
+full	danwei	10!
+full	kuaiji	28!
+full	huiji	28!
+full	yusuan	27!
+full	yanqi	29!
+full	haibao	30!
+full	tuikuan	31!
+full	yanzhengma	32,33
+full	duanxin	32!
+full	touxiang	34!
+full	kuorong	35!
+full	huancun	36,37
+full	mingzhonglv	36!
+full	mingzhonglu	36!
+full	zhunquelv	38!
+full	xuexilv	39!
+full	quanxian	41!
+full	hetong	43,44
+full	weiyuejin	44!
+full	nver	51!
+full	lvse	51!
+full	lvxing	52!
+full	quanfuzadu	53!
+full	xian	55,56
+full	xianrenzhang	56!
+full	fangan	56,57
+full	denglu	59,60
+full	zhifubao	61!
+full	weixin	62!
+full	jiyao	69,70
+full	yace	71!
+full	shanghai	74!
+full	pingguo	75!
+full	yanshi	75,76
+full	cengjing	77!
+full	zengyong	77!
+full	qingzhu	78!
+full	qixing	80!
+full	hangqing	81!
+full	dingshi	82!
+full	chufaqi	83!
+full	fuwuqi	4!
+first	hdfb	1!
+first	hd	1
+first	cq	4
+first	yhhz	5!
+first	yzm	32,33
+first	hcmzl	36!
+first	gly	41,42
+first	zfb	61!
+first	tk	31
+first	hgyl	3!
+first	wyj	44!
+first	dsrw	82!
+first	hyjy	69!
+first	yszh	75,76
+first	zql	38!
+first	tqbc	64!
+first	dlym	59!
+half	huid	1,61
+half	hdu	1
+half	huidufab	1!
+half	hdfabu	1!
+half	chongq	4!
+half	yanzhengm	32,33
+half	yanzm	32,33
+half	yzhengma	32,33
+half	zhifub	61!
+half	zfubao	61!
+half	huanc	36,37
+half	guanly	41,42
+half	shangh	74!
+half	hetongd	44!
+half	dingshirw	82!
+half	tuik	31!
+mixed	灰du	1!
+mixed	hui度	1!
+mixed	灰d	1!
+mixed	验zhengma	32,33
+mixed	微信zf	62!
+mixed	redis 连接池	46!
+mixed	redis lianjie	46!
+mixed	PR可以合	20!
+mixed	QPS 1200	71!
+mixed	readme 翻译	86!
+none	npm报错		
+mixed	pnpm 就好	24!
+mixed	README fanyi	86!
+mixed	安卓 denglu	59!
+mixed	user_id 字符串	17!
+mixed	p99 压测	71!
+words	发布 灰度	1!
+words	灰度 全量	1!
+words	客服 退款	31!
+words	工作日 退款	31!
+words	会议 群里	69!
+words	管理员 权限	41!
+words	order failed	14!
+words	merge review	16!
+words	实现 测试	72,73
+words	缓存 过滤器	37!
+words	合同 法务	43!
+words	fabu huidu	1!
+words	周五 用例	3!
+words	灰度 月亮			1
+variant	問題	11,37
+variant	问题	11,37
+variant	這個問題	11!
+variant	这个问题已经修复	11!
+variant	整理页面	11!
+variant	簡體	12!
+variant	简体	12!
+variant	繁体	12!
+variant	圖標	56!
+variant	ABC	13!
+variant	ａｂｃ公司	13!
+variant	abc公司	13!
+variant	KUBERNETES	45!
+variant	ｑｐｓ	71!
+slip	refnud	14!
+slip	refudn	14!
+slip	authentcation	16!
+slip	autentication	16!
+slip	middlware	16!
+slip	recieved	49!
+slip	neccessary	50!
+slip	accomodations	50!
+slip	retrospectve	48!
+slip	deploymnet	47!
+slip	kubernets	45!
+slip	scheduel	48!
+slip	checkuot	15,22
+slip	customar	14!
+slip	yesterdya	49!
+missing	灰发布	1!
+missing	缓命中率	36!
+missing	定任务	82!
+missing	圈复度	53!
+missing	服务今天	4!
+missing	违金比例	44!
+missing	回归例	3!
+missing	灰渡发布	1!
+missing	验证吗的	33!
+missing	管理院已经	42!
+missing	布隆滤器	37!
+literal	100%	66!	67
+literal	C++	65!
+literal	５％	1!
+literal	5%	1!
+literal	p99	71!
+literal	👍	63!
+literal	👍 收到	63!
+file	薪资	90!
+file	xinzi	90!
+file	xzhs	90!
+file	xlsx	90!
+file	复盘	91!
+file	fupan	91!
+file	第四季度	91!
+file	工地现场	92!
+file	gongdi	92!
+file	20261203	92!
+file	原型图	93!
+file	yuanxingtu	93!
+file	结账改版	93!
+file	invoice	94!
+file	invoice 11	94!
+file	录屏	95!
+file	luping	95!
+file	产品周会	96!
+file	zhouhui	96!
+file	desktop crash	97!
+file	imbo_desktop	97!
+file	终稿	98!
+file	xuqiu	98!
+file	cpxq	98!
+none	月球基地			
+none	zzzzqq			
+none	blockchain			
+none	薛定谔			

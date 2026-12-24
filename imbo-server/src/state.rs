@@ -43,6 +43,8 @@ pub struct AppState {
     pub jobs: crate::jobs::Jobs,
     /// Who is at a computer, so that their phones hold still (FLOW-QUIET).
     pub quiet: crate::quiet::Quiet,
+    /// What searches go through.
+    pub finder: crate::find::Finder,
 }
 
 pub type St = Arc<AppState>;
@@ -50,6 +52,7 @@ pub type St = Arc<AppState>;
 impl AppState {
     pub fn new(cfg: Config, db: PgPool) -> anyhow::Result<Self> {
         let mailer = Mailer::new(&cfg)?;
+        let finder = crate::find::Finder::new(&cfg.data_dir, db.clone())?;
         Ok(Self {
             cfg,
             started: Utc::now(),
@@ -69,6 +72,7 @@ impl AppState {
             codes: Default::default(),
             jobs: Default::default(),
             quiet: Default::default(),
+            finder,
         })
     }
 

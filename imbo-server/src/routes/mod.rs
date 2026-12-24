@@ -14,6 +14,7 @@ mod links;
 mod me;
 pub mod messages;
 mod safety;
+mod search;
 
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
@@ -149,7 +150,8 @@ pub fn router(st: St) -> Router {
             post(conversations::mark_read),
         )
         .route("/v1/conversations/{id}/prefs", post(conversations::prefs))
-        .route("/v1/conversations/{id}/search", get(conversations::search))
+        .route("/v1/conversations/{id}/search", get(search::in_one))
+        .route("/v1/search", get(search::everywhere))
         .route("/v1/conversations/{id}/likes", get(conversations::likes))
         .route(
             "/v1/agents/{id}/messages",

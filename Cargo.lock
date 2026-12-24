@@ -1729,6 +1729,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "imbo-find"
+version = "2.0.0-alpha.1"
+
+[[package]]
+name = "imbo-find-phone"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "imbo-find",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "imbo-proto"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -1755,6 +1768,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "imbo-find",
  "imbo-proto",
  "lettre",
  "libc",

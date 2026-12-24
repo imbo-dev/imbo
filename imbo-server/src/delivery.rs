@@ -55,6 +55,7 @@ pub fn spawn_tasks(st: St) {
             if let Err(e) = file_cleanup(&st).await {
                 warn!(error = %e, "file.cleanup");
             }
+            st.finder.sweep();
             if let Err(e) = crate::asks::sweep(&st).await {
                 warn!(error = %e, "ask.cleanup");
             }

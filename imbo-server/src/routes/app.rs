@@ -243,6 +243,11 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
         .execute(&mut *tx)
         .await?;
 
+    let said_in: Vec<i64> =
+        sqlx::query_scalar("SELECT DISTINCT conversation_id FROM messages WHERE from_account = $1")
+            .bind(me)
+            .fetch_all(&mut *tx)
+            .await?;
     // His messages go; those already pushed are taken back with `cancel`.
     let gone: Vec<(i64, Uuid, String)> = sqlx::query_as(
         "DELETE FROM deliveries d USING messages m
@@ -387,6 +392,7 @@ pub(crate) async fn delete_now(st: &St, me: i32, why: &str) -> ApiResult<()> {
     }
     tx.commit().await?;
 
+    st.finder.forget(&said_in);
     for d in devices {
         st.hub.close(d, CLOSE_UNAUTHORIZED, "account deleted");
     }

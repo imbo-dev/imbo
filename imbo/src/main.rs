@@ -18,6 +18,7 @@ mod person;
 mod procs;
 mod render;
 mod service;
+mod sessions;
 mod topic;
 mod ui;
 mod update;
@@ -55,6 +56,11 @@ enum Cmd {
     /// Computers signed in to your account.
     #[command(subcommand)]
     Device(cli::account::DeviceCmd),
+    /// Your own sessions on all your computers, and their names.
+    Session {
+        #[command(subcommand)]
+        cmd: Option<cli::session::SessionCmd>,
+    },
     /// Contacts and contact requests.
     #[command(subcommand)]
     Contact(cli::contact::ContactCmd),

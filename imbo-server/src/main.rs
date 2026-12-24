@@ -13,6 +13,7 @@ mod dev;
 mod drafts;
 mod error;
 mod events;
+mod find;
 mod forwards;
 mod hub;
 mod jobs;
