@@ -200,8 +200,9 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
                 .map(|(k, v)| format!("Environment=\"{k}={v}\"\n"))
                 .collect();
             let body = format!(
-                "[Unit]\nDescription=Imbo daemon\nAfter=network-online.target\n\n[Service]\nExecStart={} daemon\n{env}Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-                exe().display()
+                "[Unit]\nDescription=Imbo daemon\nAfter=network-online.target\n\n[Service]\nExecStart={exe} daemon\n{env}StandardOutput=append:{log}\nStandardError=append:{log}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                exe = exe().display(),
+                log = home.logs().join("daemon.log").display()
             );
             std::fs::write(&unit, body)?;
             let label = home.label();
