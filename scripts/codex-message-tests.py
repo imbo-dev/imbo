@@ -176,7 +176,7 @@ def case_window():
     ok("真的窗口，会话用过 Imbo，对方看到在线", until(lambda: alice.online(s), 15) is not None, alice.online(s))
     time.sleep(70)
     m = alice.send(s, "open-1")
-    took = until(lambda: alice.arrived(m) and "open-1" in X.screen(), 10)
+    took = until(lambda: alice.arrived(m) and "open-1" in X.screen() and heard("open-1"), 10)
     ok("窗口开着闲了 70 秒，还在线，发的消息出现在窗口里", alice.online(s) is True and took is not None and heard("open-1") == 1, f"{alice.online(s)} {took} 秒")
     time.sleep(5)
     X.closed()
@@ -189,7 +189,7 @@ def case_window():
     time.sleep(15)
     ok("离线后发的先等着", not alice.arrived(m) and not heard("closed-1") and queued(s) == 0, f"{alice.arrived(m)} {heard('closed-1')} 次")
     X.tmux("new-session", "-d", "-s", "w", "-x", "150", "-y", "50", "-c", C.WORK, f"codex resume {s}")
-    took = until(lambda: alice.arrived(m) and "closed-1" in X.screen(), 40)
+    took = until(lambda: alice.arrived(m) and "closed-1" in X.screen() and heard("closed-1"), 40)
     ok("在窗口里接着开这个会话，消息送到，只送一次", took is not None and heard("closed-1") == 1 and alice.online(s) is True, f"{took} 秒，{heard('closed-1')} 次，在线 {alice.online(s)}")
     X.closed()
 
