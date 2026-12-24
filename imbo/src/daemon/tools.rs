@@ -329,7 +329,7 @@ fn connect_one(
         warning,
         more: ask.filter(|_| more.is_none()).as_ref().map(told),
         reopen: false,
-        restart: a.restart().map(String::from),
+        restart: a.restart(dirs).map(String::from),
         allow_in: a.allow_in(),
     }
 }

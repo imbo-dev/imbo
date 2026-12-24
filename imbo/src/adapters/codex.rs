@@ -484,7 +484,11 @@ impl Adapter for Codex {
     }
 
     /// New sessions in it have Imbo's tools at once, those from before don't.
-    fn restart(&self) -> Option<&'static str> {
+    /// It reads the one `CODEX_HOME` of its own.
+    fn restart(&self, dirs: &[PathBuf]) -> Option<&'static str> {
+        if dirs.iter().any(|d| real(d) != real(&config_dir())) {
+            return None;
+        }
         let codex = real(&in_app()?);
         let runs = |pid| crate::procs::exe(pid).is_some_and(|exe| exe == codex);
         let mut pids = crate::procs::pids().into_iter();

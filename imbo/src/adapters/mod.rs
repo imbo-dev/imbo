@@ -779,9 +779,10 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
-    /// Its App, while that is open: it read its settings when it started, so
-    /// it has to be quit and opened again.
-    fn restart(&self) -> Option<&'static str> {
+    /// Its App, while that is open and the folders `dirs` being connected
+    /// are its own: it read its settings when it started, so it has to be
+    /// quit and opened again.
+    fn restart(&self, _dirs: &[PathBuf]) -> Option<&'static str> {
         None
     }
 
