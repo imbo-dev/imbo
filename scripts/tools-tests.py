@@ -191,7 +191,7 @@ def case_asks():
     ok("说不改：跳过，照旧没动", r == {"state": "skipped"} and files() == n and not told(app), r)
     r = connect("copilot-cli", True)
     ok("说改：接上，他原来的设置还在", r == {"state": "connected"} and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
-    kept = f"{HOME}/state/before/copilot-cli/settings.json"
+    kept = f"{HOME}/state/before/copilot-cli{H}/.copilot/settings.json"
     ok("改之前的那份留着，只有本人读得到", json.load(open(kept)) == {"theme": "dark"} and os.stat(kept).st_mode & 0o777 == 0o600, oct(os.stat(kept).st_mode))
     ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == {"state": "connected"} and json.load(open(kept)) == {"theme": "dark"})
 
