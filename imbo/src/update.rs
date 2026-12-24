@@ -1,6 +1,7 @@
 //! New versions: the daemon's daily check, the hint after terminal commands,
 //! and `imbo update` (REQ-046, REQ-047, ADR-026).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -94,6 +95,17 @@ fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
         let out = curl(&["-C", "-", "-o", &to.to_string_lossy(), url])?;
         if out.status.success() {
             return Ok(());
+        }
+        if out.status.code() == Some(23) {
+            // It couldn't be written, and curl doesn't say why; writing more does.
+            let mut to_end = std::fs::OpenOptions::new();
+            to_end
+                .create(true)
+                .append(true)
+                .open(to)
+                .and_then(|mut f| f.write_all(&[0; 1 << 20]))
+                .with_context(|| format!("write {}", tilde(to)))?;
+            return Err(why(&out)).with_context(|| format!("download {url}"));
         }
         if have() > most {
             (most, left) = (have(), gaps.iter());
@@ -331,7 +343,7 @@ fn failed(e: &anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -443,6 +455,16 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(asked.iter().filter(|n| **n == 0).count(), 4);
         assert_eq!(asked.last(), Some(&0));
+    }
+
+    #[test]
+    fn what_cannot_be_written_is_not_downloaded_again() {
+        let (url, asked) = site(100_000, true, |_, _| vec![7; 200_000]);
+        let to = Path::new("/imbo-nowhere/p");
+        let e = fetch(&format!("{url}/p"), to, &[Duration::ZERO; 3]).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.starts_with("write /imbo-nowhere/p: No such file"), "{e}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     #[test]

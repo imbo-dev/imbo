@@ -62,6 +62,7 @@ fetch() { # <url> <file> <curl options>…
   shift 2
   until curl "$@" -C - -o "$file" "$url"; do
     code=$? have=0
+    [ $code != 23 ] || return 1 # the disk is full
     [ ! -f "$file" ] || have=$(($(wc -c < "$file")))
     if [ $have -gt $most ]; then
       most=$have tried=0

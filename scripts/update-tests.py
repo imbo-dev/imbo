@@ -183,7 +183,7 @@ def cut(files, pkg):
 
 def wrong(files, pkg):
     sums = files["/checksums.txt"]
-    stays("wrong", ["checksum mismatch", pkg], *page(files | {"/checksums.txt": sums[::-1][-64:] + sums[64:]}, pkg), 1)
+    stays("wrong", ["checksum mismatch", pkg], *page(files | {"/checksums.txt": sums[::-1][-64:] + sums[64:]}, pkg), 2)
 
 
 def full_tmp(files, pkg):
