@@ -150,8 +150,8 @@ impl Adapter for Opencode {
         }
     }
 
-    /// Sessions in the TUI's windows, those Imbo opened without one, the
-    /// busy ones, and those that called within `CALLED_TTL`, as the service
+    /// Sessions in the TUI's windows and the App's, those Imbo opened without
+    /// one, the busy ones, and those that called within `CALLED_TTL`, as the service
     /// knows them. Archived, deleted and ended ones are left out. When the
     /// service isn't running, only the sessions that called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
@@ -173,6 +173,7 @@ impl Adapter for Opencode {
                     .collect());
             }
             let mut ids: BTreeSet<String> = in_windows().into_iter().collect();
+            ids.extend(in_the_app());
             let quiet = spawn::quiet();
             ids.extend(quiet.iter().cloned());
             ids.extend(called.into_iter().map(|(id, _)| id));
@@ -462,6 +463,10 @@ impl Adapter for Opencode {
         }
     }
 
+    fn app_only(&self) -> bool {
+        command().is_none() && in_app().is_some()
+    }
+
     fn processes(&self) -> &'static [&'static str] {
         &["opencode", "opencode2", ".opencode"]
     }
@@ -624,14 +629,82 @@ fn allow(root: &mut Map<String, Value>) -> Result<(), String> {
 
 /// `opencode2`, or `opencode`, which may be opencode 1; the install script
 /// puts both in `~/.opencode/bin`, which may not be on this PATH.
-fn program() -> Option<PathBuf> {
+fn command() -> Option<PathBuf> {
     let own = user_home().join(".opencode/bin");
     ["opencode2", "opencode"].iter().find_map(|name| {
-        crate::paths::which(name).or_else(|| {
+        let found = crate::paths::which(name).filter(|p| !is_app(p));
+        found.or_else(|| {
             let p = own.join(name);
             p.is_file().then_some(p)
         })
     })
+}
+
+/// The command, or the one OpenCode's App brings along.
+fn program() -> Option<PathBuf> {
+    command().or_else(in_app)
+}
+
+fn in_app() -> Option<PathBuf> {
+    super::in_app(
+        Path::new("/"),
+        &user_home(),
+        "OpenCode.app/Contents/Resources/opencode-cli",
+        "usr/share/opencode/opencode-cli",
+    )
+}
+
+/// Whether `program` is the App itself. On Linux that is the `opencode` on
+/// PATH, with the command it brings along in `share`.
+fn is_app(program: &Path) -> bool {
+    let near = |up: usize, cli: &str| {
+        let dir = program.ancestors().nth(up);
+        dir.is_some_and(|d| d.join(cli).is_file())
+    };
+    near(2, "share/opencode/opencode-cli") || near(2, "Resources/opencode-cli")
+}
+
+/// Sessions in the tabs of OpenCode's App while it runs. A window that
+/// closes takes its tabs out; an App that quits leaves them for next time,
+/// and no `-wal` file unless it was killed.
+fn in_the_app() -> Vec<String> {
+    let app = |p: &u32| {
+        crate::procs::name(*p).is_some_and(|n| n.eq_ignore_ascii_case("opencode"))
+            && crate::procs::exe(*p).is_some_and(|e| is_app(&e))
+    };
+    if !crate::procs::pids().iter().any(app) {
+        return vec![];
+    }
+    let data = match cfg!(target_os = "macos") {
+        true => user_home().join("Library/Application Support"),
+        false => {
+            env("XDG_DATA_HOME").map_or_else(|| user_home().join(".local/share"), PathBuf::from)
+        }
+    };
+    let dirs = std::fs::read_dir(data).into_iter().flatten().flatten();
+    dirs.filter(|e| e.file_name().to_string_lossy().starts_with("rune-opencode"))
+        .map(|e| e.path().join("opencode.sqlite"))
+        .filter(|db| db.with_extension("sqlite-wal").exists())
+        .flat_map(|db| tabs_in(&db))
+        .collect()
+}
+
+/// The sessions in the tabs an App keeps in `db`; those on another computer
+/// have another server.
+fn tabs_in(db: &Path) -> Vec<String> {
+    let sql = "SELECT value FROM state WHERE name GLOB 'opencode.window.*' AND key = 'tabs'";
+    let rows = || {
+        let db = open_ro(db)?;
+        let mut all = db.prepare(sql).ok()?;
+        let rows = all.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        Some(rows.flatten().collect::<Vec<_>>())
+    };
+    let tabs = rows().unwrap_or_default().into_iter();
+    tabs.filter_map(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .flatten()
+        .filter(|t| t["server"] == "sidecar")
+        .filter_map(|t| t["sessionId"].as_str().map(String::from))
+        .collect()
 }
 
 fn no_program() -> NoResume {
@@ -1059,6 +1132,51 @@ mod tests {
         for k in ["OPENCODE_SESSION_ID", "XDG_DATA_HOME"] {
             assert!(c.unset.iter().any(|u| u == k), "{k}");
         }
+    }
+
+    #[test]
+    fn the_tabs_of_the_app_are_its_open_sessions() {
+        let db = std::env::temp_dir().join(format!("imbo-opencode-{}.db", uuid::Uuid::new_v4()));
+        assert!(tabs_in(&db).is_empty());
+        let tabs = json!([
+            { "type": "session", "server": "sidecar", "sessionId": "ses_1" },
+            { "type": "draft", "server": "sidecar", "draftId": "d1" },
+            { "type": "session", "server": "https://far.example", "sessionId": "ses_2" },
+        ]);
+        let made = rusqlite::Connection::open(&db).unwrap();
+        made.execute_batch("CREATE TABLE state (name TEXT, key TEXT, value TEXT)")
+            .unwrap();
+        let row = "INSERT INTO state VALUES (?1, ?2, ?3)";
+        for (name, key, value) in [
+            ("opencode.window.a1.dat", "tabs", tabs.to_string()),
+            ("opencode.window.a1.dat", "tabs.recent", tabs.to_string()),
+            ("opencode.window.b2.dat", "tabs", "[]".into()),
+            ("opencode.settings", "tabs", tabs.to_string()),
+        ] {
+            made.execute(row, [name, key, &value]).unwrap();
+        }
+        assert_eq!(tabs_in(&db), ["ses_1"]);
+        drop(made);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn the_app_isnt_taken_for_its_command() {
+        let root = std::env::temp_dir().join(format!("imbo-opencode-{}", uuid::Uuid::new_v4()));
+        let make = |p: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            p
+        };
+        let app = make("usr/bin/opencode");
+        assert!(!is_app(&app));
+        let cli = make("usr/share/opencode/opencode-cli");
+        assert!(is_app(&app) && !is_app(&cli));
+        let app = make("OpenCode.app/Contents/MacOS/OpenCode");
+        make("OpenCode.app/Contents/Resources/opencode-cli");
+        assert!(is_app(&app));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

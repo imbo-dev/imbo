@@ -244,6 +244,11 @@ pub enum Install {
     Missing,
     /// Installed, but a version Imbo doesn't work with; the text says why.
     Unsupported(String),
+    /// Only its App is, which Imbo can't connect; it can the command.
+    NeedsCli {
+        app: &'static str,
+        cli: &'static str,
+    },
 }
 
 /// How an agent hands over pictures pasted into its session (ADR-014). The

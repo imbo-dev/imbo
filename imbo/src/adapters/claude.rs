@@ -25,7 +25,7 @@ use super::homes::{self, Homes, Row};
 use super::{
     Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
     Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run_in, server_env,
+    hook_command, in_a_window, no_record, open_elsewhere, other, run_in, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -131,6 +131,9 @@ impl Adapter for Claude {
     /// Failures in a row are kept while the same process re-registers the
     /// same socket.
     fn register(&self, mut r: Registration) -> Option<Found> {
+        if is_spare(r.pid) {
+            return None;
+        }
         let dir = r
             .config_dir
             .as_ref()
@@ -577,7 +580,12 @@ impl Adapter for Claude {
     }
 
     fn find(&self) -> Install {
-        on_path("claude")
+        let bin = crate::paths::which("claude").or_else(|| in_apps(&user_home()));
+        bin.map_or(Install::Missing, Install::Found)
+    }
+
+    fn app_only(&self) -> bool {
+        crate::paths::which("claude").is_none() && in_apps(&user_home()).is_some()
     }
 
     fn processes(&self) -> &'static [&'static str] {
@@ -1155,6 +1163,62 @@ fn claude_bin() -> Option<PathBuf> {
         ]
         .into_iter()
         .find(|p| p.is_file())
+        .or_else(|| in_apps(&home))
+    })
+}
+
+/// Where Claude's App keeps the Claude Code it downloads, by whether its
+/// person is signed in, and the editors that take the VS Code extension.
+const APPS: [&str; 4] = [
+    "Library/Application Support/Claude",
+    "Library/Application Support/Claude-3p",
+    ".config/Claude",
+    ".config/Claude-3p",
+];
+const EDITORS: [&str; 4] = [".vscode", ".vscode-insiders", ".cursor", ".windsurf"];
+
+/// The newest Claude Code that Apps bring along. An update puts it in
+/// another folder and takes the old one away, so the path isn't kept.
+fn in_apps(home: &Path) -> Option<PathBuf> {
+    let inside = |dir: PathBuf| {
+        let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        all.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+    };
+    let version = |s: &str| -> Option<Vec<u32>> {
+        let numbers = s.split('-').next()?.split('.');
+        numbers.map(|n| n.parse().ok()).collect()
+    };
+    let mut all = vec![];
+    for app in APPS {
+        for (name, dir) in inside(home.join(app).join("claude-code")) {
+            let Some(v) = version(&name) else { continue };
+            // An older App has no folder between.
+            let dirs = inside(dir.clone()).map(|(_, d)| d).chain([dir]);
+            for d in dirs.filter(|d| d.join(".verified").exists()) {
+                all.push((v.clone(), d.join("claude.app/Contents/MacOS/claude")));
+                all.push((v.clone(), d.join("claude")));
+            }
+        }
+    }
+    for editor in EDITORS {
+        for (name, dir) in inside(home.join(editor).join("extensions")) {
+            let of = name.strip_prefix("anthropic.claude-code-");
+            if let Some(v) = of.and_then(version) {
+                all.push((v, dir.join("resources/native-binary/claude")));
+            }
+        }
+    }
+    all.retain(|(_, p)| crate::paths::runs(p));
+    all.into_iter().max().map(|(_, p)| p)
+}
+
+/// Whether process `pid` is the session Claude's App starts ahead of time,
+/// in a folder of its own that nobody chose.
+fn is_spare(pid: u32) -> bool {
+    let dir = crate::procs::cwd(pid);
+    dir.is_some_and(|d| {
+        d.components()
+            .any(|c| c.as_os_str() == "scratch-workspaces")
     })
 }
 
@@ -2008,6 +2072,42 @@ mod tests {
             stdout: v.to_string().into_bytes(),
             stderr: vec![],
         }
+    }
+
+    #[test]
+    fn the_newest_claude_code_of_the_apps_is_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
+        let make = |p: &str, mode: u32| {
+            let p = home.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert_eq!(in_apps(&home), None);
+        // 2.1.99 is older than 2.1.358 whatever the letters say.
+        let ext = |v: &str| {
+            let dir = format!(".vscode/extensions/anthropic.claude-code-{v}-darwin-arm64");
+            make(&format!("{dir}/resources/native-binary/claude"), 0o755)
+        };
+        ext("2.1.99");
+        let editor = ext("2.1.358");
+        assert_eq!(in_apps(&home), Some(editor.clone()));
+
+        let app = "Library/Application Support/Claude/claude-code";
+        let new = format!("{app}/2.1.360/0a1b2c3d4e5f");
+        let bin = make(&format!("{new}/claude.app/Contents/MacOS/claude"), 0o755);
+        // Still coming down.
+        assert_eq!(in_apps(&home), Some(editor.clone()));
+        make(&format!("{new}/.verified"), 0o644);
+        assert_eq!(in_apps(&home), Some(bin.clone()));
+        make(".config/Claude-3p/claude-code/2.1.361/.verified", 0o644);
+        make(".config/Claude-3p/claude-code/2.1.361/claude", 0o644);
+        assert_eq!(in_apps(&home), Some(bin));
+        let old = make(".config/Claude-3p/claude-code/2.1.361/claude", 0o755);
+        assert_eq!(in_apps(&home), Some(old));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

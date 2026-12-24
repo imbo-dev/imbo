@@ -1651,7 +1651,11 @@ mod tests {
         c.adopt(SCRIPT);
         c.adopt(CHAT);
         assert_eq!(open().await.len(), 2);
-        drop(locks);
+        // Closing the file isn't enough: a process another test starts at that
+        // moment has it too.
+        for file in locks {
+            unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_UN), 0) };
+        }
         let r = deliver(CHAT, "hi", c.home_of(CHAT)).await;
         assert_eq!(r, Err("Codex closed the session".into()));
         assert!(open().await.is_empty());

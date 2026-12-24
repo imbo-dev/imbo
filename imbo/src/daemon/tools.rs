@@ -241,22 +241,25 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
     let had = home.tools();
     let windows = adapters::windows();
     let look = |a: &'static dyn Adapter| {
-        let unsupported = match a.find() {
-            Install::Found(_) => None,
+        let (mut name, mut unsupported, mut needs_cli) = (a.name(), None, None);
+        match a.find() {
+            Install::Found(_) => {}
             Install::Missing => return None,
-            Install::Unsupported(why) => Some(why),
-        };
+            Install::Unsupported(why) => unsupported = Some(why),
+            Install::NeedsCli { app, cli } => (name, needs_cli) = (app, Some(cli.into())),
+        }
         let had = had.iter().any(|t| t == a.id());
         let known = open.get(a.id()).map_or(&[][..], Vec::as_slice);
         let mut tool = LocalTool {
             tool: a.id().into(),
-            name: a.name().into(),
+            name: name.into(),
             // Until it is connected, only some tools say what is open.
             sessions: known.len().max(pids(&windows, a).len()) as u32,
             connected: had,
             unsupported,
             changes: a.changes().into_iter().map(shown).collect(),
-            app_only: a.app_only(),
+            app_only: a.app_only() || needs_cli.is_some(),
+            needs_cli,
             homes: vec![],
         };
         if let Some(h) = a.homes() {
@@ -293,7 +296,7 @@ fn connect_one(
 ) -> ToolConnected {
     let bin = match a.find() {
         Install::Found(bin) => bin,
-        Install::Missing => return ToolConnected::Missing,
+        Install::Missing | Install::NeedsCli { .. } => return ToolConnected::Missing,
         Install::Unsupported(why) => return ToolConnected::Unsupported { why },
     };
     let ask = a.more(home);

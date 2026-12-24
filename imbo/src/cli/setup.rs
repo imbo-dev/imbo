@@ -190,6 +190,12 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             Install::Unsupported(why) => {
                 cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(why)))?
             }
+            Install::NeedsCli { app, cli } => cliclack::log::info(format!(
+                "{app}  {}",
+                ui::dim(format!(
+                    "Imbo can't connect the App yet. Install its CLI, `{cli}`, then run `imbo setup` again."
+                ))
+            ))?,
         }
     }
     let again = ui::dim("Install one, then run `imbo setup` again.");

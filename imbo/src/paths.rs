@@ -307,11 +307,13 @@ pub fn untilde(p: &str) -> PathBuf {
 pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path())
         .map(|d| d.join(name))
-        .find(|p| {
-            p.metadata()
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        })
+        .find(|p| runs(p))
+}
+
+/// Whether `path` is a program.
+pub fn runs(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
