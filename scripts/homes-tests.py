@@ -269,8 +269,10 @@ def case_setup():
     ok("只接默认的，说还有哪几个文件夹、怎么一起接", code == 0 and on() == {"~/.claude"} and "keeps settings in 2 more folders" in out and all(d in out for d in more) and "--all-folders" in out, (on(), out))
     code, out = U.run(P.IMBO, "setup", "--all-folders")
     ok("带 --all-folders 全接上，一个个写", code == 0 and on() == {"~/.claude", *more} and all(f"connected in {d}" in out for d in more), (on(), out))
+    age("默认", "独立")
     code, out = U.run(P.IMBO, "setup")
-    ok("再跑一次，接过的都还接着，也不再提", code == 0 and on() == {"~/.claude", *more} and "more folder" not in out, (on(), out))
+    ok("再跑一次，接过的文件夹里插件都换成新的", "0.0.1" not in versions().values(), (out, versions()))
+    ok("接过的都还接着，也不再提", code == 0 and on() == {"~/.claude", *more} and "more folder" not in out, (on(), out))
 
 
 def main():

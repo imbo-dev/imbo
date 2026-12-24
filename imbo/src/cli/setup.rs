@@ -234,7 +234,18 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         }
         agreed.push((a, bin, more.filter(|m| m.optional)));
     }
-    let chosen = agreed;
+    // With each, the folders besides this terminal's that are connected too,
+    // and those left alone.
+    let chosen: Vec<_> = agreed
+        .into_iter()
+        .map(|(a, bin, more)| {
+            let (mut also, mut rest) = other_folders(&home, a);
+            if all_folders {
+                also.append(&mut rest);
+            }
+            (a, bin, more, also, rest)
+        })
+        .collect();
     let changes: Vec<String> = chosen.iter().map(|(a, ..)| changes_of(*a)).collect();
     if !changes.is_empty() {
         cliclack::log::info(format!(
@@ -243,7 +254,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         ))?;
     }
     let mut connected = vec![];
-    for (a, bin, more) in &chosen {
+    for (a, bin, more, also, rest) in &chosen {
         let sp = Step::start(format!("Connecting {}", a.listed()));
         match adapters::connect(&home, *a, bin, &[]) {
             Ok(done) => {
@@ -268,24 +279,19 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             }
             Err(e) => sp.fail(format!("{}: {e}", a.listed())),
         }
-        let others = other_folders(&home, *a);
-        if others.is_empty() {
-            continue;
-        }
-        if !all_folders {
-            let n = others.len();
+        if !rest.is_empty() {
+            let n = rest.len();
             cliclack::log::info(format!(
                 "{} keeps settings in {n} more {}: {}\n{}",
                 a.listed(),
                 if n == 1 { "folder" } else { "folders" },
-                in_line(&others),
+                in_line(rest),
                 ui::dim(
                     "Sessions opened with those aren't connected. `imbo setup --all-folders` connects them too."
                 )
             ))?;
-            continue;
         }
-        for row in others {
+        for row in also {
             let sp = Step::start(format!("Connecting {} in {}", a.listed(), tilde(&row.dir)));
             match adapters::connect(&home, *a, bin, &row.dirs()) {
                 Ok(done) => {
@@ -454,18 +460,16 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The folders `a` keeps its settings in that Imbo isn't connected in, but
-/// for copies someone put aside.
-fn other_folders(home: &Home, a: &dyn Adapter) -> Vec<Row> {
-    let Some(h) = a.homes() else { return vec![] };
+/// The folders `a` keeps its settings in besides the one this terminal uses,
+/// but for copies someone put aside: those Imbo is connected in, and the rest.
+fn other_folders(home: &Home, a: &dyn Adapter) -> (Vec<Row>, Vec<Row>) {
+    let Some(h) = a.homes() else {
+        return Default::default();
+    };
     let mut rows = homes::find(h, &[]);
     let own = homes::settings_of(h, &h.own());
-    rows.retain(|row| {
-        homes::settings_of(h, &row.dir) != own
-            && !homes::is_copy(&row.dir)
-            && !h.has_imbo(home, &row.dir)
-    });
-    rows
+    rows.retain(|row| homes::settings_of(h, &row.dir) != own && !homes::is_copy(&row.dir));
+    rows.into_iter().partition(|row| h.has_imbo(home, &row.dir))
 }
 
 /// Folders in one line, a long list as its first and a number.
