@@ -43,12 +43,13 @@ class World:
         os.makedirs(f"{L}/extra/two", exist_ok=True)
         open(f"{L}/extra/two/credentials", "w").write(f'token = "{self.token2}"\n')
         self.pc = J.Computer("extra/two", api=2)
-        self.prog, key, _ = J.add(self.pc)
+        self.prog, self.key, _ = J.add(self.pc, per_day=5)
         self.sid = str(uuid.uuid4())
         self.pc.sessions[self.sid] = "那台的"
         self.pc.send({"type": "presence", "sessions": self.pc.presence()})
         self.session = until(lambda: next((a for a in req("GET", "/v1/agents", self.app)[1]["agents"] if a["session_id"] == self.sid), None))
-        self.job, actor = J.begin(self.pc, key)
+        assert req("POST", "/v1/programs", self.token, {"name": "Here", "tool": "claude-code", "folder": "~/work"})[0] == 201
+        self.job, actor = J.begin(self.pc, self.key)
         self.pc.report(self.job, actor, "ask", "delete", question="Delete /tmp/x?")
         assert req("PUT", f"/v1/contacts/{self.bob}/share", self.app, {"share": "none"})[0] == 200
         self.gave, self.gone = (P.make_group(n, [("bob", self.bob)]) for n in ("give", "end"))
@@ -61,6 +62,18 @@ class World:
 
     def computers(self):
         return [d["id"] for d in req("GET", "/v1/devices", self.app)[1]["devices"]]
+
+    def programs(self):
+        """Whether Monitor is on, its jobs a day, whether its key works, and
+        how many jobs this computer works on at a time."""
+        p = {p["name"]: p for p in req("GET", "/v1/programs", self.app)[1]["programs"]}
+        there = p.get("Monitor", {})
+        return there.get("on"), there.get("per_day"), req("GET", f"/v1/jobs/{self.job}", self.key)[0] == 200, p["Here"]["computer"]["at_once"]
+
+
+# What lets a program do more, and the end of one on another computer.
+MORE = (("给程序加每天件数", ("per-day", "Monitor", "9")), ("重新打开关掉的程序", ("on", "Monitor")),
+        ("加这台电脑同时干几件", ("at-once", "5")), ("作废另一台电脑上的程序的钥匙", ("remove", "Monitor", "--yes")))
 
 
 def typed(*args, answer):
@@ -96,6 +109,10 @@ def off():
         rc, out = P.imbo("alice", *args)
         ok(f"{what}：服务器拒绝，说只有本人能做", rc == 1 and "Only you can do this" in out, out)
     ok("什么都没变", w.share() == "none" and w.groups() == {"give": "alice", "end": "alice"} and w.there in w.computers(), [w.share(), w.groups()])
+    assert P.imbo("alice", "program", "off", "Monitor")[0] == 0
+    for what, args in MORE:
+        rc, out = P.imbo("alice", "program", *args)
+        ok(f"{what}：服务器拒绝，说只有本人能做", rc == 1 and "Only you can do this" in out and w.programs() == (False, 5, True, 3), [out, w.programs()])
 
 
 def on():
@@ -149,6 +166,12 @@ def on():
     ok("把群交给别人", rc == 0 and "bob" in out and "now owns" in out and w.groups()["give"] == "bob", out)
     rc, out = P.imbo("alice", "group", "dissolve", "end", "--yes")
     ok("解散群", rc == 0 and "end" not in w.groups(), out)
+    assert P.imbo("alice", "program", "off", "Monitor")[0] == 0
+    r = [P.imbo("alice", "program", *args, env=inside) for _, args in MORE]
+    ok("会话里加件数、打开程序、作废钥匙：都不做", all(rc == 1 for rc, _ in r) and w.programs() == (False, 5, True, 3), [r, w.programs()])
+    for (what, args), now in zip(MORE, ((False, 9, True, 3), (True, 9, True, 3), (True, 9, True, 5), (None, None, False, 5))):
+        rc, out = P.imbo("alice", "program", *args)
+        ok(what, rc == 0 and w.programs() == now, [out, w.programs()])
     rc, out = P.imbo("alice", "device", "revoke", w.there[-8:], "--yes")
     ok("让别处退出：那台掉线，这台还在", rc == 0 and [req("GET", "/v1/me", t)[0] for t in (w.token2, w.token)] == [401, 200], out)
 

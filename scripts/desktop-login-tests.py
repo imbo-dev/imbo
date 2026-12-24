@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The desktop App's sign-in, against the local server: by email code, with the
 account this computer already has, that sign-in confirmed to be the person,
-switching accounts with a session open, signing out from either end, and FLOW-QR in both directions; and what its
-lists and lookups carry that older clients don't get.
+switching accounts with a session open, with the server out of reach or no
+room on this computer, signing out from either end, and FLOW-QR in both
+directions; and what its lists and lookups carry that older clients don't get.
 
     export IMBO_TEST_HOME=/tmp/imbo-l IMBO_TEST_PORT=18420
     . crates/scripts/local-env.sh
@@ -495,6 +496,64 @@ def lists():
     check("its page carries likes", [l["id"] for l in r["likes"]] == [x], r)
 
 
+class Full:
+    """No room for a sign-in in that Imbo home: a folder is where the file it
+    is written to first would go. As root too, which a read-only one doesn't
+    stop."""
+
+    def __init__(self, home):
+        self.at = f"{L}/{home}/credentials.tmp"
+
+    def __enter__(self):
+        os.mkdir(self.at)
+
+    def __exit__(self, *_):
+        os.rmdir(self.at)
+
+
+def mishaps():
+    print("-- switching accounts when something fails")
+    ana, ben = phone("ana@example.com"), phone("ben@example.com")
+    a, b = desktop("ana@example.com"), desktop("ben@example.com")
+    x, y = a["account"]["id"], b["account"]["id"]
+    halves = lambda who: (alive(who["token"]), alive(who["device"]["token"]))
+    hand_over("desk", a)
+    connected("desk", x)
+    server = int(open(f"{L}/server.pid").read())
+    os.kill(server, signal.SIGTERM)
+    until(lambda: subprocess.run(["kill", "-0", str(server)], capture_output=True).returncode, 15)
+    r, s = hand_over("desk", b), status("desk")
+    check("the server is out of reach: switched all the same", r["ok"] and s["logged_in"] and s["account"]["id"] == y and not s["connected"], (r, s))
+    subprocess.run(["bash", ENV, "server"], check=True, stderr=subprocess.DEVNULL)
+    check("and connected to the new account once it is back", connected("desk", y), status("desk"))
+    d = next((d for d in call("GET", "/v1/devices", token=ana["token"], api=2)[1]["devices"] if d["id"] == a["device"]["id"]), {})
+    check("the old sign-in stays listed there, offline", d.get("online") is False and halves(a) == (200, 200), (d, halves(a)))
+    r = call("DELETE", f"/v1/devices/{a['device']['id']}", token=ana["token"])
+    check("until it is removed from the phone, which leaves the new one alone", r[0] == 204 and halves(a) == (401, 401) and status("desk")["connected"], r)
+
+    sid = "99999999-aaaa-bbbb-cccc-000000000010"
+    daemon("desk", op="fake_session", tool="claude-code", session_id=sid, title="full")
+    until(lambda: (agent(ben["token"], sid) or {}).get("online"))
+    c = desktop("ana@example.com")
+    out = lambda: not (s := status("desk"))["logged_in"] and not s["connected"]
+    with Full("desk"):
+        r = hand_over("desk", c)
+        p = r.get("problem") or {}
+        check("the new sign-in can't be kept: says so", not r["ok"] and p["type"] == "/errors/unavailable"
+              and p["detail"].startswith("The sign-in couldn't be saved on this computer"), r)
+        check("signed out then, not half of each: the old one ended, its session offline, the new account has none of it",
+              until(out) and halves(b) == (401, 401) and until(lambda: not agent(ben["token"], sid)["online"]) and agent(ana["token"], sid) is None, (status("desk"), halves(b)))
+        t = subprocess.run([IMBO, "contact", "list"], capture_output=True, text=True, env={**os.environ, "IMBO_HOME": f"{L}/desk"})
+        check("a terminal says to sign in again", t.returncode == 1 and "imbo login" in t.stderr + t.stdout, t)
+        os.kill(int(open(f"{L}/desk/daemon.pid").read()), signal.SIGTERM)
+        until(lambda: not os.path.exists(f"{L}/desk/daemon.sock"))
+        subprocess.run(["bash", ENV, "daemon", "desk"], check=True)
+        until(lambda: os.path.exists(f"{L}/desk/daemon.sock"))
+        check("still signed out after its daemon restarts", until(out), status("desk"))
+    r = hand_over("desk", c)
+    check("the same sign-in goes in once there is room", r["ok"] and connected("desk", x) and halves(c) == (200, 200), r)
+
+
 def endings():
     print("-- why a sign-in ended")
     old = "UPDATE {} SET expires_at = now() WHERE account_id = {}"
@@ -559,6 +618,7 @@ def main():
     mac = qr_computer(old)
     qr_phone(mac, old)
     lists()
+    mishaps()
     endings()
     restart(old)
 

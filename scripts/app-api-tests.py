@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TC-310 to 315, 317, 336, 357, 359 and 361 (docs/TEST.md): files, session
+"""TC-310 to 315, 317, 336, 357, 359, 361 and 366 (docs/TEST.md): files, session
 names, groups and which sessions hear them, notifications and requests from
 the App, and closed sessions that don't open, against the local server.
 
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import time
 
@@ -603,6 +604,43 @@ def tc361():
         check(361, 3, "written to anyway: nobody is asked to open it", r[0] == 201 and v[2] is None and n == 0, f"{r[0]}; {v}; asked {n} times")
     finally:
         start_daemon()
+
+
+def tc366():
+    moves_in()
+    n, at = "366001", f"{os.path.realpath(L)}/cfg-x"
+    closed(n, "t366")
+    os.makedirs(f"{HOME}/.claude/sessions", exist_ok=True)
+    os.makedirs(at, exist_ok=True)
+    for d in ("projects", "sessions"):  # what ccuse makes of a second folder
+        if not os.path.islink(f"{at}/{d}"):
+            os.symlink(f"{HOME}/.claude/{d}", f"{at}/{d}")
+    saw = f"{HOME}/saw"
+    os.rename(f"{HOME}/bin/claude", f"{HOME}/bin/claude-played")
+    with open(f"{HOME}/bin/claude", "w") as f:
+        f.write(f'#!/bin/sh\necho "${{CLAUDE_CONFIG_DIR:-unset}}" > {saw}\n')
+    os.chmod(f"{HOME}/bin/claude", 0o755)
+    window = subprocess.Popen(["sleep", "300"])
+    try:
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(f"{L}/bob/daemon.sock")
+        c.sendall((json.dumps({"op": "register", "tool": "claude-code", "session_id": sid(n), "messaging_socket": None, "messaging_token": None, "pid": window.pid, "config_dir": at}) + "\n").encode())
+        r = json.loads(c.makefile().readline())
+        up = until(lambda: state(n)[0], 5)
+        check(366, 1, "a session opened with the other folder is online", r.get("ok") is True and up is True, f"{r}; {state(n)}")
+        window.kill()
+        window.wait()
+        until(lambda: state(n)[:2] == (False, True), 10)
+        check(366, 2, "its window is gone: offline, and it can be opened again", state(n)[:2] == (False, True), state(n))
+        writes(n, "T366 hello")
+        got = until(lambda: os.path.exists(saw) and open(saw).read().strip(), 20)
+        ran = lambda: next((l.strip() for l in P.ANSI.sub("", open(f"{L}/bob/daemon.log", errors="replace").read()).splitlines() if "claude --bg" in l and f'"--resume", "{sid(n)}"' in l), "")
+        x = until(ran, 5)
+        check(366, 3, "it is opened with its own folder, not the usual one", got == at and x, f"{got}; {x[-200:]}")
+    finally:
+        window.kill()
+        window.wait()
+        os.replace(f"{HOME}/bin/claude-played", f"{HOME}/bin/claude")
 
 
 if __name__ == "__main__":

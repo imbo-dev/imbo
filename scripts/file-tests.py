@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TC-054, TC-056 to TC-059, TC-064 and TC-628 (docs/TEST.md): files sent
+"""TC-054, TC-056 to TC-059, TC-064, TC-075 and TC-628 (docs/TEST.md): files sent
 from a session and from a terminal, what the server refuses, who can fetch
 them, how long they are kept and how much goes up in a day (FLOW-FILE,
 API-026, API-027), against the local server.
@@ -10,10 +10,10 @@ API-026, API-027), against the local server.
 The cases share a server and seed, each with messages of its own. Needs psql,
 and member-tests.py beside it. TC-056 moves the files' times back rather than
 wait; TC-058 waits the 30 seconds after which the server drops an upload that
-stalls; TC-628 writes the day's first 1900 MB into the database and sends the
+stalls, and TC-075 the 55 a slow upload is held back; TC-628 writes the day's first 1900 MB into the database and sends the
 last 100 MB. Writes each case's lines to docs/test-runs/<run>-tc-NNN.txt (with
-RUN_HEADER, if set, on the first line); exits 1 when any step failed. About a
-minute. Tokens are never written out.
+RUN_HEADER, if set, on the first line); exits 1 when any step failed. About two
+minutes. Tokens are never written out.
 """
 
 import datetime
@@ -275,6 +275,41 @@ def tc064():
     check("064", 5, "Codex: the tag has the path", out.startswith("Imbo error (Invalid request)") and "path in the image tag" in out and "in files" in out, out)
 
 
+def tc075():
+    ids = made()
+    c = "75757575-aaaa-bbbb-cccc-000000075001"
+    raw = os.urandom(MB)
+    at = write("f75.bin", raw)
+    tool_process = subprocess.Popen(["sleep", "300"])
+    slow = lambda how: subprocess.run(["sh", ENV, "daemon", "bob"], check=True, env={**os.environ, "IMBO_FAULT_INJECT": how})
+    subprocess.run(["kill", open(f"{L}/bob/daemon.pid").read().strip()], check=True)
+    slow("slow-upload")
+    subprocess.run([sys.executable, f"{HERE}/local-op.py", f"{L}/bob", "register", "cursor", c, str(tool_process.pid)], check=True, capture_output=True)
+
+    def send():
+        t = time.time()
+        said = subprocess.run([sys.executable, os.environ["M"], f"{L}/bob", "send", json.dumps({"to": str(ids["alice"]), "body": "F75", "files": [at]}), "--session", f"cursor:{c}"],
+                              capture_output=True, text=True).stdout
+        return round(time.time() - t), flat(said)
+    try:
+        secs, said = send()
+        early = imbo("alice", "inbox")[1]
+        check("075", 1, "it answers before the tool gives up: still uploading, call again", 45 <= secs <= 55 and "again" in said and "F75" not in early, f"after {secs} s: {said}")
+        secs, said = send()
+        check("075", 2, "called again: sent, with the file", secs <= 10 and "1 file" in said, f"after {secs} s: {said}")
+        there = imbo("alice", "inbox")[1]
+        lines = P.ANSI.sub("", open(f"{L}/bob/daemon.log", errors="replace").read()).splitlines()
+        up = [m[1] for x in lines if (m := re.search(rf" uploaded file=(\S+) size={MB} ", x))]
+        again = [m[1] for x in lines if (m := re.search(r"reusing an upload not sent yet file=(\S+)", x))]
+        check("075", 3, "alice has it once; it went up once and was used again", there.count("F75") == 1 and "f75.bin" in there and len(up) == 1 and again == up,
+              f"{flat(there)[-160:]} | up {up}, again {again}")
+    finally:
+        tool_process.kill()
+        tool_process.wait()
+        subprocess.run(["kill", open(f"{L}/bob/daemon.pid").read().strip()])
+        slow("")
+
+
 def tc628():
     ids = made()
     A, B = ids["alice"], ids["bob"]
@@ -299,7 +334,7 @@ def tc628():
 
 def main():
     run = sys.argv[1]
-    want = sys.argv[2:] or ["057", "054", "059", "064", "056", "058", "628"]
+    want = sys.argv[2:] or ["057", "054", "059", "064", "056", "058", "628", "075"]
     head = os.environ.get("RUN_HEADER")
     root = os.path.dirname(os.path.dirname(HERE))
     try:
