@@ -36,6 +36,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -679,6 +680,37 @@ def tc302(c):
     c.ok(4, "那个会话再调:报错,后台没被拉起来", code != 0 and "imbo setup" in said and down(), f"{said};后台 {pc.daemons()}")
 
 
+def uninstall001(c):
+    pc = with_tools("un1", "nora", "claude", "codex")
+
+    def asked():
+        """`imbo uninstall` in a terminal, answered no: what it asks and its exit code."""
+        t = Terminal([pc.imbo, "uninstall"], pc.env, pc.home)
+        t.see("sign this computer out?")
+        t.type("n")
+        code = t.end()
+        return line(t.said, "sign this computer out?"), code
+
+    def drop(tool):
+        """Disconnects it as the desktop App does."""
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(60)
+        s.connect(pc.at(".imbo/daemon.sock"))
+        s.sendall(json.dumps({"op": "disconnect_tool", "tool": tool}).encode() + b"\n")
+        return s.makefile().readline()
+    pc.do("setup")
+    was = pc.pid(), pc.read(".claude/settings.json"), pc.read(".codex/config.toml")
+    said, code = asked()
+    c.ok(1, "两种都接着,只念这两种", said and said.endswith("Disconnect Claude Code and Codex, stop the daemon and sign this computer out?"), said)
+    c.ok(2, "答不,什么都没动", was == (pc.pid(), pc.read(".claude/settings.json"), pc.read(".codex/config.toml")) and was[0], f"退出码 {code};{pc.pid()}")
+    drop("codex")
+    said, _ = asked()
+    c.ok(3, "断开 Codex,只念 Claude Code", said and said.endswith("Disconnect Claude Code, stop the daemon and sign this computer out?"), said)
+    drop("claude-code")
+    said, _ = asked()
+    c.ok(4, "一种都没接,不念工具", said and said.endswith("Stop the daemon and sign this computer out?"), said)
+
+
 def tc553(c):
     pc = with_tools("553", "mia")
 
@@ -898,7 +930,7 @@ def tc009(c):
 
 
 # TC-013 looks at what TC-010 installed.
-AT_ONCE = {"109": tc109, "UPDATE-002": update002, "UPDATE-003": update003, "108": tc108, "553": tc553, "010": tc010, "112": tc112, "004": tc004, "302": tc302, "084": tc084, "012": tc012, "068": tc068, "069": tc069, "070": tc070,
+AT_ONCE = {"109": tc109, "UPDATE-002": update002, "UPDATE-003": update003, "108": tc108, "553": tc553, "010": tc010, "112": tc112, "004": tc004, "302": tc302, "UNINSTALL-001": uninstall001, "084": tc084, "012": tc012, "068": tc068, "069": tc069, "070": tc070,
            "008": tc008, "005": tc005, "011": tc011, "048": tc048, "003": tc003, "002": tc002, "006": tc006, "007": tc007}
 ALONE = {"110": tc110, "009": tc009}
 DONE = []

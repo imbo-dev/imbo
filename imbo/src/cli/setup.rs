@@ -368,11 +368,18 @@ pub async fn start() -> anyhow::Result<()> {
 pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     let home = Home::resolve();
     if !a.yes && ui::is_interactive() {
-        let names: Vec<&str> = adapters::all().iter().map(|a| a.name()).collect();
-        let go: bool = cliclack::confirm(format!(
-            "Disconnect {}, stop the daemon and sign this computer out?",
-            and_list(&names)
-        ))
+        let tools = home.tools();
+        let on = adapters::all()
+            .iter()
+            .filter(|a| tools.contains(&a.id().into()));
+        let names: Vec<&str> = on.map(|a| a.name()).collect();
+        let go: bool = cliclack::confirm(match names[..] {
+            [] => "Stop the daemon and sign this computer out?".into(),
+            _ => format!(
+                "Disconnect {}, stop the daemon and sign this computer out?",
+                and_list(&names)
+            ),
+        })
         .initial_value(true)
         .interact()?;
         if !go {
