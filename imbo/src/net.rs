@@ -23,8 +23,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// From China to the Hong Kong server the TLS handshake often takes 1–3 s,
 /// and has taken over 6 s at night.
 pub const TLS_TIMEOUT: Duration = Duration::from_secs(6);
-/// One attempt at a server request, connecting included.
-pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A server request with its second try. Through a proxy, or late in the
+/// evening, an answer can take 25 s; the App, the web and the desktop App wait
+/// as long.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Before the second try.
+const GAP: Duration = Duration::from_secs(1);
 /// A call to a tool's service on this computer (DESIGN §17).
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,6 +47,60 @@ pub fn unreachable(server: &str, why: &str) -> Problem {
     )
 }
 
+/// The server is there, and took too long.
+pub fn slow(server: &str, waited: Duration) -> Problem {
+    let secs = waited.as_secs();
+    let mut p = Problem::new(
+        ErrorCode::ServerUnreachable,
+        format!(
+            "The Imbo server at {server} didn't answer within {secs} seconds. Try again in a while."
+        ),
+    );
+    p.title = "The Imbo server is slow to answer".into();
+    p
+}
+
+/// On a problem with a request the server may have done all the same.
+const MAYBE: &str = "maybe_done";
+
+pub fn maybe_done(p: &Problem) -> bool {
+    p.extra.contains_key(MAYBE)
+}
+
+/// What a request does when the server gets it a second time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Twice {
+    /// Nothing: it asks something, or says what is so already.
+    Nothing,
+    /// The server knows it by its `client_msg_id` and answers as it did the
+    /// first time.
+    Known,
+    /// The same once more.
+    Again,
+}
+
+pub fn twice(method: &str, path: &str, body: Option<&Value>) -> Twice {
+    if method == "GET" || path.starts_with("/v1/inbox/") {
+        Twice::Nothing
+    } else if body.is_some_and(|b| b.get("client_msg_id").is_some()) {
+        Twice::Known
+    } else {
+        Twice::Again
+    }
+}
+
+/// `p`, about a request the server may have done, with what to do now.
+pub fn unsure(mut p: Problem, twice: Twice) -> Problem {
+    p.detail.push_str(match twice {
+        Twice::Nothing => return p,
+        // The daemon sends it as the same one (daemon/sends.rs).
+        Twice::Known => " It may have arrived all the same. Send exactly the same again within 10 minutes to find out: it won't arrive twice.",
+        Twice::Again => " It may have gone through all the same: look before you do it again.",
+    });
+    p.extra.insert(MAYBE.into(), true.into());
+    p
+}
+
 /// REST call: one HTTP/1.1 connection per request, over the same TCP/TLS
 /// setup as the WebSocket. Don't switch to reqwest: its rustls path links the
 /// macOS Security framework, and with it CoreFoundation, which adds about 4 MB
@@ -55,8 +113,19 @@ pub async fn request(
     actor: Option<&str>,
     body: Option<&Value>,
 ) -> Result<ApiResponse, Problem> {
+    let twice = twice(method, path, body);
     let body = body.map(|b| (Bytes::from(b.to_string()), "application/json"));
-    request_with(server, method, path, token, actor, body, TOTAL_TIMEOUT).await
+    let r = request_with(
+        server,
+        method,
+        path,
+        token,
+        actor,
+        body,
+        TOTAL_TIMEOUT,
+        twice,
+    );
+    r.await
 }
 
 /// Time for a picture of up to 5 MB to go up and be converted (API-056).
@@ -81,10 +150,12 @@ pub async fn request_picture(
         actor,
         body,
         PICTURE_TIMEOUT,
+        Twice::Again,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_with(
     server: &str,
     method: &str,
@@ -93,14 +164,19 @@ async fn request_with(
     actor: Option<&str>,
     body: Option<(Bytes, &str)>,
     total: Duration,
+    twice: Twice,
 ) -> Result<ApiResponse, Problem> {
     let method = hyper::Method::from_bytes(method.as_bytes())
         .map_err(|_| Problem::new(ErrorCode::InvalidRequest, "bad method"))?;
     let request_id = uuid::Uuid::now_v7().to_string();
-    let mut why = String::new();
+    let until = tokio::time::Instant::now() + total;
+    let mut problem = slow(server, total);
+    // Whether the server may have got it.
+    let mut out = false;
     for attempt in 1..=2 {
-        // `open` gives up within CONNECT_TIMEOUT + TLS_TIMEOUT, before
-        // `total` runs out, so a timeout means the request went out.
+        if attempt == 2 {
+            tokio::time::sleep(GAP).await;
+        }
         let call = async {
             let (stream, hostport) = open(server, CONNECT_TIMEOUT)
                 .await
@@ -118,47 +194,44 @@ async fn request_with(
             .await
             .map_err(|e| (true, e))
         };
-        let got = tokio::time::timeout(total, call).await.unwrap_or_else(|_| {
-            Err((
-                true,
-                format!("no answer within {} seconds", total.as_secs()),
-            ))
-        });
-        let (status, unread, bytes) = match got {
-            Ok(r) => r,
-            Err((sent, e)) => {
+        let (status, unread, bytes) = match tokio::time::timeout_at(until, call).await {
+            Ok(Ok(r)) => r,
+            Ok(Err((sent, e))) => {
                 tracing::warn!(%method, path, attempt, why = %e, "server request failed");
-                why = e;
-                // The server doesn't drop repeats, so only a GET is sent twice.
-                if sent && method != hyper::Method::GET {
+                problem = unreachable(server, &e);
+                out |= sent;
+                if sent && twice == Twice::Again {
                     break;
                 }
                 continue;
             }
-        };
-        let value: Value = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            Err(_) => {
+                tracing::warn!(%method, path, attempt, "server request timed out");
+                problem = slow(server, total);
+                out = true;
+                break;
+            }
         };
         if (200..300).contains(&status) {
             return Ok(ApiResponse {
                 status,
-                body: value,
+                body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
                 unread,
             });
         }
-        let problem = serde_json::from_value::<Problem>(value).unwrap_or_else(|_| {
-            let mut p = Problem::new(
-                ErrorCode::Unavailable,
-                format!("The server answered HTTP {status}."),
-            );
-            p.status = status;
-            p
-        });
-        return Err(problem);
+        problem = problem_from(status, &bytes);
+        // The server says what is wrong; something in between only that it
+        // didn't get an answer.
+        if !matches!(status, 502..=504) || serde_json::from_slice::<Problem>(&bytes).is_ok() {
+            return Err(problem);
+        }
+        tracing::warn!(%method, path, attempt, status, "server request failed on the way");
+        out = true;
+        if twice == Twice::Again {
+            break;
+        }
     }
-    Err(unreachable(server, &why))
+    Err(if out { unsure(problem, twice) } else { problem })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -547,5 +620,145 @@ pub async fn ws_connect(server: &str, token: &str) -> Result<Ws, WsError> {
             Err(WsError::Unauthorized)
         }
         Ok(Err(e)) => Err(WsError::Other(e.to_string())),
+    }
+}
+
+/// Servers for tests, on this computer.
+#[cfg(test)]
+pub mod fake {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// A server's status and what it says: a server in between says nothing
+    /// that is JSON. No status: the connection ends.
+    pub type Answer = (u16, Value);
+
+    /// One that takes `wait` for each answer to what a request says; its
+    /// address.
+    pub async fn server(
+        wait: Duration,
+        answer: impl Fn(Value) -> Answer + Send + Sync + 'static,
+    ) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut s = BufReader::new(s);
+                    let mut size = 0;
+                    loop {
+                        let mut line = String::new();
+                        s.read_line(&mut line).await.unwrap();
+                        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                            size = n.trim().parse().unwrap();
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; size];
+                    s.read_exact(&mut body).await.unwrap();
+                    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let (status, said) = answer(body);
+                    tokio::time::sleep(wait).await;
+                    if status == 0 {
+                        return;
+                    }
+                    let said = match said {
+                        Value::Null => "<html>".into(),
+                        v => v.to_string(),
+                    };
+                    let n = said.len();
+                    let text = format!("HTTP/1.1 {status} x\r\ncontent-length: {n}\r\n\r\n{said}");
+                    let _ = s.write_all(text.as_bytes()).await;
+                });
+            }
+        });
+        at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use serde_json::json;
+
+    use super::fake::server;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_takes_too_long_is_said_to_be_slow_and_not_asked_again() {
+        let n = Arc::new(AtomicU32::new(0));
+        let asked = n.clone();
+        let at = server(Duration::from_secs(20), move |_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            (200, json!(1))
+        })
+        .await;
+        let total = Duration::from_millis(500);
+        for twice in [Twice::Nothing, Twice::Known, Twice::Again] {
+            let r = request_with(&at, "POST", "/", None, None, None, total, twice).await;
+            let p = r.err().unwrap();
+            assert!(p.title.contains("slow"), "{p:?}");
+            assert_eq!(maybe_done(&p), twice != Twice::Nothing, "{p:?}");
+        }
+        assert_eq!(n.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn after_a_502_only_what_can_go_out_twice_does() {
+        let ids = Arc::new(Mutex::new(vec![]));
+        let seen = ids.clone();
+        // Each second one gets through.
+        let at = server(Duration::ZERO, move |body| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(body["client_msg_id"].clone());
+            if seen.len() % 2 == 1 {
+                (502, Value::Null)
+            } else {
+                (201, json!(1))
+            }
+        })
+        .await;
+        let ask = |method, body| {
+            let at = at.clone();
+            async move { request(&at, method, "/", None, None, body).await }
+        };
+        assert!(ask("GET", None).await.is_ok());
+        let send = json!({ "client_msg_id": "a" });
+        assert!(ask("POST", Some(&send)).await.is_ok());
+        assert_eq!(ids.lock().unwrap()[2..], [json!("a"), json!("a")]);
+        let group = json!({ "name": "g" });
+        let p = ask("POST", Some(&group)).await.err().unwrap();
+        assert_eq!(ids.lock().unwrap().len(), 5);
+        assert!(
+            maybe_done(&p) && p.detail.contains("may have gone through"),
+            "{p:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_server_itself_refuses_is_not_asked_again() {
+        let n = Arc::new(AtomicU32::new(0));
+        let asked = n.clone();
+        let at = server(Duration::ZERO, move |_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            (503, json!(Problem::new(ErrorCode::Unavailable, "Retry.")))
+        })
+        .await;
+        let p = request(&at, "GET", "/", None, None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (p.detail.as_str(), n.load(Ordering::Relaxed)),
+            ("Retry.", 1)
+        );
     }
 }
