@@ -1,4 +1,5 @@
-//! The stream must find what looking at every text one by one finds, no more and no less.
+//! The stream must find what looking at every text one by one finds, no more and no less. Only a
+//! text tells where a clause ends, so here a comma is read as the space it is in a stream.
 
 use std::collections::BTreeSet;
 
@@ -58,10 +59,10 @@ fn the_stream_finds_what_reading_each_finds() {
                 continue;
             };
             let one_by_one = |slips: bool| -> BTreeSet<i64> {
-                let ids = texts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| q.judge(t).is_some_and(|m| slips || !m.slipped()));
+                let ids = texts.iter().enumerate().filter(|(_, t)| {
+                    q.judge(&t.replace('，', " "))
+                        .is_some_and(|m| slips || !m.slipped())
+                });
                 ids.map(|(i, _)| i as i64).collect()
             };
             let ids =

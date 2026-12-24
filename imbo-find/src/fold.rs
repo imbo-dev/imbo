@@ -18,6 +18,8 @@ pub struct Unit {
     pub len: u8,
     /// A word starts here: after a gap, or a capital after a small letter
     pub head: bool,
+    /// A clause starts here: after a comma, a colon or a bracket
+    pub clause: bool,
 }
 
 impl Unit {
@@ -47,6 +49,12 @@ fn gap(c: char) -> Gap {
         '\n' | '\r' | '。' | '！' | '？' | '!' | '?' | '；' | ';' => Gap::Stop,
         _ => Gap::Space,
     }
+}
+
+/// Between two clauses. People remember what was said and not the commas in it, so only first
+/// letters mind.
+fn clause(c: char) -> bool {
+    matches!(c, ',' | ':' | '、' | '(' | ')' | '…' | '—' | '|')
 }
 
 /// Signs that are part of what someone looks for: 100%, C++, C#.
@@ -129,11 +137,13 @@ pub fn level(text: &str) -> Vec<char> {
 
 fn each(text: &str, mut put: impl FnMut(Unit)) {
     let (mut before, mut between, mut small) = (END, Gap::None, false);
+    let mut cut = false;
     for (at, c) in text.char_indices() {
         let c = narrow(c);
         let mark = between == Gap::None && sign(c, before) || sign(c, END);
         let Some(code) = code(c).or(mark.then_some(c as u16 | SIGN)) else {
             between = between.max(gap(c));
+            cut |= clause(c);
             continue;
         };
         let apart = between == Gap::Stop || between == Gap::Space && !alone(before) && !alone(code);
@@ -142,6 +152,7 @@ fn each(text: &str, mut put: impl FnMut(Unit)) {
             at: at as u32,
             len,
             head,
+            clause: cut,
         };
         if apart && before != END {
             put(unit(BREAK, 0, false));
@@ -155,5 +166,6 @@ fn each(text: &str, mut put: impl FnMut(Unit)) {
             || digit(before) != digit(code);
         put(unit(code, c.len_utf8() as u8, head));
         (before, between, small) = (code, Gap::None, c.is_lowercase());
+        cut = false;
     }
 }
