@@ -163,7 +163,10 @@ def tc644():
     imbo("alice", "send", str(i["bob"]), "T644-8")
     before = conv_with(bob, peer="alice").get("pending")
     imbo("bob", "inbox")
-    after = conv_with(bob, peer="alice").get("pending")
+    # The computer tells the server after it has shown them.
+    until = time.time() + 5
+    while (after := conv_with(bob, peer="alice").get("pending")) and time.time() < until:
+        time.sleep(0.1)
     check(644, 12, "终端里读过的不再算", before == 1 and after == 0, f"之前 pending={before};imbo inbox 之后 pending={after}")
 
     imbo("alice", "send", str(i["carol"]), "T644-9")
