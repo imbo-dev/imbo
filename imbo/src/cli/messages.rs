@@ -126,7 +126,7 @@ pub async fn send(
         Some(place) => ui::ok_line(&format!(
             "Sent #{}{with} to {} {}  {}",
             r.message_id,
-            ui::heading(place),
+            ui::name(&place),
             ui::dim(match render::whole_group(&r.conversation) {
                 Some(g) => format!("#{}", g.id),
                 None => format!("c{}", r.conversation.id),
@@ -144,7 +144,7 @@ pub async fn send(
                 ui::ok_line(&format!(
                     "Sent #{}{with} to {}'s inbox  {}",
                     r.message_id,
-                    ui::heading(peer),
+                    ui::name(&peer),
                     ui::dim("they read it in the Imbo app, the web app or with `imbo inbox`")
                 ));
                 return Ok(());
@@ -152,7 +152,7 @@ pub async fn send(
             ui::ok_line(&format!(
                 "Sent #{}{with} to {}  {}",
                 r.message_id,
-                ui::heading(peer),
+                ui::name(&peer),
                 ui::dim(format!(
                     "{} · arrives when their session is online",
                     sessions(r.recipients)
@@ -249,7 +249,7 @@ pub async fn get(id: i64) -> anyhow::Result<()> {
                     Some(e) => e.trim_start_matches("failed: ").to_string(),
                     None => "no answer from the daemon".to_string(),
                 };
-                sp.fail(format!("{}  {}", f.name, ui::dim(why)));
+                sp.fail(format!("{}  {}", visible(&f.name), ui::dim(why)));
             }
         }
     }
@@ -303,7 +303,7 @@ fn print_forward(id: i64, f: &ForwardView, indent: &str, full: bool) {
         }
         println!(
             "{indent}  │ {}  {}",
-            ui::heading(who),
+            ui::name(&who),
             ui::dim(ui::ago(i.created_at))
         );
         let body = readable(&i.body);
@@ -340,7 +340,7 @@ fn print_message(m: &MessageView, indent: &str, full: bool, state: &str) {
     println!(
         "{indent}{}  {}  {}  {state}",
         ui::s(ui::text(), format!("#{}", m.id)),
-        ui::heading(visible(&render::sender(m))),
+        ui::name(&render::sender(m)),
         ui::dim(ui::ago(m.created_at))
     );
     let body = readable(&m.body);
@@ -441,7 +441,7 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
         } else {
             println!(
                 "{}  {}",
-                ui::heading(&agent.title),
+                ui::name(&agent.title),
                 ui::dim(format!("{} · {}", tool_name(&agent.tool), agent.short_id))
             );
         }

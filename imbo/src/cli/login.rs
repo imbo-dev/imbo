@@ -44,7 +44,7 @@ pub async fn login(a: LoginArgs) -> anyhow::Result<()> {
     reload_daemon().await;
     cliclack::outro(format!(
         "Signed in as {} {}",
-        ui::heading(&creds.name),
+        ui::name(&creds.name),
         ui::dim(format!("· account ID {}", creds.account_id))
     ))?;
     Ok(())
@@ -261,11 +261,11 @@ pub async fn sign_in(
     if resp.new_account {
         cliclack::log::success(format!(
             "Account created  {}  {}",
-            ui::heading(&creds.name),
+            ui::name(&creds.name),
             ui::s(ui::ok(), format!("ID {}", creds.account_id))
         ))?;
     } else {
-        cliclack::log::success(format!("Welcome back, {}", ui::heading(&creds.name)))?;
+        cliclack::log::success(format!("Welcome back, {}", ui::name(&creds.name)))?;
     }
     Ok(creds)
 }

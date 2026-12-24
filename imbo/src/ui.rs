@@ -147,6 +147,14 @@ pub fn heading(msg: impl Display) -> String {
     strong().apply_to(msg).to_string()
 }
 
+/// Someone else's name, title or file name, as a heading: what cannot be
+/// seen is written out first, since a name is read and not run
+/// (ADR-ASK-003). Styling happens after, so the marks cannot hide in our own
+/// escape codes.
+pub fn name(msg: &str) -> String {
+    heading(imbo_proto::text::visible(msg))
+}
+
 /// Online dot: success colour when online, muted when offline.
 pub fn dot(online: bool) -> String {
     if online {

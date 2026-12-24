@@ -63,7 +63,7 @@ pub async fn status() -> anyhow::Result<()> {
         Some(c) => println!(
             "{} Signed in as {} {}",
             ui::dot(true),
-            ui::heading(&c.name),
+            ui::name(&c.name),
             ui::dim(format!("· {}", c.account_id))
         ),
         None => println!(
@@ -123,7 +123,7 @@ pub async fn status() -> anyhow::Result<()> {
             super::indented("  · ", &one_line(&n.text));
             if let Some(note) = &n.note {
                 let note = format!("“{}”", one_line(note));
-                super::indented("    ", &ui::s(ui::text(), note).to_string());
+                super::indented_in("    ", &note, Some(ui::text()));
             }
         }
     }

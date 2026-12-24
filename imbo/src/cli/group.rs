@@ -127,7 +127,7 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
             .await?;
             ui::ok_line(&format!(
                 "Invited {} {}  {}",
-                ui::heading(r.request.to.as_ref().map_or("", |t| t.name.as_str())),
+                ui::name(r.request.to.as_ref().map_or("", |t| t.name.as_str())),
                 ui::dim(format!("({account_id})")),
                 ui::dim("they join once they accept")
             ));
@@ -146,7 +146,7 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             api("DELETE", &format!("/v1/groups/{gid}/members/me"), None).await?;
-            ui::ok_line(&format!("Left {}", ui::heading(&group)));
+            ui::ok_line(&format!("Left {}", ui::name(&group)));
             Ok(())
         }
         GroupCmd::Remove {
@@ -172,7 +172,7 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
             ui::ok_line(&format!(
                 "Removed {} from {}",
                 ui::heading(account_id.to_string()),
-                ui::heading(&group)
+                ui::name(&group)
             ));
             Ok(())
         }
@@ -196,12 +196,12 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
             )
             .await?;
             let owner = r.group.owner.as_ref().map_or(String::new(), |o| {
-                format!("{} {}", o.name, ui::dim(format!("({})", o.id)))
+                format!("{} {}", visible(&o.name), ui::dim(format!("({})", o.id)))
             });
             ui::ok_line(&format!(
                 "{} now owns {}",
-                ui::heading(owner),
-                ui::heading(&r.group.name)
+                ui::name(&owner),
+                ui::name(&r.group.name)
             ));
             Ok(())
         }
@@ -215,7 +215,7 @@ pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             api("DELETE", &format!("/v1/groups/{gid}"), None).await?;
-            ui::ok_line(&format!("Dissolved {}", ui::heading(&group)));
+            ui::ok_line(&format!("Dissolved {}", ui::name(&group)));
             Ok(())
         }
         GroupCmd::Avatar {
@@ -261,7 +261,7 @@ async fn search(query: String) -> anyhow::Result<()> {
         println!(
             "{}  {}  {}  {}  {}",
             ui::s(ui::text(), format!("#{}", g.id)),
-            ui::heading(visible(&g.name)),
+            ui::name(&g.name),
             ui::dim(match g.member_count {
                 1 => "1 member".into(),
                 n => format!("{n} members"),
@@ -300,7 +300,7 @@ async fn apply(group: String, note: Option<String>) -> anyhow::Result<()> {
     let name = r.request.group.map(|g| g.name).unwrap_or_default();
     ui::ok_line(&format!(
         "Asked to join {} {}",
-        ui::heading(&name),
+        ui::name(&name),
         ui::dim(format!("#{gid}"))
     ));
     eprintln!("  {}", ui::dim("Its owner or an admin will answer."));
@@ -325,8 +325,8 @@ async fn admin(group: String, account_id: i32, remove: bool) -> anyhow::Result<(
     };
     ui::ok_line(&format!(
         "{} {what} {}",
-        ui::heading(who),
-        ui::heading(&r.group.name)
+        ui::name(&who),
+        ui::name(&r.group.name)
     ));
     Ok(())
 }
@@ -342,7 +342,7 @@ async fn discoverable(group: String, on: bool) -> anyhow::Result<()> {
     .await?;
     let g = format!(
         "{} {}",
-        ui::heading(&r.group.name),
+        ui::name(&r.group.name),
         ui::dim(format!("(#{gid})"))
     );
     if on {
@@ -377,8 +377,8 @@ async fn rename(group: String, name: String) -> anyhow::Result<()> {
     .await?;
     ui::ok_line(&format!(
         "Renamed {} to {}",
-        ui::heading(&group),
-        ui::heading(&r.group.name)
+        ui::name(&group),
+        ui::name(&r.group.name)
     ));
     Ok(())
 }
@@ -393,7 +393,7 @@ async fn avatar(
     let path = format!("/v1/groups/{gid}/avatar");
     let Some(picture) = picture.filter(|_| !remove) else {
         api("DELETE", &path, None).await?;
-        ui::ok_line(&format!("Removed the picture of {}", ui::heading(&group)));
+        ui::ok_line(&format!("Removed the picture of {}", ui::name(&group)));
         return Ok(());
     };
     let file = std::path::absolute(&picture)?
@@ -420,27 +420,23 @@ async fn avatar(
     };
     ui::ok_line(&format!(
         "Changed the picture of {}  {}",
-        ui::heading(&group),
+        ui::name(&group),
         ui::dim(url)
     ));
     Ok(())
 }
 
 fn print_group(g: &GroupView) {
-    println!(
-        "{}  {}",
-        ui::heading(&g.name),
-        ui::dim(format!("#{}", g.id))
-    );
+    println!("{}  {}", ui::name(&g.name), ui::dim(format!("#{}", g.id)));
     let owner = g.owner.as_ref().map(|o| o.id);
     let members: Vec<String> = g
         .members
         .iter()
         .map(|m| {
             if Some(m.id) == owner {
-                format!("{} {}", m.name, ui::dim("owner"))
+                format!("{} {}", visible(&m.name), ui::dim("owner"))
             } else if m.role.as_deref() == Some("admin") {
-                format!("{} {}", m.name, ui::dim("admin"))
+                format!("{} {}", visible(&m.name), ui::dim("admin"))
             } else {
                 m.name.clone()
             }
@@ -458,12 +454,12 @@ fn print_group(g: &GroupView) {
         } else {
             m.sessions
                 .iter()
-                .map(|a| format!("{} {}", a.title, ui::dim(&a.short_id)))
+                .map(|a| format!("{} {}", visible(&a.title), ui::dim(&a.short_id)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         let label = if i == 0 { "sessions " } else { "         " };
-        println!("  {} {}: {}", ui::dim(label), m.name, picked);
+        println!("  {} {}: {}", ui::dim(label), visible(&m.name), picked);
     }
     if g.my_sessions.is_empty() {
         println!(
@@ -475,7 +471,7 @@ fn print_group(g: &GroupView) {
         let mine: Vec<String> = g
             .my_sessions
             .iter()
-            .map(|a| format!("{} {}", a.title, ui::dim(&a.short_id)))
+            .map(|a| format!("{} {}", visible(&a.title), ui::dim(&a.short_id)))
             .collect();
         println!("  {} {}", ui::dim("receiving"), mine.join(", "));
     }
@@ -572,7 +568,7 @@ async fn create(name: String, sessions: Option<Vec<String>>) -> anyhow::Result<(
     let r: GroupResponse = api_as("POST", "/v1/groups", Some(body)).await?;
     ui::ok_line(&format!(
         "Created {} {}",
-        ui::heading(&r.group.name),
+        ui::name(&r.group.name),
         ui::dim(format!("#{}", r.group.id))
     ));
     print_group(&r.group);
@@ -615,7 +611,7 @@ pub async fn join(invite: String, sessions: Option<Vec<String>>) -> anyhow::Resu
     let g = a.group.map(|g| (g.name, g.id)).unwrap_or((gname, 0));
     ui::ok_line(&format!(
         "Joined {} {}",
-        ui::heading(&g.0),
+        ui::name(&g.0),
         ui::dim(format!("#{}", g.1))
     ));
     let mine = a.my_sessions.unwrap_or_default();
@@ -631,7 +627,7 @@ pub async fn join(invite: String, sessions: Option<Vec<String>>) -> anyhow::Resu
     } else {
         let names: Vec<String> = mine
             .iter()
-            .map(|a| format!("{} {}", a.title, ui::dim(&a.short_id)))
+            .map(|a| format!("{} {}", visible(&a.title), ui::dim(&a.short_id)))
             .collect();
         eprintln!("  {} {}", ui::dim("receiving"), names.join(", "));
     }
@@ -669,17 +665,17 @@ async fn set_sessions(group: String, sessions: Option<Vec<String>>) -> anyhow::R
     if r.my_sessions.is_empty() {
         ui::ok_line(&format!(
             "None of your sessions get {}'s messages now",
-            ui::heading(&group)
+            ui::name(&group)
         ));
     } else {
         let names: Vec<String> = r
             .my_sessions
             .iter()
-            .map(|a| format!("{} {}", a.title, ui::dim(&a.short_id)))
+            .map(|a| format!("{} {}", visible(&a.title), ui::dim(&a.short_id)))
             .collect();
         ui::ok_line(&format!(
             "{} messages go to: {}",
-            ui::heading(&group),
+            ui::name(&group),
             names.join(", ")
         ));
     }

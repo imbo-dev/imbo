@@ -440,8 +440,7 @@ async fn add_device(
     account_id: i32,
     info: &DeviceInfo,
 ) -> ApiResult<DeviceToken> {
-    let short =
-        |s: &str, max| -> String { strip_unseen(s.trim()).chars().take(max).collect() };
+    let short = |s: &str, max| -> String { strip_unseen(s.trim()).chars().take(max).collect() };
     let name = short(&info.name, 64);
     let device = DeviceToken {
         id: Uuid::now_v7(),

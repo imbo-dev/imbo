@@ -131,7 +131,7 @@ fn id(s: &str) -> anyhow::Result<i64> {
 fn label(c: &Chat) -> String {
     format!(
         "{} {}",
-        ui::heading(c.title.as_deref().unwrap_or_default()),
+        ui::name(c.title.as_deref().unwrap_or_default()),
         ui::dim(format!("c{}", c.id))
     )
 }

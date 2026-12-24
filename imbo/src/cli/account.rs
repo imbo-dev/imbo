@@ -52,7 +52,7 @@ pub async fn whoami() -> anyhow::Result<()> {
         .unwrap_or_default();
     println!(
         "{}  {}",
-        ui::heading(visible(&me.account.name)),
+        ui::name(&me.account.name),
         ui::s(ui::ok(), me.account.id)
     );
     if let Some(e) = &me.account.email {
@@ -110,7 +110,7 @@ pub async fn rename(name: String) -> anyhow::Result<()> {
         c.name = r.account.name.clone();
         let _ = home.save_credentials(&c);
     }
-    ui::ok_line(&format!("You're now {}", ui::heading(&r.account.name)));
+    ui::ok_line(&format!("You're now {}", ui::name(&r.account.name)));
     Ok(())
 }
 
@@ -131,7 +131,7 @@ pub async fn device(cmd: DeviceCmd) -> anyhow::Result<()> {
                 println!(
                     "{} {}  {}  {}  {}",
                     ui::dot(d.current),
-                    pad(&ui::heading(visible(&d.name)), 20),
+                    pad(&ui::name(&d.name), 20),
                     ui::dim(pad(&visible(&d.platform), 14)),
                     pad(&seen, 16),
                     ui::dim(&d.id.to_string()[28..])
@@ -174,7 +174,7 @@ pub async fn device(cmd: DeviceCmd) -> anyhow::Result<()> {
             api("DELETE", &format!("/v1/devices/{}", d.id), None).await?;
             ui::ok_line(&format!(
                 "Signed {} out. Its sessions are offline now.",
-                ui::heading(&d.name)
+                ui::name(&d.name)
             ));
             Ok(())
         }

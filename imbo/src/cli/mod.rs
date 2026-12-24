@@ -115,7 +115,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
 
 /// Print a problem the way every command does, and return `Reported`.
 pub fn report(p: &Problem) -> anyhow::Error {
-    ui::error_line(&ui::heading(&p.title));
+    ui::error_line(&ui::name(&p.title));
     let detail = crate::render::unseen(p, "--seen ").unwrap_or_else(|| p.detail.clone());
     eprintln!("  {}", ui::s(ui::text(), detail));
     if let Some(cands) = p.candidates.as_deref().filter(|c| !c.is_empty()) {
@@ -127,7 +127,7 @@ pub fn report(p: &Problem) -> anyhow::Error {
                 Some(false) => format!(" {}", ui::dot(false)),
                 None => String::new(),
             };
-            eprintln!("    {}{}  {}", ui::heading(&c.to), state, ui::dim(&c.label));
+            eprintln!("    {}{}  {}", ui::name(&c.to), state, ui::dim(&c.label));
         }
     }
     // The limits on sending already say it.
@@ -174,25 +174,69 @@ pub async fn api_as<T: DeserializeOwned>(
 /// keep what they wrote out of the leftmost column, where it could pass for
 /// a line of Imbo's own.
 pub fn indented(indent: &str, text: &str) {
+    indented_in(indent, text, None);
+}
+
+/// The same, in `style`. The folding happens before the colour, since a
+/// piece cut out of an already-coloured line can end in the middle of an
+/// escape sequence.
+pub fn indented_in(indent: &str, text: &str, style: Option<console::Style>) {
     let room = room_for(indent);
     for line in text.lines() {
         for piece in folded(line, room) {
-            println!("{indent}{piece}");
+            match &style {
+                Some(st) => println!("{indent}{}", st.apply_to(piece)),
+                None => println!("{indent}{piece}"),
+            }
         }
     }
 }
 
-/// Columns left for text after `indent`, never fewer than 20.
-fn room_for(indent: &str) -> usize {
-    let wide = console::Term::stdout()
-        .size_checked()
-        .map_or(80, |(_, w)| usize::from(w));
-    wide.saturating_sub(console::measure_text_width(indent))
-        .max(20)
+/// A command someone else wrote, under `indent`. Only where it starts is
+/// marked `$ `; the lines it goes on are set in level with that, and a line
+/// we had to fold carries `↪`, so neither a newline of theirs nor a fold of
+/// ours can pass for a second command.
+pub fn commanded(indent: &str, text: &str) {
+    for row in command_rows(indent, text, room_for(&format!("{indent}$ "))) {
+        println!("{row}");
+    }
 }
 
-/// `line` in pieces of at most `room` columns.
-fn folded(line: &str, room: usize) -> Vec<String> {
+fn command_rows(indent: &str, text: &str, room: Option<usize>) -> Vec<String> {
+    let mut rows = vec![];
+    for (l, line) in text.lines().enumerate() {
+        for (p, piece) in folded(line, room).into_iter().enumerate() {
+            let mark = match (l, p) {
+                (0, 0) => "$ ".into(),
+                (_, 0) => "  ".into(),
+                _ => ui::dim("↪ "),
+            };
+            rows.push(format!("{indent}{mark}{piece}"));
+        }
+    }
+    rows
+}
+
+/// Columns left for text after `indent`, never fewer than 20; `None` when
+/// nobody is reading a terminal, as when a session runs `imbo inbox` through
+/// a pipe, so that what was written arrives in one piece and a long address
+/// is not cut in two.
+fn room_for(indent: &str) -> Option<usize> {
+    let term = console::Term::stdout();
+    let (_, wide) = term.size_checked().filter(|_| term.is_term())?;
+    Some(
+        usize::from(wide)
+            .saturating_sub(console::measure_text_width(indent))
+            .max(20),
+    )
+}
+
+/// `line` in pieces of at most `room` columns; whole when there is no room
+/// to keep to.
+fn folded(line: &str, room: Option<usize>) -> Vec<String> {
+    let Some(room) = room else {
+        return vec![line.to_string()];
+    };
     let mut out: Vec<String> = vec![];
     let (mut piece, mut wide) = (String::new(), 0);
     for c in line.chars() {
@@ -243,14 +287,14 @@ pub async fn group_id(g: &str) -> anyhow::Result<i32> {
     match hits.as_slice() {
         [one] => Ok(one.id),
         [] => {
-            ui::error_line(&format!("You're not in a group called {}.", ui::heading(g)));
+            ui::error_line(&format!("You're not in a group called {}.", ui::name(g)));
             eprintln!("  {}", ui::dim("See your groups with `imbo group list`."));
             Err(Reported.into())
         }
         _ => {
             ui::error_line(&format!(
                 "More than one group is called {}; use its #ID.",
-                ui::heading(g)
+                ui::name(g)
             ));
             Err(Reported.into())
         }
@@ -261,10 +305,45 @@ pub async fn group_id(g: &str) -> anyhow::Result<i32> {
 mod tests {
     #[test]
     fn a_long_line_is_folded_by_us_not_by_the_terminal() {
-        assert_eq!(super::folded("", 20), [""]);
-        assert_eq!(super::folded("abc", 20), ["abc"]);
-        assert_eq!(super::folded("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(super::folded("", Some(20)), [""]);
+        assert_eq!(super::folded("abc", Some(20)), ["abc"]);
+        assert_eq!(super::folded("abcdef", Some(4)), ["abcd", "ef"]);
         // CJK takes two columns, so five of them don't fit in a row of 8.
-        assert_eq!(super::folded("一二三四五", 8), ["一二三四", "五"]);
+        assert_eq!(super::folded("一二三四五", Some(8)), ["一二三四", "五"]);
+    }
+
+    /// A command of theirs holding a newline, and one long enough that we
+    /// fold it: both go under where the command starts, and never where a
+    /// second `$ ` would be.
+    #[test]
+    fn a_command_of_theirs_cannot_look_like_two() {
+        assert_eq!(
+            super::command_rows("  ", "cp a b\nrm -rf /", None),
+            ["  $ cp a b", "    rm -rf /"]
+        );
+        assert_eq!(
+            super::command_rows("  ", "cp aaaa b", Some(6)),
+            ["  $ cp aaa", "  ↪ a b"]
+        );
+    }
+
+    /// Under `cargo test` stdout is a pipe, which is what a session reading
+    /// `imbo inbox` has; only `--nocapture` from a terminal takes the way out.
+    #[test]
+    fn there_is_no_width_to_fold_to_without_a_terminal() {
+        if console::Term::stdout().is_term() {
+            return;
+        }
+        assert_eq!(super::room_for("  "), None);
+    }
+
+    /// Through a pipe there is no width to fold to, and a session reads what
+    /// it is given: an address or a line of code cut in two is no longer
+    /// what was written.
+    #[test]
+    fn nothing_is_folded_when_it_goes_to_a_session() {
+        let long = "https://imbo.chat/".to_string() + &"a".repeat(200);
+        assert_eq!(super::folded(&long, None), [long]);
+        assert_eq!(super::folded("", None), [""]);
     }
 }
