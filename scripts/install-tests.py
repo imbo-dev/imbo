@@ -398,14 +398,17 @@ def tc004(c):
     t = pc.install(THIS, "--server", URL)
     c.ok(1, "安装并注册", all([t.see("checksum ok"), t.see("installed")] + sign_up(t, "new4@imbo.test", "newer4")), line(t.said, "Account created"))
     asked = tools_asked(t)
-    skipped = line(t.said, "Claude Code", "not installed, skipped")
-    c.ok(2, "没装的说跳过,问的只有装了的,已勾上", skipped and skipped.startswith("▲") and "run `imbo setup` again" in skipped and asked == {"Codex": True}, f"{skipped};问的 {asked}")
+    others = line(t.said, "Imbo also works with")
+    c.ok(2, "没装的并成一句,问的只有装了的,已勾上", others and re.search(r"with Claude Code, Cursor, opencode and \d+ more\.$", others) and line(t.said, "Install one, then run `imbo setup` again.")
+         and "not installed" not in t.said and asked == {"Codex": True}, f"{others};问的 {asked}")
     t.type("\r")
     code = t.end()
     said = t.said[t.seen:]
     changed = said.split("without asking each time:")[-1].split("Codex connected")[0]
     c.ok(3, "只改 Codex 的配置,接上了", code == 0 and "~/.codex/config.toml" in changed and ".claude" not in changed and "Codex connected" in said,
          f"退出码 {code};{line(said, 'config.toml')};{line(said, 'Codex connected')}")
+    last = [l for l in said.splitlines() if l.strip(" │")][-3:]
+    c.ok(4, "结尾说怎么把 imbo 加进 PATH", "isn't on your PATH yet" in last[0] and last[1].endswith(f'export PATH="{pc.home}/.local/bin:$PATH"') and "account ID" in last[2], last)
 
 
 def signing_in(home, email):
@@ -589,7 +592,8 @@ def tc302(c):
     pc = with_tools("302", "lena")
     code, said = pc.do("setup")
     ready = line(said, "Background daemon running")
-    c.ok(1, "setup", code == 0 and "Signed in as lena" in said and ready and f"connected to {URL}" in ready, f"退出码 {code};{ready}")
+    none = line(said, "Nothing to connect on this computer yet.")
+    c.ok(1, "setup", code == 0 and "Signed in as lena" in said and ready and f"connected to {URL}" in ready and none, f"退出码 {code};{ready};{none}")
     ask = lambda: pc.run(sys.executable, f"{HERE}/mcp-call.py", pc.at(".imbo"), "contacts", "{}", "--session", "claude-code:302aaa", IMBO=pc.imbo)
     code, said = ask()
     c.ok(2, "已开着的会话调 contacts", code == 0 and "error" not in said.lower(), said)
