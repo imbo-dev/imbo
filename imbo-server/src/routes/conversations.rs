@@ -387,11 +387,14 @@ const SETTLED: &str = "now() - interval '10 seconds'";
 #[derive(Deserialize)]
 pub struct NewQuery {
     after: Option<i64>,
+    before: Option<i64>,
     limit: Option<i64>,
 }
 
 /// What is new after a message in all my conversations, oldest first, for
-/// an App that keeps them. Without `after`, only where to start from.
+/// an App that keeps them. With `before`, the page older than a message,
+/// for one that fetches what there was before it signed in. With neither,
+/// only where to start from.
 pub async fn new_messages(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -401,6 +404,13 @@ pub async fn new_messages(
     let limit = q.limit.unwrap_or(100);
     if !(1..=NEW).contains(&limit) {
         return Err(err(ErrorCode::InvalidRequest, "limit must be 1 to 200."));
+    }
+    if let Some(before) = q.before {
+        if q.after.is_some() {
+            let why = "Ask for what is after a message or before one, not both.";
+            return Err(err(ErrorCode::InvalidRequest, why));
+        }
+        return Ok(Json(old_messages(&st, &c, before, limit).await?));
     }
     let mut found: Vec<(i64, bool)> = match q.after {
         None => vec![],
@@ -492,6 +502,64 @@ pub async fn new_messages(
             .map(|(account, before)| DeletedAccount { account, before })
             .collect(),
     }))
+}
+
+/// The newest messages before one in all my conversations, oldest first.
+/// `next` is the oldest of them, to ask before.
+async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult<NewMessages> {
+    // The mirror of the query above: one page is among the `$3`
+    // conversations whose last old line is the newest.
+    let mut found: Vec<(i64, bool)> = sqlx::query_as(
+        "WITH mine AS MATERIALIZED (
+           SELECT id, kind FROM conversations
+           WHERE ($4 OR kind = 'group') AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
+           UNION ALL SELECT id, kind FROM conversations WHERE account_lo = $1
+           UNION ALL SELECT id, kind FROM conversations WHERE account_hi = $1 AND account_lo <> $1
+           UNION ALL SELECT c.id, c.kind FROM channel_people p JOIN conversations c ON c.id = p.conversation_id
+           WHERE $4 AND p.account_id = $1 AND p.group_id IS NULL
+         ), lasts AS MATERIALIZED (
+           SELECT c.id, c.kind, false AS event, l.id AS last FROM mine c
+           CROSS JOIN LATERAL (
+             SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.id < $2
+               AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+             ORDER BY m.id DESC LIMIT 1) l
+           UNION ALL
+           SELECT c.id, c.kind, true, l.id FROM mine c
+           CROSS JOIN LATERAL (
+             SELECT e.id FROM channel_events e WHERE e.conversation_id = c.id AND e.id < $2
+             ORDER BY e.id DESC LIMIT 1) l
+           WHERE $4 AND c.kind <> 'direct'
+           ORDER BY last DESC LIMIT $3
+         ), downto AS (
+           SELECT CASE WHEN count(*) = $3 THEN min(last) ELSE 0 END AS id FROM lasts
+         )
+         SELECT l.id, c.event FROM lasts c
+         CROSS JOIN LATERAL (
+           (SELECT m.id FROM messages m
+            WHERE NOT c.event AND m.conversation_id = c.id AND m.id <= c.last AND m.id >= (SELECT id FROM downto)
+              AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+            ORDER BY m.id DESC LIMIT $3)
+           UNION ALL
+           (SELECT e.id FROM channel_events e
+            WHERE c.event AND e.conversation_id = c.id AND e.id <= c.last AND e.id >= (SELECT id FROM downto)
+            ORDER BY e.id DESC LIMIT $3)) l
+         ORDER BY l.id DESC LIMIT $3",
+    )
+    .bind(c.account_id)
+    .bind(before)
+    .bind(limit + 1)
+    .bind(c.channels)
+    .bind(rooms::blocked(&st.db, c.account_id).await?)
+    .fetch_all(&st.db)
+    .await?;
+    let more = found.len() as i64 > limit;
+    found.truncate(limit as usize);
+    Ok(NewMessages {
+        messages: shown(st, c, &found).await?,
+        next: found.last().map_or(before, |(id, _)| *id),
+        more,
+        deleted_accounts: vec![],
+    })
 }
 
 /// What API-093 returns at most.

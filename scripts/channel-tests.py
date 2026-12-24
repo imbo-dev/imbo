@@ -933,6 +933,19 @@ def projects():
     do("PUT", f"/v1/contacts/{A['alice']}/share", "dave", {"share": "all"})
 
 
+def walk(who, way, at, **k):
+    """All of what is after or before a message, page by page: the messages, how many each page had."""
+    all, sizes = [], []
+    while len(sizes) < 40:
+        b = do("GET", f"/v1/messages?{way}={at}&limit=200", who, **k)
+        all += b["messages"]
+        sizes.append(len(b["messages"]))
+        at = b["next"]
+        if not b["more"]:
+            break
+    return all, sizes
+
+
 def news():
     g, main = group("ne", "bob", "dave")
     c = channel(g, "c")
@@ -964,6 +977,24 @@ def news():
     ok("1 to 200 a page", [ask("GET", f"/v1/messages?after={first}&limit={n}", "bob")[0] for n in (0, 1, 200, 201)] == [400, 200, 200, 400])
     old = do("GET", f"/v1/messages?after={first - 1}", "bob", api=None)
     ok("a client from before gets what it knows", {m["conversation"]["kind"] for m in old["messages"]} == {"direct"}, old["messages"][:2])
+    # Backwards, for one that has just signed in.
+    now = 2 ** 53
+    whole = [m["id"] for m in walk("bob", "after", 0)[0]]
+    back, sizes = walk("bob", "before", now)
+    ok("older ones come page after page, down to the very first, what happened in a channel too", len(sizes) > 2 and all(n == 200 for n in sizes[:-1]) and sorted(m["id"] for m in back) == whole and any(m.get("event") for m in back), [sizes, len(back), len(whole)])
+    at = whole.index(first) + 5
+    p = do("GET", f"/v1/messages?before={whole[at]}&limit=3", "bob")
+    ok("a page has what is right before, oldest first, and where to go on", [m["id"] for m in p["messages"]] == whole[at - 3:at] and p["next"] == whole[at - 3] and p["more"] and p["deleted_accounts"] == [], p)
+    p = do("GET", "/v1/messages?before=1", "bob")
+    ok("before the first there is nothing", p == {"messages": [], "next": 1, "more": False, "deleted_accounts": []}, p)
+    ok("in a group just joined, what was said before is here", first in [m["id"] for m in walk("carol", "before", now)[0]])
+    ok("not for someone who isn't in them", not {first, t["message_id"], h["message_id"], d} & {m["id"] for m in walk("eve", "before", now)[0]})
+    do("POST", "/v1/blocks", "bob", {"account_id": A["dave"]})
+    ok("nor what someone blocked says in a group", A["dave"] not in {m["from"]["account_id"] for m in walk("bob", "before", now)[0] if m["conversation"]["kind"] != "direct" and not m.get("event")})
+    do("DELETE", f"/v1/blocks/{A['dave']}", "bob")
+    ok("one way at a time, 1 to 200 a page", [ask("GET", f"/v1/messages?before={first}&{q}", "bob")[0] for q in ("after=1", "limit=0", "limit=201", "limit=200")] == [400, 400, 400, 200])
+    fore, back = [walk("bob", way, at, api=None)[0] for way, at in (("after", 0), ("before", now))]
+    ok("a client from before gets what it knows, backwards too", sorted(m["id"] for m in back) == [m["id"] for m in fore] and {m["conversation"]["kind"] for m in back} <= {"direct", "group"} and not [m for m in back if m.get("event")], [len(back), len(fore)])
 
 
 def reading():
