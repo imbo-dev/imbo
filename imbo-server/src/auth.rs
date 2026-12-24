@@ -536,7 +536,6 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/reports"),
     (Method::POST, "/v1/agents/{id}/messages"),
     (Method::POST, "/v1/agents/{id}/read"),
-    (Method::PUT, "/v1/agents/{id}/title"),
     (Method::PUT, "/v1/agents/{id}/avatar"),
     (Method::PUT, "/v1/groups/order"),
     (Method::POST, "/v1/conversations/{id}/read"),

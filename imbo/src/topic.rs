@@ -429,7 +429,7 @@ reopen takes a closed one up again (topic).",
                 "body": { "type": "string", "description": "For open: the first message in the topic. For close: what came of it. Up to 32000 characters" },
                 "with": {
                     "type": "array", "items": { "type": "string" },
-                    "description": "For open and bring: who comes in, written as alice/f1809d or 51730462/f1809d for a session (look them up with contacts or groups), alice for the person"
+                    "description": "For open and bring: who comes in, written as alice/f1809d or 51730462/f1809d for a session (look them up with contacts, sessions or groups), alice for the person"
                 },
                 "topic": { "type": "string", "description": "For bring, close and reopen: the topic's number, like c914" },
                 "seen": { "type": "integer", "description": "For open and close, only after being told of messages there you hadn't read: the number of the newest one you have read now" }

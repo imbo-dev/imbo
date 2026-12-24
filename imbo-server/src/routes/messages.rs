@@ -255,6 +255,29 @@ fn by_name<'a>(contacts: &'a [AccountRef], who: &str) -> Vec<&'a AccountRef> {
         .collect()
 }
 
+/// Whether `who/session` is written for a session of my own (RULE-011): by my
+/// account ID, or by my name. A contact called the same as me goes first,
+/// except for the short ID of a session that is mine.
+async fn my_own(
+    db: &PgPool,
+    me: &AccountRef,
+    who: &str,
+    session: &str,
+    nobody_else: bool,
+) -> Result<bool, sqlx::Error> {
+    if who == me.id.to_string() {
+        return Ok(true);
+    }
+    if by_name(std::slice::from_ref(me), who).is_empty() {
+        return Ok(false);
+    }
+    Ok(nobody_else
+        || agents_of(db, me.id, me.id)
+            .await?
+            .iter()
+            .any(|a| a.short_id.eq_ignore_ascii_case(session)))
+}
+
 /// The main channel of a group of mine, unless I left it just now.
 async fn main_channel(db: &PgPool, me: i32, g: &GroupRef) -> ApiResult<Target> {
     rooms::main_of(db, g.id, me)
@@ -316,8 +339,8 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
             let contacts = my_contacts(db, me.id).await?;
             let matched = by_name(&contacts, &who);
             let peer = match matched.as_slice() {
-                // My own account ID reaches my own sessions (RULE-011).
-                _ if who == me.id.to_string() => me.clone(),
+                // My own account ID or name reaches my own sessions (RULE-011).
+                _ if my_own(db, me, &who, &session, matched.is_empty()).await? => me.clone(),
                 [one] => (*one).clone(),
                 [] => {
                     if let Some(e) = not_contact(db, &who).await? {

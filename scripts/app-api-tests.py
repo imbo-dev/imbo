@@ -252,8 +252,10 @@ def tc312():
     r, r2 = rename("x" * 201), rename("名" * 200)
     check(312, 9, "201 are too many, 200 are not", refused(r, 400, "invalid-request") and r2[0] == 200 and names(r2)[0] == "名" * 200,
           f"{said(r)}; {r2[0]} {len(names(r2)[0] or '')} characters")
-    rs = [computer("alice", "PUT", f"{at}/title", {"title": "x"}), rename("x", "bob"), rename("x", at=f"/v1/agents/{m['to']['id']}")]
-    check(312, 10, "a computer, bob, her inbox", refused(rs[0], 403, "forbidden") and all(refused(r, 404, "not-found") for r in rs[1:]), "; ".join(map(said, rs)))
+    r = computer("alice", "PUT", f"{at}/title", {"title": "电脑改的"})
+    rs = [rename("x", "bob"), rename("x", at=f"/v1/agents/{m['to']['id']}")]
+    check(312, 10, "a computer of hers may, bob may not, nor her inbox", r[0] == 200 and names(r)[0] == "电脑改的"
+          and all(refused(r, 404, "not-found") for r in rs), "; ".join(map(said, [r, *rs])))
     app("alice", "DELETE", "/v1/app/push")
 
 
