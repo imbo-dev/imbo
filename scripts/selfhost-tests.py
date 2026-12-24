@@ -250,7 +250,7 @@ def tc043():
     home = f"{L}/bob"
     stop_daemon("bob")
     before = connects("bob")
-    env = {**os.environ, "IMBO_HOME": home, "ANTIGRAVITY_APP_DATA_DIR": f"{home}/agy-none", "IMBO": RELEASE}
+    env = {**os.environ, "IMBO_HOME": home, "ANTIGRAVITY_APP_DATA_DIR": f"{home}/agy-none", "IMBO": RELEASE, "PYTHONUNBUFFERED": "1"}
     with open(f"{home}/daemon.log", "a") as f:
         daemon = subprocess.Popen([RELEASE, "daemon"], env=env, stdout=f, stderr=f)
     until(lambda: connects("bob") > before, 15)
