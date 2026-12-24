@@ -291,17 +291,19 @@ impl Mark {
 
     /// The spans as JavaScript counts: `text` is the one it was found in.
     pub fn utf16(&self, text: &str) -> Vec<(u32, u32)> {
-        let (mut at, mut n) = (0, 0);
-        let mut to = |end: usize| {
-            n += text[at..end].encode_utf16().count() as u32;
-            at = end;
-            n
-        };
-        self.spans
-            .iter()
-            .map(|s| (to(s.start), to(s.end)))
-            .collect()
+        utf16(text, &self.spans)
     }
+}
+
+/// `spans` of `text`, in order and apart, as JavaScript counts.
+pub fn utf16(text: &str, spans: &[Range<usize>]) -> Vec<(u32, u32)> {
+    let (mut at, mut n) = (0, 0);
+    let mut to = |end: usize| {
+        n += text[at..end].encode_utf16().count() as u32;
+        at = end;
+        n
+    };
+    spans.iter().map(|s| (to(s.start), to(s.end))).collect()
 }
 
 impl Query {
