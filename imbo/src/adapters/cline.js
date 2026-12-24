@@ -10,6 +10,7 @@ __MCP__
 const IMBO = __IMBO__;
 const ENV = __ENV__;
 const NOTE = __NOTE__;
+const TOOLS = __TOOLS__;
 const DATA = process.env.CLINE_DATA_DIR || join(homedir(), ".cline", "data");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -134,15 +135,17 @@ export default {
 		newest.onmessage = close;
 		newest.postMessage("opened");
 		ctx.onDispose?.(close);
-		const { tools } = await imbo.open();
 		// Without this, models take a message from another session for a
 		// prompt injection and refuse it.
 		api.registerRule({ id: "imbo", content: NOTE });
-		for (const tool of tools) {
+		// From the list kept here, without waiting for Imbo's server: Cline
+		// drops a plugin that takes 4 seconds, and the session would have no
+		// tools to answer the messages it gets.
+		for (const tool of TOOLS) {
 			api.registerTool({
 				name: tool.name,
 				description: tool.description,
-				inputSchema: tool.inputSchema,
+				inputSchema: tool.parameters,
 				execute: async (input) => {
 					const { content, isError } = await imbo.call(tool.name, input);
 					const text = content.map((c) => c.text ?? "").join("\n");
@@ -151,5 +154,6 @@ export default {
 				},
 			});
 		}
+		imbo.open().catch(() => {});
 	},
 };

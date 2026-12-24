@@ -190,7 +190,7 @@ class Computer:
         return m and int(m.group(1))
 
     def daemons(self):
-        r = subprocess.run(["pgrep", "-f", f"^{re.escape(self.imbo)} daemon"], capture_output=True, text=True)
+        r = subprocess.run(["pgrep", "-f", f"^{re.escape(self.imbo)} daemon"], env=os.environ | {"LC_ALL": "C"}, capture_output=True, text=True)
         return [int(p) for p in r.stdout.split()]
 
     def left(self):

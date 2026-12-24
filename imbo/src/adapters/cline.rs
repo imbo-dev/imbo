@@ -152,7 +152,7 @@ impl Adapter for Cline {
     /// Cline loads plugins when a session starts.
     fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {
         let path = plugin_file();
-        write_text(&path, &extension(include_str!("cline.js"), home, self.id()))
+        write_text(&path, &plugin(home))
             .map_err(|e| format!("Couldn't write {} ({e})", tilde(&path)))?;
         Ok(Connected {
             detail: "plugin imbo: tools + messages; Imbo's tools run unasked while auto-approve is on",
@@ -163,6 +163,12 @@ impl Adapter for Cline {
     fn disconnect(&self, _home: &Home, _bin: Option<&Path>) {
         let _ = std::fs::remove_file(plugin_file());
     }
+}
+
+fn plugin(home: &Home) -> String {
+    let tools = Value::from(crate::mcp::tool_schemas(&CLINE)).to_string();
+    let source = include_str!("cline.js").replace("__TOOLS__", &tools);
+    extension(&source, home, imbo_proto::TOOL_CLINE)
 }
 
 fn plugin_file() -> PathBuf {
@@ -194,12 +200,9 @@ mod tests {
 
     #[test]
     fn the_plugin_has_every_value_filled_in() {
-        let text = extension(
-            include_str!("cline.js"),
-            &Home::resolve(),
-            imbo_proto::TOOL_CLINE,
-        );
+        let text = plugin(&Home::resolve());
         assert!(!text.contains("__INBOX__") && !text.contains("__MCP__"));
+        assert!(text.contains("\"name\":\"imbo_send\""));
         assert!(text.contains("\"IMBO_HOST\":\"cline\""));
     }
 }
