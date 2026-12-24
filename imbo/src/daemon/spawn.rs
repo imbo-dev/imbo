@@ -13,6 +13,7 @@ use imbo_proto::api::{AccountRef, MessageView, SpawnTool};
 use imbo_proto::frames::{ClientFrame, SpawnOrder};
 use imbo_proto::local::{FolderAsk, LocalResponse};
 use imbo_proto::{ErrorCode, Problem};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -20,9 +21,9 @@ use uuid::Uuid;
 
 use super::sessions::{Key, Sessions};
 use super::{D, folders};
-use crate::adapters::{self, Adapter, Folder};
+use crate::adapters::{self, Adapter, Folder, Quiet};
 use crate::hc;
-use crate::paths::{Config, Home};
+use crate::paths::{Config, Home, write_private};
 
 /// A new session has this long to come online.
 const ONLINE_WITHIN: Duration = Duration::from_secs(45);
@@ -78,6 +79,96 @@ impl Opens {
 
     pub fn may_be(&self, sessions: &Sessions) -> Vec<Key> {
         sessions.new_in(self.tool, &self.folder, &self.before)
+    }
+}
+
+/// A session `quiet` opened, on disk until something else here knows to
+/// close it: a daemon that stops before that closes it when it is back.
+pub(super) struct Opening(PathBuf);
+
+#[derive(Serialize, Deserialize)]
+struct HalfOpen {
+    tool: String,
+    folder: Folder,
+    session: Option<String>,
+}
+
+impl Opening {
+    fn note(&self, a: &dyn Adapter, folder: &Folder, session: Option<&str>) {
+        let half = HalfOpen {
+            tool: a.id().into(),
+            folder: folder.clone(),
+            session: session.map(String::from),
+        };
+        let _ = self.0.parent().map(std::fs::create_dir_all);
+        if let Err(e) = write_private(&self.0, &serde_json::to_vec(&half).unwrap_or_default()) {
+            warn!(error = %e, "couldn't save the session being opened");
+        }
+    }
+
+    pub fn over(self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+fn openings(home: &Home) -> PathBuf {
+    home.state().join("opening")
+}
+
+/// A new session without a terminal.
+pub(super) async fn quiet(
+    d: &D,
+    a: &dyn Adapter,
+    folder: &Folder,
+) -> Result<(Quiet, Opening), String> {
+    let key = Uuid::new_v4().to_string();
+    let opening = Opening(openings(&d.home).join(format!("{key}.json")));
+    opening.note(a, folder, None);
+    match a.launch_quiet(folder, &key).await {
+        Ok(q) => {
+            opening.note(a, folder, Some(&q.session_id));
+            Ok((q, opening))
+        }
+        Err(e) => {
+            opening.over();
+            Err(e)
+        }
+    }
+}
+
+/// Close what the daemon before this one was opening when it stopped.
+pub fn close_half_open(d: &D) {
+    let left = std::fs::read_dir(openings(&d.home)).into_iter().flatten();
+    for path in left.flatten().map(|e| e.path()) {
+        let half: Option<HalfOpen> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        tokio::spawn(async move {
+            if let Some((h, a)) = half.and_then(|h| adapters::get(&h.tool).map(|a| (h, a))) {
+                let key = path.file_stem().unwrap_or_default().to_string_lossy();
+                let session = match h.session {
+                    Some(s) => Some(s),
+                    None => a.half_open(&key).await,
+                };
+                if let Some(s) = session {
+                    shut(a, &h.folder, &s).await;
+                }
+            }
+            Opening(path).over();
+        });
+    }
+}
+
+pub(super) async fn shut(a: &dyn Adapter, folder: &Folder, session: &str) {
+    for _ in 0..3 {
+        match a.close(folder, session).await {
+            Ok(()) => {
+                info!(session, "session closed");
+                break;
+            }
+            Err(e) => warn!(session, error = %e, "session not closed"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -385,12 +476,13 @@ async fn opened(
         g.opens = Some(opens);
     }
     if hc::find().is_none() {
-        let q = a.launch_quiet(&folder).await?;
-        let Some(session) = online(d, a, &q.session_id).await else {
+        let (q, opening) = quiet(d, a, &folder).await?;
+        let session = online(d, a, &q.session_id).await;
+        if session.is_none() {
             let _ = a.close(&folder, &q.session_id).await;
-            return Err(Fail("slow", None));
-        };
-        return Ok((session, q.attach));
+        }
+        opening.over();
+        return Ok((session.ok_or(Fail("slow", None))?, q.attach));
     }
     let name = format!("imbo-{}", &o.spawn_id.simple().to_string()[24..]);
     let whole = !o.files && o.body.len() < ON_COMMAND_LINE;

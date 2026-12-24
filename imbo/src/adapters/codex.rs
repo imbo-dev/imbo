@@ -363,7 +363,11 @@ impl Adapter for Codex {
     }
 
     /// A thread begun in the app-server itself.
-    fn launch_quiet<'a>(&'a self, folder: &'a Folder) -> BoxFuture<'a, Result<Quiet, String>> {
+    fn launch_quiet<'a>(
+        &'a self,
+        folder: &'a Folder,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let mut rpc = serve(&folder.config).await?;
             let r = rpc

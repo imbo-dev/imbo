@@ -455,6 +455,22 @@ def tc017():
     time.sleep(12)
     check("017", 5, "killed while it opens the session: done, no session left", n(j) == ("done", 3) and not sessions(), (n(j), sessions()))
 
+    # A claude that takes its time to end once the session is open.
+    slow, real, open_ = f"{L}/slow", shutil.which("claude", path=C.ENV["PATH"]), f"{L}/slow/opened"
+    os.makedirs(slow, exist_ok=True)
+    with open(f"{slow}/claude", "w") as f:
+        f.write(f'#!/bin/sh\n"{real}" "$@"; r=$?\n[ "$1" = --bg ] && {{ touch {open_}; sleep 5; }}\nexit $r\n')
+    os.chmod(f"{slow}/claude", 0o755)
+    C.ENV["PATH"] = f"{slow}:{C.ENV['PATH']}"
+    C.woken()
+    C.ENV["PATH"] = C.ENV["PATH"].removeprefix(f"{slow}:")
+    id = go(2, 5)
+    named = C.until(lambda: os.path.exists(open_), 30, 0.05)
+    C.woken(signal.SIGKILL)
+    j = over(key, id)
+    none = C.until(lambda: not sessions(), 30, 1)
+    check("017", 7, "killed with the session open and not known here yet: done, no session left", named and n(j) == ("done", 5) and none, (bool(named), n(j), sessions()))
+
     id = go(5, 4)
     state(key, id, "working")
     os.kill(int(open(f"{L}/server.pid").read()), signal.SIGTERM)

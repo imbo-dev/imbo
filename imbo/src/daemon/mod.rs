@@ -499,6 +499,7 @@ pub async fn run() -> anyhow::Result<()> {
     info!(version = crate::VERSION, home = %home.dir.display(), "imbo daemon starting");
     let listener = socket::bind(&home)?;
     tokio::spawn(socket::serve(daemon.clone(), listener));
+    spawn::close_half_open(&daemon);
     tokio::spawn(monitor(daemon.clone()));
     tokio::spawn(link::run(daemon.clone()));
     tokio::spawn(check_updates(daemon.clone()));
