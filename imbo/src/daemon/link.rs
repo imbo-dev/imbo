@@ -2,18 +2,28 @@
 
 use std::time::Duration;
 
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::DeviceTool;
 use imbo_proto::frames::{CLOSE_REPLACED, CLOSE_UNAUTHORIZED, ClientFrame, ServerFrame};
 use imbo_proto::{ErrorCode, Problem};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::D;
 use super::sessions::Sessions;
-use crate::net::{WsError, ws_connect};
+use crate::net::{TOTAL_TIMEOUT, Ws, WsError, ws_connect};
 use crate::paths::Credentials;
+
+/// Nothing from the server for this long, and it is asked whether it is still
+/// there. It says something every 10 s by itself, those before 2.0 every 25.
+const QUIET: Duration = Duration::from_secs(20);
+/// It has this long to say so: some lines take 10 s for an answer.
+const ANSWER: Duration = Duration::from_secs(15);
+/// A connection that held this long was a good one: the next is tried at once.
+const HELD: Duration = Duration::from_secs(10);
 
 /// Two computers with one sign-in, as after `~/.imbo` was copied to a new
 /// one, push each other off the server. Each waits longer every time.
@@ -86,8 +96,7 @@ pub async fn run(d: D) {
                 continue;
             }
             Ok(ws) => {
-                backoff = 1;
-                let since = tokio::time::Instant::now();
+                let since = Instant::now();
                 let replaced = session(&d, ws, &creds, &mut reload).await;
                 *d.out.lock().unwrap() = None;
                 {
@@ -98,7 +107,18 @@ pub async fn run(d: D) {
                     }
                 }
                 if !replaced {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let pause = if since.elapsed() >= HELD {
+                        backoff = 1;
+                        Duration::from_millis(500)
+                    } else {
+                        let pause = Duration::from_secs(backoff);
+                        backoff = (backoff * 2).min(60);
+                        pause
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(pause) => {}
+                        _ = reload.changed() => backoff = 1,
+                    }
                     continue;
                 }
                 waited = crowded(waited, since.elapsed());
@@ -122,12 +142,7 @@ pub(super) fn tools(d: &D) -> Vec<DeviceTool> {
 }
 
 /// Returns whether another connection of this computer took its place.
-async fn session(
-    d: &D,
-    ws: crate::net::Ws,
-    creds: &Credentials,
-    reload: &mut watch::Receiver<()>,
-) -> bool {
+async fn session(d: &D, ws: Ws, creds: &Credentials, reload: &mut watch::Receiver<()>) -> bool {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
     let hello = d.told(Sessions::hello);
@@ -147,13 +162,7 @@ async fn session(
         drafts: Some(super::draft::offer(&d.home)),
         drafting: d.drafts.lock().unwrap().ids(),
     };
-    if sink
-        .send(Message::Text(
-            serde_json::to_string(&frame).unwrap_or_default().into(),
-        ))
-        .await
-        .is_err()
-    {
+    if !say(&mut sink, text(&frame)).await {
         return false;
     }
     *d.out.lock().unwrap() = Some(tx);
@@ -174,27 +183,27 @@ async fn session(
         d.send_frame(ClientFrame::Tools { tools: now });
     }
 
-    let mut last_seen = tokio::time::Instant::now();
-    let mut check = tokio::time::interval(Duration::from_secs(15));
+    let mut heard = Instant::now();
+    let mut asked = false;
     loop {
+        let due = if asked { QUIET + ANSWER } else { QUIET };
         tokio::select! {
             out = rx.recv() => {
                 let Some(f) = out else { break };
-                let text = serde_json::to_string(&f).unwrap_or_default();
-                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                if !say(&mut sink, text(&f)).await { break; }
             }
             msg = stream.next() => {
                 let Some(Ok(msg)) = msg else {
                     warn!("connection lost");
                     break;
                 };
-                last_seen = tokio::time::Instant::now();
+                (heard, asked) = (Instant::now(), false);
                 match msg {
                     Message::Text(t) => match serde_json::from_str::<ServerFrame>(&t) {
                         Ok(f) => if !handle(d, f) { break; },
                         Err(e) => warn!(error = %e, "unknown frame"),
                     },
-                    Message::Ping(p) => { let _ = sink.send(Message::Pong(p)).await; }
+                    Message::Ping(p) => { let _ = say(&mut sink, Message::Pong(p)).await; }
                     Message::Close(c) => {
                         let code: u16 = c.as_ref().map(|c| c.code.into()).unwrap_or(1000);
                         info!(code, "server closed the connection");
@@ -206,11 +215,13 @@ async fn session(
                     _ => {}
                 }
             }
-            _ = check.tick() => {
-                if last_seen.elapsed() > Duration::from_secs(70) {
-                    warn!("no traffic from the server for 70 s; reconnecting");
+            _ = tokio::time::sleep_until(heard + due) => {
+                if asked {
+                    warn!(secs = due.as_secs(), "nothing from the server; reconnecting");
                     break;
                 }
+                asked = true;
+                if !say(&mut sink, Message::Ping(Default::default())).await { break; }
             }
             _ = reload.changed() => {
                 info!("credentials changed; reconnecting");
@@ -219,6 +230,16 @@ async fn session(
         }
     }
     false
+}
+
+fn text(f: &ClientFrame) -> Message {
+    Message::Text(serde_json::to_string(f).unwrap_or_default().into())
+}
+
+/// `false`: the connection takes nothing any more.
+async fn say(sink: &mut SplitSink<Ws, Message>, m: Message) -> bool {
+    let sent = tokio::time::timeout(TOTAL_TIMEOUT, sink.send(m)).await;
+    matches!(sent, Ok(Ok(())))
 }
 
 /// Returns false when the connection should end.
@@ -341,7 +362,68 @@ fn handle(d: &D, f: ServerFrame) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::DuplexStream;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::super::Daemon;
     use super::*;
+    use crate::paths::Home;
+
+    /// This computer's connection to a server that does as `server` says, for
+    /// at most five minutes; how long it lasted.
+    async fn lasts<F: Future>(
+        name: &str,
+        server: impl FnOnce(WebSocketStream<DuplexStream>) -> F,
+    ) -> u64 {
+        let dir = std::env::temp_dir().join(format!("imbo-link-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let d = Arc::new(Daemon::new(Home { dir }));
+        let (mine, theirs) = tokio::io::duplex(1024 * 1024);
+        let ws = Ws::from_raw_socket(Box::new(mine), Role::Client, None).await;
+        let far = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+        let creds = Credentials {
+            server: String::new(),
+            token: String::new(),
+            device_id: String::new(),
+            account_id: 1,
+            name: String::new(),
+            email: String::new(),
+        };
+        let mut reload = d.reload.subscribe();
+        let since = Instant::now();
+        let five = Duration::from_secs(300);
+        tokio::select! {
+            _ = tokio::time::timeout(five, session(&d, ws, &creds, &mut reload)) => {}
+            _ = server(far) => {}
+        }
+        since.elapsed().as_secs()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_died_unsaid_is_given_up_in_35_seconds() {
+        let deaf = |far| async move {
+            let _far: WebSocketStream<DuplexStream> = far;
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(lasts("deaf", deaf).await, 35);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_one_is_kept() {
+        // It answers when asked, each time after 14 s.
+        let slow = |mut far: WebSocketStream<DuplexStream>| async move {
+            while let Some(Ok(m)) = far.next().await {
+                if matches!(m, Message::Ping(_)) {
+                    tokio::time::sleep(Duration::from_secs(14)).await;
+                    far.send(Message::Text("{}".into())).await.unwrap();
+                }
+            }
+        };
+        assert_eq!(lasts("slow", slow).await, 300);
+    }
 
     /// Two computers taking turns: when each came on, in seconds.
     fn turns(hours: u64) -> Vec<u64> {
