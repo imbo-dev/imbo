@@ -420,6 +420,20 @@ def tc171():
           "alice deletes it twice: 204 both times; no avatar_url anywhere; the address 404",
           (brief(d1), brief(d2), me[1]["account"], c, brief(gone)))
     _ = b
+    # iPhone photos are written in Display P3; the same green in both.
+    plain = jpeg("p171-green", 600, 600, lambda x, y: (30, 160, 60))
+    wide = f"{PIC}/p171-wide.jpg"
+    subprocess.run(["sips", "-m", "/System/Library/ColorSync/Profiles/Display P3.icc", plain, "--out", wide],
+                   capture_output=True, check=True)
+    r7 = put_avatar("/v1/me/avatar", wide, "image/jpeg", token=TA)
+    url7 = r7[1].get("avatar_url", "") if isinstance(r7[1], dict) else ""
+    g7 = call("GET", url7)
+    mid = picture(g7[1])[2](256, 256) if g7[0] == 200 else None
+    d7 = call("DELETE", "/v1/me/avatar", token=TA)
+    check(171, 10, r7[0] == 200 and mid and all(abs(a - b) <= 6 for a, b in zip(mid, (30, 160, 60)))
+          and b"ICC_PROFILE" not in g7[1] and d7[0] == 204,
+          "a photo written in Display P3: stored in sRGB with no profile, its green unchanged",
+          (brief(r7), mid))
 
 
 def tc172():
