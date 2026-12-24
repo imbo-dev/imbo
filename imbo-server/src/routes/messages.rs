@@ -586,7 +586,7 @@ fn expired() -> ApiError {
 
 /// The files must be the sender's own, uploaded within the hour, not sent
 /// yet, and 100 MB together (INV-012). Locks them until the send commits.
-async fn check_files(tx: &mut sqlx::PgConnection, me: i32, files: &[Uuid]) -> ApiResult<()> {
+pub async fn check_files(tx: &mut sqlx::PgConnection, me: i32, files: &[Uuid]) -> ApiResult<()> {
     let rows: Vec<(i64, String, bool)> = sqlx::query_as(
         "SELECT size, state, created_at < now() - interval '1 hour' FROM files
          WHERE id = ANY($1) AND account_id = $2 FOR UPDATE",

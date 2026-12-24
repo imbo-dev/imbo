@@ -50,13 +50,22 @@ impl Try {
         ["asking", "starting"].contains(&self.view.state.as_str())
     }
 
+    fn older_than(&self, secs: i64) -> bool {
+        (Utc::now() - self.at).num_seconds() > secs
+    }
+
+    /// Whoever asked was told it is lost, and the computer, which slept
+    /// through the hour, still asks to allow the folder.
+    fn overslept(&self) -> bool {
+        self.view.state == "asking" && self.older_than(ALLOW_SECS)
+    }
+
     fn now(&self) -> SpawnView {
-        let wait = if self.view.state == "asking" {
-            ALLOW_SECS
-        } else {
-            ANSWER_SECS
+        let lost = match self.view.state.as_str() {
+            "starting" => self.older_than(ANSWER_SECS),
+            _ => self.overslept(),
         };
-        if self.goes_on() && (Utc::now() - self.at).num_seconds() > wait {
+        if lost {
             return failed(self.view.id, "lost", None);
         }
         self.view.clone()
@@ -160,6 +169,11 @@ pub async fn open(
         ));
     }
     crate::billing::require_active(&st, c.account_id, "API-SPAWN").await?;
+    if !draft.files.is_empty() {
+        // Looked at again once the session is open and they are sent.
+        let mut tx = st.db.begin().await?;
+        messages::check_files(&mut tx, c.account_id, &draft.files).await?;
+    }
     if let Err(wait) = st.limiter.hit(
         &format!("spawn:{}", c.account_id),
         MAX_OPENS,
@@ -274,7 +288,10 @@ pub fn hello(st: &St, computer: &Caller, going: &[Uuid]) {
         let lost = mine
             .filter(|(id, t)| t.goes_on() && !going.contains(id))
             .map(|(id, _)| *id);
-        let orphans = going.iter().filter(|id| !map.contains_key(id)).copied();
+        let orphans = going
+            .iter()
+            .filter(|id| map.get(id).is_none_or(Try::overslept))
+            .copied();
         (lost.collect(), orphans.collect())
     };
     for id in lost {
@@ -291,7 +308,7 @@ pub fn asking(st: &St, computer: &Caller, id: Uuid, asking: bool) {
     let goes_on = {
         let map = st.spawns.0.lock().unwrap();
         map.get(&id)
-            .is_some_and(|t| t.device == computer.device_id && t.goes_on())
+            .is_some_and(|t| t.device == computer.device_id && t.goes_on() && !t.overslept())
     };
     if goes_on {
         let state = if asking { "asking" } else { "starting" };
@@ -407,7 +424,9 @@ mod tests {
         // Someone at the computer has longer.
         put(begun("asking", ANSWER_SECS + 1));
         assert_eq!(s.view(1, id).unwrap().state, "asking");
+        assert!(!begun("asking", ANSWER_SECS + 1).overslept());
         put(begun("asking", ALLOW_SECS + 1));
         assert_eq!(s.view(1, id).unwrap().state, "failed");
+        assert!(begun("asking", ALLOW_SECS + 1).overslept());
     }
 }

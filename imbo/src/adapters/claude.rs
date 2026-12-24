@@ -444,9 +444,9 @@ impl Adapter for Claude {
             in_dir(&mut cmd, &folder.config);
             let mut cmd = tokio::process::Command::from(cmd);
             let out =
-                tokio::time::timeout(Duration::from_secs(20), cmd.kill_on_drop(true).output())
+                tokio::time::timeout(Duration::from_secs(10), cmd.kill_on_drop(true).output())
                     .await
-                    .map_err(|_| "claude stop didn't finish within 20 seconds".to_string())?
+                    .map_err(|_| "Claude Code didn't close within 10 seconds.".to_string())?
                     .map_err(|e| e.to_string())?;
             if out.status.success() {
                 Ok(())

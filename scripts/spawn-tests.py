@@ -110,6 +110,8 @@ elif args[0] in ("--session", "--session-id"):
         tell(op="register", tool="claude-code", session_id=id, pid=me, config_dir=None, messaging_socket=path, messaging_token="t")
         time.sleep(15)
 elif args[0] == "stop":
+    if os.path.exists(f"{home}/stuck"):
+        time.sleep(60)
     for f in glob.glob(f"{sessions}/*.json"):
         v = json.load(open(f))
         if v["sessionId"].startswith(args[1]):
@@ -555,6 +557,14 @@ def case_fails():
     ok("开不了的工具", s == 400, (s, v))
     s, v = opens(app, words="", folder="~/code/shop")
     ok("没有第一句话", s == 422, (s, v))
+    f = upload(app)
+    J.sql(f"UPDATE files SET state = 'sent' WHERE id = '{f}'")
+    r = [opens(app, folder="~/code/shop", files=[x]) for x in (str(uuid.uuid4()), f)]
+    ok("第一句带的文件不是自己传的，或已经发过", all((s, P.typ(b)) == (404, "/errors/not-found") for s, b in r), r)
+    J.sql(f"UPDATE files SET state = 'ready', created_at = created_at - interval '1 hour' WHERE id = '{f}'")
+    s, v = opens(app, folder="~/code/shop", files=[f])
+    ok("文件传了超过一小时", (s, P.typ(v)) == (410, "/errors/file-expired"), (s, v))
+    ok("这几样都没去开会话", agents(app) == [], agents(app))
 
     open(f"{H}/broken", "w").close()
     s, v = opens(app)
@@ -776,6 +786,13 @@ def case_end():
     sid = agent(app, v["id"])["session_id"]
     bob, mine = P.app_token("bob@imbo.test"), P.computer_token(HOME)
     ok("联系人和工具会话结束不了", end(bob, v["id"])[0] == 404 and end(mine, v["id"])[0] == 403, (end(bob, v["id"]), end(mine, v["id"])))
+    open(f"{H}/stuck", "w").close()
+    began = time.time()
+    s, r = end(app, v["id"])
+    took = time.time() - began
+    ok("后台开的 10 秒没关掉：没结束，写着为什么，会话还在线", (s, r) == (200, {"ended": False, "reason": "other", "detail": "Claude Code didn't close within 10 seconds."})
+       and 10 <= took < 15 and agent(app, v["id"])["online"], (s, r, round(took, 1)))
+    os.remove(f"{H}/stuck")
     s, r = end(app, v["id"])
     ok("后台开的 Claude Code：让它自己收掉", (s, r) == (200, {"ended": True}) and lines("stopped") == [sid], (s, r))
     ok("马上就显示已关闭，说过的话还在", not agent(app, v["id"])["online"] and len(said(app, v["id"])) == 1, agent(app, v["id"]))
