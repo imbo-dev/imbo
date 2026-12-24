@@ -10,6 +10,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbIma
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::color::to_srgb;
 use crate::config::Config;
 
 /// Upload limit, 5 MB (DESIGN §15).
@@ -54,8 +55,9 @@ fn format_of(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-/// Turn upright by EXIF, take the centre square, scale to 512×512, flatten
-/// transparency onto white and encode as a JPEG with no metadata (INV-024).
+/// Turn upright by EXIF, take the centre square, scale to 512×512, convert to
+/// sRGB, flatten transparency onto white and encode as a JPEG with no metadata
+/// (INV-024).
 pub fn normalize(bytes: &[u8]) -> Result<Vec<u8>, Refused> {
     let format = format_of(bytes).ok_or(Refused::NotImage)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
@@ -69,6 +71,7 @@ pub fn normalize(bytes: &[u8]) -> Result<Vec<u8>, Refused> {
         return Err(Refused::TooManyPixels);
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).map_err(|_| Refused::NotImage)?;
     img.apply_orientation(orientation);
     let side = img.width().min(img.height());
@@ -82,6 +85,7 @@ pub fn normalize(bytes: &[u8]) -> Result<Vec<u8>, Refused> {
         side,
     );
     let small = square.resize_exact(SIDE, SIDE, FilterType::Lanczos3);
+    let small = to_srgb(small, icc);
     let rgb = if small.color().has_alpha() {
         on_white(&small)
     } else {
@@ -217,6 +221,63 @@ mod tests {
         let back = decode(&normalize(&png).unwrap());
         assert_eq!(back.dimensions(), (SIDE, SIDE));
         assert!(near(*back.to_rgb8().get_pixel(5, 5), [255, 255, 255]));
+    }
+
+    /// The same colour in sRGB and in Display P3, as macOS converts it.
+    const SAME: [([u8; 3], [u8; 3]); 8] = [
+        ([200, 30, 30], [184, 50, 42]),
+        ([30, 160, 60], [76, 158, 73]),
+        ([30, 60, 200], [37, 59, 192]),
+        ([240, 200, 40], [234, 202, 78]),
+        ([230, 150, 120], [219, 154, 125]),
+        ([90, 140, 90], [101, 139, 95]),
+        ([128, 128, 128], [128, 128, 128]),
+        ([255, 255, 255], [255, 255, 255]),
+    ];
+
+    /// How far a stored avatar is from the colours it should show, when they
+    /// come written in Display P3 with that profile or in sRGB with none.
+    fn off(png: bool, p3: bool) -> u8 {
+        let img = RgbImage::from_fn(SIDE, SIDE, |x, y| {
+            let (srgb, wide) = SAME[(x / 128 + y / 256 * 4) as usize];
+            Rgb(if p3 { wide } else { srgb })
+        });
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let mut bytes = vec![];
+        let kind = image::ExtendedColorType::Rgb8;
+        if png {
+            let mut enc = image::codecs::png::PngEncoder::new(&mut bytes);
+            if p3 {
+                enc.set_icc_profile(icc).unwrap();
+            }
+            enc.write_image(&img, SIDE, SIDE, kind).unwrap();
+        } else {
+            let mut enc = JpegEncoder::new_with_quality(&mut bytes, 95);
+            if p3 {
+                enc.set_icc_profile(icc).unwrap();
+            }
+            enc.write_image(&img, SIDE, SIDE, kind).unwrap();
+        }
+        let back = decode(&normalize(&bytes).unwrap()).to_rgb8();
+        let mut most = 0;
+        for (i, (want, _)) in (0u32..).zip(&SAME) {
+            let got = back.get_pixel(i % 4 * 128 + 64, i / 4 * 256 + 128).0;
+            for c in 0..3 {
+                most = most.max(got[c].abs_diff(want[c]));
+            }
+        }
+        most
+    }
+
+    #[test]
+    fn display_p3_photos_keep_their_colours() {
+        for png in [true, false] {
+            for p3 in [false, true] {
+                let off = off(png, p3);
+                println!("png={png} p3={p3} off by {off}");
+                assert!(off <= 8, "png={png} p3={p3} off by {off}");
+            }
+        }
     }
 
     #[test]

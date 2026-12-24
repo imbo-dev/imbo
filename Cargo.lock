@@ -1772,6 +1772,7 @@ dependencies = [
  "imbo-proto",
  "lettre",
  "libc",
+ "moxcms",
  "oliphaunt",
  "rand 0.9.5",
  "reqwest",
