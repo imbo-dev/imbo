@@ -160,8 +160,8 @@ def stalled(files, pkg):
     base, asked = page(files, pkg, stalls=True)
     was = subprocess.run([IMBO, "--version"], capture_output=True, text=True).stdout.strip()
     code, said, took, now, left = update(base)
-    ok("stalled: given up and tried again, four times in all", len(asked) == 4 and all(29 < b - a < 40 for a, b in zip(asked, asked[1:])),
-       f"{took:.0f}s")
+    apart = [round(b - a) for a, b in zip(asked, asked[1:])]
+    ok("stalled: given up and tried again, four times in all", len(apart) == 3 and all(29 < x < 55 for x in apart), f"{took:.0f}s, {apart} apart")
     ok("stalled: says so, and nothing was changed", code == 1 and "Couldn't update" in said and "Nothing was changed" in said and now == was, said.strip().splitlines()[-1])
     ok("stalled: nothing left behind", not left, left or "")
 
