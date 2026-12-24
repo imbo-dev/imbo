@@ -10,7 +10,7 @@ use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Account, DeviceTool, Project};
 use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
-use imbo_proto::text::{clean_title, short_id, strip_control};
+use imbo_proto::text::{clean_title, short_id, strip_unseen};
 use imbo_proto::{ErrorCode, Problem};
 use sqlx::PgPool;
 use sqlx::types::Json;
@@ -337,7 +337,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
 
 /// A project as reported, unless something other than this Imbo made it up.
 fn clean_project(p: &Project) -> Option<Project> {
-    let name: String = strip_control(&p.name, false)
+    let name: String = strip_unseen(&p.name)
         .trim()
         .chars()
         .take(MAX_PROJECT_CHARS)

@@ -118,7 +118,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         Some(c) => {
             cliclack::log::success(format!(
                 "Signed in as {} {}  {}",
-                ui::heading(&c.name),
+                ui::name(&c.name),
                 ui::dim(format!("· {}", c.account_id)),
                 ui::dim("skipping sign-in")
             ))?;
@@ -267,7 +267,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     }
     cliclack::outro(format!(
         "You're {} · account ID {}  {}",
-        ui::heading(&creds.name),
+        ui::name(&creds.name),
         ui::s(ui::ok(), creds.account_id),
         ui::dim("share the ID so people can add you · `imbo whoami`")
     ))?;

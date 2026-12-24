@@ -8,6 +8,7 @@ use imbo_proto::api::{
     ASK_ABOUT, ASK_COMPUTER, JobContent, JobReport, JobResponse, QuestionContent,
 };
 use imbo_proto::frames::ServerFrame;
+use imbo_proto::text::visible;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -284,7 +285,7 @@ pub async fn stuck(
     }
     let asks = question.is_some();
     if asks {
-        changed = ask(&mut tx, id, ASK_COMPUTER, &cut(question), &None, card).await?;
+        changed = ask(&mut tx, id, ASK_COMPUTER, &shown(question), &None, card).await?;
     }
     tx.commit().await?;
     say(st, &changed);
@@ -367,6 +368,15 @@ fn cut(text: Option<String>) -> Option<String> {
     text.map(|t| t.chars().take(MAX_TEXT_CHARS).collect())
 }
 
+/// A question or a command the account has to judge before it allows it: cut
+/// by the characters that were written, then the ones nobody can see written
+/// out, so every client shows the same thing (ADR-ASK-003). The marks are
+/// longer than what they replace; the cut happens first so nobody's command
+/// is refused for having them.
+fn shown(text: Option<String>) -> Option<String> {
+    cut(text).map(|t| visible(&t))
+}
+
 fn bad(detail: impl Into<String>) -> ApiError {
     err(ErrorCode::InvalidRequest, detail)
 }
@@ -416,7 +426,15 @@ pub async fn report(
                 return Err(bad("content.question must have the question."));
             }
             let c = req.content;
-            ask(&mut tx, id, about, &cut(c.question), &cut(c.command), None).await?
+            ask(
+                &mut tx,
+                id,
+                about,
+                &shown(c.question),
+                &shown(c.command),
+                None,
+            )
+            .await?
         }
         _ => return Err(bad("action must be done, fail, ask or misfit.")),
     };
@@ -455,4 +473,20 @@ async fn misfit(tx: &mut PgConnection, job: &Job, c: JobContent) -> ApiResult<Ve
     }
     put(tx, job.id, "reason", 0, &cut(c.reason)).await?;
     Ok(end(tx, &[job.id], "failed", Some("bad_result")).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    /// What the session asks about is counted by the characters it wrote,
+    /// and only then are the ones nobody can see written out: a command made
+    /// of them is eight times longer as a mark, and refusing it for that
+    /// would leave the session waiting with nothing on screen.
+    #[test]
+    fn a_question_is_cut_by_what_was_written_then_written_out() {
+        let long = "\u{202E}".repeat(super::MAX_TEXT_CHARS + 5);
+        let shown = super::shown(Some(long)).unwrap();
+        assert_eq!(shown.matches("⟨U+202E⟩").count(), super::MAX_TEXT_CHARS);
+        assert_eq!(super::shown(Some("ls".into())).as_deref(), Some("ls"));
+        assert_eq!(super::shown(None), None);
+    }
 }

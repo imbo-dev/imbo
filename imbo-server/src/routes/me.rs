@@ -13,7 +13,7 @@ use imbo_proto::api::{
     DeviceRef, DeviceTool, DevicesResponse, JobRef, MeResponse, OPENING, RenameRequest, WakeView,
 };
 use imbo_proto::frames::CLOSE_UNAUTHORIZED;
-use imbo_proto::text::{strip_control, validate_name};
+use imbo_proto::text::{strip_unseen, validate_name};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -399,7 +399,7 @@ pub async fn rename_agent(
 ) -> ApiResult<Json<AgentResponse>> {
     let not_found = || err(ErrorCode::NotFound, "No such session.");
     let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    let title = strip_control(req.title.as_deref().unwrap_or_default(), false)
+    let title = strip_unseen(req.title.as_deref().unwrap_or_default())
         .trim()
         .to_string();
     if title.chars().count() > MAX_TITLE_CHARS {

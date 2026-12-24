@@ -2,6 +2,7 @@
 
 use imbo_proto::api::AgentsResponse;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
+use imbo_proto::text::{one_line, visible};
 
 use super::{Reported, pad, tool_name};
 use crate::local::Local;
@@ -62,7 +63,7 @@ pub async fn status() -> anyhow::Result<()> {
         Some(c) => println!(
             "{} Signed in as {} {}",
             ui::dot(true),
-            ui::heading(&c.name),
+            ui::name(&c.name),
             ui::dim(format!("· {}", c.account_id))
         ),
         None => println!(
@@ -106,7 +107,7 @@ pub async fn status() -> anyhow::Result<()> {
                 "  {} {}  {}  {}",
                 ui::dot(s.online),
                 ui::s(ui::text(), pad(&s.short_id, 8)),
-                pad(&s.title, 26),
+                pad(&visible(&s.title), 26),
                 ui::dim(format!(
                     "{} · {}",
                     tool_name(&s.tool),
@@ -119,9 +120,10 @@ pub async fn status() -> anyhow::Result<()> {
         println!();
         println!("{}", ui::heading("Recent notices"));
         for n in st.notices.iter().take(5) {
-            println!("  · {}", n.text);
+            super::indented("  · ", &one_line(&n.text));
             if let Some(note) = &n.note {
-                println!("    {}", ui::s(ui::text(), format!("“{note}”")));
+                let note = format!("“{}”", one_line(note));
+                super::indented_in("    ", &note, Some(ui::text()));
             }
         }
     }

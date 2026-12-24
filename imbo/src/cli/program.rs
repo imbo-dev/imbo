@@ -11,6 +11,7 @@ use imbo_proto::api::{
     ACCESS_ASK_FIRST, ACCESS_FULL, ASK_COMPUTER, JobResponse, JobView, JobsResponse,
     ProgramCreated, ProgramResponse, ProgramView, ProgramsResponse,
 };
+use imbo_proto::text::visible;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -93,7 +94,7 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
         Some(ProgramCmd::On { program }) => {
             let p = find(&program).await?;
             change(&p, json!({ "on": true })).await?;
-            ui::ok_line(&format!("{} is on.", ui::heading(&p.program.name)));
+            ui::ok_line(&format!("{} is on.", ui::name(&p.program.name)));
             Ok(())
         }
         Some(ProgramCmd::Off { program }) if program.eq_ignore_ascii_case("all") => {
@@ -106,7 +107,7 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
             change(&p, json!({ "on": false })).await?;
             ui::ok_line(&format!(
                 "{} is off, and its jobs have ended.",
-                ui::heading(&p.program.name)
+                ui::name(&p.program.name)
             ));
             Ok(())
         }
@@ -115,7 +116,7 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
             change(&p, json!({ "per_day": jobs })).await?;
             ui::ok_line(&format!(
                 "{} can start {} in 24 hours.",
-                ui::heading(&p.program.name),
+                ui::name(&p.program.name),
                 count(jobs)
             ));
             Ok(())
@@ -214,7 +215,7 @@ async fn list() -> anyhow::Result<()> {
         println!(
             "{} {}  {}",
             ui::dot(p.on && p.computer.as_ref().is_some_and(|c| c.online)),
-            pad(&ui::heading(&p.program.name), 20),
+            pad(&ui::name(&p.program.name), 20),
             if p.on { access_text(&p.access) } else { "off" },
         );
         println!("  {}  {}", place, ui::dim(&p.folder));
@@ -290,7 +291,7 @@ async fn add(
     }
     ui::ok_line(&format!(
         "{} can hand jobs to {} in {}.",
-        ui::heading(&p.program.name),
+        ui::name(&p.program.name),
         a.name(),
         tilde(&folder.path)
     ));
@@ -354,7 +355,7 @@ async fn set_access(program: &str, access: &str) -> anyhow::Result<()> {
     let name = &p.program.name;
     if access == "ask-first" {
         change(&p, json!({ "access": ACCESS_ASK_FIRST })).await?;
-        ui::ok_line(&format!("{} asks you first: {FOUR}.", ui::heading(name)));
+        ui::ok_line(&format!("{} asks you first: {FOUR}.", ui::name(name)));
         eprintln!(
             "  {}",
             ui::dim(
@@ -369,7 +370,7 @@ async fn set_access(program: &str, access: &str) -> anyhow::Result<()> {
     }
     ui::warn_line(&format!(
         "{} will act for you on this computer.",
-        ui::heading(name)
+        ui::name(name)
     ));
     eprintln!("  When a job of its tells the session to, the session will, without asking you:");
     eprintln!("    send files and data from this computer to anyone");
@@ -391,7 +392,7 @@ async fn set_access(program: &str, access: &str) -> anyhow::Result<()> {
         return stop("Nothing changed.");
     }
     change(&p, json!({ "access": ACCESS_FULL })).await?;
-    ui::ok_line(&format!("{} acts for you now.", ui::heading(name)));
+    ui::ok_line(&format!("{} acts for you now.", ui::name(name)));
     Ok(())
 }
 
@@ -412,7 +413,7 @@ async fn remove(program: &str, yes: bool) -> anyhow::Result<()> {
     })?;
     ui::ok_line(&format!(
         "The key of {} no longer works, and its jobs have ended.",
-        ui::heading(name)
+        ui::name(name)
     ));
     Ok(())
 }
@@ -470,14 +471,14 @@ async fn jobs() -> anyhow::Result<()> {
         println!(
             "{}  {}  {}  {}",
             short(j.id),
-            pad(who, 16),
+            pad(&visible(who), 16),
             pad(&state(j), 24),
             ui::dim(ui::ago(j.created_at))
         );
         if let Some(q) = &j.content.question {
-            println!("          {q}");
+            super::indented("          ", &visible(q));
             if let Some(c) = &j.content.command {
-                println!("          $ {c}");
+                super::commanded("          ", &visible(c));
             }
             // What the tool itself asks is in the app while it has a card.
             let hint = match &j.question {
@@ -487,7 +488,9 @@ async fn jobs() -> anyhow::Result<()> {
                 Some(_) if here => format!("imbo program answer {} yes|no", short(j.id)),
                 _ => format!("Answer {IN_THE_APP}"),
             };
-            println!("          {}", ui::dim(hint));
+            // Ours starts where theirs cannot: level with the arrow, never
+            // at the column their own lines begin.
+            println!("        {} {}", ui::dim("→"), ui::dim(hint));
         }
     }
     Ok(())
@@ -495,16 +498,14 @@ async fn jobs() -> anyhow::Result<()> {
 
 fn show(j: &JobView) -> anyhow::Result<()> {
     let who = j.program.as_ref().map_or("", |p| p.name.as_str());
-    println!("{}  {}  {}", ui::heading(who), state(j), ui::dim(j.id));
+    println!("{}  {}  {}", ui::name(who), state(j), ui::dim(j.id));
     if let Some(a) = &j.access {
         println!("  {}", ui::dim(access_text(a)));
     }
-    let part = |name: &str, text: Option<String>| {
+    let part = |label: &str, text: Option<String>| {
         if let Some(t) = text {
-            println!("{}", ui::heading(name));
-            for l in t.lines() {
-                println!("  {l}");
-            }
+            println!("{}", ui::heading(label));
+            super::indented("  ", &visible(&t));
         }
     };
     let data = |v: &Option<Value>| {
@@ -521,15 +522,22 @@ fn show(j: &JobView) -> anyhow::Result<()> {
             None if q.answered_at.is_some() => "settled",
             None => "not answered yet",
         };
-        part(
-            &format!("Question {} ({})", q.n, q.about.replace('_', " ")),
-            Some(format!(
-                "{}\n{}→ {answer}  {}",
-                c.text.unwrap_or_default(),
-                c.command.map_or(String::new(), |c| format!("$ {c}\n")),
-                c.answer.unwrap_or_default()
-            )),
+        println!(
+            "{}",
+            ui::heading(format!("Question {} ({})", q.n, q.about.replace('_', " ")))
         );
+        if let Some(t) = c.text {
+            super::indented("  ", &visible(&t));
+        }
+        if let Some(cmd) = c.command {
+            super::commanded("  ", &visible(&cmd));
+        }
+        // What was answered is ours to say, so it goes where nothing of
+        // theirs is printed: the leftmost column.
+        println!("{} {answer}", ui::dim("→"));
+        if let Some(a) = c.answer {
+            super::indented("  ", &visible(&a));
+        }
     }
     part("Result", data(&j.content.result));
     part("Note", j.content.note.clone());

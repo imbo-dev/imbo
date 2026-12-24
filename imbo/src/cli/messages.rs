@@ -7,7 +7,7 @@ use imbo_proto::api::{
     PullResponse, SendResponse,
 };
 use imbo_proto::local::{FetchResponse, ForwardPart, LocalRequest};
-use imbo_proto::text::strip_control;
+use imbo_proto::text::{readable, visible};
 use imbo_proto::{ErrorCode, MAX_BODY_CHARS, TOOL_TERMINAL};
 use serde_json::json;
 
@@ -126,7 +126,7 @@ pub async fn send(
         Some(place) => ui::ok_line(&format!(
             "Sent #{}{with} to {} {}  {}",
             r.message_id,
-            ui::heading(place),
+            ui::name(&place),
             ui::dim(match render::whole_group(&r.conversation) {
                 Some(g) => format!("#{}", g.id),
                 None => format!("c{}", r.conversation.id),
@@ -144,7 +144,7 @@ pub async fn send(
                 ui::ok_line(&format!(
                     "Sent #{}{with} to {}'s inbox  {}",
                     r.message_id,
-                    ui::heading(peer),
+                    ui::name(&peer),
                     ui::dim("they read it in the Imbo app, the web app or with `imbo inbox`")
                 ));
                 return Ok(());
@@ -152,7 +152,7 @@ pub async fn send(
             ui::ok_line(&format!(
                 "Sent #{}{with} to {}  {}",
                 r.message_id,
-                ui::heading(peer),
+                ui::name(&peer),
                 ui::dim(format!(
                     "{} · arrives when their session is online",
                     sessions(r.recipients)
@@ -249,7 +249,7 @@ pub async fn get(id: i64) -> anyhow::Result<()> {
                     Some(e) => e.trim_start_matches("failed: ").to_string(),
                     None => "no answer from the daemon".to_string(),
                 };
-                sp.fail(format!("{}  {}", f.name, ui::dim(why)));
+                sp.fail(format!("{}  {}", visible(&f.name), ui::dim(why)));
             }
         }
     }
@@ -270,7 +270,7 @@ fn print_files(m: &MessageView, indent: &str) {
             p.display().to_string()
         } else {
             missing = true;
-            f.name.clone()
+            visible(&f.name)
         };
         println!(
             "{indent}  {} {place}  {}",
@@ -297,25 +297,22 @@ fn print_forward(id: i64, f: &ForwardView, indent: &str, full: bool) {
         ))
     );
     for i in &f.items {
-        let mut who = strip_control(&i.name, false);
+        let mut who = visible(&i.name);
         if let Some(s) = &i.session {
-            who.push_str(&format!(" · {}", strip_control(&s.title, false)));
+            who.push_str(&format!(" · {}", visible(&s.title)));
         }
         println!(
             "{indent}  │ {}  {}",
-            ui::heading(who),
+            ui::name(&who),
             ui::dim(ui::ago(i.created_at))
         );
-        let body = strip_control(&i.body, true);
-        for line in body.lines().take(if full { usize::MAX } else { 1 }) {
-            println!("{indent}  │   {line}");
+        let body = readable(&i.body);
+        let lines = body.lines().take(if full { usize::MAX } else { 1 });
+        for line in lines {
+            super::indented(&format!("{indent}  │   "), line);
         }
         for file in &i.files {
-            let line = format!(
-                "file {}  {}",
-                strip_control(&file.name, false),
-                human_size(file.size)
-            );
+            let line = format!("file {}  {}", visible(&file.name), human_size(file.size));
             println!("{indent}  │   {}", ui::dim(line));
         }
         if let Some(inner) = i.forward {
@@ -343,22 +340,21 @@ fn print_message(m: &MessageView, indent: &str, full: bool, state: &str) {
     println!(
         "{indent}{}  {}  {}  {state}",
         ui::s(ui::text(), format!("#{}", m.id)),
-        ui::heading(render::sender(m)),
+        ui::name(&render::sender(m)),
         ui::dim(ui::ago(m.created_at))
     );
+    let body = readable(&m.body);
     let body = if full {
-        m.body.clone()
+        body
     } else {
-        let (t, cut) = imbo_proto::text::truncate_chars(&m.body, 300);
+        let (t, cut) = imbo_proto::text::truncate_chars(&body, 300);
         if cut {
             format!("{t}… (imbo inbox {})", m.id)
         } else {
             t
         }
     };
-    for line in body.lines() {
-        println!("{indent}  {line}");
-    }
+    super::indented(&format!("{indent}  "), &body);
     print_files(m, indent);
     if let Some(f) = &m.forward {
         print_forward(m.id, f, indent, full);
@@ -445,7 +441,7 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
         } else {
             println!(
                 "{}  {}",
-                ui::heading(&agent.title),
+                ui::name(&agent.title),
                 ui::dim(format!("{} · {}", tool_name(&agent.tool), agent.short_id))
             );
         }

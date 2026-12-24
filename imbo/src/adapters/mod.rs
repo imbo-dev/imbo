@@ -33,6 +33,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
 use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
+use imbo_proto::text::visible;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -876,59 +877,24 @@ pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
 /// Characters of a command shown to the person who allows it.
 const SHOWN: usize = 8000;
 
+/// Bytes of it once the characters nobody can see are written out. Each of
+/// those takes up to 13, and the server drops a card over 64 KB without a
+/// word; 8000 characters of any other kind fit in this.
+const WRITTEN: usize = 4 * SHOWN;
+
 /// The start of `text`, and how many characters are left out.
 fn shown(text: &str) -> (String, Option<u32>) {
-    match text.char_indices().nth(SHOWN) {
-        Some((at, _)) => (
-            visible(&text[..at]),
-            Some(text[at..].chars().count().try_into().unwrap_or(u32::MAX)),
-        ),
-        None => (visible(text), None),
+    let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+    let ends: Vec<usize> = ends.take(SHOWN).collect();
+    let mut start = visible(&text[..ends.last().copied().unwrap_or(0)]);
+    let mut fit = ends.len();
+    if start.len() > WRITTEN {
+        fit = ends.partition_point(|&at| visible(&text[..at]).len() <= WRITTEN);
+        start = visible(&text[..fit.checked_sub(1).map_or(0, |last| ends[last])]);
     }
-}
-
-/// `text` with every character that can't be seen, or that turns the rest
-/// around, written as `⟨U+202E⟩`: the person allows what they read, and the
-/// tool does what is there.
-fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut before = None;
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        // Emoji and several scripts are written with the joiners; next to an
-        // ASCII character they join nothing.
-        let ascii = |c: Option<char>| c.is_none_or(|c| c.is_ascii());
-        let joins_nothing =
-            matches!(c, '\u{200C}' | '\u{200D}') && (ascii(before) || ascii(rest.peek().copied()));
-        if unseen(c) || joins_nothing {
-            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
-        } else {
-            out.push(c);
-        }
-        before = Some(c);
-    }
-    out
-}
-
-fn unseen(c: char) -> bool {
-    match c {
-        '\n' | '\t' => false,
-        '\u{AD}'
-        | '\u{61C}'
-        | '\u{115F}'
-        | '\u{1160}'
-        | '\u{180E}'
-        | '\u{200B}'
-        | '\u{200E}'
-        | '\u{200F}'
-        | '\u{2028}'..='\u{202E}'
-        | '\u{2060}'..='\u{206F}'
-        | '\u{3164}'
-        | '\u{FEFF}'
-        | '\u{FFA0}'
-        | '\u{E0000}'..='\u{E007F}' => true,
-        _ => c.is_control(),
-    }
+    let more = text.chars().count() - fit;
+    let more = (more > 0).then(|| more.try_into().unwrap_or(u32::MAX));
+    (start, more)
 }
 
 /// A changed file and its lines, `path` as people write it from `folder`.
@@ -983,12 +949,26 @@ fn typed(folder: &Path) -> String {
 const REFUSED: &str =
     "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
+/// Characters of a tool's own words about a command. They can run to tens of
+/// thousands, and a card the server will not take means nobody learns the
+/// session is waiting at all, so they are cut short rather than counted.
+const WHY_SHOWN: usize = 2000;
+
+/// Why a command is run, in the tool's words, short enough to leave the card
+/// room for the command itself.
+fn why_shown(text: &str) -> String {
+    match text.char_indices().nth(WHY_SHOWN) {
+        Some((at, _)) => format!("{}…", visible(&text[..at])),
+        None => visible(text),
+    }
+}
+
 /// A command and why it is run.
 fn command(text: &str, why: Option<&str>) -> (&'static str, AskContent) {
     let (command, more) = shown(text);
     let content = AskContent {
         command: Some(command),
-        why: why.map(visible),
+        why: why.map(why_shown),
         more,
         ..Default::default()
     };
@@ -1592,27 +1572,41 @@ mod tests {
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
 
+    /// The card has to reach the account at all, so the tool's own words
+    /// about a command are cut without a count.
     #[test]
-    fn what_cannot_be_seen_is_written_out() {
-        for (text, seen) in [
-            ("rm -rf build\n\tmake", "rm -rf build\n\tmake"),
-            ("echo \u{202E}cod.sh", "echo ⟨U+202E⟩cod.sh"),
-            (
-                "a\u{200B}b\u{FEFF}\u{2066}c\u{E0041}",
-                "a⟨U+200B⟩b⟨U+FEFF⟩⟨U+2066⟩c⟨U+E0041⟩",
-            ),
-            ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
-            ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
-            ("npm i lod\u{200D}ash", "npm i lod⟨U+200D⟩ash"),
-            ("می\u{200C}خواهم", "می\u{200C}خواهم"),
-        ] {
-            assert_eq!(super::visible(text), seen);
-        }
+    fn a_long_explanation_is_cut_so_the_card_still_fits() {
+        let (_, content) = super::command("ls", Some(&"长".repeat(super::WHY_SHOWN + 5)));
+        let why = content.why.unwrap();
+        assert_eq!(why.chars().count(), super::WHY_SHOWN + 1);
+        assert!(why.ends_with('…'));
+        let (_, content) = super::command("ls", Some("列出文件\u{202E}"));
+        assert_eq!(content.why.as_deref(), Some("列出文件⟨U+202E⟩"));
+    }
+
+    #[test]
+    fn a_command_nobody_can_see_is_cut_by_its_size_once_written_out() {
         let (start, more) = super::shown(&"\u{200B}".repeat(super::SHOWN + 5));
-        assert_eq!(
-            (start.matches("⟨U+200B⟩").count(), more),
-            (super::SHOWN, Some(5))
-        );
+        let marks = super::WRITTEN / "⟨U+200B⟩".len();
+        assert_eq!(start, "⟨U+200B⟩".repeat(marks));
+        assert_eq!(more, Some((super::SHOWN + 5 - marks) as u32));
+        // Four bytes each, the most a character people can see takes.
+        let emoji = "😀".repeat(super::SHOWN);
+        assert_eq!(super::shown(&emoji), (emoji, None));
+        assert_eq!(super::shown(""), (String::new(), None));
+    }
+
+    /// The most a card can come to: marks of 13 bytes, and quotes, which
+    /// JSON writes with two.
+    #[test]
+    fn a_card_always_fits_what_the_server_takes() {
+        let tags = "\u{E0041}".repeat(super::SHOWN);
+        let mixed = "\u{E0041}".repeat(2000) + &"\"".repeat(6000);
+        for text in [&tags, &mixed] {
+            let (_, content) = super::command(text, Some(&tags));
+            let size = serde_json::to_string(&content).unwrap().len();
+            assert!(size <= 64 * 1024, "{size}");
+        }
     }
 
     #[test]

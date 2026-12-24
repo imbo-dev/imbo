@@ -14,7 +14,7 @@ use imbo_proto::api::{
     SHARE_CHOSEN, SHARE_NONE, SessionInfo, ShareBody, ShareDevice, ShareProject, ShareResponse,
     ShareSession,
 };
-use imbo_proto::text::valid_email;
+use imbo_proto::text::{clean_note, valid_email};
 use imbo_proto::{ErrorCode, MAX_NOTE_CHARS};
 use serde::Deserialize;
 use sqlx::{Postgres, Transaction};
@@ -171,19 +171,12 @@ pub async fn request_contact(
             ));
         }
     };
-    let note = req
-        .note
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-    if note
-        .as_ref()
-        .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
-    {
-        return Err(err(
+    let note = clean_note(&req.note.unwrap_or_default(), MAX_NOTE_CHARS).map_err(|max| {
+        err(
             ErrorCode::InvalidRequest,
-            "The note can be at most 200 characters.",
-        ));
-    }
+            format!("The note can be at most {max} characters."),
+        )
+    })?;
     let Some(peer) = views::account_ref(&st.db, target).await? else {
         return Err(err(
             ErrorCode::AccountNotFound,
