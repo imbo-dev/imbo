@@ -369,6 +369,7 @@ def tc022():
     code, said = P.imbo("alice", "send", "bob/T22 联调", "收到请回复 PONG-22")
     check("022", 2, "sent to one session while it works", going and code == 0 and "1 session" in said, said)
     got = inbox("alice", "PONG-22", limit=60)
+    until(lambda: any(k == "gets" and "went to alice's inbox" in t for k, t in record(s)), 10)  # what the tool answered is on record a moment after alice has it
     all_ = list(record(s))
     at = next((i for i, (k, t) in enumerate(all_) if k == "told" and "PONG-22" in t), None)
     sent = next((i for i, (k, t) in enumerate(all_) if k == "calls" and "__send" in t and "PONG-22" in t), None)
