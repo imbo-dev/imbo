@@ -312,11 +312,7 @@ fn print_forward(id: i64, f: &ForwardView, indent: &str, full: bool) {
             super::indented(&format!("{indent}  │   "), line);
         }
         for file in &i.files {
-            let line = format!(
-                "file {}  {}",
-                visible(&file.name),
-                human_size(file.size)
-            );
+            let line = format!("file {}  {}", visible(&file.name), human_size(file.size));
             println!("{indent}  │   {}", ui::dim(line));
         }
         if let Some(inner) = i.forward {

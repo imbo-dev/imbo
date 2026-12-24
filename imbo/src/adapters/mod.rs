@@ -31,9 +31,9 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::text::visible;
 use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
 use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
+use imbo_proto::text::visible;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -940,12 +940,27 @@ fn typed(folder: &Path) -> String {
 const REFUSED: &str =
     "The user said no to this in Imbo. Don't try it another way; ask them what they want instead.";
 
+/// Characters of a tool's own words about a command. Its explanation can run
+/// to a hundred thousand characters (Claude Code writes the whole plan into
+/// one), and a card the server will not take means nobody learns the session
+/// is waiting at all, so this one is cut short rather than counted.
+const WHY_SHOWN: usize = 2000;
+
+/// Why a command is run, in the tool's words, short enough to leave the card
+/// room for the command itself.
+fn why_shown(text: &str) -> String {
+    match text.char_indices().nth(WHY_SHOWN) {
+        Some((at, _)) => format!("{}…", visible(&text[..at])),
+        None => visible(text),
+    }
+}
+
 /// A command and why it is run.
 fn command(text: &str, why: Option<&str>) -> (&'static str, AskContent) {
     let (command, more) = shown(text);
     let content = AskContent {
         command: Some(command),
-        why: why.map(visible),
+        why: why.map(why_shown),
         more,
         ..Default::default()
     };
@@ -1543,6 +1558,19 @@ mod tests {
     use super::*;
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
+
+    /// The tool's own words about a command can be a whole plan. The card
+    /// has to reach the account at all, so they are cut; the command itself
+    /// is not.
+    #[test]
+    fn a_long_explanation_is_cut_so_the_card_still_fits() {
+        let (_, content) = super::command("ls", Some(&"长".repeat(super::WHY_SHOWN + 5)));
+        let why = content.why.unwrap();
+        assert_eq!(why.chars().count(), super::WHY_SHOWN + 1);
+        assert!(why.ends_with('…'));
+        let (_, content) = super::command("ls", Some("列出文件\u{202E}"));
+        assert_eq!(content.why.as_deref(), Some("列出文件⟨U+202E⟩"));
+    }
 
     #[test]
     fn a_long_command_is_cut_and_says_how_much_is_left() {

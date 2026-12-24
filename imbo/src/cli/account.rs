@@ -2,7 +2,7 @@
 
 use clap::Subcommand;
 use imbo_proto::api::{AccessView, AccountResponse, DevicesResponse, MeResponse};
-use imbo_proto::text::validate_name;
+use imbo_proto::text::{validate_name, visible};
 use serde_json::json;
 
 use super::login::reload_daemon;
@@ -52,14 +52,14 @@ pub async fn whoami() -> anyhow::Result<()> {
         .unwrap_or_default();
     println!(
         "{}  {}",
-        ui::heading(&me.account.name),
+        ui::heading(visible(&me.account.name)),
         ui::s(ui::ok(), me.account.id)
     );
     if let Some(e) = &me.account.email {
         println!("{}", ui::dim(format!("email     {e}")));
     }
     if let Some(d) = &me.device {
-        println!("{}", ui::dim(format!("computer  {}", d.name)));
+        println!("{}", ui::dim(format!("computer  {}", visible(&d.name))));
     }
     println!("{}", ui::dim(format!("server    {server}")));
     if let Some(line) = me.access.as_ref().and_then(|a| access_line(a, &server)) {
@@ -131,8 +131,8 @@ pub async fn device(cmd: DeviceCmd) -> anyhow::Result<()> {
                 println!(
                     "{} {}  {}  {}  {}",
                     ui::dot(d.current),
-                    pad(&ui::heading(&d.name), 20),
-                    ui::dim(pad(&d.platform, 14)),
+                    pad(&ui::heading(visible(&d.name)), 20),
+                    ui::dim(pad(&visible(&d.platform), 14)),
                     pad(&seen, 16),
                     ui::dim(&d.id.to_string()[28..])
                 );

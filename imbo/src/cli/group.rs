@@ -6,7 +6,7 @@ use imbo_proto::api::{
     AcceptResponse, AgentRef, AgentsResponse, AvatarResponse, GroupResponse, GroupSearchResponse,
     GroupView, GroupsResponse, MySessionsResponse, RequestResponse, RequestsResponse,
 };
-use imbo_proto::text::{percent_encode, validate_group_name};
+use imbo_proto::text::{percent_encode, validate_group_name, visible};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -261,12 +261,12 @@ async fn search(query: String) -> anyhow::Result<()> {
         println!(
             "{}  {}  {}  {}  {}",
             ui::s(ui::text(), format!("#{}", g.id)),
-            ui::heading(&g.name),
+            ui::heading(visible(&g.name)),
             ui::dim(match g.member_count {
                 1 => "1 member".into(),
                 n => format!("{n} members"),
             }),
-            ui::dim(format!("owner {}", g.owner.name)),
+            ui::dim(format!("owner {}", visible(&g.owner.name))),
             ui::s(ui::warn(), mark)
         );
     }

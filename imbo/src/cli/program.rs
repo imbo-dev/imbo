@@ -7,11 +7,11 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use imbo_proto::text::visible;
 use imbo_proto::api::{
     ACCESS_ASK_FIRST, ACCESS_FULL, ASK_COMPUTER, JobResponse, JobView, JobsResponse,
     ProgramCreated, ProgramResponse, ProgramView, ProgramsResponse,
 };
+use imbo_proto::text::visible;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
+use imbo_proto::text::visible;
 use imbo_proto::{ErrorCode, TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE};
 
 use super::Reported;
@@ -118,7 +119,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         Some(c) => {
             cliclack::log::success(format!(
                 "Signed in as {} {}  {}",
-                ui::heading(&c.name),
+                ui::heading(visible(&c.name)),
                 ui::dim(format!("· {}", c.account_id)),
                 ui::dim("skipping sign-in")
             ))?;
@@ -267,7 +268,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     }
     cliclack::outro(format!(
         "You're {} · account ID {}  {}",
-        ui::heading(&creds.name),
+        ui::heading(visible(&creds.name)),
         ui::s(ui::ok(), creds.account_id),
         ui::dim("share the ID so people can add you · `imbo whoami`")
     ))?;

@@ -2,8 +2,8 @@
 
 use imbo_proto::api::AgentsResponse;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
-
 use imbo_proto::text::{one_line, visible};
+
 use super::{Reported, pad, tool_name};
 use crate::local::Local;
 use crate::paths::Home;

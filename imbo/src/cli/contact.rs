@@ -6,9 +6,9 @@ use imbo_proto::api::{
     AcceptResponse, AgentsResponse, ContactItem, ContactsResponse, DevicesResponse, RequestItem,
     RequestsResponse, SHARE_ALL, SHARE_CHOSEN, SHARE_NONE, ShareBody, ShareResponse,
 };
+use imbo_proto::text::{one_line, visible};
 use serde_json::json;
 
-use imbo_proto::text::{one_line, visible};
 use super::{Reported, api, api_as, pad, tool_name};
 use crate::ui;
 
