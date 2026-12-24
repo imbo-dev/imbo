@@ -283,6 +283,54 @@ def channels():
        and [c.get("section") for c in do("GET", f"/v1/groups/{g}/channels", "alice")["channels"]] == [None] * 4)
 
 
+def group_order():
+    """Each puts their own groups in order, and nobody else hears of it."""
+    people("ivy", "jon")
+    a, b, c, d = (group(n, "jon", who="ivy")[0] for n in ("a", "b", "c", "d"))
+    other = group("not ivy's", who="alice")[0]
+
+    def seen(who, **k):
+        return [g["id"] for g in do("GET", "/v1/groups", who, **k)["groups"]]
+
+    def put(who, *groups, **k):
+        return ask("PUT", "/v1/groups/order", who, {"groups": groups}, **k)
+    ok("by name until someone moves one", seen("ivy") == seen("jon") == [a, b, c, d], seen("ivy"))
+    mine, old, theirs = Conn2(APP["ivy"]), E.Conn(Authorization=f"Bearer {APP['ivy']}"), Conn2(APP["jon"])
+    old.drain(), mine.frames(0.5), theirs.frames(0.5)
+    r = put("ivy", d, b, a, c)
+    ok("the order given", r == (204, None) and seen("ivy") == [d, b, a, c], [r, seen("ivy")])
+    f = [mine.frames(0.5), old.areas(), theirs.frames(0.5)]
+    ok("my devices hear once that my groups changed, nobody else anything", f == [[{"type": "changed", "area": "groups"}], ["groups"], []], f)
+    ok("the others keep theirs", seen("jon") == [a, b, c, d], seen("jon"))
+    ok("clients from before get the same order", seen("ivy", api=None) == [d, b, a, c], seen("ivy", api=None))
+    put("ivy", d, b, a, c)
+    f = mine.frames(0.5)
+    ok("the same again changes nothing", f == [], f)
+    r = put("ivy", c, other, 1, c, d)
+    ok("not mine, not there and twice are passed over; the ones left out follow as they were", r[0] == 204 and seen("ivy") == [c, d, b, a], [r, seen("ivy")])
+    ok("and it lets nobody in", other not in seen("ivy") and code(ask("GET", f"/v1/groups/{other}/channels", "ivy")) == (403, "not-member"))
+    x = group("0", who="ivy")[0]
+    ok("a new group goes last, whatever its name", seen("ivy") == [c, d, b, a, x], seen("ivy"))
+    put("jon", d, c, b, a)
+    ask("DELETE", f"/v1/groups/{d}/members/me", "jon")
+    ok("leaving keeps the rest as they were", seen("jon") == [c, b, a], seen("jon"))
+    sql("INSERT INTO group_members (group_id, account_id) VALUES (%s, %s)", d, A["jon"])
+    ok("coming back to a group puts it last", seen("jon") == [c, b, a, d], seen("jon"))
+    do("PATCH", f"/v1/groups/{c}", "ivy", {"name": "zz"})
+    ok("a new name moves nothing", seen("ivy")[0] == seen("jon")[0] == c, [seen("ivy"), seen("jon")])
+    do("DELETE", f"/v1/groups/{x}", "ivy")
+    ok("a dissolved one is out", put("ivy", x, a, b, c, d)[0] == 204 and seen("ivy") == [a, b, c, d], seen("ivy"))
+    ok("none at all is fine", put("ivy")[0] == 204 and seen("ivy") == [a, b, c, d], seen("ivy"))
+    bad = [ask("PUT", "/v1/groups/order", "ivy", body)[0] for body in ({}, {"groups": ["a"]}, {"groups": None})]
+    ok("a list of numbers, or it's refused", bad == [400] * 3, bad)
+    r = [put(None, a, actor="a1"), put(None, a)]
+    ok("not a session, nor someone not signed in", [x[0] for x in r] == [403, 401], r)
+    since = os.path.getsize(P.LOG)
+    ways = [[a, b, c, d], [d, c, b, a], [b, d, a, c]]
+    r, slow = together(*[lambda w=w: put("ivy", *w)[0] for w in ways * 6])
+    ok("many at once: one of them stands", r == [204] * 18 and seen("ivy") in ways and not deadlocks(since), [r, slow, seen("ivy"), deadlocks(since)])
+
+
 def listening():
     g, main = group("li", "bob", "carol")
     c = channel(g, "c", "a1", "b1")
@@ -1237,7 +1285,7 @@ def deletions():
     ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
 
 
-CASES = [channels, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions]
+CASES = [channels, group_order, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions]
 
 
 def main():
