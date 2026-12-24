@@ -25,12 +25,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::{
-    Adapter, Ask, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
-    Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window, no_record,
-    on_path, open_elsewhere, run,
+    Adapter, Ask, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch,
+    NoDraft, Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window,
+    no_record, on_path, open_elsewhere, run, run_in,
 };
-use crate::paths::{Home, exe, user_home};
-use crate::render;
+use crate::paths::{Home, exe, tilde, user_home};
+use crate::{render, ui};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session seen only through its own tool calls stays online this long:
@@ -41,7 +41,7 @@ const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
 const HOME_TTL: Duration = Duration::from_secs(2 * 60);
 /// How Codex answers `thread/read` for a thread it has no record of.
 const NO_RECORD: &str = "thread not loaded";
-/// The `CODEX_HOME` each session was seen in.
+/// The `CODEX_HOME` each session was seen in, and those Imbo was connected in.
 const HOMES: &str = "codex-homes";
 
 /// What a thread says word by word, which comes whole at the end.
@@ -515,6 +515,7 @@ impl Adapter for Codex {
     }
 
     fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        super::remember_dir(HOMES, CONNECTED, &config_dir());
         add_server(home, bin)?;
         Ok(Connected {
             detail: "MCP server imbo",
@@ -522,10 +523,25 @@ impl Adapter for Codex {
         })
     }
 
-    fn disconnect(&self, _home: &Home, bin: Option<&Path>) {
-        if let Some(bin) = bin {
-            let _ = run(bin, &["mcp", "remove", "imbo"]);
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        let Some(bin) = bin else { return };
+        for dir in imbo_homes(home) {
+            let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
+                cmd.env("CODEX_HOME", &dir);
+            });
         }
+    }
+
+    fn left(&self, home: &Home) -> Option<String> {
+        let files = imbo_homes(home).into_iter().map(|d| d.join("config.toml"));
+        let files: Vec<String> = files.map(|f| tilde(&f)).collect();
+        (!files.is_empty()).then(|| {
+            format!(
+                "Imbo is still in {}  {}",
+                files.join(", "),
+                ui::dim("delete [mcp_servers.imbo] and what is under it there")
+            )
+        })
     }
 }
 
@@ -715,6 +731,39 @@ fn last_home(session_id: &str) -> PathBuf {
         .filter_map(|l| l.split_once(' '))
         .find(|(id, _)| *id == session_id)
         .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home))
+}
+
+/// Every `CODEX_HOME` with Imbo in it: of the ones it was connected in or a
+/// session was seen in, the default and this process's own. Several can share
+/// one `config.toml`; one of those is enough.
+fn imbo_homes(home: &Home) -> Vec<PathBuf> {
+    let known = super::remembered_dirs(HOMES);
+    let known = known
+        .lines()
+        .filter_map(|l| Some(l.split_once(' ')?.1.into()));
+    let mut seen = BTreeSet::new();
+    [config_dir(), user_home().join(".codex")]
+        .into_iter()
+        .chain(known)
+        .filter(|dir| {
+            let config = dir.join("config.toml");
+            std::fs::canonicalize(&config).is_ok_and(|real| seen.insert(real))
+                && std::fs::read_to_string(&config).is_ok_and(|text| names(&text, home))
+        })
+        .collect()
+}
+
+/// Whether the server in this `config.toml` is the one of `home`.
+fn names(config: &str, home: &Home) -> bool {
+    let config: toml::Table = toml::from_str(config).unwrap_or_default();
+    let server = config.get("mcp_servers").and_then(|s| s.get("imbo"));
+    server.is_some_and(|s| {
+        let of = s.get("env").and_then(|e| e.get("IMBO_HOME"));
+        match of.and_then(toml::Value::as_str) {
+            Some(dir) => Path::new(dir) == home.dir,
+            None => home.is_primary(),
+        }
+    })
 }
 
 /// `Adapter::closed`, with the thread's record in the `CODEX_HOME` `config`.
@@ -1244,6 +1293,21 @@ async fn queue(thread: &str, text: &str, home: Option<&Path>) -> Result<&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_server_of_this_home_is_removed() {
+        let home = Home {
+            dir: "/h/.imbo-b".into(),
+        };
+        let of = |env: &str| format!("[mcp_servers.imbo]\ncommand = \"/b/imbo\"\n{env}");
+        let ours = of("[mcp_servers.imbo.env]\nIMBO_HOME = \"/h/.imbo-b\"\n");
+        assert!(names(&ours, &home));
+        assert!(!names(&ours.replace("-b\"", "-c\""), &home));
+        // The person's own home isn't named.
+        assert!(!names(&of(""), &home));
+        assert!(!names("model = \"gpt\"\n", &home));
+        assert!(!names("[mcp_servers.imbo", &home));
+    }
 
     #[test]
     fn a_draft_is_told_from_what_stopped_it() {

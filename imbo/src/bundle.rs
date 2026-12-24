@@ -20,8 +20,9 @@ use crate::update::{is_trial, newer, replace, version_of};
 
 /// How often the daemon looks whether its App is still there.
 const LOOK: Duration = Duration::from_secs(300);
-/// How long a login shell may take to say what it has in its environment.
-const SHELL: Duration = Duration::from_secs(5);
+/// How long a login shell may take to say what it has in its environment:
+/// one that loads a version manager can need more than five seconds.
+const SHELL: Duration = Duration::from_secs(15);
 
 /// Kept when the App brought the program: a computer that had the command
 /// line first has none, and its daemon outlives the App.
@@ -111,7 +112,7 @@ pub async fn start(app: &Path) -> anyhow::Result<()> {
     let elsewhere = old.as_ref().is_some_and(|r| r.program != program);
     // Opened from the Finder, the App has none of what the person's terminal
     // sets: what the service had stays, and a first one asks a login shell.
-    let env = old.map_or_else(login_env, |r| r.env);
+    let env = old.map_or_else(|| login_env().unwrap_or_else(plain_env), |r| r.env);
     let with_env = |args: &[&str]| {
         let mut cmd = Command::new(&program);
         for k in adapters::all().iter().flat_map(|a| a.env_pass()) {
@@ -188,13 +189,15 @@ fn id_of(app: &Path) -> Option<String> {
     let mut cmd = Command::new("plutil");
     cmd.args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist"));
-    let out = within(cmd, SHELL).ok().filter(|o| o.status.success())?;
+    let out = within(cmd, Duration::from_secs(5))
+        .ok()
+        .filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// PATH, and where the tools keep their files, as the person's own terminal
-/// has them.
-pub fn login_env() -> Vec<(String, String)> {
+/// has them; `None` when it didn't say.
+pub fn login_env() -> Option<Vec<(String, String)>> {
     const FROM: &str = "__imbo__";
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = Command::new(shell);
@@ -209,26 +212,30 @@ pub fn login_env() -> Vec<(String, String)> {
         })
     };
     let out = within(cmd, SHELL)
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+        .inspect_err(|e| warn!(error = %e, "the login shell didn't say where the tools are"))
+        .ok()?;
+    let out = String::from_utf8_lossy(&out.stdout);
     let keep: Vec<&str> = adapters::all()
         .iter()
         .flat_map(|a| a.env_pass().iter().copied())
         .chain(["PATH"])
         .collect();
-    let mut env: Vec<(String, String)> = out
+    let env: Vec<(String, String)> = out
         .lines()
         .skip_while(|l| *l != FROM)
         .filter_map(|l| l.split_once('='))
         .filter(|(k, v)| keep.contains(k) && !v.is_empty())
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-    if !env.iter().any(|(k, _)| k == "PATH") {
-        let own = user_home().join(".local/bin").display().to_string();
-        let path = std::env::var("PATH").unwrap_or_default();
-        env.push(("PATH".into(), format!("{own}:{path}")));
-    }
-    env
+    env.iter().any(|(k, _)| k == "PATH").then_some(env)
+}
+
+/// What the service starts with when the login shell didn't say: the daemon
+/// asks it again when it looks for tools.
+fn plain_env() -> Vec<(String, String)> {
+    let own = user_home().join(".local/bin").display().to_string();
+    let path = std::env::var("PATH").unwrap_or_default();
+    vec![("PATH".into(), format!("{own}:{path}"))]
 }
 
 /// Stops this daemon once the App that brought it was deleted: gone twice in
@@ -301,6 +308,9 @@ fn leave(home: &Home) {
             _ => None,
         };
         a.disconnect(home, bin.as_deref());
+        if let Some(how) = a.left(home) {
+            warn!(tool = a.id(), %how, "couldn't disconnect all of it");
+        }
     }
     service::uninstall(home);
 }
