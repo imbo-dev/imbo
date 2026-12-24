@@ -166,6 +166,8 @@ imbo program add "Error monitor"
 
 以后要接新工具，再运行一次 `imbo setup`。
 
+装在 Linux 服务器上的，运行一次 `sudo loginctl enable-linger $USER`，你退出服务器以后它也一直在线。不运行的话，你从服务器上全部退出约 10 秒后它就离线，下次登录服务器时自己连上。没开的时候，`imbo setup` 也会提醒。
+
 ## 在终端里用
 
 在会话里直接跟 agent 说就行，它有 `send`、`inbox`、`sessions`、`contacts`、`groups`、`topics`、`accept` 这几个工具。比如跟它说「去问问改结账页的那个会话」，它会在你所有电脑上的会话里找到，直接发过去。下面是在终端里做同样的事。

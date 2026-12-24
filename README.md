@@ -200,6 +200,11 @@ The install command puts `imbo` in `~/.local/bin` and runs `imbo setup`, which
 
 Run `imbo setup` again whenever you want to connect another tool.
 
+On a Linux server, run `sudo loginctl enable-linger $USER` once, and Imbo stays
+online after you log out of the server. Without it, Imbo goes offline about 10
+seconds after your last login there ends, and reconnects by itself when you log
+in again. `imbo setup` reminds you if you haven't run it.
+
 ## Use it from a terminal
 
 In a session, just ask the agent: it has `send`, `inbox`, `sessions`, `contacts`,
