@@ -391,7 +391,8 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
                      ELSE c.last_id END AS last_id,
                 p.account_id IS NOT NULL AS joined,
                 CASE WHEN c.kind = 'topic' THEN
-                  (SELECT count(*) FROM messages m WHERE m.conversation_id = c.id) END AS messages,
+                  (SELECT count(*) FROM messages m
+                   WHERE m.conversation_id = c.id AND m.from_account <> ALL ($2)) END AS messages,
                 n.unread, n.at
          FROM c
          LEFT JOIN waiting w ON w.id = c.id

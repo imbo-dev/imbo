@@ -11,18 +11,22 @@ it is written, when it can't be, and when it goes.
     crates/scripts/draft-tests.py <RUN-ID> [case ...]
 
 One server and seed for all cases, started the way channel-tests.py does. The
-computers are played by this script, over the daemon's own connection, so no
-tool is needed and nothing is written by a model. Every case has people of its
-own: an account can ask for 10 drafts in 10 minutes. `gone` restarts the
-server and comes last. Writes its lines to docs/test-runs/<run>-drafts.txt;
-exits 1 when any step failed. Under a minute.
+computers are played by this script, over the daemon's own connection; in
+`handed`, `long`, `plan` and `stopped` the daemon is real and Claude Code is a
+script. So no tool is needed and nothing is written by a model. Every case has
+people of its own: an account can ask for 10 drafts in 10 minutes. `gone` and
+`lapsed` restart the server and come last. Writes its lines to
+docs/test-runs/<run>-drafts.txt; exits 1 when any step failed. About three
+minutes, two of them for the one in `stopped` that never ends by itself.
 """
 
-import concurrent.futures
 import importlib.util
+import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -33,22 +37,7 @@ C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)
 J = C.load("job")
 P, L, A, S, APP = C.P, C.L, C.A, C.S, C.APP
-ok, ask, do, code, cid, said, sql, group, topic = C.ok, C.ask, C.do, C.code, C.cid, C.said, C.sql, C.group, C.topic
-
-
-def people(*names):
-    """New accounts, signed in on their phones."""
-    P.extra(",".join(names))
-    A.update(sql("SELECT name, id FROM accounts WHERE name = ANY(%s)", list(names)))
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        APP.update(zip(names, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), names)))
-
-
-def until(f, seconds=8):
-    end = time.time() + seconds
-    while not (v := f()) and time.time() < end:
-        time.sleep(0.1)
-    return v
+ok, ask, do, code, cid, said, sql, group, topic, people, until = C.ok, C.ask, C.do, C.code, C.cid, C.said, C.sql, C.group, C.topic, C.people, C.until
 
 
 class Mac(J.Computer):
@@ -83,6 +72,151 @@ class Mac(J.Computer):
 
     def answers(self, draft, **how):
         self.send({"type": "drafted", "draft_id": draft, **how})
+
+
+# Claude Code as a draft runs it: notes what it was given, starts something of
+# its own, and writes once nobody holds it.
+CLAUDE = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+if sys.argv[1:2] != ["-p"]:
+    sys.exit()
+home = os.environ["HOME"]
+child = subprocess.Popen(["/bin/sleep", "600"])
+at = f"{home}/runs/{time.time_ns()}"
+json.dump({"pid": os.getpid(), "child": child.pid, "cwd": os.getcwd(), "text": sys.stdin.read()}, open(f"{home}/run.{os.getpid()}", "w"))
+os.rename(f"{home}/run.{os.getpid()}", at)
+while os.path.exists(f"{home}/hold"):
+    time.sleep(0.02)
+child.kill()
+print(json.dumps({"type": "result", "is_error": False, "result": f"Written by {os.path.basename(at)}."}))
+'''
+
+
+class Line:
+    """Between a computer and the server. It can be cut, and it can lose what
+    the computer says without a word."""
+
+    def __init__(self):
+        self.down, self.deaf, self.heard, self.ends = False, False, b"", set()
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            a = self.sock.accept()[0]
+            try:
+                b = None if self.down else socket.create_connection(("127.0.0.1", P.PORT))
+            except OSError:
+                b = None
+            if not b:
+                a.close()
+                continue
+            self.ends |= {a, b}
+            for x, y in ((a, b), (b, a)):
+                threading.Thread(target=self.carry, args=(x, y, x is a), daemon=True).start()
+
+    def carry(self, x, y, up):
+        try:
+            while data := x.recv(65536):
+                if up and self.deaf:
+                    continue
+                if not up:
+                    self.heard += data
+                y.sendall(data)
+        except OSError:
+            pass
+        self.shut(x, y)
+
+    def shut(self, *ends):
+        for x in ends:
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def cut(self):
+        self.down = True
+        self.shut(*self.ends)
+        self.ends.clear()
+
+    def mend(self):
+        self.down = self.deaf = False
+
+    def stops(self, draft):
+        """How often the computer was told to stop that one."""
+        return self.heard.count(json.dumps({"type": "draft_stop", "draft_id": draft}, separators=(",", ":")).encode())
+
+
+class Desk:
+    """A computer of theirs with the real daemon, in a home of its own where
+    Claude Code is the script above."""
+    made = 0
+
+    def __init__(self, who):
+        self.who, self.line = f"desk/{who}", Line()
+        subprocess.run([os.environ["S"], "dev", "seed", "--homes", f"{L}/desk", "--names", who, "--server", f"http://127.0.0.1:{self.line.port}"],
+                       check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
+        self.log, self.home = f"{L}/{self.who}/daemon.log", f"{L}/{self.who}/h"
+        for d in ("bin", "runs", "tmp", ".claude/projects/x"):
+            os.makedirs(f"{self.home}/{d}")
+        open(f"{self.home}/bin/claude", "w").write(CLAUDE)
+        os.chmod(f"{self.home}/bin/claude", 0o755)
+        os.makedirs(f"{L}/{self.who}/state", exist_ok=True)
+        open(f"{L}/{self.who}/state/tools", "w").write("claude-code\n")
+        subprocess.run(["sh", P.ENV, "daemon", self.who], check=True,
+                       env={**os.environ, "HOME": self.home, "PATH": f"{self.home}/bin:{os.environ['PATH']}", "TMPDIR": f"{self.home}/tmp"})
+        assert until(self.connects, 20), "the daemon didn't connect"
+
+    def connects(self):
+        return open(self.log).read().count("connected sessions=") if os.path.exists(self.log) else 0
+
+    def back(self):
+        """The line works again, and it is through."""
+        n = self.connects()
+        self.line.mend()
+        assert until(lambda: self.connects() > n, 40), "the daemon didn't come back"
+
+    def opens(self, title, settings=None, file="settings.json"):
+        Desk.made += 1
+        short, folder = f"00ff{Desk.made:02}", f"{self.home}/work/{title}"
+        os.makedirs(f"{folder}/.claude")
+        if settings:
+            json.dump(settings, open(f"{folder}/.claude/{file}", "w"))
+        open(f"{self.home}/.claude/projects/x/{C.SID}{short}.jsonl", "w").write(json.dumps({"type": "user", "cwd": folder}) + "\n")
+        C.session(self.who, short, title, "--folder", folder)
+
+    def holds(self, on):
+        if on:
+            open(f"{self.home}/hold", "w").close()
+        else:
+            os.remove(f"{self.home}/hold")
+
+    def runs(self):
+        at = f"{self.home}/runs"
+        return [json.load(open(f"{at}/{x}")) for x in sorted(os.listdir(at))]
+
+    def starts(self, who, t, session=None):
+        """One that is being written: its ID and what runs for it."""
+        n = len(self.runs())
+        s, b = draft(who, t, session)
+        assert s == 201, (s, b)
+        run = until(lambda: self.runs()[n:], 20)
+        assert run, "Claude Code wasn't run"
+        return b["draft"]["id"], run[0]
+
+    def finished(self, id):
+        """The daemon has the outcome of it."""
+        return until(lambda: any("drafted" in x and id in x for x in open(self.log)), 20)
+
+    def scratch(self):
+        return [x for x in os.listdir(f"{self.home}/tmp") if x.startswith("imbo-draft-")]
+
+
+def alive(run):
+    """What still runs of it: the tool, and what the tool started."""
+    stat = lambda pid: subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return [x for x in ("pid", "child") if stat(run[x])[:1] not in ("", "Z")]
 
 
 def opened(c, who, *sessions):
@@ -386,6 +520,180 @@ def limit():
     ok("the last one stays", (seen("gem", t)["id"], seen("gem", t).get("body")) == (id, "The tenth."), seen("gem", t))
 
 
+def handed():
+    """The line goes just as one is handed over, either way."""
+    people("ned")
+    pc = Desk("ned")
+    pc.opens("ned1")
+    g, main = group("ha", "ned")
+    t = opened(main, "ned", "ned1")
+    text = lambda run: f"Written by {sorted(os.listdir(f'{pc.home}/runs'))[run]}."
+
+    pc.holds(True)
+    id, _ = pc.starts("ned", t)
+    pc.line.cut()
+    pc.holds(False)
+    done = pc.finished(id)
+    a = seen("ned", t)
+    pc.back()
+    v = over("ned", t, id)
+    ok("the line gone before it is done: still being written, and there once the computer is back, written once", done and a["state"] == "writing"
+       and (v["state"], v.get("body")) == ("ready", text(0)) and len(pc.runs()) == 1, [a, v, len(pc.runs())])
+    pc.holds(True)
+    id, _ = pc.starts("ned", t)
+    pc.line.deaf = True
+    pc.holds(False)
+    done = pc.finished(id)
+    time.sleep(0.5)
+    a = seen("ned", t)
+    pc.line.cut()
+    pc.back()
+    v = over("ned", t, id)
+    ok("lost on the way: the same", done and a["state"] == "writing" and (v["state"], v.get("body")) == ("ready", text(1)) and len(pc.runs()) == 2, [a, v, len(pc.runs())])
+    pc.line.cut()
+    pc.back()
+    time.sleep(0.5)
+    ok("told once more when it is back again: nothing changes", seen("ned", t) == v and rows(t) == 1 and len(pc.runs()) == 2, seen("ned", t))
+    wrong = []
+    for n in range(2, 8):
+        pc.holds(True)
+        id, _ = pc.starts("ned", t)
+        C.together(lambda: pc.holds(False), pc.line.cut, spread=0.15)
+        pc.back()
+        v = over("ned", t, id)
+        if (v["id"], v["state"], v.get("body")) != (id, "ready", text(n)) or len(pc.runs()) != n + 1:
+            wrong.append((n, v, len(pc.runs())))
+    ok("at any moment, six times: there, written once", not wrong, wrong[:3])
+
+    who = ("nan", "nat")
+    people(*who)
+    macs, tally, wrong = [Mac(w) for w in who], {"offline": 0, "lost": 0}, []
+    topics = []
+    for w, mac in zip(who, macs):
+        mac.opens(f"{w}1")
+        sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, 'member')", g, A[w])
+        topics.append(opened(main, w, f"{w}1"))
+    for n in range(18):
+        w, mac, t = (x[n % 2] for x in (who, macs, topics))
+        (r, _), _ = C.together(lambda: (time.sleep(0.003), draft(w, t))[1], lambda: (time.sleep(n // 2 / 1000), mac.leave()), spread=0)
+        time.sleep(0.1)
+        mac.connect()
+        v = seen(w, t) if r[0] != 201 else over(w, t, r[1]["draft"]["id"])
+        if r[0] == 201 and (v["state"], v.get("reason")) == ("failed", "lost"):
+            tally["lost"] += 1
+        elif code(r) == (503, "unavailable") and r[1].get("reason") == "offline" and v.get("state") != "writing":
+            tally["offline"] += 1
+        else:
+            wrong.append((n, r, v))
+        until(lambda: sessions(w, t) == [(f"{w}1", None)])
+    macs[0].frames.clear()
+    ok("asked for just as the computer goes, eighteen times: refused, or lost, never waiting for good", not wrong and all(tally.values()), [tally, wrong[:3]])
+    ok("and it can be asked for again", begun(who[0], topics[0], macs[0]))
+
+
+def long():
+    """More in a topic than is read of it."""
+    people("nia", "noa")
+    pc = Desk("nia")
+    pc.opens("nia1")
+    g, main = group("lo", "nia", "noa")
+
+    def say(t, who, bodies):
+        sql("INSERT INTO messages (conversation_id, from_account, from_via, body, client_msg_id) "
+            "SELECT %s, %s, 'app', b, gen_random_uuid()::text FROM unnest(%s::text[]) WITH ORDINALITY AS x (b, n) ORDER BY n", t, A[who], bodies)
+        C.rested()
+
+    def written(t):
+        id, run = pc.starts("nia", t)
+        return over("nia", t, id), run["text"]
+    t = opened(main, "nia", "nia1")
+    say(t, "alice", [f"line {n}." for n in range(1, 251)])
+    last = sql("SELECT max(id) FROM messages WHERE conversation_id = %s", t)[0][0]
+    v, text = written(t)
+    lines = [x for x in text.splitlines() if x.startswith("> ")]
+    ok("251 said: the newest 200 are read, 51 aren't", (v["state"], v.get("read"), v.get("left_out"), v.get("up_to")) == ("ready", 200, 51, last), v)
+    ok("the oldest go: what is said first and lines 1 to 50; the message it was opened from stays, and it says how many aren't there",
+       lines == ["> root", *(f"> line {n}." for n in range(51, 251))] and text.index("It was opened from this:") < text.index("(51 older messages are left out here.)") < text.index("> line 51."), [lines[:3], lines[-1], text[:300]])
+    t = opened(main, "nia", "nia1")
+    say(t, "alice", ["early.", *(f"big {n} " + "字" * 14000 for n in range(1, 6)), "x" * 20000, "end."])
+    v, text = written(t)
+    lines = [x[:8].strip() for x in text.splitlines() if x.startswith("> ")]
+    ok("60,000 characters, 15,000 of one: older ones aren't read, even one that is short", (v["state"], v.get("read"), v.get("left_out")) == ("ready", 5, 4) and lines == ["> root", "> big 3", "> big 4", "> big 5", "> xxxxxx", "> end."]
+       and "(4 older messages are left out here.)" in text and text.count("(cut short here)") == 1 and len(text) <= 60300, [v, lines, len(text)])
+    do("POST", "/v1/blocks", "nia", {"account_id": A["noa"]})
+    t = opened(main, "nia", "nia1")
+    say(t, "noa", ["not for her."] * 100)
+    say(t, "alice", [f"line {n}." for n in range(1, 251)])
+    v, text = written(t)
+    ok("what someone she blocks said is neither read nor counted", "not for her" not in text and (v.get("read"), v.get("left_out")) == (200, 51) and "(51 older messages are left out here.)" in text, [v, text[:300]])
+
+
+def plan():
+    """Signed in with an Alibaba Cloud Coding Plan, which is for people only."""
+    people("oli")
+    pc = Desk("oli")
+    env = lambda host: {"env": {"ANTHROPIC_BASE_URL": f"https://{host}/apps/anthropic"}}
+    pc.opens("o-cn", env("coding.dashscope.aliyuncs.com"))
+    pc.opens("o-intl", env("coding-intl.dashscope.aliyuncs.com"), "settings.local.json")
+    pc.opens("o-own")
+    g, main = group("pl", "oli")
+    t = opened(main, "oli", "o-cn", "o-intl", "o-own")
+    speaks("o-cn", t, "last word")
+    ok("it can be picked: only its computer knows how it is signed in", sessions("oli", t)[0] == ("o-cn", None) and dict(sessions("oli", t)) == dict.fromkeys(("o-cn", "o-intl", "o-own")), sessions("oli", t))
+    r = []
+    for s in ("o-cn", "o-intl"):
+        s_, b = draft("oli", t, s)
+        r.append((s_, over("oli", t, b["draft"]["id"])))
+    ok("asked of one, in China or elsewhere: not written, and it says why; Claude Code isn't run", all(s == 201 and (v["state"], v.get("reason")) == ("failed", "plan") and "Coding Plan" in v.get("detail", "") and "body" not in v for s, v in r) and pc.runs() == [], [r, pc.runs()])
+    id, _ = pc.starts("oli", t, "o-own")
+    v = over("oli", t, id)
+    ok("another session of the same computer writes it", (v["state"], v["session"]["title"]) == ("ready", "o-own"), v)
+
+
+def stopped():
+    """What runs on the computer ends with the draft: when nobody wants it any
+    more, and after 120 seconds."""
+    people("pam")
+    pc = Desk("pam")
+    pc.opens("pam1")
+    g, main = group("sp", "pam")
+    slow, t = opened(main, "pam", "pam1"), opened(main, "pam", "pam1")
+    pc.holds(True)
+    late, first = pc.starts("pam", slow)
+    quiet = lambda run: until(lambda: not alive(run) and not os.path.exists(run["cwd"]), 5)
+
+    id, run = pc.starts("pam", t)
+    was = alive(run), os.path.basename(run["cwd"]) in pc.scratch()
+    r = ask("DELETE", f"/v1/topics/{t}/draft", "pam")
+    ok("canceled: Claude Code, what it started and its folder are gone from the computer, the other one goes on",
+       r[0] == 204 and was == (["pid", "child"], True) and quiet(run) and pc.line.stops(id) == 1 and alive(first) == ["pid", "child"], [r, was, alive(run), pc.scratch(), pc.line.stops(id)])
+    id, run = pc.starts("pam", t)
+    was = alive(run)
+    r = ask("POST", f"/v1/topics/{t}/close", "alice", {"body": "Done.", "client_msg_id": cid()})
+    ok("the topic closed by someone else: the same", r[0] == 200 and was == ["pid", "child"] and quiet(run) and pc.line.stops(id) == 1, [r[0], was, alive(run)])
+    do("POST", f"/v1/topics/{t}/reopen", "alice", {})
+    id, run = pc.starts("pam", t)
+    pc.line.cut()
+    until(lambda: dict(sessions("pam", t))["pam1"])
+    r = ask("DELETE", f"/v1/topics/{t}/draft", "pam")
+    was = alive(run)
+    pc.back()
+    ok("canceled while the computer is away: gone once it is back", r[0] == 204 and was == ["pid", "child"] and quiet(run) and pc.line.stops(id) == 1 and seen("pam", t) == {}, [r, was, alive(run), pc.line.stops(id)])
+
+    age = lambda: sql("SELECT extract(epoch FROM now() - asked_at)::float8 FROM topic_drafts WHERE id = %s", late)[0][0]
+    until(lambda: age() > 112, 130)
+    was = seen("pam", slow)["state"], alive(first)
+    v = until(lambda: (d := seen("pam", slow))["state"] != "writing" and d, 25) or seen("pam", slow)
+    [[took]] = sql("SELECT extract(epoch FROM ended_at - asked_at)::float8 FROM topic_drafts WHERE id = %s", late)
+    ok("not done in 120 seconds: until then it is being written, then it says it took too long", was == ("writing", ["pid", "child"]) and (v["id"], v["state"], v.get("reason")) == (late, "failed", "slow")
+       and not {"body", "detail"} & set(v) and 119 < (took or 0) < 130, [was, v, took])
+    ok("the computer stops it by itself: nothing of it is left there", quiet(first) and pc.scratch() == [] and pc.line.stops(late) == 0, [alive(first), pc.scratch(), pc.line.stops(late)])
+    pc.holds(False)
+    id, _ = pc.starts("pam", slow)
+    v = over("pam", slow, id)
+    ok("asked for again, it is written", (v["id"], v["state"]) == (id, "ready") and id != late, v)
+
+
 def gone():
     """What takes them away besides their owner. Restarts the server."""
     people("ida", "ivy")
@@ -416,7 +724,28 @@ def gone():
     ok("never posted: gone after 7 days, not before", (rows(t), rows(t2)) == (0, 1) and seen("ida", t) == {} and seen("ida", t2).get("body") == "A draft.", [rows(t), rows(t2)])
 
 
-CASES = [asks, who, cannot, fails, close, live, limit, gone]
+def lapsed():
+    """An account whose trial is over. Restarts the server."""
+    people("quy", "que")
+    pc, other = Mac("quy"), Mac("que")
+    pc.opens("quy1"), other.opens("que1")
+    g, main = group("la", "quy", "que")
+    t = opened(main, "quy", "quy1")
+    brings("que", t, "que1")
+    id = begun("quy", t, pc)
+    pc.answers(id, body="A draft.", up_to=1, read=1, left_out=0)
+    v = over("quy", t, id)
+    C.billing()
+    C.lapses("quy")
+    pc.connect(), other.connect()
+    until(lambda: [x for w in ("quy", "que") for _, x in sessions(w, t)] == [None, None])
+    r = [draft("quy", t), draft("quy", t, "quy1")]
+    ok("theirs: no new one, and the computer isn't asked", [code(x) for x in r] == [(402, "subscription-required")] * 2 and not pc.got("draft", wait=0.5), r)
+    ok("the one written before can still be read", v["state"] == "ready" and seen("quy", t) == v and rows(t) == 1, [v, seen("quy", t)])
+    ok("someone else in the topic can still ask", begun("que", t, other))
+
+
+CASES = [asks, who, cannot, fails, close, live, limit, handed, long, plan, stopped, gone, lapsed]
 
 if __name__ == "__main__":
     C.CASES, C.NAME = CASES, "drafts"
