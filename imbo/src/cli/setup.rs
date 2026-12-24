@@ -177,6 +177,12 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             return Err(Reported.into());
         }
     }
+    if how == "systemd" && service::ends_at_logout() {
+        cliclack::log::info(format!(
+            "Imbo runs while you're logged in to this computer.\n{}",
+            ui::dim("To keep it running after you log out: `sudo loginctl enable-linger $USER`")
+        ))?;
+    }
 
     // 3. Tools. In a terminal the user ticks the ones they use; the list of
     // changes shown next is what they agree to (ADR-013). Otherwise every

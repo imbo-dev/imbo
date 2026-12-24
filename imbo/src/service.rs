@@ -32,6 +32,25 @@ fn unit_path(home: &Home) -> PathBuf {
         .join(format!("{}.service", home.label()))
 }
 
+/// `systemctl --user`, which finds the user's systemd by a variable that a
+/// shell opened with `su -` or `sudo -i` doesn't have.
+fn systemctl(args: &[&str]) -> Command {
+    let mut cmd = Command::new("systemctl");
+    cmd.arg("--user").args(args);
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{}", uid()));
+    }
+    cmd
+}
+
+/// Whether systemd ends the daemon once the user is logged out everywhere.
+pub fn ends_at_logout() -> bool {
+    Command::new("loginctl")
+        .args(["show-user", &uid().to_string(), "--property=Linger"])
+        .output()
+        .is_ok_and(|o| o.stdout.starts_with(b"Linger=no"))
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -188,8 +207,7 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
         Ok("launchd")
     } else {
         let unit = unit_path(home);
-        if Command::new("systemctl")
-            .args(["--user", "show-environment"])
+        if systemctl(&["show-environment"])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -200,15 +218,16 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
                 .map(|(k, v)| format!("Environment=\"{k}={v}\"\n"))
                 .collect();
             let body = format!(
-                "[Unit]\nDescription=Imbo daemon\nAfter=network-online.target\n\n[Service]\nExecStart={} daemon\n{env}Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-                exe().display()
+                "[Unit]\nDescription=Imbo daemon\nAfter=network-online.target\n\n[Service]\nExecStart={exe} daemon\n{env}StandardOutput=append:{log}\nStandardError=append:{log}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                exe = exe().display(),
+                log = home.logs().join("daemon.log").display()
             );
             std::fs::write(&unit, body)?;
             let label = home.label();
-            run_ok("systemctl", &["--user", "daemon-reload"])?;
+            run_ok(&["daemon-reload"])?;
             stop_running(home);
-            run_ok("systemctl", &["--user", "enable", &label])?;
-            run_ok("systemctl", &["--user", "restart", &label])?;
+            run_ok(&["enable", &label])?;
+            run_ok(&["restart", &label])?;
             Ok("systemd")
         } else {
             stop_running(home);
@@ -218,14 +237,11 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
     }
 }
 
-fn run_ok(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
-    let out = Command::new(cmd)
-        .args(args)
-        .output()
-        .with_context(|| format!("run {cmd}"))?;
+fn run_ok(args: &[&str]) -> anyhow::Result<()> {
+    let out = systemctl(args).output().context("run systemctl")?;
     if !out.status.success() {
         bail!(
-            "{cmd} {} failed: {}",
+            "systemctl --user {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
@@ -244,13 +260,14 @@ pub fn uninstall(home: &Home) {
             .status();
     } else {
         let label = home.label();
-        let _ = Command::new("systemctl")
-            .args(["--user", "disable", "--now", &label])
-            .output();
-        let _ = std::fs::remove_file(unit_path(home));
-        let _ = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
+        let _ = systemctl(&["disable", "--now", &label]).output();
+        let unit = unit_path(home);
+        let _ = std::fs::remove_file(&unit);
+        // What `enable` made is still there when systemd couldn't be asked.
+        let wants = unit.with_file_name("default.target.wants");
+        let _ = std::fs::remove_file(wants.join(format!("{label}.service")));
+        let _ = std::fs::remove_dir(wants);
+        let _ = systemctl(&["daemon-reload"]).output();
     }
     stop_running(home);
 }
@@ -334,12 +351,15 @@ pub fn start_daemon(home: &Home) {
             let mut cmd = Command::new("launchctl");
             cmd.args(["kickstart", &format!("gui/{}/{}", uid(), home.label())]);
             let _ = within(cmd, Duration::from_secs(5));
-        } else {
-            let _ = Command::new("systemctl")
-                .args(["--user", "start", &home.label()])
-                .output();
+            return;
         }
-        return;
+        // Nobody is logged in, say, and this shell came from `sudo -i`.
+        if systemctl(&["start", &home.label()])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
     }
     let _ = spawn_detached(home);
 }
