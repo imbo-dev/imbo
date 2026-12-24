@@ -1,7 +1,7 @@
 //! Client side of the daemon socket, used by terminal commands, the MCP
 //! process and the hook. Starts the daemon when it isn't running.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use imbo_proto::api::{MessageView, PullResponse};
@@ -15,12 +15,17 @@ use tokio::time::Instant;
 use crate::adapters::Unsure;
 use crate::net;
 use crate::paths::Home;
+use crate::ui;
 
 pub struct Local {
     pub home: Home,
     /// When whoever asks through this stops waiting.
     until: Mutex<Option<Instant>>,
 }
+
+/// After this long a terminal says that the command still waits, once.
+const STILL: Duration = Duration::from_secs(5);
+static SAID: Once = Once::new();
 
 /// Messages that were unread.
 pub struct Taken {
@@ -357,9 +362,19 @@ impl Local {
     async fn within(&self, req: &LocalRequest) -> Result<(LocalResponse, UnixStream), Problem> {
         let until = *self.until.lock().unwrap();
         let left = until.map_or(REPLY, |t| t.saturating_duration_since(Instant::now()));
-        let (res, by) = self
-            .exchange_on(req, Duration::from_millis(1500), left.min(REPLY))
-            .await?;
+        let ask = self.exchange_on(req, Duration::from_millis(1500), left.min(REPLY));
+        tokio::pin!(ask);
+        let (res, by) = tokio::select! {
+            r = &mut ask => r,
+            () = tokio::time::sleep(STILL) => {
+                SAID.call_once(|| {
+                    if console::Term::stderr().is_term() {
+                        eprintln!("{}", ui::dim("The server is slow to answer; still waiting…"));
+                    }
+                });
+                ask.await
+            }
+        }?;
         if res.ok {
             Ok((res, by))
         } else {

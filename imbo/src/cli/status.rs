@@ -1,13 +1,18 @@
 //! `imbo status`.
 
+use std::time::Duration;
+
 use imbo_proto::api::AgentsResponse;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
 use imbo_proto::text::{one_line, visible};
+use tokio::time::Instant;
 
 use super::{Reported, pad, tool_name};
 use crate::local::Local;
 use crate::paths::Home;
 use crate::ui;
+
+const NAMES: Duration = Duration::from_secs(3);
 
 pub async fn status() -> anyhow::Result<()> {
     let home = Home::resolve();
@@ -17,9 +22,9 @@ pub async fn status() -> anyhow::Result<()> {
     };
     let mut st: DaemonStatus = serde_json::from_value(res.body)?;
     // A name the person gave a session on the web or the App (ADR-045);
-    // without the server, the tool's own title.
+    // without the server, or with one that is slow, the tool's own title.
     if st.connected
-        && let Some(r) = Local::new()
+        && let Some(r) = Local::until(Instant::now() + NAMES)
             .call("GET", "/v1/agents", None, None)
             .await
             .ok()
