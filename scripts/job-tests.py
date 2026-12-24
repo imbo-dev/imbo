@@ -82,7 +82,7 @@ class Computer:
     def __init__(self, who, programs=(), jobs=(), api=None):
         self.api = api
         self.token = P.computer_token(f"{L}/{who}")
-        self.sessions, self.frames = {}, []
+        self.sessions, self.frames, self.closed = {}, [], b""
         self.programs, self.jobs = list(programs), list(jobs)
         self.connect()
 
@@ -134,6 +134,8 @@ class Computer:
                     self.frames.append(json.loads(data))
                 elif a & 15 == 9:
                     self.frame(10, data)
+                elif a & 15 == 8:
+                    self.closed = data
         except OSError:
             pass
 

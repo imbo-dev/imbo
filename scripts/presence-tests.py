@@ -4,12 +4,13 @@
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
 """When a computer was last there, what someone I block sees of me
-(RULE-013, RULE-018), who hears that a member's role changed, that my own
-devices hear of my new name, what becomes of a session nobody opens
-(FLOW-WAKE), and two computers with one sign-in, against the local server.
+(RULE-013, RULE-018), one removed while it connects, who hears that a
+member's role changed, that my own devices hear of my new name, what becomes
+of a session nobody opens (FLOW-WAKE), and two computers with one sign-in,
+against the local server.
 
     . crates/scripts/local-env.sh
-    crates/scripts/presence-tests.py <RUN-ID> [seen restart blocked role me gone unanswered again crowded]
+    crates/scripts/presence-tests.py <RUN-ID> [seen restart removed blocked role me gone unanswered again crowded]
 
 Run it directly so uv supplies psycopg. Each case starts its own server and
 seed the way parity-tests.py does and writes its lines to
@@ -25,6 +26,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -98,6 +100,26 @@ def case_restart():
     ok("连着的三台都记到了停下那一刻", all(age(d) < 60 for d in ids), at)
     ok("是一条语句写的：三台分毫不差", len({at[d] for d in ids}) == 1, at)
     ok("早就断开的那台不动", age(left) > 8 * 3600, age(left))
+
+
+def case_removed():
+    """A computer is removed while it connects: its sign-in was checked, and
+    it isn't there yet to be told."""
+    T.up()
+    pc, id = computer("alice", "one")
+    pc.leave()
+    until(lambda: not next(d for d in do("GET", "/v1/devices", WEB["alice"])["devices"] if d["id"] == id)["online"])
+    sql(f"UPDATE devices SET last_seen_at = {NIGHT} WHERE id = %s", id)
+    # What comes between the check and being there takes a second.
+    sql("""CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$""")
+    sql("CREATE TRIGGER wait BEFORE UPDATE OF last_seen_at ON devices FOR EACH STATEMENT EXECUTE FUNCTION wait()")
+    back = threading.Thread(target=pc.connect)
+    back.start()
+    time.sleep(0.4)
+    ok("正连着的时候被移除", req("DELETE", f"/v1/devices/{id}", WEB["alice"])[0] == 204 and back.is_alive())
+    back.join()
+    ok("连上以后马上被断开，说是收走了", until(lambda: pc.closed) == b"\x11\x31revoked", pc.closed)
 
 
 SESSION = "整理结账页"

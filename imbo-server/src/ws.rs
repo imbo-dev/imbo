@@ -10,7 +10,9 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Account, DeviceTool, Project};
-use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
+use imbo_proto::frames::{
+    CLOSE_UNAUTHORIZED, ClientFrame, PresenceItem, SIGN_IN_REVOKED, ServerFrame,
+};
 use imbo_proto::text::{clean_title, short_id, strip_unseen};
 use imbo_proto::{ErrorCode, Problem};
 use sqlx::PgPool;
@@ -49,6 +51,9 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     let since = Utc::now();
     let (conn_id, mut rx) = st.hub.register(device, account);
     info!(%device, account, "device connected");
+    if signed_out(&st, device).await {
+        st.hub.close(device, CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED);
+    }
     let (mut sink, mut stream) = socket.split();
     let mut heard = Instant::now();
 
@@ -130,6 +135,19 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         let _ = jobs::session_waits(&st, account, &stuck).await;
     }
     info!(%device, "device disconnected");
+}
+
+/// Whether its sign-in was revoked while it was connecting, after the check
+/// and before it was there to be told.
+async fn signed_out(st: &St, device: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND revoked_at IS NULL)",
+    )
+    .bind(device)
+    .fetch_one(&st.db)
+    .await
+    // Can't tell: it goes on.
+    .unwrap_or(false)
 }
 
 /// These computers were there until now.
