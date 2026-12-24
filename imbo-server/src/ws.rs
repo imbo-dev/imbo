@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use imbo_proto::api::{Account, DeviceTool, Project};
 use imbo_proto::frames::{
     CLOSE_UNAUTHORIZED, ClientFrame, PresenceItem, SIGN_IN_REVOKED, ServerFrame,
@@ -36,6 +36,9 @@ const MAX_PROJECT_CHARS: usize = 255;
 const PING: Duration = Duration::from_secs(10);
 /// Pings go unanswered this long: the computer is gone.
 const SILENT: Duration = Duration::from_secs(25);
+/// Its first word may take longer: it waits up to 30 s to hear it's connected,
+/// and speaks only then.
+const FIRST: Duration = Duration::from_secs(45);
 
 pub async fn upgrade(
     State(st): State<St>,
@@ -55,7 +58,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         st.hub.close(device, CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED);
     }
     let (mut sink, mut stream) = socket.split();
-    let mut heard = Instant::now();
+    let mut until = Instant::now() + FIRST;
 
     let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING);
@@ -80,11 +83,9 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     });
 
     loop {
-        // A computer that fell asleep doesn't say goodbye.
-        let Ok(Some(Ok(msg))) = tokio::time::timeout_at(heard + SILENT, stream.next()).await else {
+        let Some(msg) = next(&mut stream, &mut until).await else {
             break;
         };
-        heard = Instant::now();
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -135,6 +136,17 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         let _ = jobs::session_waits(&st, account, &stuck).await;
     }
     info!(%device, "device disconnected");
+}
+
+/// What the computer says next. None when it's gone: one that fell asleep
+/// doesn't say goodbye, it only stays silent.
+async fn next<E>(
+    stream: &mut (impl Stream<Item = Result<Message, E>> + Unpin),
+    until: &mut Instant,
+) -> Option<Message> {
+    let msg = tokio::time::timeout_at(*until, stream.next()).await.ok()??.ok()?;
+    *until = Instant::now() + SILENT;
+    Some(msg)
 }
 
 /// Whether its sign-in was revoked while it was connecting, after the check
@@ -446,4 +458,45 @@ async fn apply_presence(
     }
     jobs::session_waits(st, caller.account_id, &stuck).await?;
     Ok((online, opened))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computer that says something at each of these seconds, then nothing.
+    fn says(at: &[u64]) -> impl Stream<Item = Result<Message, ()>> + Unpin + use<> {
+        let start = Instant::now();
+        let at: Vec<_> = at.iter().map(|s| start + Duration::from_secs(*s)).collect();
+        Box::pin(
+            futures::stream::iter(at)
+                .then(|t| async move {
+                    tokio::time::sleep_until(t).await;
+                    Ok(Message::Pong(Vec::new().into()))
+                })
+                .chain(futures::stream::pending()),
+        )
+    }
+
+    /// How many words were heard, and the second it was given up on.
+    async fn heard(at: &[u64]) -> (usize, u64) {
+        let start = Instant::now();
+        let (mut stream, mut until, mut n) = (says(at), start + FIRST, 0);
+        while next(&mut stream, &mut until).await.is_some() {
+            n += 1;
+        }
+        (n, start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_line_gets_to_say_its_first_word() {
+        // It hears it's connected after 29 s, and answers the pings from then on.
+        assert_eq!(heard(&[29, 39, 49, 59]).await, (4, 84));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_fell_silent_is_gone_in_25_seconds() {
+        assert_eq!(heard(&[0, 10, 20]).await, (3, 45));
+        assert_eq!(heard(&[]).await, (0, 45));
+    }
 }

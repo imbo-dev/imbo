@@ -53,5 +53,8 @@ form_urlencoded = "1"
 # Which characters are punctuation; already in the tree through sqlx.
 unicode-properties = "0.1.4"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
