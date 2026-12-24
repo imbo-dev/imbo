@@ -103,8 +103,8 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
-<!-- 等 imbo 的 v2-homes-dirs 和桌面端的 v2-homes-view 合了再放出来：
-一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上。没装命令行也行：Claude 桌面版、Codex 的 App、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。
+<!-- 等桌面端的 v2-homes-view 合了再放出来：
+一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上。没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
 -->
 这些工具都能收发消息，别的要看工具：
 

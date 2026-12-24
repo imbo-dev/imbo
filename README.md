@@ -118,11 +118,12 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
-<!-- When v2-homes-dirs (imbo) and v2-homes-view (desktop) are merged, show:
+<!-- When v2-homes-view (desktop) is merged, show:
 If you keep a config folder per account for Claude Code or Codex, each one
 connects. You don't need the command line either: the Claude and OpenCode
-desktop apps, the Codex app, the Claude Code extension in VS Code, Cursor or
-Windsurf, and the Copilot built into VS Code 1.151 or later all connect.
+desktop apps, Codex in the ChatGPT app, the Claude Code extension in VS Code,
+Cursor or Windsurf, and the Copilot built into VS Code 1.151 or later all
+connect. If ChatGPT was open, quit and reopen it once.
 -->
 Messages work with all of them. The rest depends on the tool:
 
