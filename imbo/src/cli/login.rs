@@ -31,15 +31,9 @@ pub async fn login(a: LoginArgs) -> anyhow::Result<()> {
     let creds = sign_in(&home, &server, a.email).await?;
     // The sign-in this one replaces, or it stays listed as another computer.
     if let Some(o) = old {
-        let _ = net::request(
-            &o.server,
-            "POST",
-            "/v1/auth/logout",
-            Some(&o.token),
-            None,
-            None,
-        )
-        .await;
+        let path = "/v1/auth/logout";
+        let call = net::request(&o.server, "POST", path, Some(&o.token), None, None);
+        let _ = home.sign_out_here(o.account_id, call).await;
     }
     reload_daemon().await;
     cliclack::outro(format!(

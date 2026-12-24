@@ -388,11 +388,10 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
             ui::ok_line(&format!("{} disconnected", a.name()));
         }
     }
-    if home.credentials().is_some() {
-        match Local::new()
-            .call("POST", "/v1/auth/logout", None, None)
-            .await
-        {
+    if let Some(creds) = home.credentials() {
+        let local = Local::new();
+        let call = local.call("POST", "/v1/auth/logout", None, None);
+        match home.sign_out_here(creds.account_id, call).await {
             Ok(_) => ui::ok_line("Signed out on the server"),
             Err(p) => ui::warn_line(&format!(
                 "Couldn't sign out on the server ({}); signed out locally",

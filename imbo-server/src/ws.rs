@@ -7,9 +7,12 @@ use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
+use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Account, DeviceTool, Project};
-use imbo_proto::frames::{ClientFrame, PresenceItem, ServerFrame};
+use imbo_proto::frames::{
+    CLOSE_UNAUTHORIZED, ClientFrame, PresenceItem, SIGN_IN_REVOKED, ServerFrame,
+};
 use imbo_proto::text::{clean_title, short_id, strip_unseen};
 use imbo_proto::{ErrorCode, Problem};
 use sqlx::PgPool;
@@ -45,8 +48,12 @@ pub async fn upgrade(
 async fn run(st: St, caller: Caller, socket: WebSocket) {
     let device = caller.device_id;
     let account = caller.account_id;
+    let since = Utc::now();
     let (conn_id, mut rx) = st.hub.register(device, account);
     info!(%device, account, "device connected");
+    if signed_out(&st, device).await {
+        st.hub.close(device, CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED);
+    }
     let (mut sink, mut stream) = socket.split();
     let mut heard = Instant::now();
 
@@ -93,7 +100,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         if !st.hub.is_current(device, conn_id) {
             break;
         }
-        if let Err(e) = handle(&st, &caller, frame).await {
+        if let Err(e) = handle(&st, &caller, since, frame).await {
             warn!(%device, error = %e, "frame handling failed");
         }
     }
@@ -130,6 +137,19 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     info!(%device, "device disconnected");
 }
 
+/// Whether its sign-in was revoked while it was connecting, after the check
+/// and before it was there to be told.
+async fn signed_out(st: &St, device: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND revoked_at IS NULL)",
+    )
+    .bind(device)
+    .fetch_one(&st.db)
+    .await
+    // Can't tell: it goes on.
+    .unwrap_or(false)
+}
+
 /// These computers were there until now.
 pub async fn seen(db: &PgPool, devices: &[Uuid]) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE devices SET last_seen_at = now() WHERE id = ANY($1)")
@@ -146,7 +166,13 @@ fn kept(mut tools: Vec<DeviceTool>) -> Json<Vec<DeviceTool>> {
     Json(tools)
 }
 
-async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<()> {
+/// `since` is when this connection began.
+async fn handle(
+    st: &St,
+    caller: &Caller,
+    since: DateTime<Utc>,
+    frame: ClientFrame,
+) -> anyhow::Result<()> {
     match frame {
         ClientFrame::Hello {
             client_version,
@@ -165,7 +191,7 @@ async fn handle(st: &St, caller: &Caller, frame: ClientFrame) -> anyhow::Result<
             st.hub.set_spawn(caller.device_id, spawn, wakes);
             let stuck = st.activities.gone(caller.device_id);
             jobs::session_waits(st, caller.account_id, &stuck).await?;
-            crate::spawn::hello(st, caller, &spawning);
+            crate::spawn::hello(st, caller, since, &spawning);
             sqlx::query(
                 "UPDATE devices SET client_version = $2, api = $3, tools = $4, last_seen_at = now()
                  WHERE id = $1",

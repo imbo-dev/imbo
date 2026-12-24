@@ -25,14 +25,13 @@ pub enum DeviceCmd {
 
 pub async fn logout() -> anyhow::Result<()> {
     let home = Home::resolve();
-    if home.credentials().is_none() {
+    let Some(creds) = home.credentials() else {
         ui::ok_line("This computer isn't signed in.");
         return Ok(());
-    }
-    if let Err(p) = Local::new()
-        .call("POST", "/v1/auth/logout", None, None)
-        .await
-    {
+    };
+    let local = Local::new();
+    let call = local.call("POST", "/v1/auth/logout", None, None);
+    if let Err(p) = home.sign_out_here(creds.account_id, call).await {
         ui::warn_line(&format!(
             "Couldn't reach the server ({}); signed out on this computer only",
             p.title

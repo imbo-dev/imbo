@@ -737,6 +737,13 @@ def case_here():
     s, v = opens(app, "从手机开", device=d["id"], folder="~/code/a")
     ok("打开开关后，手机开没用过的还是要问", until(lambda: spawn(app, v["id"])["state"] == "asking"), spawn(app, v["id"]))
     A.desktop(op="answer_folder", id=v["id"], allow=False)
+    # Asked for between its connecting and its hello, which can't know of it.
+    pc = Silent("alice")
+    s, v = opens(desk, "刚连上就开", device=d["id"])
+    J.Computer.send(pc, {"type": "hello", "client_version": "2.0.0", "sessions": []})
+    ok("电脑刚连上、还没报到时开的，不当成丢了", s == 202 and pc.got("spawn") and pc.got("welcome") and how(spawn(desk, v["id"])) == ("starting", None),
+       (s, spawn(desk, v["id"])))
+    pc.leave()
 
 
 def case_terminal():

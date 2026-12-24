@@ -6,6 +6,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use imbo_proto::Problem;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -128,6 +129,42 @@ impl Home {
     /// There while Imbo is stopped because that App was deleted.
     pub fn left_path(&self) -> PathBuf {
         self.state().join("app-gone")
+    }
+
+    /// When this account last signed out at this computer itself, in
+    /// milliseconds. The desktop App's sign-in ends with this computer's and
+    /// the server doesn't say why; by this it knows to keep the messages.
+    /// Next to the messages too, as `imbo uninstall` says how to delete this
+    /// folder, which may be done before that App is opened again.
+    fn signed_out_paths(&self, user: &Path, account: i32) -> Vec<PathBuf> {
+        let app = user.join("Library/Application Support/Imbo");
+        let app = (self.dir == user.join(".imbo") && app.is_dir()).then_some(app);
+        let folders = [Some(self.state()), app].into_iter().flatten();
+        let name = format!("signed-out-{account}");
+        folders.map(|f| f.join(&name)).collect()
+    }
+
+    /// Sign `account` out here with `call`, which tells the server. The note
+    /// is there before the server passes it on. When the server refuses, the
+    /// sign-in had been taken away already, and that wasn't done here.
+    pub async fn sign_out_here<T>(
+        &self,
+        account: i32,
+        call: impl Future<Output = Result<T, Problem>>,
+    ) -> Result<T, Problem> {
+        let paths = self.signed_out_paths(&user_home(), account);
+        let now = chrono::Utc::now().timestamp_millis().to_string();
+        let _ = self.ensure();
+        for path in &paths {
+            let _ = write_private(path, now.as_bytes());
+        }
+        let done = call.await;
+        if done.is_err() {
+            for path in &paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        done
     }
 
     /// The tools the last setup connected (ADR-026): `imbo update` reconnects
@@ -318,6 +355,45 @@ pub fn runs(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use imbo_proto::{ErrorCode, Problem};
+
+    #[tokio::test]
+    async fn only_a_sign_out_the_server_took_leaves_a_note() {
+        let dir = std::env::temp_dir().join(format!("imbo-left-{}", std::process::id()));
+        let home = super::Home { dir: dir.clone() };
+        let note = dir.join("state/signed-out-7");
+        let start = chrono::Utc::now().timestamp_millis();
+        let there = async {
+            assert!(note.exists(), "before the server hears of it");
+            Ok(())
+        };
+        home.sign_out_here(7, there).await.unwrap();
+        let at: i64 = std::fs::read_to_string(&note).unwrap().parse().unwrap();
+        assert!(at >= start && !dir.join("state/signed-out-8").exists());
+        for code in [ErrorCode::Unauthorized, ErrorCode::ServerUnreachable] {
+            let no = async { Err::<(), _>(Problem::new(code, "")) };
+            home.sign_out_here(7, no).await.unwrap_err();
+            assert!(!note.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_note_is_next_to_the_messages_too_once_the_app_was_there() {
+        let user = std::env::temp_dir().join(format!("imbo-left-app-{}", std::process::id()));
+        let app = user.join("Library/Application Support/Imbo");
+        let home = |dir: &str| super::Home {
+            dir: user.join(dir),
+        };
+        let paths = |dir| home(dir).signed_out_paths(&user, 7);
+        let own = user.join(".imbo/state/signed-out-7");
+        assert_eq!(paths(".imbo"), std::slice::from_ref(&own));
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(paths(".imbo"), [own, app.join("signed-out-7")]);
+        assert_eq!(paths("tmp"), [user.join("tmp/state/signed-out-7")]);
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
     #[test]
     fn a_link_in_place_of_the_temporary_file_is_not_followed() {
         let dir = std::env::temp_dir().join(format!("imbo-private-{}", std::process::id()));
