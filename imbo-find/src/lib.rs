@@ -18,5 +18,5 @@ pub const NOTICE: &str = concat!(
 );
 
 pub use fold::{Unit, codes, units};
-pub use query::{Mark, Query};
+pub use query::{Mark, Query, utf16};
 pub use stream::{Entry, Found, Part, Parts, Stream, Want, best, names};
