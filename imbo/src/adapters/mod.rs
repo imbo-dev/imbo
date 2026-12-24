@@ -835,12 +835,6 @@ pub fn windows() -> Vec<(&'static str, u32)> {
     all
 }
 
-/// Every process of `a` here, in a terminal or not.
-fn running(a: &dyn Adapter) -> Vec<u32> {
-    let is = |pid: &u32| program_of(*pid).is_some_and(|b| b.id() == a.id());
-    crate::procs::pids().into_iter().filter(is).collect()
-}
-
 /// The tool whose program process `pid` runs.
 fn program_of(pid: u32) -> Option<&'static dyn Adapter> {
     let mut args = crate::procs::args(pid).into_iter();

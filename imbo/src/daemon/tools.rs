@@ -52,7 +52,7 @@ pub async fn connect(
         let dirs = match (a.homes(), at) {
             (Some(h), Some(at)) => {
                 let dir = untilde(&at);
-                match row_of(a, h, &dir) {
+                match row_of(h, &dir) {
                     Some(row) => row.dirs(),
                     None if h.is_one(&dir) => vec![dir],
                     None => {
@@ -111,7 +111,7 @@ pub async fn disconnect(
                 left: left.into_iter().map(|c| still(c, None)).collect(),
             };
         };
-        let mut rows = homes::find(a, h, &[]);
+        let mut rows = homes::find(h, &[]);
         if let Some(at) = at {
             let files = at.iter().map(|at| homes::settings_of(h, &untilde(at)));
             let files: Vec<PathBuf> = files.collect();
@@ -130,7 +130,7 @@ pub async fn disconnect(
             let row = rows.iter().find(|r| homes::settings_of(h, &r.dir) == file);
             left.extend(row.map(|row| still(change, Some(tilde(&row.dir)))));
         }
-        let all = homes::find(a, h, &[]);
+        let all = homes::find(h, &[]);
         let connected = all.iter().any(|row| h.has_imbo(&home, &row.dir));
         if !connected {
             home.remove_tool(a.id());
@@ -169,7 +169,7 @@ pub async fn check_home(d: &D, a: &'static dyn Adapter, path: String) -> Option<
     let (home, open) = (d.home.clone(), known(d));
     let row = spawn_blocking(move || {
         let (h, dir) = (a.homes()?, untilde(&path));
-        let row = row_of(a, h, &dir).or_else(|| {
+        let row = row_of(h, &dir).or_else(|| {
             h.is_one(&dir).then(|| Row {
                 dir: dir.clone(),
                 same: vec![],
@@ -183,9 +183,9 @@ pub async fn check_home(d: &D, a: &'static dyn Adapter, path: String) -> Option<
 }
 
 /// The one of the tool's folders that `dir` is, by whatever path.
-fn row_of(a: &dyn Adapter, h: &dyn Homes, dir: &std::path::Path) -> Option<Row> {
+fn row_of(h: &dyn Homes, dir: &std::path::Path) -> Option<Row> {
     let file = homes::settings_of(h, dir);
-    homes::find(a, h, &[])
+    homes::find(h, &[])
         .into_iter()
         .find(|row| row.dir == dir || homes::settings_of(h, &row.dir) == file)
 }
@@ -260,7 +260,7 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
             homes: vec![],
         };
         if let Some(h) = a.homes() {
-            let rows = homes::find(a, h, login);
+            let rows = homes::find(h, login);
             let open = sessions_in(h, &windows, a, known);
             tool.homes = homes::listed(home, a, h, &rows, &open, had);
             tool.connected = had && tool.homes.iter().any(|x| x.connected);

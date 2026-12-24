@@ -1012,11 +1012,7 @@ fn record_dirs(session_id: &str) -> Vec<PathBuf> {
 /// there is, and what is noted of those it was connected in.
 fn imbo_dirs(home: &Home) -> Vec<PathBuf> {
     let mut dirs = record_dirs(CONNECTED);
-    dirs.extend(
-        homes::find(&CLAUDE, &CLAUDE, &[])
-            .iter()
-            .flat_map(Row::dirs),
-    );
+    dirs.extend(homes::find(&CLAUDE, &[]).iter().flat_map(Row::dirs));
     // Older versions noted only these when they connected.
     let noted = std::fs::read_to_string(inbound_marker(home)).unwrap_or_default();
     dirs.extend(

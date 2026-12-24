@@ -446,7 +446,7 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
 /// for copies someone put aside.
 fn other_folders(home: &Home, a: &dyn Adapter) -> Vec<Row> {
     let Some(h) = a.homes() else { return vec![] };
-    let mut rows = homes::find(a, h, &[]);
+    let mut rows = homes::find(h, &[]);
     let own = homes::settings_of(h, &h.own());
     rows.retain(|row| {
         homes::settings_of(h, &row.dir) != own
@@ -469,7 +469,7 @@ fn in_line(rows: &[Row]) -> String {
 /// connected in, or whichever the tool uses.
 fn places(home: &Home, a: &dyn Adapter) -> Vec<Vec<PathBuf>> {
     let of = |h: &dyn Homes| -> Vec<Vec<PathBuf>> {
-        let rows = homes::find(a, h, &[]).into_iter();
+        let rows = homes::find(h, &[]).into_iter();
         let had = rows.filter(|row| h.has_imbo(home, &row.dir));
         had.map(|row| row.dirs()).collect()
     };

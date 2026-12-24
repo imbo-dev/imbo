@@ -2,7 +2,7 @@
 //! at another one: a person can have a folder for each of their accounts,
 //! made by hand or by a profile switcher (ADR-HOMES-002).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,13 +71,25 @@ impl Row {
 /// Every folder of the tool there is, the default first; that one or the
 /// daemon's own when the tool was never used. `login` is the environment of
 /// the person's own terminal, as far as it's known.
-pub fn find(a: &dyn Adapter, h: &dyn Homes, login: &[(String, String)]) -> Vec<Row> {
-    let running = super::running(a).into_iter();
-    let running = running.map(|pid| of_process(h, pid)).collect();
-    look(h, &user_home(), login, running)
+pub fn find(h: &dyn Homes, login: &[(String, String)]) -> Vec<Row> {
+    let user = user_home();
+    // What a window was opened with, its helpers have too: which program each
+    // process is takes much longer to tell.
+    let named = |pid: u32| {
+        let dir = crate::procs::env(pid, h.var())?;
+        let theirs = crate::procs::env(pid, "HOME").map(PathBuf::from);
+        (theirs.as_ref() == Some(&user)).then(|| dir.into())
+    };
+    let running = crate::procs::pids().into_iter().filter_map(named).collect();
+    look(h, &user, login, running)
 }
 
-fn look(h: &dyn Homes, user: &Path, login: &[(String, String)], running: Vec<PathBuf>) -> Vec<Row> {
+fn look(
+    h: &dyn Homes,
+    user: &Path,
+    login: &[(String, String)],
+    running: BTreeSet<PathBuf>,
+) -> Vec<Row> {
     let default = user.join(h.name());
     let mut dirs: Vec<PathBuf> = by_name(h, user);
     dirs.retain(|d| h.is_one(d));
@@ -561,7 +573,7 @@ mod tests {
     }
 
     fn found(h: &Theirs, user: &Path) -> Vec<PathBuf> {
-        let rows = look(h, user, &[], vec![]).into_iter();
+        let rows = look(h, user, &[], BTreeSet::new()).into_iter();
         rows.map(|r| r.dir).collect()
     }
 
@@ -604,7 +616,8 @@ mod tests {
             std::fs::write(user.join(dir).join(file), "{}").unwrap();
         }
         let login = [("CLAUDE_CONFIG_DIR".into(), all[8].display().to_string())];
-        let rows = look(&h, &user, &login, vec![all[9].clone(), all[0].clone()]);
+        let running = [all[9].clone(), all[0].clone()].into();
+        let rows = look(&h, &user, &login, running);
         assert!(rows.iter().all(|r| r.same.is_empty()), "{rows:?}");
         let dirs: Vec<PathBuf> = rows.into_iter().map(|r| r.dir).collect();
         assert_eq!(dirs[0], all[0]);
@@ -628,7 +641,7 @@ mod tests {
         let c = used(user.join(".claude-c"));
         // The tool said where the default really is.
         h.known = vec![("s".into(), main.clone())];
-        let rows = look(&h, &user, &[], vec![]);
+        let rows = look(&h, &user, &[], BTreeSet::new());
         let row = |dir: &str, same: &[&str]| Row {
             dir: user.join(dir),
             same: same.iter().map(|d| user.join(d)).collect(),
@@ -702,7 +715,7 @@ mod tests {
         std::fs::create_dir_all(home.state()).unwrap();
         let a = super::super::get(imbo_proto::TOOL_CLAUDE).unwrap();
         let list = |connected: bool| {
-            let rows = look(&h, &user, &[], vec![]);
+            let rows = look(&h, &user, &[], BTreeSet::new());
             listed(&home, a, &h, &rows, &HashMap::new(), connected)
         };
         let news = |all: &[ToolHome]| -> Vec<bool> { all.iter().map(|r| r.new).collect() };
@@ -780,7 +793,7 @@ mod tests {
         let claude = super::super::get(imbo_proto::TOOL_CLAUDE).unwrap();
         let cursor = super::super::get(imbo_proto::TOOL_CURSOR).unwrap();
         let (a, b) = (used(user.join("a")), used(user.join("b")));
-        cut(&home, claude, &[a.clone()], true);
+        cut(&home, claude, std::slice::from_ref(&a), true);
         cut(&home, claude, &[b.clone(), a.clone()], true);
         cut(&home, cursor, &[], true);
         let line = |d: &Path| format!("claude-code {}/settings.json\n", d.display());

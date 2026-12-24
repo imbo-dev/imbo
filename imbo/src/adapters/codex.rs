@@ -787,7 +787,7 @@ fn last_home(session_id: &str) -> PathBuf {
 /// Every `CODEX_HOME` with Imbo in it. Several can share one `config.toml`;
 /// one of those is enough.
 fn imbo_homes(home: &Home) -> Vec<PathBuf> {
-    let rows = homes::find(&CODEX, &CODEX, &[]).into_iter();
+    let rows = homes::find(&CODEX, &[]).into_iter();
     rows.map(|row| row.dir)
         .filter(|dir| CODEX.has_imbo(home, dir))
         .collect()
