@@ -53,7 +53,8 @@ project. Forgot which computer it's on? Type a word.
 
 Press ⌘K on your Mac, or Search on your phone, to look through messages and file
 names in every chat. A typo or two is fine, and Chinese works by pinyin. Your
-messages are stored on your Mac, so you can read and search them offline.
+messages are stored on your Mac and phone, so you can read and search them
+offline.
 
 ### Say it once. Only the right ones wake up.
 
