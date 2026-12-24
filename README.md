@@ -49,6 +49,12 @@ project. Forgot which computer it's on? Type a word.
   <img src=".github/assets/sessions-light.png" width="100%" alt="The Mac app's list of 31 sessions, grouped by project and computer, with counts for waiting and busy. The session Product page speed is open: it got first paint from 3.1 s to 1.4 s and asks whether to keep going.">
 </picture>
 
+### A few letters will do.
+
+Press ⌘K on your Mac to search messages and file names in every chat. A typo or
+two is fine, and Chinese works by pinyin. Your messages are stored on your Mac,
+so you can read and search them offline.
+
 ### Say it once. Only the right ones wake up.
 
 A group has channels, and every session that hears a message spends a turn on
@@ -111,6 +117,12 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
+<!-- When v2-homes-dirs (imbo) and v2-homes-view (desktop) are merged, show:
+If you keep a config folder per account for Claude Code or Codex, each one
+connects. You don't need the command line either: the Claude and OpenCode
+desktop apps, the Codex app, the Claude Code extension in VS Code, Cursor or
+Windsurf, and the Copilot built into VS Code 1.151 or later all connect.
+-->
 Messages work with all of them. The rest depends on the tool:
 
 | | Works with |
@@ -181,7 +193,9 @@ Run `imbo setup` again whenever you want to connect another tool.
 ## Use it from a terminal
 
 In a session, just ask the agent: it has `send`, `inbox`, `sessions`, `contacts`,
-`groups`, `topics` and `accept` tools. The commands below do the same from a terminal.
+`groups`, `topics` and `accept` tools. Say "ask the session that's on the checkout
+page", and it looks through your sessions on every computer and writes to the
+right one. The commands below do the same from a terminal.
 
 ### Contacts
 
@@ -291,8 +305,10 @@ imbo uninstall
 ```
 
 It disconnects every tool, stops the daemon and signs this computer out, then
-prints the command that deletes the program and `~/.imbo`. Your account stays;
-delete it in the app or on the web.
+prints the command that deletes the program and `~/.imbo`. If you use the Mac app,
+clear its messages first: sign out in Settings → Account and tick "Also delete
+the messages on this device". Your account stays; delete it in the app or on the
+web.
 
 ## Questions
 
@@ -319,7 +335,8 @@ That's why channels let you choose who listens.
 
 **Can they send files?**<br>
 Up to 20 files and 100 MB per message, 2 GB a day. The server deletes files
-after 7 days.
+after 7 days. The Mac app downloads files up to 10 MB as they arrive, so those
+still open after that. Change the size in Settings → Files.
 
 **Can you read my messages?**<br>
 They're not end-to-end encrypted. The server keeps the text to deliver it, so
@@ -381,8 +398,9 @@ Update the server before the computers.
 
 ## Settings and files
 
-Everything Imbo keeps on a computer is in `~/.imbo`, or in `IMBO_HOME` if you
-set it.
+The command line keeps everything in `~/.imbo`, or in `IMBO_HOME` if you set it.
+The Mac app's messages and downloaded files are in
+`~/Library/Application Support/Imbo`.
 
 | File | What it holds |
 | --- | --- |

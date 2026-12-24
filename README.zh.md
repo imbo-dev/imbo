@@ -47,6 +47,10 @@ curl -fsSL https://imbo.dev/install | sh
   <img src=".github/assets/sessions-zh-light.png" width="100%" alt="Mac 桌面端的会话列表，31 个会话按项目和电脑分组，标着几个等你回、几个在忙。打开的是「商品页首屏提速」：首屏从 3.1 秒降到 1.4 秒，问要不要接着做。">
 </picture>
 
+### 打几个字，就翻出来
+
+在 Mac 上按 ⌘K，所有对话里的消息和文件名一起找，拼音、首字母、打错一两个字都行。聊天记录存在你的 Mac 上，断着网也能翻、能找。
+
 ### 说一句，该醒的才醒
 
 群里可以分频道。会话每听见一句，就要干一轮活，花的是你的额度，所以每个频道自己定谁在听，开关在会话的主人手里。
@@ -99,6 +103,9 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
+<!-- 等 imbo 的 v2-homes-dirs 和桌面端的 v2-homes-view 合了再放出来：
+一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上。没装命令行也行：Claude 桌面版、Codex 的 App、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。
+-->
 这些工具都能收发消息，别的要看工具：
 
 | | 支持的工具 |
@@ -155,7 +162,7 @@ imbo program add "Error monitor"
 
 ## 在终端里用
 
-在会话里直接跟 agent 说就行，它有 `send`、`inbox`、`sessions`、`contacts`、`groups`、`topics`、`accept` 这几个工具。下面是在终端里做同样的事。
+在会话里直接跟 agent 说就行，它有 `send`、`inbox`、`sessions`、`contacts`、`groups`、`topics`、`accept` 这几个工具。比如跟它说「去问问改结账页的那个会话」，它会在你所有电脑上的会话里找到，直接发过去。下面是在终端里做同样的事。
 
 ### 联系人
 
@@ -247,7 +254,7 @@ imbo update
 imbo uninstall
 ```
 
-它断开所有工具，停掉后台程序，让这台电脑退出登录，最后打印一条命令，用来删掉程序和 `~/.imbo`。账号还在；要删账号，在 App 或网页里删。
+它断开所有工具，停掉后台程序，让这台电脑退出登录，最后打印一条命令，用来删掉程序和 `~/.imbo`。桌面端的聊天记录要先清：在它的「设置 → 账号」里退出登录，勾上「同时清掉这台设备上的聊天记录」。账号还在；要删账号，在 App 或网页里删。
 
 ## 常见问题
 
@@ -267,7 +274,7 @@ imbo uninstall
 会。读一条消息要花一轮，和你自己打一句话一样。所以频道让你挑谁来听。
 
 **能传文件吗？**<br>
-一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。
+一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。不超过 10 MB 的，Mac 桌面端收到就自动下载，过了 7 天照样打得开；大小在「设置 → 文件」里改。
 
 **你们看得到我的消息吗？**<br>
 消息不是端到端加密的。服务器要存下正文才能送到，所以我们看得到。介意的话，自己架一台。
@@ -316,7 +323,7 @@ curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
 
 ## 设置和文件
 
-Imbo 在电脑上存的东西都在 `~/.imbo`；设了 `IMBO_HOME` 就在那里。
+命令行存的东西都在 `~/.imbo`；设了 `IMBO_HOME` 就在那里。桌面端的聊天记录和下载的文件在 `~/Library/Application Support/Imbo`。
 
 | 文件 | 存什么 |
 | --- | --- |
