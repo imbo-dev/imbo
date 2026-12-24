@@ -684,8 +684,9 @@ def tc356():
     ms = until(lambda: (lambda m: m if any("PONG" in q["body"] and "T356" not in q["body"] for q in m) else None)(web("GET", f"/v1/agents/{a['id']}/messages")[1]["messages"]), 120, 2) or []
     check("356", 4, "it answers, mine is delivered", any(q.get("state") == "delivered" for q in ms if "T356" in q["body"]), [(q.get("state"), q["body"]) for q in ms])
     bg = background(s)
-    said = [t for k, t in record(s) if k in ("told", "calls")]
-    where = [next((i for i, t in enumerate(said) if w in t), -1) for w in ("HELLO", "T356", '"PONG"')]
+    # Imbo may have the reply before its transcript does.
+    order = lambda: [next((i for i, (k, t) in enumerate(record(s)) if k in ("told", "calls") and w in t), -1) for w in ("HELLO", "T356", '"PONG"')]  # noqa: E731
+    where = until(lambda: (lambda x: x if -1 not in x else None)(order()), 10) or order()
     check("356", 5, "the same session went on, in the background, where it was", bg and os.path.realpath(bg[0].get("cwd", "")) == WORK and where == sorted(where) and where[0] >= 0, (bg, where))
     names = [a.get("title") for a in web("GET", "/v1/agents")[1]["agents"] if a["id"] == a_id]
     check("356", 6, "it is still called what it was", names == ["t356"], names)
