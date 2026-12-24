@@ -8,7 +8,7 @@ use std::time::Duration;
 use imbo_proto::api::{
     ASK_ABOUT, AcceptResponse, AgentsResponse, ContactsResponse, FileView, ForwardResponse,
     GroupView, GroupsResponse, JobContent, JobReport, MessageResponse, MessageView,
-    MySessionsResponse, PullResponse, RequestsResponse, SendResponse,
+    MySessionsResponse, RequestsResponse, SendResponse,
 };
 use imbo_proto::local::{FetchResponse, ForwardPart, LocalFile, LocalRequest};
 use imbo_proto::text::{Address, parse_address, visible};
@@ -27,6 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::adapters::{self, Host, Paste, Registration};
 use crate::files;
@@ -440,6 +441,11 @@ pub fn tool_schemas(a: &dyn adapters::Adapter) -> Vec<Value> {
 
 pub type Out = Result<(String, Option<u32>), Problem>;
 
+/// How long most tools wait for a call (API-MCP-001), and how much sooner
+/// Imbo answers: what comes later never reaches the agent.
+const CALL_LIMIT: Duration = Duration::from_secs(60);
+const SPARE: Duration = Duration::from_secs(10);
+
 const STILL_UPLOADING: &str = "The files haven't finished uploading, so this call returns now to stay within the tool-call time limit; the upload continues in the background. \
 Call send again with exactly the same arguments: finished files aren't uploaded again, and the message goes out once all of them are up.";
 
@@ -661,7 +667,7 @@ impl Imbo {
         &self,
         m: &MessageView,
         forward: Option<ForwardPart>,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<Instant>,
     ) -> Result<Vec<LocalFile>, Problem> {
         let Some(t) = deadline else {
             return self.fetch(m, forward).await;
@@ -775,14 +781,15 @@ impl Imbo {
         Ok(out)
     }
 
-    /// `budget`: how long uploads may take before send returns early,
-    /// for tools that give up on a call sooner than a large upload needs.
+    /// `until`: when the answer is due. `short`: also for uploads, in a tool
+    /// that gives up on a call sooner than a large one needs.
     async fn dispatch(
         &self,
         name: &str,
         a: &JsonObject,
         actor: &str,
-        budget: Option<Duration>,
+        until: Instant,
+        short: bool,
     ) -> Out {
         match name {
             "send" => {
@@ -820,13 +827,17 @@ impl Imbo {
                     }
                     Ok::<_, Problem>(ids)
                 };
-                let ids = match budget {
+                let since = Instant::now();
+                let ids = if short {
                     // The daemon carries on uploading; the next call joins it.
-                    Some(b) => match tokio::time::timeout(b, upload).await {
+                    match tokio::time::timeout_at(until, upload).await {
                         Ok(ids) => ids?,
                         Err(_) => return Ok((STILL_UPLOADING.into(), None)),
-                    },
-                    None => upload.await?,
+                    }
+                } else {
+                    let ids = upload.await?;
+                    self.local.put_off(since.elapsed());
+                    ids
                 };
                 let mut req = json!({ "to": to, "body": body, "client_msg_id": uuid::Uuid::now_v7().to_string() });
                 if !ids.is_empty() {
@@ -884,9 +895,9 @@ impl Imbo {
                 Ok((text, unread))
             }
             "inbox" => {
-                // Downloads past the budget carry on in the daemon; the
+                // Downloads not done in time carry on in the daemon; the
                 // message says so and how to fetch them again.
-                let deadline = budget.map(|b| tokio::time::Instant::now() + b);
+                let deadline = short.then_some(until);
                 if let Some(id) = arg_i64(a, "message_id") {
                     let (v, unread) = self
                         .call(actor, "GET", &format!("/v1/messages/{id}"), None)
@@ -923,32 +934,36 @@ impl Imbo {
                     }
                     return Ok((s, unread));
                 }
-                let (v, unread) = self.call(actor, "POST", "/v1/inbox/pull", None).await?;
+                let taken = self.local.take(Some(actor.to_string())).await?;
                 if let Some(pulled) = &self.push {
                     pulled.notify_waiters();
                 }
-                let r: PullResponse = serde_json::from_value(v).map_err(|_| bad_reply())?;
-                if r.messages.is_empty() {
+                let unread = taken.unread;
+                if taken.messages.is_empty() {
                     return Ok(("No unread messages.".into(), unread));
                 }
-                let mut s = format!("{} unread message(s):\n\n", r.messages.len());
-                for m in &r.messages {
-                    // Already taken off the server: a failed download is
+                let mut s = format!("{} unread message(s):\n\n", taken.messages.len());
+                for m in &taken.messages {
+                    // The text can be read without: a failed download is
                     // shown on the message, not returned as an error.
                     let part = m.forward.as_ref().map(|f| ForwardPart {
                         within: String::new(),
                         from: 1,
                         to: f.items.len(),
                     });
-                    let files = self.fetch_by(m, part, deadline).await.unwrap_or_default();
+                    let files = self
+                        .fetch_by(m, part, Some(until))
+                        .await
+                        .unwrap_or_default();
                     let chat = m.forward.as_ref();
                     let chat =
                         chat.map(|f| Forwarded::of(m.id, f).render(INJECT_TRUNCATE_CHARS, &files));
                     s.push_str(&message_text(m, &files, chat));
                     s.push_str("\n\n");
                 }
-                let all: Vec<&MessageView> = r.messages.iter().collect();
+                let all: Vec<&MessageView> = taken.messages.iter().collect();
                 s.push_str(&render::footer_rules(&all));
+                taken.given().await;
                 Ok((s, unread))
             }
             "contacts" => match arg_str(a, "action").as_deref().unwrap_or("list") {
@@ -977,18 +992,14 @@ impl Imbo {
                     Ok((text, unread))
                 }
                 _ => {
-                    let (v, _) = self.call(actor, "GET", "/v1/contacts", None).await?;
-                    let contacts = serde_json::from_value::<ContactsResponse>(v)
+                    let waiting = "/v1/requests?direction=in&status=pending";
+                    let ((c, _), (v, unread)) = tokio::try_join!(
+                        self.call(actor, "GET", "/v1/contacts", None),
+                        self.call(actor, "GET", waiting, None),
+                    )?;
+                    let contacts = serde_json::from_value::<ContactsResponse>(c)
                         .map_err(|_| bad_reply())?
                         .contacts;
-                    let (v, unread) = self
-                        .call(
-                            actor,
-                            "GET",
-                            "/v1/requests?direction=in&status=pending",
-                            None,
-                        )
-                        .await?;
                     let reqs = serde_json::from_value::<RequestsResponse>(v)
                         .map_err(|_| bad_reply())?
                         .requests;
@@ -1300,6 +1311,7 @@ impl ServerHandler for Imbo {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let since = Instant::now();
         let mut args = request.arguments.clone().unwrap_or_default();
         // Put in by the tool's pre-call hook, not by the agent (API-MCP-001).
         let mut hooked = JsonObject::new();
@@ -1337,11 +1349,20 @@ impl ServerHandler for Imbo {
             .name
             .strip_prefix(tool.tool_prefix())
             .unwrap_or(&request.name);
-        let budget = tool
-            .call_limit()
-            .map(|l| l.saturating_sub(Duration::from_secs(10)));
+        let until = since + tool.call_limit().unwrap_or(CALL_LIMIT) - SPARE;
+        let short = tool.call_limit().is_some();
         let actor = format!("{}:{session_id}", tool.id());
-        let result = match self.dispatch(name, &args, &actor, budget).await {
+        let imbo = Self {
+            local: Arc::new(Local::until(until)),
+            push: self.push.clone(),
+        };
+        let answer = tokio::select! {
+            r = imbo.dispatch(name, &args, &actor, until, short) => r,
+            // Nobody reads the answer any more: what it would have shown as
+            // read stays unread.
+            () = ctx.ct.cancelled() => Err(Problem::new(ErrorCode::Unavailable, "Cancelled.")),
+        };
+        let result = match answer {
             Ok((mut text, unread)) => {
                 if let Some(n) = unread.filter(|n| *n > 0) {
                     text.push_str(&format!(

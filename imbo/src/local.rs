@@ -1,20 +1,45 @@
 //! Client side of the daemon socket, used by terminal commands, the MCP
 //! process and the hook. Starts the daemon when it isn't running.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
+use imbo_proto::api::{MessageView, PullResponse};
 use imbo_proto::local::{AskReply, LocalRequest, LocalResponse, WaitReply};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::time::Instant;
 
 use crate::adapters::Unsure;
+use crate::net;
 use crate::paths::Home;
 
 pub struct Local {
     pub home: Home,
+    /// When whoever asks through this stops waiting.
+    until: Mutex<Option<Instant>>,
 }
+
+/// Messages that were unread.
+pub struct Taken {
+    pub messages: Vec<MessageView>,
+    pub unread: Option<u32>,
+    by: UnixStream,
+}
+
+impl Taken {
+    /// They were given to whoever reads them. Otherwise the server keeps them
+    /// for the next time.
+    pub async fn given(mut self) {
+        let _ = self.by.write_all(b"given\n").await;
+    }
+}
+
+/// How long the daemon may take: a server request at its slowest, and what
+/// comes before it.
+const REPLY: Duration = net::TOTAL_TIMEOUT.saturating_add(Duration::from_secs(15));
 
 /// How a listener ended (API-LOCAL-010).
 pub enum Heard {
@@ -48,6 +73,22 @@ impl Local {
     pub fn new() -> Self {
         Self {
             home: Home::resolve(),
+            until: Mutex::default(),
+        }
+    }
+
+    /// For an asker that waits until `t`, however many requests it takes.
+    pub fn until(t: Instant) -> Self {
+        Self {
+            until: Mutex::new(Some(t)),
+            ..Self::new()
+        }
+    }
+
+    /// `spent` doesn't count for the asker.
+    pub fn put_off(&self, spent: Duration) {
+        if let Some(t) = &mut *self.until.lock().unwrap() {
+            *t += spent;
         }
     }
 
@@ -82,8 +123,8 @@ impl Local {
             ));
         }
         crate::service::start_daemon(&self.home);
-        let deadline = tokio::time::Instant::now() + wait;
-        while tokio::time::Instant::now() < deadline {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(s) = self.connect().await {
                 return Ok(s);
@@ -104,10 +145,7 @@ impl Local {
         req: &LocalRequest,
         wait: Duration,
     ) -> Result<LocalResponse, Problem> {
-        // Longer than a server request at its slowest, a GET that got no
-        // answer twice (net::TOTAL_TIMEOUT), so the caller sees why.
-        self.exchange(req, wait, crate::net::TOTAL_TIMEOUT * 3)
-            .await
+        self.exchange(req, wait, REPLY).await
     }
 
     /// For uploads and downloads (API-LOCAL-008, 009): the daemon gives up
@@ -123,6 +161,17 @@ impl Local {
         wait: Duration,
         reply_within: Duration,
     ) -> Result<LocalResponse, Problem> {
+        let (res, _) = self.exchange_on(req, wait, reply_within).await?;
+        Ok(res)
+    }
+
+    /// The daemon's answer, and the connection it came on.
+    async fn exchange_on(
+        &self,
+        req: &LocalRequest,
+        wait: Duration,
+        reply_within: Duration,
+    ) -> Result<(LocalResponse, UnixStream), Problem> {
         let mut stream = self.connect_or_start(wait).await?;
         let mut line = serde_json::to_vec(req).unwrap_or_default();
         line.push(b'\n');
@@ -135,9 +184,26 @@ impl Local {
         stream.write_all(&line).await.map_err(|_| lost())?;
         let mut reader = BufReader::new(stream);
         let mut buf = String::new();
+        let since = Instant::now();
         match tokio::time::timeout(reply_within, reader.read_line(&mut buf)).await {
-            Ok(Ok(n)) if n > 0 => serde_json::from_str(&buf).map_err(|_| lost()),
-            _ => Err(lost()),
+            Ok(Ok(n)) if n > 0 => {
+                let res = serde_json::from_str(&buf).map_err(|_| lost())?;
+                Ok((res, reader.into_inner()))
+            }
+            Ok(_) => Err(lost()),
+            Err(_) => Err(self.late(req, since.elapsed())),
+        }
+    }
+
+    /// The daemon still waits for the server, and whoever asks can't any more.
+    fn late(&self, req: &LocalRequest, waited: Duration) -> Problem {
+        let creds = self.home.credentials();
+        let p = net::slow(&creds.map(|c| c.server).unwrap_or_default(), waited);
+        match req {
+            LocalRequest::Call {
+                method, path, body, ..
+            } => net::unsure(p, net::twice(method, path, body.as_ref())),
+            _ => p,
         }
     }
 
@@ -234,13 +300,13 @@ impl Local {
                     return serde_json::from_str::<AskReply>(&answer).ok()?.allow;
                 }
             }
-            let deadline = tokio::time::Instant::now() + BACK_WITHIN;
+            let deadline = Instant::now() + BACK_WITHIN;
             stream = loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if let Some(s) = self.connect().await {
                     break s;
                 }
-                if tokio::time::Instant::now() > deadline {
+                if Instant::now() > deadline {
                     return None;
                 }
             };
@@ -261,10 +327,41 @@ impl Local {
             body,
             actor,
             picture: None,
+            confirm: false,
         };
-        let res = self.send(&req).await?;
+        let (res, _) = self.within(&req).await?;
+        Ok((res.body, res.unread))
+    }
+
+    /// The same for the messages that wait unread for `actor`: they stay so
+    /// until `Taken::given`.
+    pub async fn take(&self, actor: Option<String>) -> Result<Taken, Problem> {
+        let req = LocalRequest::Call {
+            method: "POST".into(),
+            path: "/v1/inbox/pull".into(),
+            body: None,
+            actor,
+            picture: None,
+            confirm: true,
+        };
+        let (res, by) = self.within(&req).await?;
+        let r: PullResponse =
+            serde_json::from_value(res.body).map_err(|_| crate::mcp::bad_reply())?;
+        Ok(Taken {
+            messages: r.messages,
+            unread: res.unread,
+            by,
+        })
+    }
+
+    async fn within(&self, req: &LocalRequest) -> Result<(LocalResponse, UnixStream), Problem> {
+        let until = *self.until.lock().unwrap();
+        let left = until.map_or(REPLY, |t| t.saturating_duration_since(Instant::now()));
+        let (res, by) = self
+            .exchange_on(req, Duration::from_millis(1500), left.min(REPLY))
+            .await?;
         if res.ok {
-            Ok((res.body, res.unread))
+            Ok((res, by))
         } else {
             Err(res.problem.unwrap_or_else(|| {
                 Problem::new(ErrorCode::Unavailable, "Unknown error from the daemon.")
@@ -287,6 +384,7 @@ impl Local {
             body: None,
             actor,
             picture: Some(copy.clone()),
+            confirm: false,
         };
         self.read_by_daemon(&req, &picture, &copy).await
     }
@@ -324,5 +422,48 @@ impl Local {
                 Problem::new(ErrorCode::Unavailable, "Unknown error from the daemon.")
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_asks_hears_before_it_gives_up() {
+        let dir = std::env::temp_dir().join(format!("imbo-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = Home { dir };
+        let _ = std::fs::remove_file(home.socket());
+        // Its server never answers.
+        let _daemon = UnixListener::bind(home.socket()).unwrap();
+        let mut local = Local::until(Instant::now() + Duration::from_secs(20));
+        local.home = home;
+        let since = Instant::now();
+        let send = json!({ "to": "bob", "body": "hi", "client_msg_id": "a" });
+        let p = local.call("POST", "/v1/messages", Some(send), None).await;
+        let p = p.unwrap_err();
+        assert!(
+            net::maybe_done(&p) && p.detail.contains("exactly the same"),
+            "{p:?}"
+        );
+        // The time is up for all of the call's requests together, but for
+        // what doesn't count.
+        let p = local
+            .call("GET", "/v1/groups", None, None)
+            .await
+            .unwrap_err();
+        assert!(!net::maybe_done(&p), "{p:?}");
+        assert_eq!(since.elapsed().as_secs(), 20);
+        local.put_off(Duration::from_secs(5));
+        local
+            .call("GET", "/v1/groups", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(since.elapsed().as_secs(), 25);
+        std::fs::remove_dir_all(&local.home.dir).unwrap();
     }
 }

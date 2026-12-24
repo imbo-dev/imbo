@@ -48,6 +48,10 @@ pub enum LocalRequest {
         /// body instead of `body`, as `imbo group avatar` does (API-056).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         picture: Option<String>,
+        /// The unread messages this gets count as read only once one more
+        /// line on this connection says that they were given to the reader.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirm: bool,
     },
     /// API-LOCAL-003: a prompt or tool hook asks for messages sent back to
     /// the server.

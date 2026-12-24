@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use imbo_proto::api::{
     FileView, ForwardResponse, ForwardView, InboxItem, InboxResponse, MessageResponse, MessageView,
-    PullResponse, SendResponse,
+    SendResponse,
 };
 use imbo_proto::local::{FetchResponse, ForwardPart, LocalRequest};
 use imbo_proto::text::{readable, visible};
@@ -371,27 +371,27 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
     }
     // Outside a session, new inbox messages are shown once and
     // count as read (ADR-010); inside one, only that session is listed.
-    let mut fresh: Vec<MessageView> = vec![];
+    let mut taken = None;
     if matches!(env_actor(), Ok(None)) {
-        match Local::new()
-            .call("POST", "/v1/inbox/pull", None, None)
-            .await
-        {
-            Ok((v, _)) => fresh = serde_json::from_value::<PullResponse>(v)?.messages,
+        match Local::new().take(None).await {
+            Ok(t) => taken = Some(t),
             // Servers before v0.1.1 have no inbox and refuse this pull.
             Err(p) if p.is(ErrorCode::Forbidden) => {}
             Err(p) => return Err(report(&p)),
         }
     }
-    if !fresh.is_empty() {
+    let fresh = taken.as_ref().map_or(&[][..], |t| &t.messages);
+    let fresh: Vec<_> = fresh.iter().map(|m| m.id).collect();
+    if let Some(t) = taken.filter(|t| !t.messages.is_empty()) {
         println!(
             "{}  {}",
             ui::heading("Inbox"),
             ui::dim(format!("{} new", fresh.len()))
         );
-        for m in &fresh {
+        for m in &t.messages {
             print_message(m, "  ", false, &ui::s(ui::unread(), "new").to_string());
         }
+        t.given().await;
     }
     let path = if all {
         "/v1/inbox?all=true"
@@ -403,11 +403,7 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
     let items: Vec<_> = r
         .items
         .iter()
-        .filter(|it| {
-            !fresh
-                .iter()
-                .any(|m| m.id == it.message.id && it.agent.tool == TOOL_TERMINAL)
-        })
+        .filter(|it| !(fresh.contains(&it.message.id) && it.agent.tool == TOOL_TERMINAL))
         .collect();
     if items.is_empty() {
         if fresh.is_empty() {

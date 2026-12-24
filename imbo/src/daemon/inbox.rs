@@ -340,6 +340,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_asker_that_says_when_it_gave_them_can_still_leave() {
+        let (d, server) = computer("confirm", Server::default()).await;
+        let ask = |confirm: &'static [u8]| {
+            let d = d.clone();
+            async move {
+                let (mine, theirs) = UnixStream::pair().unwrap();
+                let served = tokio::spawn(socket::conn(d, theirs));
+                let mut mine = BufReader::new(mine);
+                let line = String::from_utf8_lossy(ASK).replace("}\n", ",\"confirm\":true}\n");
+                mine.write_all(line.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                mine.read_line(&mut line).await.unwrap();
+                mine.write_all(confirm).await.unwrap();
+                drop(mine);
+                served.await.unwrap();
+                let r: Value = serde_json::from_str(&line).unwrap();
+                r["body"]["messages"].as_array().unwrap().len()
+            }
+        };
+        // Its tool stopped waiting while the attachments came.
+        assert_eq!(ask(b"").await, 2);
+        assert!(d.taking.lock().unwrap().untold.is_empty());
+        assert_eq!(ask(b"given\n").await, 2);
+        until(|| server.taken.lock().unwrap().len() == 2).await;
+        assert_eq!(ask(b"given\n").await, 0);
+    }
+
+    #[tokio::test]
     async fn what_the_server_missed_the_arrival_of_is_not_given_twice() {
         let (d, server) = computer("twice", Server::default()).await;
         *server.loses.lock().unwrap() = Some("received");

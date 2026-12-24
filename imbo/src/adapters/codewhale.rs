@@ -26,7 +26,7 @@ use crate::render;
 
 /// The oldest version Imbo was tried with.
 const MIN_VERSION: [u32; 3] = [0, 10, 5];
-/// Codewhale waits this long for an answer, and so does Imbo.
+/// For an answer on a session's control socket.
 const CALL_LIMIT: Duration = Duration::from_secs(6);
 /// What Codewhale puts before the names of Imbo's tools once it has loaded
 /// them.
@@ -62,10 +62,6 @@ impl Adapter for Codewhale {
     /// Codewhale puts its own prefix on an MCP server's tools.
     fn tool_prefix(&self) -> &'static str {
         ""
-    }
-
-    fn call_limit(&self) -> Option<Duration> {
-        Some(CALL_LIMIT)
     }
 
     fn marked(&self) -> bool {

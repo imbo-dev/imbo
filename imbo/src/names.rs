@@ -1,6 +1,8 @@
 //! Who an `@` in a message names, as numbers: the server is told these
 //! instead of reading the message for them.
 
+use std::time::Duration;
+
 use imbo_proto::api::{Chat, ChatResponse, GroupView, GroupsResponse, Mention};
 use imbo_proto::text::{Address, mentioned, parse_address};
 use serde::de::DeserializeOwned;
@@ -8,20 +10,28 @@ use uuid::Uuid;
 
 use crate::local::Local;
 
+/// The message doesn't wait longer than this to go out.
+const LOOKUP: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Who {
     Session(Uuid),
     Person(i32),
 }
 
-/// `None` when nobody is named, or when it can't be told who is where `to`
-/// leads: the server then goes by the text.
+/// `None` when nobody is named, or when it can't be told in time who is where
+/// `to` leads: the server then goes by the text.
 pub async fn mentions(
     local: &Local,
     actor: Option<&str>,
     to: &str,
     body: &str,
 ) -> Option<Vec<Mention>> {
+    let named = tokio::time::timeout(LOOKUP, look_up(local, actor, to, body));
+    named.await.ok().flatten()
+}
+
+async fn look_up(local: &Local, actor: Option<&str>, to: &str, body: &str) -> Option<Vec<Mention>> {
     if !body.contains('@') {
         return None;
     }

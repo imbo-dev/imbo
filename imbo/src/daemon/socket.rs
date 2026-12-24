@@ -46,7 +46,7 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let mut handed = None;
+        let (mut handed, mut confirm) = (None, false);
         let res = match serde_json::from_str::<LocalRequest>(&line) {
             Ok(LocalRequest::Shutdown) => {
                 let _ = w
@@ -91,10 +91,13 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
                     _ => super::asks::serve(&d, ask, lines, w).await,
                 };
             }
-            Ok(req) => match for_the_owner(&req, peer).await {
-                Some(no) => no,
-                None => handle(&d, req, &mut handed).await,
-            },
+            Ok(req) => {
+                confirm = matches!(&req, LocalRequest::Call { confirm: true, .. });
+                match for_the_owner(&req, peer).await {
+                    Some(no) => no,
+                    None => handle(&d, req, &mut handed).await,
+                }
+            }
             Err(e) => LocalResponse::err(Problem::new(
                 ErrorCode::InvalidRequest,
                 format!("bad request: {e}"),
@@ -104,6 +107,7 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
         out.push(b'\n');
         let got = w.write_all(&out).await.is_ok();
         if let Some(h) = handed {
+            let got = got && (!confirm || matches!(lines.next_line().await, Ok(Some(_))));
             h.done(&d, got);
         }
         if !got {
@@ -205,6 +209,7 @@ async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalR
             body,
             actor,
             picture: None,
+            ..
         } => {
             let actor = actor.as_deref().map(adapters::current_actor);
             if method == "POST" && path == "/v1/inbox/pull" {
@@ -714,6 +719,7 @@ mod tests {
                 body: None,
                 actor: None,
                 picture: None,
+                confirm: false,
             },
         ] {
             for peer in [None, Some(-1), Some(pid)] {
