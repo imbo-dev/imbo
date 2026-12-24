@@ -130,7 +130,11 @@ pub fn report(p: &Problem) -> anyhow::Error {
             eprintln!("    {}{}  {}", ui::heading(&c.to), state, ui::dim(&c.label));
         }
     }
-    if let Some(s) = p.retry_after_s {
+    // The limits on sending already say it.
+    if let Some(s) = p
+        .retry_after_s
+        .filter(|_| !p.detail.contains("Try again in"))
+    {
         eprintln!("  {}", ui::dim(format!("Try again in {s}s.")));
     }
     if let Some(id) = p.request_id() {
