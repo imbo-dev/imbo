@@ -160,7 +160,8 @@ impl Sessions {
 
     /// What an adapter found, kept as a real session; an empty title or no
     /// folder keeps the one already known.
-    fn put(&mut self, tool: &str, f: Found) {
+    fn put(&mut self, tool: &str, mut f: Found) {
+        f.online = f.online && !adapters::homes::is_cut(tool, &f.session_id);
         let project = self.project(f.folder.as_deref());
         let key = (tool.to_string(), f.session_id.clone());
         let e = self.map.entry(key).or_insert_with(|| Entry {
@@ -207,9 +208,16 @@ impl Sessions {
         let Some(f) = adapters::get(tool).and_then(|a| a.adopt(session_id)) else {
             return self.map.get(&key).is_some_and(|e| e.online);
         };
-        let online = f.online;
         self.put(tool, f);
-        online
+        self.map.get(&key).is_some_and(|e| e.online)
+    }
+
+    /// Those of `tool` that the person disconnected are offline from now on.
+    pub fn cut_off(&mut self, tool: &str) {
+        let mine = self.map.values_mut();
+        for e in mine.filter(|e| e.tool == tool && !e.fake && e.online) {
+            e.online = !adapters::homes::is_cut(tool, &e.session_id);
+        }
     }
 
     pub fn set_fake(

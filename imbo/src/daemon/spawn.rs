@@ -241,7 +241,7 @@ pub fn offer(home: &Home) -> Vec<SpawnTool> {
 /// here; empty while it is off.
 pub fn wakes(home: &Home) -> Vec<String> {
     let codex = &adapters::codex::CODEX;
-    if allowed(home) && matches!(codex.find(), adapters::Install::Found(_)) {
+    if allowed(home) && codex.opens() && matches!(codex.find(), adapters::Install::Found(_)) {
         vec![codex.id().into()]
     } else {
         vec![]

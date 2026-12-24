@@ -308,8 +308,8 @@ fn leave(home: &Home) {
             _ => None,
         };
         a.disconnect(home, bin.as_deref());
-        if let Some(how) = a.left(home) {
-            warn!(tool = a.id(), %how, "couldn't disconnect all of it");
+        for (file, what) in a.left(home) {
+            warn!(tool = a.id(), file = %file.display(), %what, "still there");
         }
     }
     service::uninstall(home);

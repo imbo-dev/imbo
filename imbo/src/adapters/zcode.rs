@@ -315,16 +315,8 @@ impl Adapter for Zcode {
     }
 }
 
-/// The desktop app: on macOS in one of the two Applications folders, on
-/// Linux where its packages put it.
 fn app_in(root: &Path, home: &Path) -> Option<PathBuf> {
-    [
-        root.join("Applications/ZCode.app"),
-        home.join("Applications/ZCode.app"),
-        root.join("opt/ZCode"),
-    ]
-    .into_iter()
-    .find(|p| p.is_dir())
+    super::in_app(root, home, "ZCode.app", "opt/ZCode")
 }
 
 fn config_file() -> PathBuf {

@@ -362,7 +362,21 @@ impl Adapter for Agy {
     }
 
     fn find(&self) -> Install {
-        on_path("agy")
+        let app = || {
+            super::in_app(
+                Path::new("/"),
+                &user_home(),
+                "Antigravity.app",
+                "opt/Antigravity",
+            )
+        };
+        match on_path("agy") {
+            Install::Missing if app().is_some() => Install::NeedsCli {
+                app: "Antigravity",
+                cli: "agy",
+            },
+            found => found,
+        }
     }
 
     /// Homebrew runs it as `antigravity`, a name the desktop App may have

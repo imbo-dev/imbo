@@ -197,8 +197,26 @@ pub enum LocalRequest {
     /// `ToolConnected`.
     ConnectTool {
         tool: String,
+        /// In which of its `LocalTool::homes`, by path. Without one it is
+        /// the folder the daemon itself would use.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         more: Option<bool>,
+    },
+    /// Take Imbo out of a tool: of these of its folders, or of all of them
+    /// without `homes`. The body is a `ToolDisconnected`.
+    DisconnectTool {
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        homes: Option<Vec<String>>,
+    },
+    /// The folder the person says a tool keeps its settings in. The body is
+    /// its `ToolHome`, with the path it has in the list when it's there
+    /// already, or null when it has no settings of that tool.
+    CheckHome {
+        tool: String,
+        path: String,
     },
     /// The tools connected on this computer changed, as `Home::tools` has
     /// them; the daemon tells the server.
@@ -403,6 +421,57 @@ pub struct LocalTool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
     pub changes: Vec<ToolChange>,
+    /// Its App is here and its command isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_only: bool,
+    /// The App with `app_only`, as people know it: `VS Code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Imbo can't connect that App; it can the tool's command, which this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_cli: Option<String>,
+    /// The connected tool whose command starts this one now, by ID, while
+    /// this one isn't connected: `cursor`. Sessions opened with that command
+    /// no longer reach Imbo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The folders it keeps its settings in, in the order to list them: new
+    /// ones first, copies last. Empty for a tool with one place for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub homes: Vec<ToolHome>,
+}
+
+/// A folder a tool keeps its settings in, sessions and all: a person can
+/// have one for each of their accounts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToolHome {
+    /// With `~` for the home folder.
+    pub path: String,
+    /// The one the tool uses when nothing says otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connected: bool,
+    /// Sessions open now.
+    #[serde(default)]
+    pub sessions: u32,
+    /// Whole days since it was last used, when that can be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_days: Option<u32>,
+    /// Named like a copy someone put aside.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backup: bool,
+    /// Not there when the person last chose among this tool's folders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+    /// Folders with the very same settings file, connected and disconnected
+    /// along with this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same: Vec<String>,
+    /// Why it can't be connected as it is now, as `ToolConnected::Failed`
+    /// says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A file or folder connecting a tool changes, and what in it.
@@ -437,6 +506,15 @@ pub enum ToolConnected {
         /// again.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reopen: bool,
+        /// The App that is open, like `ChatGPT`: its sessions work with
+        /// Imbo once it is quit and opened again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<String>,
+        /// The programs that ask whether to allow Imbo the first time a
+        /// session opens in them, like `VS Code`: the person picks what
+        /// allows it for good.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_in: Vec<String>,
     },
     /// Not connected before there is an answer to this.
     Asks {
@@ -452,6 +530,32 @@ pub enum ToolConnected {
     Failed {
         why: String,
     },
+}
+
+/// What came of disconnecting a tool. Its sessions that are open get no more
+/// messages from then on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToolDisconnected {
+    /// Still connected in some folder: another, or one in `left`.
+    #[serde(default)]
+    pub connected: bool,
+    /// Empty when all of it is gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<ToolLeft>,
+}
+
+/// A file Imbo couldn't be taken out of.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToolLeft {
+    /// The one of `LocalTool::homes` it's in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// With `~` for the home folder.
+    pub path: String,
+    /// What to delete in it by hand.
+    pub what: String,
+    /// As `ToolConnected::Failed` says it.
+    pub why: String,
 }
 
 /// `imbo status` payload.
