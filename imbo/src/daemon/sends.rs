@@ -212,8 +212,14 @@ mod tests {
         let (mut mine, theirs) = UnixStream::pair().unwrap();
         let first = tokio::spawn(socket::conn(d.clone(), theirs));
         mine.write_all(line(None, "hi").as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let until = async |left: bool| {
+            while !(d.sends.lock().unwrap().0.iter()).any(|s| s.unsure.is_some() == left) {
+                tokio::task::yield_now().await;
+            }
+        };
+        until(false).await;
         drop(mine);
+        until(true).await;
         // While the first is still on its way, and after it.
         send(&d, None, "hi").await;
         first.await.unwrap();
