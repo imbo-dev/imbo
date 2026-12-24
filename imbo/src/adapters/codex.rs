@@ -465,8 +465,9 @@ impl Adapter for Codex {
         bin().map_or(Install::Missing, Install::Found)
     }
 
-    fn app_only(&self) -> bool {
-        crate::paths::which("codex").is_none() && in_app().is_some()
+    fn app(&self) -> Option<&'static str> {
+        let on_path = crate::paths::which("codex").is_some();
+        in_app().filter(|_| !on_path).map(|_| "ChatGPT")
     }
 
     fn processes(&self) -> &'static [&'static str] {

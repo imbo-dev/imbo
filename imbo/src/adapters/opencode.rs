@@ -463,8 +463,8 @@ impl Adapter for Opencode {
         }
     }
 
-    fn app_only(&self) -> bool {
-        command().is_none() && in_app().is_some()
+    fn app(&self) -> Option<&'static str> {
+        in_app().filter(|_| command().is_none()).map(|_| "OpenCode")
     }
 
     fn processes(&self) -> &'static [&'static str] {

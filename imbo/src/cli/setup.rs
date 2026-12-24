@@ -188,7 +188,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             Install::Found(bin) => chosen.push((*a, bin)),
             Install::Missing => missing.push(*a),
             Install::Unsupported(why) => {
-                cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(why)))?
+                cliclack::log::warning(format!("{} skipped  {}", a.listed(), ui::dim(why)))?
             }
             Install::NeedsCli { app, cli } => cliclack::log::info(format!(
                 "{app}  {}",
@@ -211,7 +211,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     if !chosen.is_empty() && console::Term::stderr().is_term() {
         let mut pick = cliclack::multiselect("Which tools do you use Imbo in?").required(false);
         for (a, _) in &chosen {
-            pick = pick.item(a.id(), a.name(), "");
+            pick = pick.item(a.id(), a.listed(), "");
         }
         let ticked = chosen.iter().map(|(a, _)| a.id()).collect();
         let picked = pick.initial_values(ticked).interact()?;
@@ -229,7 +229,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         if let Some(m) = more.as_ref().filter(|m| !m.optional)
             && !asked(&m.question)?
         {
-            cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))?;
+            cliclack::log::warning(format!("{} skipped  {}", a.listed(), ui::dim(NEEDS_YES)))?;
             continue;
         }
         agreed.push((a, bin, more.filter(|m| m.optional)));
@@ -244,11 +244,15 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     }
     let mut connected = vec![];
     for (a, bin, more) in &chosen {
-        let sp = Step::start(format!("Connecting {}", a.name()));
+        let sp = Step::start(format!("Connecting {}", a.listed()));
         match adapters::connect(&home, *a, bin, &[]) {
             Ok(done) => {
                 connected.push(a.id());
-                sp.done(format!("{} connected  {}", a.name(), ui::dim(done.detail)));
+                sp.done(format!(
+                    "{} connected  {}",
+                    a.listed(),
+                    ui::dim(done.detail)
+                ));
                 if let Some(w) = done.warning {
                     cliclack::log::warning(w)?;
                 }
@@ -262,7 +266,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
                     })?;
                 }
             }
-            Err(e) => sp.fail(format!("{}: {e}", a.name())),
+            Err(e) => sp.fail(format!("{}: {e}", a.listed())),
         }
         let others = other_folders(&home, *a);
         if others.is_empty() {
@@ -272,7 +276,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             let n = others.len();
             cliclack::log::info(format!(
                 "{} keeps settings in {n} more {}: {}\n{}",
-                a.name(),
+                a.listed(),
                 if n == 1 { "folder" } else { "folders" },
                 in_line(&others),
                 ui::dim(
@@ -282,18 +286,18 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             continue;
         }
         for row in others {
-            let sp = Step::start(format!("Connecting {} in {}", a.name(), tilde(&row.dir)));
+            let sp = Step::start(format!("Connecting {} in {}", a.listed(), tilde(&row.dir)));
             match adapters::connect(&home, *a, bin, &row.dirs()) {
                 Ok(done) => {
                     if !connected.contains(&a.id()) {
                         connected.push(a.id());
                     }
-                    sp.done(format!("{} connected in {}", a.name(), tilde(&row.dir)));
+                    sp.done(format!("{} connected in {}", a.listed(), tilde(&row.dir)));
                     if let Some(w) = done.warning {
                         cliclack::log::warning(w)?;
                     }
                 }
-                Err(e) => sp.fail(format!("{}: {e}", a.name())),
+                Err(e) => sp.fail(format!("{}: {e}", a.listed())),
             }
         }
     }
@@ -492,7 +496,7 @@ fn reconnect(home: &Home) -> bool {
         };
         match a.find() {
             Install::Found(_) if a.more(home).is_some_and(|m| !m.optional) => {
-                ui::warn_line(&format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))
+                ui::warn_line(&format!("{} skipped  {}", a.listed(), ui::dim(NEEDS_YES)))
             }
             Install::Found(bin) => {
                 let places = places(home, a);
@@ -505,18 +509,18 @@ fn reconnect(home: &Home) -> bool {
                             reconnected = true;
                             ui::ok_line(&format!(
                                 "{} reconnected{at}  {}",
-                                a.name(),
+                                a.listed(),
                                 ui::dim(done.detail)
                             ));
                             if let Some(w) = done.warning {
                                 ui::warn_line(&w);
                             }
                         }
-                        Err(e) => ui::error_line(&format!("{}: {e}", a.name())),
+                        Err(e) => ui::error_line(&format!("{}: {e}", a.listed())),
                     }
                 }
             }
-            _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.name())),
+            _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.listed())),
         }
     }
     reconnected

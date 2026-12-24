@@ -9,7 +9,7 @@ The daemon is the real one, with a home folder of its own and tools played by
 programs of their names; the login shell is a script that knows one more
 folder. Each case starts its own server and seed and writes its lines to
 docs/test-runs/<run>-tools-<case>.txt; exits 1 when any step failed. About a
-minute in all.
+minute and a half in all.
 """
 
 import importlib.util
@@ -240,24 +240,58 @@ def case_asks():
     ok("说改：改了那一行", r == {"state": "connected"} and more["line"] in config(), r)
     ok("改过以后不再问", connect("kimi-code") == {"state": "connected"})
 
-    # The Copilot in VS Code, for people who don't have the command.
-    code = f"{H}/Applications/Visual Studio Code.app/Contents/Resources/app"
-    ours = f"{H}/.copilot/extensions/imbo/extension.mjs"
+
+def case_apps():
+    """Only Apps, each with the command it brings along. Not on a computer that has them: those in /Applications go first."""
+    begin()
+    for name in ("claude", "copilot"):
+        os.remove(f"{H}/bin/{name}")
+    app = f"{H}/Applications"
+    editor = lambda v: f"{H}/.vscode/extensions/anthropic.claude-code-{v}-darwin-arm64"
+    def brought(path, says):
+        program(path, f'#!/bin/sh\necho "$0" >> "$HOME/ran"\n{says}\n')
+    brought(f"{editor('2.1.350')}/resources/native-binary/claude", SAYS["claude"])
+    brought(f"{app}/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", '[ "$1 $2" = "mcp add" ] && printf "[mcp_servers.imbo]\\ncommand = \\"x\\"\\n" >> "$CODEX_HOME/config.toml"; echo codex-cli 0.180.0')
+    brought(f"{app}/OpenCode.app/Contents/Resources/opencode-cli", "echo 2.1.4")
+    os.makedirs(f"{app}/Antigravity.app")
+    code = f"{app}/Visual Studio Code.app/Contents/Resources/app"
+    ours, theirs = f"{H}/.copilot/extensions/imbo/extension.mjs", f"{H}/.copilot/settings.json"
     def vs_code(version):
         os.makedirs(f"{code}/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64", exist_ok=True)
         json.dump({"version": version}, open(f"{code}/package.json", "w"))
-    vs_code("1.151.1")
-    ok("命令行和 VS Code 都有：两处都要允许", connect("copilot-cli") == {"state": "connected", "allow_in": ["Copilot CLI", "VS Code"]} and not found()["copilot-cli"].get("app_only"))
-    ok("断开，设置改回原样", cut("copilot-cli") == {"connected": False} and read(".copilot/settings.json") == {"theme": "dark"} and not os.path.exists(ours))
-    os.remove(f"{H}/bin/copilot")
     vs_code("1.147.0")
-    r = found()["copilot-cli"]
-    ok("只有 VS Code，太旧：写要哪一版，接不上", "1.147.0 is too old" in r["unsupported"] and connect("copilot-cli")["state"] == "unsupported", r)
+
+    t = found()
+    apps = {"claude-code", "codex", "opencode"}
+    ok("App 自带命令行的都列出来，标着只装了 App", {k for k, x in t.items() if x.get("app_only")} == apps | {"antigravity", "copilot-cli"} and not any("unsupported" in t[k] for k in apps), t)
+    ok("各写是哪个 App", {k: x["app"] for k, x in t.items() if "app" in x} == {"claude-code": "VS Code", "codex": "ChatGPT", "opencode": "OpenCode", "copilot-cli": "VS Code", "antigravity": "Antigravity"}, t)
+    a = t["antigravity"]
+    ok("Antigravity 说要装 agy，接它是没装", (a["name"], a["needs_cli"]) == ("Antigravity", "agy") and "needs_cli" not in t["codex"] and connect("antigravity") == {"state": "missing"}, a)
+    ok("VS Code 太旧：写要哪一版，接不上", "1.147.0 is too old" in t["copilot-cli"]["unsupported"] and connect("copilot-cli")["state"] == "unsupported", t["copilot-cli"])
+    config = os.path.expanduser(t["codex"]["changes"][0]["path"].replace("~", H, 1))
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    r = {k: connect(k)["state"] for k in apps}
+    ok("三个都接得上，改的是和命令行同一份设置", set(r.values()) == {"connected"} and "[mcp_servers.imbo]" in open(config).read(), (r, config))
+    os.remove(f"{H}/ran")
+    os.rename(editor("2.1.350"), editor("2.1.358"))
+    r = connect("claude-code")
+    ran = open(f"{H}/ran").read()
+    ok("扩展更新换了文件夹，照样找得到", r["state"] == "connected" and editor("2.1.358") in ran and "2.1.350" not in ran, (r, ran))
+
     vs_code("1.151.1")
     r = found()["copilot-cli"]
-    ok("够新就能接，不用改设置", r.get("app_only") and not r.get("unsupported") and [c["path"] for c in r["changes"]] == ["~/.copilot/extensions/imbo"], r)
+    ok("VS Code 够新：能接，不用改设置", r.get("app_only") and r["name"] == "GitHub Copilot" and "unsupported" not in r and [c["path"] for c in r["changes"]] == ["~/.copilot/extensions/imbo"], r)
     r = connect("copilot-cli")
-    ok("不问实验模式，直接接上", r == {"state": "connected", "allow_in": ["VS Code"]} and os.path.exists(ours) and read(".copilot/settings.json") == {"theme": "dark"}, r)
+    ok("不问实验模式，直接接上，说第一次要在 VS Code 里允许", r == {"state": "connected", "allow_in": ["VS Code"]} and os.path.exists(ours) and not os.path.exists(theirs), r)
+    program(f"{H}/bin/copilot", "#!/bin/sh\necho GitHub Copilot CLI was not found >&2\nexit 1\n")
+    ok("PATH 上只会说没装的那个，不当命令行", found()["copilot-cli"].get("app_only"))
+    program(f"{H}/bin/copilot", f"#!/bin/sh\n{SAYS['copilot']}\n")
+    time.sleep(5.5)
+    ok("后来装了命令行：不再是只有 App，再接要问实验模式", not found()["copilot-cli"].get("app_only") and connect("copilot-cli")["state"] == "asks", found()["copilot-cli"])
+    r = connect("copilot-cli", True)
+    ok("两处都要允许", r == {"state": "connected", "allow_in": ["Copilot CLI", "VS Code"]}, r)
+    ok("两处都有的，名单里也叫 GitHub Copilot", found()["copilot-cli"]["name"] == "GitHub Copilot")
+    ok("断开，扩展删掉，设置还原", cut("copilot-cli") == {"connected": False} and not os.path.exists(ours) and read(".copilot/settings.json") == {}, read(".copilot/settings.json"))
 
 
 def case_fails():

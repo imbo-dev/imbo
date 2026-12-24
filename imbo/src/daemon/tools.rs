@@ -241,13 +241,14 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
     let had = home.tools();
     let windows = adapters::windows();
     let look = |a: &'static dyn Adapter| {
-        let (mut name, mut unsupported, mut needs_cli) = (a.name(), None, None);
+        let (mut name, mut unsupported, mut needs_cli) = (a.listed(), None, None);
         match a.find() {
             Install::Found(_) => {}
             Install::Missing => return None,
             Install::Unsupported(why) => unsupported = Some(why),
             Install::NeedsCli { app, cli } => (name, needs_cli) = (app, Some(cli.into())),
         }
+        let app = a.app().or(needs_cli.as_ref().map(|_| name));
         let had = had.iter().any(|t| t == a.id());
         let known = open.get(a.id()).map_or(&[][..], Vec::as_slice);
         let mut tool = LocalTool {
@@ -258,7 +259,8 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
             connected: had,
             unsupported,
             changes: a.changes().into_iter().map(shown).collect(),
-            app_only: a.app_only() || needs_cli.is_some(),
+            app_only: app.is_some(),
+            app: app.map(Into::into),
             needs_cli,
             homes: vec![],
         };

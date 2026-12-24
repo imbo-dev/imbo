@@ -591,8 +591,13 @@ impl Adapter for Claude {
         bin.map_or(Install::Missing, Install::Found)
     }
 
-    fn app_only(&self) -> bool {
-        crate::paths::which("claude").is_none() && in_apps(&user_home()).is_some()
+    fn app(&self) -> Option<&'static str> {
+        let on_path = crate::paths::which("claude").is_some();
+        let bin = in_apps(&user_home()).filter(|_| !on_path)?;
+        let editor = EDITORS
+            .iter()
+            .find(|(dir, _)| bin.starts_with(user_home().join(dir)));
+        Some(editor.map_or("Claude", |(_, name)| name))
     }
 
     fn processes(&self) -> &'static [&'static str] {
@@ -1186,7 +1191,12 @@ const APPS: [&str; 4] = [
     ".config/Claude",
     ".config/Claude-3p",
 ];
-const EDITORS: [&str; 4] = [".vscode", ".vscode-insiders", ".cursor", ".windsurf"];
+const EDITORS: [(&str, &str); 4] = [
+    (".vscode", "VS Code"),
+    (".vscode-insiders", "VS Code"),
+    (".cursor", "Cursor"),
+    (".windsurf", "Windsurf"),
+];
 
 /// The newest Claude Code that Apps bring along. An update puts it in
 /// another folder and takes the old one away, so the path isn't kept.
@@ -1211,7 +1221,7 @@ fn in_apps(home: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for editor in EDITORS {
+    for (editor, _) in EDITORS {
         for (name, dir) in inside(home.join(editor).join("extensions")) {
             let of = name.strip_prefix("anthropic.claude-code-");
             if let Some(v) = of.and_then(version) {

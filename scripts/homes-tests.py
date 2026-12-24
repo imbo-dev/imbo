@@ -4,7 +4,7 @@ real Codex against the local server: the daemon finds every one, connects them
 one at a time, and disconnects one without touching the others.
 
     . crates/scripts/local-env.sh
-    python3 crates/scripts/homes-tests.py <RUN-ID> [claude codex update]
+    python3 crates/scripts/homes-tests.py <RUN-ID> [claude codex update setup]
 
 As undo-tests.py, whose windows and layout this uses: `claude` and `codex` are
 the first on PATH, nothing is said in the windows and no model answers. The
@@ -64,13 +64,20 @@ def homes(tool="claude-code", quick=True):
     return {h["path"]: h for h in found(tool, quick)["homes"]}
 
 
+def connected():
+    try:
+        return desk(op="status")["connected"]
+    except OSError:  # Its socket isn't there yet.
+        return False
+
+
 def restart(shell="/bin/sh"):
     """bob's daemon as the desktop App starts it: with the person's home, and no directory named."""
     pid = int(open(f"{L}/bob/daemon.pid").read())
     os.kill(pid, signal.SIGTERM)
     until(lambda: subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode, 10)
     subprocess.run(["sh", P.ENV, "daemon", "bob"], check=True, env={k: v for k, v in U.ENV.items() if k != "IMBO_HOME"} | {"SHELL": shell})
-    until(lambda: desk(op="status")["connected"], 15)
+    until(connected, 15)
 
 
 def online(i):
@@ -230,6 +237,22 @@ def case_update():
     now = {n: next(v[0]["version"] for p, v in json.load(open(f"{CC[n]}/plugins/installed_plugins.json"))["plugins"].items() if p.startswith("imbo@")) for n in old}
     ok("升级时接过的两个目录都重接，插件都换成新的", code == 0 and all(f"reconnected in {short(CC[n])}" in out for n in old) and "0.0.1" not in now.values(), (out, now))
     ok("没接的还是没接", {k for k, h in homes().items() if h.get("connected")} == {short(CC[n]) for n in old}, homes())
+
+
+def case_setup():
+    P.up("alice:bob")
+    os.makedirs(f"{H}/.claude-profiles")
+    os.makedirs(f"{H}/elsewhere")
+    U.lay()
+    restart()
+    on = lambda: {k for k, h in homes().items() if h.get("connected")}
+    more = [short(CC[n]) for n in ("独立", "半链接")]
+    code, out = U.run(P.IMBO, "setup")
+    ok("只接默认的，说还有哪几个文件夹、怎么一起接", code == 0 and on() == {"~/.claude"} and "keeps settings in 2 more folders" in out and all(d in out for d in more) and "--all-folders" in out, (on(), out))
+    code, out = U.run(P.IMBO, "setup", "--all-folders")
+    ok("带 --all-folders 全接上，一个个写", code == 0 and on() == {"~/.claude", *more} and all(f"connected in {d}" in out for d in more), (on(), out))
+    code, out = U.run(P.IMBO, "setup")
+    ok("再跑一次，接过的都还接着，也不再提", code == 0 and on() == {"~/.claude", *more} and "more folder" not in out, (on(), out))
 
 
 def main():

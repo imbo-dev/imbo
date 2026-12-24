@@ -171,14 +171,22 @@ impl Adapter for Copilot {
         }
     }
 
-    fn app_only(&self) -> bool {
-        matches!(cli(), Install::Missing)
+    fn listed(&self) -> &'static str {
+        match in_vs_code("/".as_ref(), &user_home()) {
+            Install::Found(_) => "GitHub Copilot",
+            _ => self.name(),
+        }
+    }
+
+    fn app(&self) -> Option<&'static str> {
+        let here = !matches!(in_vs_code("/".as_ref(), &user_home()), Install::Missing);
+        (here && matches!(cli(), Install::Missing)).then_some("VS Code")
     }
 
     fn allow_in(&self) -> Vec<String> {
         let vs_code = in_vs_code("/".as_ref(), &user_home());
         let mut asks = vec![];
-        if !self.app_only() {
+        if self.app().is_none() {
             asks.push("Copilot CLI".into());
         }
         if matches!(vs_code, Install::Found(_)) {
@@ -192,7 +200,7 @@ impl Adapter for Copilot {
     }
 
     fn more(&self, _home: &Home) -> Option<More> {
-        (!self.app_only() && !experimental(&settings())).then(|| More {
+        (self.app().is_none() && !experimental(&settings())).then(|| More {
             question: "Turn on GitHub Copilot CLI's experimental mode? Imbo runs in it as an extension. It also turns on what else GitHub is still trying out, such as cloud sessions, on-device models, MCP Apps and password prompts".into(),
             change: (settings(), "experimental: true".into()),
             optional: false,
@@ -202,7 +210,7 @@ impl Adapter for Copilot {
 
     fn changes(&self) -> Vec<Change> {
         let mut all = vec![(extension_dir(), "extension imbo".into())];
-        if !self.app_only() {
+        if self.app().is_none() {
             all.push((settings(), "experimental: true".into()));
         }
         all
@@ -216,7 +224,7 @@ impl Adapter for Copilot {
             &extension(include_str!("copilot.mjs"), home, self.id()),
         )
         .map_err(|e| format!("Couldn't write {} ({e})", tilde(&path)))?;
-        let cli = !self.app_only();
+        let cli = self.app().is_none();
         if cli {
             turn_on(&settings(), &saved(home))?;
         }

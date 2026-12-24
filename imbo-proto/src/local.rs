@@ -424,6 +424,9 @@ pub struct LocalTool {
     /// Its App is here and its command isn't.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_only: bool,
+    /// The App with `app_only`, as people know it: `VS Code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// Imbo can't connect that App; it can the tool's command, which this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_cli: Option<String>,

@@ -755,9 +755,16 @@ pub trait Adapter: Send + Sync {
     /// The tool's command or app; `imbo setup` connects only tools found.
     fn find(&self) -> Install;
 
-    /// Whether its App is here and its command isn't: the App brings one.
-    fn app_only(&self) -> bool {
-        false
+    /// The name in the list of tools on this computer, where what is here can
+    /// be more than its command.
+    fn listed(&self) -> &'static str {
+        self.name()
+    }
+
+    /// The App that brings its command along, by name, when that isn't here
+    /// by itself.
+    fn app(&self) -> Option<&'static str> {
+        None
     }
 
     /// The programs that ask whether to allow Imbo the first time a session
