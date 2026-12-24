@@ -1560,6 +1560,29 @@ mod tests {
     }
 
     #[test]
+    fn codex_that_has_never_run_connects() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Like Codex, it refuses a `CODEX_HOME` that isn't there.
+        let codex = tmp.join("codex");
+        let script = r#"#!/bin/sh
+[ -d "$CODEX_HOME" ] || { echo "CODEX_HOME: path does not exist" >&2; exit 1; }
+[ "$2" = remove ] || printf '[mcp_servers.imbo]\ncommand = "imbo"\n' > "$CODEX_HOME/config.toml"
+"#;
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, PermissionsExt::from_mode(0o700)).unwrap();
+        let home = Home {
+            dir: tmp.join("imbo"),
+        };
+        let dir = tmp.join(".codex");
+        assert_eq!(add_server(&home, &codex, &dir), Ok(()));
+        let config = std::fs::read_to_string(dir.join(CONFIG)).unwrap();
+        assert!(config.contains("tool_timeout_sec"), "{config}");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn a_draft_is_told_from_what_stopped_it() {
         use std::os::unix::process::ExitStatusExt;
         let read = |code: i32, lines: &[Value], stderr: &str| {
