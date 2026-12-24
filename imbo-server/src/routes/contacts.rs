@@ -1010,8 +1010,14 @@ struct SharedSessionRow {
 }
 
 /// What `peer` sees of my sessions (API-081); every chosen session, however
-/// long it has been offline.
-async fn share_view(db: &mut sqlx::PgConnection, me: i32, peer: i32) -> ApiResult<ShareResponse> {
+/// long it has been offline. A client that doesn't know `folders` gets the
+/// sessions in the shared ones as if each was chosen, as many as it may save.
+async fn share_view(
+    db: &mut sqlx::PgConnection,
+    me: i32,
+    peer: i32,
+    folders: bool,
+) -> ApiResult<ShareResponse> {
     let share: Option<String> =
         sqlx::query_scalar("SELECT share FROM contacts WHERE account_id = $1 AND peer_id = $2")
             .bind(me)
@@ -1034,12 +1040,21 @@ async fn share_view(db: &mut sqlx::PgConnection, me: i32, peer: i32) -> ApiResul
     .await?;
     let sessions: Vec<SharedSessionRow> = sqlx::query_as(
         "SELECT ag.id, ag.short_id, coalesce(ag.custom_title, ag.title) AS title, ag.tool, ag.avatar, ag.project_key, ag.project_name, ag.device_id, ag.online
-         FROM contact_shares cs JOIN agents ag ON ag.id = cs.agent_id
-         WHERE cs.account_id = $1 AND cs.peer_id = $2
+         FROM agents ag
+         WHERE ag.id IN (
+           SELECT agent_id FROM contact_shares WHERE account_id = $1 AND peer_id = $2
+           UNION
+           (SELECT a.id FROM contact_projects p
+            JOIN agents a ON a.device_id = p.device_id AND a.project_key = p.project_key
+            WHERE p.account_id = $1 AND p.peer_id = $2
+              AND (a.online OR a.last_online_at > now() - interval '7 days')
+            ORDER BY a.online DESC, a.last_online_at DESC
+            LIMIT (SELECT greatest(0, $3 - count(*)) FROM contact_shares WHERE account_id = $1 AND peer_id = $2)))
          ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST, ag.id",
     )
     .bind(me)
     .bind(peer)
+    .bind(if folders { 0 } else { MAX_SHARED as i64 })
     .fetch_all(&mut *db)
     .await?;
     let projects: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
@@ -1086,7 +1101,9 @@ pub async fn get_share(
     Path(peer): Path<i32>,
 ) -> ApiResult<Json<ShareResponse>> {
     let mut conn = st.db.acquire().await?;
-    Ok(Json(share_view(&mut conn, c.account_id, peer).await?))
+    Ok(Json(
+        share_view(&mut conn, c.account_id, peer, c.channels).await?,
+    ))
 }
 
 /// API-082: replaces the whole setting for one contact. Only the person lets
@@ -1243,7 +1260,7 @@ pub async fn set_share(
     .bind(&sessions)
     .execute(&mut *tx)
     .await?;
-    let view = share_view(&mut tx, c.account_id, peer).await;
+    let view = share_view(&mut tx, c.account_id, peer, c.channels).await;
     tx.commit().await?;
     info!(
         account = c.account_id,
