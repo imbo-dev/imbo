@@ -134,8 +134,14 @@ impl Home {
     /// When this account last signed out at this computer itself, in
     /// milliseconds. The desktop App's sign-in ends with this computer's and
     /// the server doesn't say why; by this it knows to keep the messages.
-    fn signed_out_path(&self, account: i32) -> PathBuf {
-        self.state().join(format!("signed-out-{account}"))
+    /// Next to the messages too, as `imbo uninstall` says how to delete this
+    /// folder, which may be done before that App is opened again.
+    fn signed_out_paths(&self, user: &Path, account: i32) -> Vec<PathBuf> {
+        let app = user.join("Library/Application Support/Imbo");
+        let app = (self.dir == user.join(".imbo") && app.is_dir()).then_some(app);
+        let folders = [Some(self.state()), app].into_iter().flatten();
+        let name = format!("signed-out-{account}");
+        folders.map(|f| f.join(&name)).collect()
     }
 
     /// Sign `account` out here with `call`, which tells the server. The note
@@ -146,13 +152,17 @@ impl Home {
         account: i32,
         call: impl Future<Output = Result<T, Problem>>,
     ) -> Result<T, Problem> {
-        let path = self.signed_out_path(account);
+        let paths = self.signed_out_paths(&user_home(), account);
         let now = chrono::Utc::now().timestamp_millis().to_string();
         let _ = self.ensure();
-        let _ = write_private(&path, now.as_bytes());
+        for path in &paths {
+            let _ = write_private(path, now.as_bytes());
+        }
         let done = call.await;
         if done.is_err() {
-            let _ = std::fs::remove_file(path);
+            for path in &paths {
+                let _ = std::fs::remove_file(path);
+            }
         }
         done
     }
@@ -349,6 +359,22 @@ mod tests {
             assert!(!note.exists());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_note_is_next_to_the_messages_too_once_the_app_was_there() {
+        let user = std::env::temp_dir().join(format!("imbo-left-app-{}", std::process::id()));
+        let app = user.join("Library/Application Support/Imbo");
+        let home = |dir: &str| super::Home {
+            dir: user.join(dir),
+        };
+        let paths = |dir| home(dir).signed_out_paths(&user, 7);
+        let own = user.join(".imbo/state/signed-out-7");
+        assert_eq!(paths(".imbo"), std::slice::from_ref(&own));
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(paths(".imbo"), [own, app.join("signed-out-7")]);
+        assert_eq!(paths("tmp"), [user.join("tmp/state/signed-out-7")]);
+        std::fs::remove_dir_all(user).unwrap();
     }
 
     #[test]
