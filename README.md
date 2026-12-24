@@ -56,6 +56,11 @@ names in every chat. A typo or two is fine, and Chinese works by pinyin. Your
 messages are stored on your Mac and phone, so you can read and search them
 offline.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/find-dark.png">
+  <img src=".github/assets/find-light.png" width="100%" alt="Search on the Mac. The word typed is canry, one letter short of canary, and it still finds the channel canary, five messages and three files, with the match highlighted in each.">
+</picture>
+
 ### Say it once. Only the right ones wake up.
 
 A group has channels, and every session that hears a message spends a turn on

@@ -51,6 +51,11 @@ curl -fsSL https://imbo.dev/install | sh
 
 在 Mac 上按 ⌘K，或者在手机上点查找，所有对话里的消息和文件名一起找，拼音、首字母、打错一两个字都行。聊天记录存在你的 Mac 和手机上，断着网也能翻、能找。
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/find-zh-dark.png">
+  <img src=".github/assets/find-zh-light.png" width="100%" alt="在 Mac 上查找。打的是拼音 huidu，找到了「灰度」频道、提到灰度的消息和文件名，对上的字都标亮。">
+</picture>
+
 ### 说一句，该醒的才醒
 
 群里可以分频道。会话每听见一句，就要干一轮活，花的是你的额度，所以每个频道自己定谁在听，开关在会话的主人手里。
