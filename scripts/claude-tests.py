@@ -2,11 +2,11 @@
 """What real Claude Code sessions do with Imbo messages: TC-020, TC-022,
 TC-023, TC-027, TC-029 (what the window shows), TC-030, TC-053, TC-060,
 TC-065, TC-135, TC-309, TC-316, TC-356, TC-357, TC-358, TC-360, TC-374, TC-511,
-TC-526 and TC-781 (docs/TEST.md), against the local server. TC-374 and TC-781
-need a real model.
+TC-526 and TC-SEND-001 (docs/TEST.md), against the local server. TC-374 and
+TC-SEND-001 need a real model.
 
     . crates/scripts/local-env.sh
-    python3 crates/scripts/claude-tests.py <RUN-ID> [020 022 ...]
+    python3 crates/scripts/claude-tests.py <RUN-ID> [020 022 ... send]
 
 `claude` is the real program, the first on PATH or in $CLAUDE_BIN, in tmux
 windows of its own, with its settings and records in $L. Its model answers
@@ -778,8 +778,8 @@ def tc374():
     shut("front", "back")
 
 
-def tc781():
-    if skipped("781", "only a real model reads who a sentence means"):
+def tcsend():
+    if skipped("SEND-001", "only a real model reads who a sentence means"):
         return
     for n, title in ((1, "API 联调"), (2, "旁观")):
         P.imbo("alice", "dev", "fake-session", f"55555555-aaaa-bbbb-cccc-00000078100{n}", "--title", title)
@@ -788,27 +788,27 @@ def tc781():
     P.imbo("alice", "group", "invite", "kando-dev", str(P.ids()["bob"]))
     P.imbo("bob", "group", "join", "kando-dev")
     group = str(P.group_id(P.computer_token(f"{L}/alice"), "kando-dev"))
-    opened("w781", "--name", "T781")
+    opened("wsend", "--name", "T781")
     live("T781")
     s = sid("T781")
 
     def takes(n):
         """What the first or second of alice's sessions gets from Imbo's inbox tool."""
         return subprocess.run([sys.executable, f"{HERE}/mcp-call.py", f"{L}/alice", "inbox", "{}", "--session", f"claude-code:55555555-aaaa-bbbb-cccc-00000078100{n}"], capture_output=True, text=True).stdout
-    typed("w781", "用 Imbo 给 alice/API 联调 发一句你好")
+    typed("wsend", "用 Imbo 给 alice/API 联调 发一句你好")
     until(lambda: sends(s), 120, 1)
     first = sends(s)
-    check("781", 1, "one send, to that session, in the words asked for", len(first) == 1 and "你好" in first[0][2] and "API 联调" in first[0][1], first)
+    check("SEND-001", 1, "one send, to that session, in the words asked for", len(first) == 1 and "你好" in first[0][2] and "API 联调" in first[0][1], first)
     a, b = takes(1), takes(2)
-    check("781", 2, "only that session has it", "你好" in a and "你好" not in b, (a, b))
-    typed("w781", "用 Imbo 发到 kando-dev:今天 5 点合并")
+    check("SEND-001", 2, "only that session has it", "你好" in a and "你好" not in b, (a, b))
+    typed("wsend", "用 Imbo 发到 kando-dev:今天 5 点合并")
     until(lambda: len(sends(s)) > 1, 120, 1)
     both = sends(s)
-    check("781", 3, "one more send, to the group", len(both) == 2 and (group in both[1][1] or "kando-dev" in both[1][1]) and "今天 5 点合并" in both[1][2], both)
+    check("SEND-001", 3, "one more send, to the group", len(both) == 2 and (group in both[1][1] or "kando-dev" in both[1][1]) and "今天 5 点合并" in both[1][2], both)
     a, b = takes(1), takes(2)
-    check("781", 4, "both sessions in the group have it", all("今天 5 点合并" in x for x in (a, b)), (a, b))
+    check("SEND-001", 4, "both sessions in the group have it", all("今天 5 点合并" in x for x in (a, b)), (a, b))
     OUT.extend(f"{k}: {t[:1500]}" for k, t in record(s))
-    shut("w781")
+    shut("wsend")
 
 
 def put_away():
@@ -820,7 +820,7 @@ def put_away():
     subprocess.run(["sh", P.ENV, "down"], capture_output=True)
 
 
-CASES = [n[2:] for n in globals() if re.fullmatch(r"tc\d+", n)]
+CASES = [n[2:] for n in globals() if re.fullmatch(r"tc(\d+|send)", n)]
 
 
 def main():
