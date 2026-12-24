@@ -264,23 +264,21 @@ def tc043():
 
     until(lambda: len(online()) == 30, 40)
     answered = [c.stdout.readline().strip() for c in calls]
-    rows = [l.split(None, 3) for l in subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,rss=,args="], capture_output=True, text=True, errors="replace").stdout.splitlines()]
-    pids = {str(c.pid) for c in calls}
-    tools = [int(r[2]) for r in rows if r[1] in pids and r[3] == f"{RELEASE} mcp"]
-    own = next((int(r[2]) for r in rows if r[0] == str(daemon.pid)), 0)
-    total = (sum(tools) + own) * 1024 / 1e6
-    # RSS counts the program's own pages once for each of the 31 processes. What
-    # they really take is each one's private memory: `footprint`, or PSS on Linux.
-    pids = [r[0] for r in rows if r[1] in pids and r[3] == f"{RELEASE} mcp"] + [str(daemon.pid)]
+    rows = [l.split(None, 2) for l in subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout.splitlines()]
+    callers = {str(c.pid) for c in calls}
+    tools = [r[0] for r in rows if r[1] in callers and r[2] == f"{RELEASE} mcp"]
+    # RSS would count the program's own pages once for each of the 31 processes.
     if sys.platform == "linux":
-        real = sum(int(re.search(r"(?m)^Pss:\s+(\d+)", text(f"/proc/{p}/smaps_rollup")).group(1)) for p in pids)
+        kb = lambda p: int(re.search(r"(?m)^Pss:\s+(\d+)", text(f"/proc/{p}/smaps_rollup")).group(1))  # noqa: E731
     else:
-        said = subprocess.run(["footprint", *pids], capture_output=True, text=True).stdout
-        real = sum(int(n) * (1024 if u == "MB" else 1) for n, u in re.findall(r"phys_footprint: (\d+) (KB|MB)", said))
-    shared = f";各进程自己占的合计 {real * 1024 / 1e6:.0f} MB"
-    check("043", 1, "30 个会话的常驻内存", len(online()) == len(tools) == 30 and own and total <= 200,
-          f"登记 {len(online())} 个;imbo mcp {len(tools)} 个 {sum(tools)} KB（每个 {min(tools, default=0)}～{max(tools, default=0)}）"
-          f" + 常驻程序 {own} KB = {total:.0f} MB{shared};inbox 都答了 {sorted(set(answered))};{sys.platform}")
+        def kb(p):
+            n, unit = re.search(r"phys_footprint: (\d+) (KB|MB)", subprocess.run(["footprint", p], capture_output=True, text=True).stdout).groups()
+            return int(n) * (1024 if unit == "MB" else 1)
+    each, own = [kb(p) for p in tools], kb(str(daemon.pid))
+    total = (sum(each) + own) * 1024 / 1e6
+    check("043", 1, "30 个会话占的内存", len(online()) == len(tools) == 30 and total <= 200,
+          f"登记 {len(online())} 个;imbo mcp {len(tools)} 个 {sum(each)} KB（每个 {min(each, default=0)}～{max(each, default=0)}）"
+          f" + 常驻程序 {own} KB = {total:.0f} MB;inbox 都答了 {sorted(set(answered))};{sys.platform}")
     for c in calls:
         c.terminate()
         c.wait()
