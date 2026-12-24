@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 
-use crate::paths::{Home, exe};
+use crate::paths::{Home, exe, tilde};
 use crate::ui;
 
 const DEFAULT_BASE: &str = "https://github.com/imbo-dev/imbo/releases/latest/download";
@@ -155,14 +155,10 @@ fn platform() -> anyhow::Result<String> {
 }
 
 /// Download, check and unpack the package; returns the new program's path.
-fn download(base: &str, tmp: &Path) -> anyhow::Result<PathBuf> {
+fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
     let pkg = format!("imbo-{}.tar.gz", platform()?);
-    let pkg_path = tmp.join(&pkg);
-    curl(
-        &["-o", &pkg_path.to_string_lossy(), &format!("{base}/{pkg}")],
-        RETRIES,
-    )
-    .with_context(|| format!("download {base}/{pkg}"))?;
+    let packed = curl(&[&format!("{base}/{pkg}")], RETRIES)
+        .with_context(|| format!("download {base}/{pkg}"))?;
     let sums = curl(&[&format!("{base}/checksums.txt")], RETRIES)
         .with_context(|| format!("download {base}/checksums.txt"))?;
     let sums = String::from_utf8_lossy(&sums);
@@ -171,19 +167,29 @@ fn download(base: &str, tmp: &Path) -> anyhow::Result<PathBuf> {
         .find_map(|l| l.strip_suffix(&format!(" {pkg}")))
         .map(|h| h.trim().to_string())
         .with_context(|| format!("checksum mismatch: {pkg} is not listed in checksums.txt"))?;
-    let got = hex::encode(Sha256::digest(std::fs::read(&pkg_path)?));
+    let got = hex::encode(Sha256::digest(&packed));
     if want != got {
         bail!("checksum mismatch for {pkg} (expected {want}, got {got})");
     }
-    let st = Command::new("tar")
+    let at = into.join(&pkg);
+    std::fs::write(&at, packed).with_context(|| format!("write {}", tilde(&at)))?;
+    let out = Command::new("tar")
         .arg("-xzf")
-        .arg(&pkg_path)
+        .arg(&at)
         .arg("-C")
-        .arg(tmp)
-        .status()
+        .arg(into)
+        .output()
         .context("run tar")?;
-    let bin = tmp.join("imbo");
-    if !st.success() || !bin.is_file() {
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "unpack {}: {}",
+            tilde(&at),
+            why.lines().next().unwrap_or("tar failed")
+        );
+    }
+    let bin = into.join("imbo");
+    if !bin.is_file() {
         bail!("the package has no imbo program");
     }
     Ok(bin)
@@ -203,22 +209,42 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("{} doesn't run on this computer", bin.display()))
 }
 
+/// What is being put in place of a program is next to it under this name.
+const STAGED: &str = ".imbo-update-";
+
 /// Put `new` in place of `target`: copied next to it, then renamed over it.
 /// Only its content: a copy would take along macOS's mark of a download.
 pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let staged = target.with_file_name(format!(".imbo-update-{}", std::process::id()));
+    let staged = target.with_file_name(format!("{STAGED}{}", std::process::id()));
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
     std::fs::read(new)
         .and_then(|program| std::fs::write(&staged, program))
-        .with_context(|| format!("write {}", staged.display()))?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&staged, target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staged);
-    })?;
-    Ok(())
+        .and_then(|()| {
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&staged, target)
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+        .with_context(|| format!("write {}", tilde(target)))
+}
+
+/// A folder for the new program, next to `target`: whether that can be
+/// replaced shows before downloading, and the one for temporary files may be
+/// full or let nothing run. What an update that broke off left is cleared away.
+fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    let there = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for old in there.filter(|f| f.file_name().to_string_lossy().starts_with(STAGED)) {
+        let _ = std::fs::remove_file(old.path());
+        let _ = std::fs::remove_dir_all(old.path());
+    }
+    let new = target.with_file_name(format!("{STAGED}{}.new", std::process::id()));
+    std::fs::create_dir(&new).with_context(|| format!("write in {}", tilde(dir)))?;
+    Ok(new)
 }
 
 /// `imbo update`.
@@ -233,8 +259,7 @@ pub async fn update() -> anyhow::Result<()> {
     // Asked now: once the file is replaced, Linux says it is deleted.
     let me = exe();
     let target = me.canonicalize().unwrap_or_else(|_| me.clone());
-    let tmp = std::env::temp_dir().join(format!("imbo-update.{}", std::process::id()));
-    std::fs::create_dir_all(&tmp)?;
+    let tmp = workshop(&target).map_err(|e| failed(&e))?;
     eprintln!(
         "{}",
         ui::dim(format!("downloading imbo {latest} from {base}"))
@@ -249,7 +274,7 @@ pub async fn update() -> anyhow::Result<()> {
     ui::ok_line(&format!(
         "Updated imbo {} → {got}  {}",
         crate::VERSION,
-        ui::dim(crate::paths::tilde(&me))
+        ui::dim(tilde(&me))
     ));
     // The new program restarts the daemon and reconnects the tools (ADR-026).
     // Started by the path the user ran, so the configs keep pointing there.
