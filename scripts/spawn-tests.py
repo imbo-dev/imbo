@@ -270,9 +270,9 @@ def call(method, path, body=None, bearer=None):
     return r.status, (json.loads(raw) if raw else None), None
 
 
-def computer(token):
+def computer(token, most=15):
     """The one that is there."""
-    return until(lambda: next((d for d in call("GET", "/v1/devices", bearer=token)[1]["devices"] if d["online"]), None), 15)
+    return until(lambda: next((d for d in call("GET", "/v1/devices", bearer=token)[1]["devices"] if d["online"]), None), most)
 
 
 def look(token, device=None, **what):

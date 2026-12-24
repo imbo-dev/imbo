@@ -599,7 +599,9 @@ def part_asks():
             elif m == "deaf":
                 time.sleep(16)
             t = time.time()
-            s, r = S.opens(app, f"{m} hi", folder=f"{S.H}/code/shop")
+            # Cut 0.5 seconds ago for 10, `flap` lets the computer back on its
+            # try 15.5 seconds after the cut.
+            s, r = S.opens(app, f"{m} hi", S.computer(app, 25)["id"], folder=f"{S.H}/code/shop")
             v = S.done(app, r["id"], 120) if s < 300 else r
             took = time.time() - t
             ok(f"{m}: a session opened from the phone: {how[0]}", s < 300 and S.how(v) == how and took < most, f"{took:.1f}s {s} {S.how(v) if s < 300 else r}")

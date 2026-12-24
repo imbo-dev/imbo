@@ -407,8 +407,10 @@ def tc016():
         time.sleep(8)
         World.down = False
         C.until(lambda: any(c == 200 for _, c, _ in told(id)), 60)
-        calls = J.req("GET", f"/v1/programs/jobs/{id}", APP["bob"])[1]["job"]["calls"]
-        t = told(id)
+        read = lambda: J.req("GET", f"/v1/programs/jobs/{id}", APP["bob"])[1]["job"]["calls"]
+        # The server notes the answer just after it gets it.
+        C.until(lambda: read()[-1]["state"] == "delivered", 10)
+        calls, t = read(), told(id)
         check("016", 9, "the program's address was down: it is told again until it answers", t and t[-1][1:] == (200, "job.done") and len(t) > 1 and calls[-1]["state"] == "delivered", ([x[1:] for x in t], calls))
     with ThreadPoolExecutor(7) as ex:
         for f in [ex.submit(f) for f in (cancel, timeout, closed, same, misfit, patience, address)]:
