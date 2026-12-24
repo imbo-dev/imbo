@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use imbo_proto::frames::ClientFrame;
 use imbo_proto::local::{
@@ -24,6 +25,9 @@ type Open = HashMap<String, Vec<String>>;
 /// One tool is connected or disconnected at a time: some of them change the
 /// same file.
 static ONE: Mutex<()> = Mutex::const_new(());
+
+/// Windows that load Imbo by themselves were seen to in 1.7 to 3 s.
+const LOADED_WITHIN: Duration = Duration::from_secs(5);
 
 /// `quick` looks only in the folders known so far.
 pub async fn find(d: &D, quick: bool) -> Vec<LocalTool> {
@@ -47,7 +51,7 @@ pub async fn connect(
     more: Option<bool>,
 ) -> ToolConnected {
     let _one = ONE.lock().await;
-    let (home, open) = (d.home.clone(), known(d));
+    let (home, me) = (d.home.clone(), d.clone());
     let how = spawn_blocking(move || {
         let dirs = match (a.homes(), at) {
             (Some(h), Some(at)) => {
@@ -67,7 +71,13 @@ pub async fn connect(
         let mut how = connect_one(&home, a, &dirs, more);
         if let ToolConnected::Connected { reopen, .. } = &mut how {
             homes::chose(&home, a.id());
-            *reopen = unseen(a, dirs.first(), open.get(a.id()));
+            let still = || unseen(a, dirs.first(), known(&me).get(a.id()));
+            let end = Instant::now() + LOADED_WITHIN;
+            *reopen = still();
+            while *reopen && a.loads_itself() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(200));
+                *reopen = still();
+            }
         }
         how
     })

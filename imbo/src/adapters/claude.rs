@@ -424,6 +424,10 @@ impl Adapter for Claude {
         true
     }
 
+    fn loads_itself(&self) -> bool {
+        true
+    }
+
     /// Told to stop, Claude Code tidies up and prints how to come back.
     fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
         Box::pin(async move {

@@ -127,7 +127,7 @@ def case_claude():
     ok("没接以前也数得出各开着几个窗口", all(up) and {k: h["sessions"] for k, h in t.items() if h["sessions"]} == {"~/.claude": 1, path["半链接"]: 2} and found("claude-code")["sessions"] == 3, (up, t))
 
     r = {n: desk(op="connect_tool", tool="claude-code", home=path[n]) for n in CC if n != "整个是链接"}
-    ok("一个个接，都接上；开着窗口的说要重开", r == {n: {"state": "connected"} | ({"reopen": True} if n in ("默认", "半链接") else {}) for n in r}, r)
+    ok("一个个接，都接上；开着的窗口自己认上了，不说要重开", r == {n: {"state": "connected"} for n in r} and all(map(online, range(3))), r)
     b = desk(op="connect_tool", tool="claude-code", home=short(broken))
     ok("写坏的接不上，说原因，文件没动", b["state"] == "failed" and "(not valid JSON" in b["why"] and text(f"{broken}/settings.json") == '{"model": "x",}', b)
     t = homes()

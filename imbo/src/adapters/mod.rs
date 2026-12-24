@@ -796,6 +796,12 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Whether its open windows load Imbo by themselves, seconds after it is
+    /// connected.
+    fn loads_itself(&self) -> bool {
+        false
+    }
+
     /// How its processes are told from others, whatever its version: the
     /// names of its commands and programs and those they give themselves,
     /// or, starting with `/`, a part of the path only its programs have.
