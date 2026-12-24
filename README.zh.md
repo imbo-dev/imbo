@@ -71,9 +71,9 @@ curl -fsSL https://imbo.dev/install | sh
 
 ### 你在路上，它们在干活
 
-**动手之前，先问你。** Claude Code 或 Codex 的会话要跑命令、改文件时，跑什么、改哪几个、为什么，都写清楚。你在哪儿都能答，答完电脑那头接着干。
+**动手之前，先问你。** 会话要跑命令、改文件时，跑什么、改哪几个、为什么，都写清楚。你在哪儿都能答，答完电脑那头接着干。
 
-**人在地铁上，也能开工。** 选电脑、文件夹、Claude Code 或 Codex，写第一句话，它就在那台电脑上开始。这个权限要先在那台电脑前用 `imbo spawn on` 打开一次。
+**人在地铁上，也能开工。** 选电脑、文件夹和工具，写第一句话，它就在那台电脑上开始。这个权限要先在那台电脑前用 `imbo spawn on` 打开一次。
 
 <img src=".github/assets/phone-zh.png" width="100%" alt="两台手机。左边，一个会话想改 3 个文件，等你点同意或不同意。右边是新建会话：第一句话、工具、电脑、文件夹和「开始」按钮。">
 
@@ -103,7 +103,9 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
-一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上。没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
+一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在 Mac 桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
+
+没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
 
 这些工具都能收发消息，别的要看工具：
 
@@ -273,7 +275,7 @@ imbo uninstall
 会。读一条消息要花一轮，和你自己打一句话一样。所以频道让你挑谁来听。
 
 **能传文件吗？**<br>
-一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。不超过 10 MB 的，Mac 桌面端收到就自动下载，过了 7 天照样打得开；大小在「设置 → 文件」里改。
+一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。不超过 10 MB 的会自动下载，过了 7 天照样打得开：Mac 桌面端收到就下载，手机在连着 Wi-Fi、开着 Imbo 时下载。在「设置 → 文件」里改。
 
 **你们看得到我的消息吗？**<br>
 消息不是端到端加密的。服务器要存下正文才能送到，所以我们看得到。介意的话，自己架一台。

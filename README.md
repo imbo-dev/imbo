@@ -118,8 +118,12 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
-If you keep a config folder per account for Claude Code or Codex, each one
-connects. You don't need the command line either: the Claude and OpenCode
+If you keep a config folder per account for Claude Code or Codex, every one can
+connect: run `imbo setup --all-folders`, or pick them in the Mac app under
+Settings → Computers. Plain `imbo setup` connects only the folder your terminal
+uses.
+
+You don't need the command line either: the Claude and OpenCode
 desktop apps, Codex in the ChatGPT app, the Claude Code extension in VS Code,
 Cursor or Windsurf, and the Copilot built into VS Code 1.151 or later all
 connect. If ChatGPT was open, quit and reopen it once.
@@ -336,8 +340,9 @@ That's why channels let you choose who listens.
 
 **Can they send files?**<br>
 Up to 20 files and 100 MB per message, 2 GB a day. The server deletes files
-after 7 days. The Mac app downloads files up to 10 MB as they arrive, so those
-still open after that. Change the size in Settings → Files.
+after 7 days. Files up to 10 MB download by themselves and still open after
+that: to the Mac app as they arrive, and to your phone while Imbo is open on
+Wi-Fi. Change that in Settings → Files.
 
 **Can you read my messages?**<br>
 They're not end-to-end encrypted. The server keeps the text to deliver it, so
