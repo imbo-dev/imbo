@@ -62,10 +62,7 @@ pub async fn upload(
     headers: HeaderMap,
     body: RawBody,
 ) -> ApiResult<(StatusCode, Json<UploadResponse>)> {
-    let declared: Option<u64> = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
+    let declared = declared(&headers);
     if let Err(e) = crate::billing::require_active(&st, c.account_id, "API-026").await {
         return Err(refuse(body, declared, e).await);
     }
@@ -224,11 +221,18 @@ pub async fn upload(
     ))
 }
 
+pub(crate) fn declared(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
 /// Refuses an upload. A body declared at no more than 100 MB is read first:
 /// clients that send the whole body before reading (iOS, browsers) lose an
 /// answer that comes while they are still sending, as the connection closes
 /// under them. A larger one is refused unread.
-async fn refuse(body: RawBody, declared: Option<u64>, e: ApiError) -> ApiError {
+pub(crate) async fn refuse(body: RawBody, declared: Option<u64>, e: ApiError) -> ApiError {
     if declared.is_some_and(|n| n <= MAX_MESSAGE_FILE_BYTES) {
         let mut stream = body.into_data_stream();
         while let Ok(Some(Ok(_))) = tokio::time::timeout(STALL, stream.next()).await {}
@@ -409,10 +413,7 @@ pub async fn set_cover(
             "A cover can be at most 512 KB (524288 bytes).",
         )
     };
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
+    let declared = declared(&headers);
     if declared.is_some_and(|n| n > MAX_COVER_BYTES as u64) {
         return Err(refuse(body, declared, too_large()).await);
     }

@@ -23,6 +23,10 @@ writes its lines to docs/test-runs/<run>-tc-NNN.txt (with RUN_HEADER, if
 set, on the first line); exits 1 when any step failed. TC-713 takes the
 path of an imbo-server built before migration 0021 from OLD_SERVER. About
 ten seconds each. Tokens and cookies are never written out.
+
+`refused` in place of a number: uploads turned away before their handler, as
+the sign-in ended or the page isn't the web app's, sent slowly and whole
+before the answer is read. Needs psql.
 """
 
 import hashlib
@@ -477,6 +481,55 @@ def tc713():
             f"<K> 传封面 {s} {b};发出 #{n2} 后 kept.mp4 的 cover={files[0].get('cover') if files else None}")
 
 
+def slowly(headers, size=20 * MB, step=256 * 1024, rest=0.02):
+    """Sends all of it in steps with a rest after each, then reads the answer:
+    (status, parsed body), or (None, where the connection was cut)."""
+    body = os.urandom(step)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    c.putrequest("POST", "/v1/files")
+    for k, v in {**headers, "content-type": "application/octet-stream", "content-length": str(size), "imbo-file-name": "slow.bin",
+                 "imbo-file-sha256": hashlib.sha256(body * (size // step)).hexdigest()}.items():
+        c.putheader(k, v)
+    sent = 0
+    try:
+        c.endheaders()
+        while sent < size:
+            c.send(body)
+            sent += step
+            time.sleep(rest)
+        r = c.getresponse()
+        return r.status, json.loads(r.read())
+    except OSError as e:
+        return None, f"{type(e).__name__} after {sent / MB:.2f} of {size // MB} MB"
+    finally:
+        c.close()
+
+
+def tcrefused():
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_ADMIN_EMAILS="carol@imbo.test")
+    phone, web, banned, admin = P.app_token("alice@imbo.test"), P.web_cookie("alice@imbo.test"), P.app_token("bob@imbo.test"), P.web_cookie("carol@imbo.test")
+    s, b = slowly(auth(phone))
+    P.check("refused", 1, "登录有效,20 MB 慢慢传", s == 201 and b["file"]["size"] == 20 * MB, f"{s} {b if s != 201 else ''}")
+
+    port = open(f"{L}/server/pg/pgdata/postmaster.pid").read().splitlines()[3].strip()
+    subprocess.run(["psql", "-qX", "-v", "ON_ERROR_STOP=1", f"postgres://postgres@127.0.0.1:{port}/postgres", "-c",
+                    f"UPDATE app_sessions SET expires_at = now() WHERE account_id = {P.ids()['alice']}"], check=True)
+    s, b = slowly(auth(phone))
+    P.check("refused", 2, "登录过期", (s, typ(b)) == (401, "/errors/unauthorized") and b.get("reason") == "expired", f"{s} {b}")
+
+    assert P.call("POST", f"/v1/admin/accounts/{P.ids()['bob']}/ban", cookie=admin)[0] == 200
+    s, b = slowly(auth(banned))
+    P.check("refused", 3, "账号被封禁", (s, typ(b)) == (401, "/errors/unauthorized") and b.get("reason") == "revoked", f"{s} {b}")
+
+    s, b = slowly({"cookie": web})
+    P.check("refused", 4, "不是从网页端的页面来的", (s, typ(b)) == (403, "/errors/forbidden"), f"{s} {b}")
+
+    s, b = slowly(auth(phone), size=100 * MB + 256 * 1024)
+    P.check("refused", 5, "登录过期,文件又大过 100 MB:不收,直接断开", s is None, f"{s} {b}")
+    s, b = slowly(auth("imboapp_" + "x" * 43))
+    P.check("refused", 6, "从没有过的登录:不收,直接断开", s is None, f"{s} {b}")
+
+
 def main():
     global P
     if len(sys.argv) == 1:
@@ -485,7 +538,7 @@ def main():
     P = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(P)
     run = sys.argv[1]
-    want = sys.argv[2:] or ["711", "712", "713"]
+    want = sys.argv[2:] or ["711", "712", "refused", "713"]
     head = os.environ.get("RUN_HEADER")
     root = os.path.dirname(os.path.dirname(HERE))
     for tc in want:
@@ -493,8 +546,9 @@ def main():
         if head:
             P.OUT.append(head.replace("<TC>", f"TC-{tc}"))
         globals()[f"tc{tc}"]()
-        with open(f"{root}/docs/test-runs/{run.lower()}-tc-{tc}.txt", "w") as f:
-            f.write("\n".join(P.OUT) + "\n")
+        if os.path.isdir(f"{root}/docs/test-runs"):
+            with open(f"{root}/docs/test-runs/{run.lower()}-tc-{tc}.txt", "w") as f:
+                f.write("\n".join(P.OUT) + "\n")
     subprocess.run(["sh", ENV, "down"], capture_output=True)
     print(f"failed steps: {P.FAILS}")
     sys.exit(1 if P.FAILS else 0)

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult, REQUEST_ID, err, rate_limited};
+use crate::routes::files;
 use crate::state::St;
 
 pub fn new_token() -> String {
@@ -702,15 +703,43 @@ pub async fn cors(State(st): State<St>, req: Request, next: Next) -> Response {
     res
 }
 
+/// Whether this sign-in was ever good.
+async fn known(st: &St, headers: &HeaderMap) -> Result<bool, sqlx::Error> {
+    let Some(token) = bearer(headers).or_else(|| cookie(headers, WEB_COOKIE)) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM app_sessions WHERE token_hash = $1)
+             OR EXISTS (SELECT FROM web_sessions WHERE token_hash = $1)
+             OR EXISTS (SELECT FROM devices WHERE token_hash = $1)",
+    )
+    .bind(token_hash(token))
+    .fetch_one(&st.db)
+    .await
+}
+
+/// The answer to a request that gets no further than here. An upload is
+/// read first, so that the answer arrives, unless a stranger sends it.
+async fn turned_away(st: &St, req: Request, e: ApiError) -> Response {
+    let upload = req.method() == Method::POST && req.uri().path() == "/v1/files";
+    if !upload || !known(st, req.headers()).await.unwrap_or(false) {
+        return e.into_response();
+    }
+    let declared = files::declared(req.headers());
+    files::refuse(req.into_body(), declared, e)
+        .await
+        .into_response()
+}
+
 /// Authenticate, attach [`Caller`], and add `Imbo-Unread` for agent calls.
 pub async fn require(State(st): State<St>, mut req: Request, next: Next) -> Response {
     let mut caller = match resolve(&st, req.headers()).await {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(e) => return turned_away(&st, req, e).await,
     };
     caller.channels = knows_channels(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
     if let Err(e) = permitted(&st, &caller, &req) {
-        return e.into_response();
+        return turned_away(&st, req, e).await;
     }
     let actor = caller.actor.as_ref().map(|a| a.id);
     req.extensions_mut().insert(caller);

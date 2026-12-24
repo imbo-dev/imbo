@@ -6,7 +6,7 @@ mod billing;
 pub mod channels;
 pub(crate) mod contacts;
 mod conversations;
-mod files;
+pub(crate) mod files;
 mod forwards;
 mod groups;
 mod health;
