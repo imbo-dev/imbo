@@ -468,7 +468,7 @@ impl Adapter for Claude {
         if dirs.iter().any(|d| open_in(d, session_id)) {
             return Err(open_elsewhere());
         }
-        let mode = find_in(dirs, session_id).and_then(|(_, t)| transcript_start(&t)?.1);
+        let mode = find_in(dirs, session_id).and_then(|(_, t)| started(&t)?.mode);
         let known = background_id(&folder.config, session_id);
         let args = resuming(session_id, mode, known, plugin_args());
         let claude = claude.to_string_lossy();
@@ -920,15 +920,24 @@ fn find_in(dirs: Vec<PathBuf>, session_id: &str) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// The folder a session started in (the first `cwd` in its transcript) and
-/// its permission mode (the last `permissionMode`).
-fn transcript_start(path: &Path) -> Option<(String, Option<String>)> {
+/// What it takes to go on with a session, from its transcript.
+struct Started {
+    /// The folder it started in: the first `cwd`.
+    cwd: String,
+    /// Its permission mode: the last one.
+    mode: Option<String>,
+    /// What it is called now.
+    name: Option<String>,
+}
+
+fn started(path: &Path) -> Option<Started> {
     let file = std::fs::File::open(path).ok()?;
-    let (mut cwd, mut mode) = (None, None);
+    let (mut cwd, mut mode, mut name) = (None, None, None);
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { break };
-        let wanted =
-            (cwd.is_none() && line.contains("\"cwd\"")) || line.contains("\"permissionMode\"");
+        let wanted = (cwd.is_none() && line.contains("\"cwd\""))
+            || line.contains("\"permissionMode\"")
+            || line.contains("\"agent-name\"");
         if !wanted {
             continue;
         }
@@ -941,8 +950,15 @@ fn transcript_start(path: &Path) -> Option<(String, Option<String>)> {
         if let Some(m) = v.get("permissionMode").and_then(Value::as_str) {
             mode = Some(m.to_string());
         }
+        if v["type"] == "agent-name" {
+            name = v["agentName"].as_str().map(String::from);
+        }
     }
-    Some((cwd?, mode))
+    Some(Started {
+        cwd: cwd?,
+        mode,
+        name: name.filter(|n| !n.trim().is_empty()),
+    })
 }
 
 /// `Adapter::closed`, with the session's record in one of `dirs`.
@@ -1015,7 +1031,7 @@ fn claude_bin() -> Option<PathBuf> {
 pub fn wake(session_id: &str) -> Result<(), String> {
     const NO_RECORD: &str = "No record of this session on this computer.";
     let (dir, transcript) = find_transcript(session_id).ok_or(NO_RECORD)?;
-    let (cwd, mode) = transcript_start(&transcript).ok_or(NO_RECORD)?;
+    let Started { cwd, mode, name } = started(&transcript).ok_or(NO_RECORD)?;
     if !Path::new(&cwd).is_dir() {
         return Err(format!("Its folder {cwd} is gone."));
     }
@@ -1030,6 +1046,9 @@ pub fn wake(session_id: &str) -> Result<(), String> {
         if let Some(m) = mode {
             args.extend(["--permission-mode".into(), m]);
         }
+        // Without it the background service calls the session by its ID,
+        // then by a name of its own making.
+        args.extend(name.map(|n| format!("--name={n}")));
     }
     background(&dir, Path::new(&cwd), &args, session_id).map(|_| ())
 }
@@ -2028,6 +2047,24 @@ mod tests {
         .unwrap();
         assert_eq!(title(4242, &dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_goes_on_where_and_as_what_it_was() {
+        let file = std::env::temp_dir().join(format!("imbo-started-{}", std::process::id()));
+        let lines = [
+            r#"{"type":"agent-name","agentName":"API","sessionId":"s"}"#,
+            r#"{"type":"user","cwd":"/w","permissionMode":"default","agentName":"someone"}"#,
+            r#"{"type":"user","cwd":"/w/sub","permissionMode":"plan","message":"\"agent-name\""}"#,
+            r#"{"type":"agent-name","agentName":"API 联调","sessionId":"s"}"#,
+        ];
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        let s = started(&file).unwrap();
+        let said = (s.cwd.as_str(), s.mode.as_deref(), s.name.as_deref());
+        assert_eq!(said, ("/w", Some("plan"), Some("API 联调")));
+        std::fs::write(&file, lines[1]).unwrap();
+        assert_eq!(started(&file).unwrap().name, None);
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

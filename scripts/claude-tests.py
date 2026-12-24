@@ -672,6 +672,7 @@ def removed(s):
 def tc356():
     web = woken()
     s, a = closed("t356", web)
+    a_id = a["id"]
     check("356", 1, "closed: offline, can be woken", a.get("online") is False and a.get("wakeable") is True and not a.get("wake"), {k: a.get(k) for k in ("online", "wakeable", "wake")})
     c, b = web("POST", f"/v1/agents/{a['id']}/messages", {"body": "T356 reply to me with the word PONG", "client_msg_id": "t356"})
     check("356", 2, "written from the web: pending", c == 201 and b["message"].get("state") == "pending", (c, (b.get("message") or b).get("state")))
@@ -686,6 +687,8 @@ def tc356():
     said = [t for k, t in record(s) if k in ("told", "calls")]
     where = [next((i for i, t in enumerate(said) if w in t), -1) for w in ("HELLO", "T356", '"PONG"')]
     check("356", 5, "the same session went on, in the background, where it was", bg and os.path.realpath(bg[0].get("cwd", "")) == WORK and where == sorted(where) and where[0] >= 0, (bg, where))
+    names = [a.get("title") for a in web("GET", "/v1/agents")[1]["agents"] if a["id"] == a_id]
+    check("356", 6, "it is still called what it was", names == ["t356"], names)
     removed(s)
 
 
