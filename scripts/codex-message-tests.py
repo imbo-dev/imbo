@@ -12,6 +12,7 @@ docs/test-runs/<run>-codex-messages-<case>.txt; exits 1 when any step failed.
 About two minutes.
 """
 
+import glob
 import importlib.util
 import json
 import os
@@ -104,6 +105,11 @@ def begin():
     return Alice()
 
 
+def tmux(*a):
+    env = {**os.environ, "CODEX_HOME": C.CODEX, "TERM": "xterm-256color"}
+    return subprocess.run(["tmux", "-L", f"imbo-cxm-{P.PORT}", *a], capture_output=True, text=True, env=env).stdout
+
+
 def say(session, words):
     """The person types into the session, and its answer ends."""
     C.codex("turn/start", threadId=session, input=[{"type": "text", "text": words, "text_elements": []}])
@@ -147,17 +153,37 @@ def case_closed():
 
 
 def case_alone():
-    """A session that runs without Codex's background server: nothing tells
-    when it closes, so it counts as online for 30 minutes after its last call."""
+    """A window without Codex's background server, as Codex's App is: online
+    while it is open, used Imbo or not, and offline when it closes. A
+    `codex exec` run ends the same way."""
     alice = begin()
+    tmux("new-session", "-d", "-s", "w", "-x", "150", "-y", "50", "-c", C.WORK, "codex", "--no-daemon")
+    ok("开一个不经后台服务的窗口", until(lambda: "for shortcuts" in tmux("capture-pane", "-p", "-t", "w"), 20) is not None)
+    tmux("send-keys", "-t", "w", "-l", "hello-1")
+    time.sleep(0.6)
+    tmux("send-keys", "-t", "w", "Enter")
+    until(lambda: heard("hello-1"), 20)
+    record = max(glob.glob(f"{C.CODEX}/sessions/**/*.jsonl", recursive=True), key=os.path.getmtime)
+    s = re.search(r"([0-9a-f-]{36})\.jsonl$", record)[1]
+    t = until(lambda: alice.online(s), 15)
+    ok("说过一句、没用过 Imbo，对方看到在线", t is not None, f"{t} 秒")
+    alice.send(s, "alone-1")
+    t = until(lambda: heard("alone-1"), 20)
+    ok("发给它的消息进了会话", t is not None and heard("alone-1") == 1, f"{t} 秒，{heard('alone-1')} 次")
+    time.sleep(C.UNLOAD + 6)
+    ok("窗口开着闲了 14 秒，还是在线", alice.online(s) is True, alice.online(s))
+    tmux("kill-session", "-t", "w")
+    t = until(lambda: alice.online(s) is False, 12)
+    ok("关掉窗口，对方看到离线", t is not None, f"{t} 秒")
+    m = alice.send(s, "alone-2")
+    time.sleep(8)
+    ok("之后发的留在服务器，没压进 Codex 的排队表", queued(s) == 0 and not alice.arrived(m), f"排队 {queued(s)} 条")
+
     r = subprocess.run(["codex", "exec", "--skip-git-repo-check", "CALL"], capture_output=True, text=True, cwd=C.WORK,
                        env={**os.environ, "CODEX_HOME": C.CODEX}, stdin=subprocess.DEVNULL, timeout=60)
     s = re.search(r"session id: (\S+)", r.stdout + r.stderr).group(1)
-    ok("不在后台服务上的会话用过 Imbo，对方看到在线", until(lambda: alice.online(s), 15) is not None, alice.online(s))
-    time.sleep(C.UNLOAD + 12)
-    ok("20 秒后还在线", alice.online(s) is True, alice.online(s))
-    alice.send(s, "alone-1")
-    ok("消息交给 codex queue", until(lambda: queued(s) == 1, 15) is not None, f"排队 {queued(s)} 条")
+    t = until(lambda: alice.online(s) is False, 15)
+    ok("codex exec 用过 Imbo，跑完也离线", t is not None, f"{t} 秒，{alice.online(s)}")
 
 
 def main():
@@ -171,6 +197,7 @@ def main():
         try:
             cases[name]()
         except Exception as e:  # noqa: BLE001 - the next case still runs
+            tmux("kill-server")
             ok("没跑完", False, f"{type(e).__name__}: {e} @ line {e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0}")
         if os.path.isdir(where):
             head = os.environ.get("RUN_HEADER")

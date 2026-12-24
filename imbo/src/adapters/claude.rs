@@ -63,6 +63,8 @@ struct Session {
     socket: Option<String>,
     token: Option<String>,
     failures: u32,
+    /// Not listed yet, see [`is_spare`].
+    spare: bool,
 }
 
 /// Liveness and title of a session's Claude Code process.
@@ -131,9 +133,6 @@ impl Adapter for Claude {
     /// Failures in a row are kept while the same process re-registers the
     /// same socket.
     fn register(&self, mut r: Registration) -> Option<Found> {
-        if is_spare(r.pid) {
-            return None;
-        }
         let dir = r
             .config_dir
             .as_ref()
@@ -166,19 +165,21 @@ impl Adapter for Claude {
             }
             _ => 0,
         };
+        let known = map.get(&r.session_id).is_some_and(|s| !s.spare);
         let session = Session {
             pid: r.pid,
+            spare: !known && is_spare(&r.session_id, r.pid, &dir),
             dir,
             socket: r.messaging_socket,
             token: r.messaging_token,
             failures,
         };
-        let f = found(&r.session_id, session.pid, &session.dir);
+        let f = (!session.spare).then(|| found(&r.session_id, session.pid, &session.dir));
         if map.get(&r.session_id).map(|s| &s.dir) != Some(&session.dir) {
             super::remember_dir(DIRS, &r.session_id, &session.dir);
         }
         map.insert(r.session_id, session);
-        Some(f)
+        f
     }
 
     /// A terminal command inside a session that hasn't registered: found
@@ -205,12 +206,14 @@ impl Adapter for Claude {
                         socket: None,
                         token: None,
                         failures: 0,
+                        spare: false,
                     };
                     map.insert(session_id.into(), session);
                 }
             }
         }
-        let s = &map[session_id];
+        let s = map.get_mut(session_id)?;
+        s.spare = false;
         Some(found(session_id, s.pid, &s.dir))
     }
 
@@ -232,7 +235,11 @@ impl Adapter for Claude {
         for (before, now) in switched {
             switch(&mut map, &mut self.moved.lock().unwrap(), &before, &now);
         }
-        let list = map.iter().map(|(id, s)| found(id, s.pid, &s.dir)).collect();
+        for (id, s) in map.iter_mut().filter(|(_, s)| s.spare) {
+            s.spare = is_spare(id, s.pid, &s.dir);
+        }
+        let open = map.iter().filter(|(_, s)| !s.spare);
+        let list = open.map(|(id, s)| found(id, s.pid, &s.dir)).collect();
         Box::pin(std::future::ready(Ok(list)))
     }
 
@@ -900,6 +907,10 @@ struct SessionFile {
     waiting_for: Option<String>,
     /// When `status` last changed, in milliseconds.
     status_updated_at: Option<i64>,
+    /// What started it: `cli`, `claude-desktop…`, `sdk-…`.
+    entrypoint: Option<String>,
+    /// When its person last said something.
+    prompted_at: Option<i64>,
     /// The background service's name for the session.
     job_id: Option<String>,
 }
@@ -1212,13 +1223,27 @@ fn in_apps(home: &Path) -> Option<PathBuf> {
     all.into_iter().max().map(|(_, p)| p)
 }
 
-/// Whether process `pid` is the session Claude's App starts ahead of time,
-/// in a folder of its own that nobody chose.
-fn is_spare(pid: u32) -> bool {
-    let dir = crate::procs::cwd(pid);
-    dir.is_some_and(|d| {
-        d.components()
-            .any(|c| c.as_os_str() == "scratch-workspaces")
+/// Whether the session is one Claude's App started ahead of time and nobody
+/// has said anything in yet: it becomes the next one the person begins, or
+/// goes away again.
+fn is_spare(session_id: &str, pid: u32, dir: &Path) -> bool {
+    let Some(f) = read(&dir.join("sessions").join(format!("{pid}.json"))) else {
+        return false;
+    };
+    let app = f
+        .entrypoint
+        .is_some_and(|e| e.starts_with("claude-desktop"));
+    app && f.prompted_at.is_none() && !is_begun(dir, session_id)
+}
+
+/// Whether the person's words are in the session's transcript.
+fn is_begun(dir: &Path, session_id: &str) -> bool {
+    let file = find_in(vec![dir.into()], session_id).and_then(|(_, p)| std::fs::File::open(p).ok());
+    let lines = file.map(|f| std::io::BufReader::new(f).lines());
+    let mut lines = lines.into_iter().flatten().map_while(Result::ok);
+    lines.any(|l| {
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        v["type"] == "user" && v["isMeta"] != true
     })
 }
 
@@ -2075,6 +2100,59 @@ mod tests {
     }
 
     #[test]
+    fn a_session_the_app_keeps_ready_is_listed_once_someone_speaks() {
+        let dir = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
+        let pid = std::process::id();
+        for sub in ["sessions", "projects/-w"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let session = |more: Value| {
+            let mut v = json!({ "pid": pid, "sessionId": "s1", "entrypoint": "claude-desktop-3p" });
+            v.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            std::fs::write(dir.join(format!("sessions/{pid}.json")), v.to_string()).unwrap();
+        };
+        let says = |lines: &str| std::fs::write(dir.join("projects/-w/s1.jsonl"), lines).unwrap();
+        let ready = || is_spare("s1", pid, &dir);
+        assert!(!ready());
+        session(json!({}));
+        assert!(ready());
+        says("{\"type\":\"user\",\"isMeta\":true}\n{\"type\":\"system\"}\n");
+        assert!(ready());
+
+        let c = Claude {
+            sessions: Mutex::default(),
+            moved: Mutex::default(),
+            turns: Mutex::default(),
+        };
+        let kept = Session {
+            pid,
+            dir: dir.clone(),
+            socket: None,
+            token: None,
+            failures: 0,
+            spare: true,
+        };
+        c.sessions.lock().unwrap().insert("s1".into(), kept);
+        let listed = || {
+            let all = futures::executor::block_on(c.discover()).unwrap();
+            all.len()
+        };
+        assert_eq!(listed(), 0);
+        says("{\"type\":\"user\",\"message\":{}}\n");
+        assert_eq!(listed(), 1);
+        std::fs::remove_file(dir.join("projects/-w/s1.jsonl")).unwrap();
+        // Once listed it stays, whatever is in its files.
+        assert_eq!(listed(), 1);
+        session(json!({ "promptedAt": 1 }));
+        assert!(!ready());
+        session(json!({ "entrypoint": "cli" }));
+        assert!(!ready());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_newest_claude_code_of_the_apps_is_found() {
         use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
@@ -2190,6 +2268,7 @@ mod tests {
             socket: socket.map(String::from),
             token: socket.map(String::from),
             failures: 0,
+            spare: false,
         }
     }
 
