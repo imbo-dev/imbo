@@ -485,8 +485,8 @@ def twice():
         req = {"messages": ms, "body": f"{n}", "to": [place(str(A["eve"])), place(main)]}
         r, took = C.together(*(lambda: ask("POST", "/v1/forwards", "alice", req) for _ in range(2)), spread=0)
         slow = max(slow, took)
-        # Sent again, a group's place doesn't say how many of it are inactive.
-        a, b = ([{k: v for k, v in x.items() if k != "inactive_members"} for x in b.get("results", [])] for _, b in r)
+        # Sent again, a place says so, and a group's doesn't say how many of it are inactive.
+        a, b = ([{k: v for k, v in x.items() if k not in ("inactive_members", "repeated")} for x in b.get("results", [])] for _, b in r)
         kept = [x for x, in sql("SELECT id FROM messages WHERE from_account = %s AND client_msg_id = ANY(%s) ORDER BY id", A["alice"], [x["client_msg_id"] for x in req["to"]])]
         unheld = sql("SELECT f.id FROM forwards f WHERE NOT EXISTS (SELECT 1 FROM messages WHERE forward_id = f.id) AND NOT EXISTS (SELECT 1 FROM forward_items WHERE inner_id = f.id)")
         both += made() == was + 2
