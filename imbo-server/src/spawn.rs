@@ -280,13 +280,14 @@ fn mine(st: &St, c: &Caller, id: &str) -> ApiResult<SpawnView> {
 
 /// The computer connected, still at `going`: it knows nothing of the other
 /// tries, and those begun before this server started have nobody left to
-/// hear of them.
-pub fn hello(st: &St, computer: &Caller, going: &[Uuid]) {
+/// hear of them. An order may have gone out on this connection already, as
+/// orders do from its start, `since`: those aren't lost.
+pub fn hello(st: &St, computer: &Caller, since: DateTime<Utc>, going: &[Uuid]) {
     let (lost, orphans): (Vec<Uuid>, Vec<Uuid>) = {
         let map = st.spawns.0.lock().unwrap();
         let mine = map.iter().filter(|(_, t)| t.device == computer.device_id);
         let lost = mine
-            .filter(|(id, t)| t.goes_on() && !going.contains(id))
+            .filter(|(id, t)| t.goes_on() && t.at < since && !going.contains(id))
             .map(|(id, _)| *id);
         let orphans = going
             .iter()
