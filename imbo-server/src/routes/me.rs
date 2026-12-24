@@ -265,7 +265,7 @@ async fn with_last(st: &St, me: i32, agents: &mut [Agent]) -> ApiResult<()> {
     let mut wanted: Vec<i64> = last.iter().map(|(_, m)| *m).collect();
     wanted.sort_unstable();
     wanted.dedup();
-    let views = views::messages(st, &wanted, me, true).await?;
+    let views = views::messages(st, &wanted, me, views::Client::Now).await?;
     for a in agents {
         a.last = last
             .iter()

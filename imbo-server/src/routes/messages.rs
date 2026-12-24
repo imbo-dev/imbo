@@ -482,7 +482,7 @@ pub async fn existing_result(
     .bind(id)
     .fetch_one(&st.db)
     .await?;
-    let Some(mut v) = views::messages(st, &[id], me, c.channels)
+    let Some(mut v) = views::messages(st, &[id], me, c.client())
         .await?
         .into_iter()
         .next()
@@ -748,7 +748,7 @@ pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>)
     if !c.channels {
         let first = &newer[..newer.len().min(10)];
         let last = first[first.len() - 1];
-        let text: String = views::messages(st, first, c.account_id, false)
+        let text: String = views::messages(st, first, c.account_id, c.client())
             .await?
             .iter()
             .map(|m| {
@@ -768,7 +768,7 @@ pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>)
         ));
     }
     let more = (newer.len() as i64 - UNSEEN).max(0);
-    let mut unseen = views::messages(st, &newer[more as usize..], c.account_id, true).await?;
+    let mut unseen = views::messages(st, &newer[more as usize..], c.account_id, c.client()).await?;
     crate::forwards::for_a_session(st, &mut unseen, c.account_id).await?;
     Err(err(
         ErrorCode::Unseen,
@@ -1402,7 +1402,7 @@ async fn check_reply(
         let all = Part::All(MAX_BODY_CHARS);
         let cards = forwards::cards(tx, &st.cfg, &[id], c.account_id, all).await?;
         if let Some(card) = cards.get(&id) {
-            body = forwards::as_text(&body, card);
+            body = forwards::as_text(&body, card, c.client());
         }
     }
     if q.text.as_ref().is_some_and(|t| !body.contains(t.as_str())) {
@@ -1490,7 +1490,7 @@ pub async fn send_to_agent(
             to_mine(&st, &c, agent, &draft).await?.message_id
         }
     };
-    let mut messages = views::messages(&st, &[message_id], c.account_id, c.channels).await?;
+    let mut messages = views::messages(&st, &[message_id], c.account_id, c.client()).await?;
     let to = messages.first().and_then(|m| m.to.as_ref()).map(|t| t.id);
     if to != Some(agent_id) {
         return Err(used_before());
@@ -1623,7 +1623,7 @@ pub async fn list_inbox(
     .fetch_all(&st.db)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();
-    let views = views::messages(&st, &ids, c.account_id, c.channels).await?;
+    let views = views::messages(&st, &ids, c.account_id, c.client()).await?;
     let got = views::receivers(&st.db, &ids, c.account_id).await?;
     let items = rows
         .into_iter()
@@ -1687,7 +1687,7 @@ pub async fn pull(
     }
     let mut ids: Vec<i64> = taken.into_iter().map(|(id, _)| id).collect();
     ids.sort_unstable();
-    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
+    let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
         views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
@@ -1726,7 +1726,7 @@ pub async fn get_message(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<MessageResponse>> {
     check_visible(&st, &c, id).await?;
-    let mut messages = views::messages(&st, &[id], c.account_id, c.channels).await?;
+    let mut messages = views::messages(&st, &[id], c.account_id, c.client()).await?;
     if c.actor.is_some() {
         views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
     }

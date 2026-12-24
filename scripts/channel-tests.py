@@ -1101,6 +1101,50 @@ def ending():
         ok(f"{way}: some said before, some refused after, each answered within 2 seconds, no deadlock", all(tally.values()) and slow < 2 and not deadlocks(since), [tally, slow, deadlocks(since)[:2]])
 
 
+def unreadable():
+    """A message that closes the 1.x App and leaves its page blank gets to
+    those two as a block of code, and to everyone else as written."""
+    bad = {"a line after a quoted list": "1. step\n   > 2. quoted\n   and on", "quotes in quotes": ">" * 5000 + " x", "lists in lists": "- " * 300 + "x",
+           "emphasis in emphasis": "*" * 3000 + "x" + "*" * 3000, "a table's missing cells": "|a" * 1000 + "\n" + "|-" * 1000 + "\n|" * 1000,
+           "marks that never close": "**a *b " * 2000, "its own fences": ">" * 20 + "\n````\nx\n````"}
+    good = "# Done\n\n**结论：**都过了\n\n1. a\n   - `b`\n\n> 2. c\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```sh\nls *.rs\n```"
+    code_of = lambda b: (f := "`````" if "````" in b else "```") + f"\n{b}\n{f}"
+    text = {**bad, "an ordinary one": good}
+    to = f"{A['bob']}/{next(x['short_id'] for x in do('GET', '/v1/agents', 'bob')['agents'] if x['title'] == 'b1')}"
+    m = {k: said("alice", to, b) for k, b in text.items()}
+    direct = do("GET", f"/v1/messages/{m['an ordinary one']}", "bob")["message"]["conversation"]["id"]
+    read = lambda who, **k: {x["id"]: x["body"] for x in page(who, direct, "?limit=100", **k)}
+    old, new = read("bob", api=None), read("bob")
+    wrong = [k for k in text if old[m[k]] != (code_of(text[k]) if k in bad else good)]
+    ok("the 1.x App and page read them as code, and an ordinary one as written", not wrong, wrong)
+    ok("2.0 reads all of them as written", all(new[m[k]] == text[k] for k in text), [k for k in text if new[m[k]] != text[k]])
+    b = do("GET", "/v1/inbox?all=true", None, api=None, actor="b1")
+    b = {x["message"]["id"]: x["message"]["body"] for x in b["items"]}
+    ok("so does a session on a 1.x computer", all(b.get(m[k]) == text[k] for k in text), [k for k in text if b.get(m[k]) != text[k]])
+    ok("and who sent one from the 1.x App reads it so too", read("alice", api=None)[m["quotes in quotes"]] == code_of(bad["quotes in quotes"]))
+
+    first = "a line after a quoted list"
+    r = [do("GET", f"/v1/conversations/{direct}/search?q=quoted", "bob", api=a)["messages"][-1]["body"] for a in (None, 2)]
+    r += [do("GET", f"/v1/messages/{m[first]}", "bob", api=a)["message"]["body"] for a in (None, 2)]
+    ok("found by a search, or opened on its own", r == [code_of(bad[first]), bad[first]] * 2, r)
+    s, b = say("bob", str(A["alice"]), "this?", api=None, quote=m[first], quote_text="> 2. quoted\n   and")
+    ok("part of one can be quoted from there", s == 201 and page("alice", direct)[-1]["quote"]["text"] == "> 2. quoted    and", [s, b])
+    g, main = group("un", "bob")
+    f = do("POST", "/v1/forwards", "alice", {"messages": [m[first]], "to": [{"to": f"c{main}", "client_msg_id": cid()}]})
+    b = page("bob", main, api=None)[-1]["body"]
+    ok("forwarded, it is code as a whole", b.startswith("```\n[") and b.endswith("\n```") and "2. quoted" in b, [f, b])
+
+    do("PUT", "/v1/app/push", "bob", {"push_token": "ExponentPushToken[ch-bob]"}, api=None)
+    n = said("alice", str(A["bob"]), bad[first])
+    r = [next(x for x in do("GET", "/v1/conversations", "bob", api=a)["conversations"] if x["id"] == direct) for a in (None, 2)]
+    r = [r[0]["last_message"]["preview"], r[1]["last"]["body"]]
+    ok("the list shows its first words, not a fence", r == [bad[first]] * 2, r)
+    time.sleep(2.5)
+    r = [x for x in open(P.LOG, errors="replace") if 'event="push_logged"' in x and f"message_id={n} " in x]
+    ok("and so does the notification", len(r) == 1 and 'body="1. step\\n   > 2. quoted\\n   and on"' in r[0], r)
+    do("DELETE", "/v1/app/push", "bob", api=None)
+
+
 class Conn2(E.Conn):
     """The live connection of a client that knows channels."""
 
@@ -1193,7 +1237,7 @@ def deletions():
     ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
 
 
-CASES = [channels, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, endings, deletions]
+CASES = [channels, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions]
 
 
 def main():

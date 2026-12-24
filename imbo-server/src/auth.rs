@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::error::{ApiError, ApiResult, REQUEST_ID, err, rate_limited};
 use crate::routes::files;
 use crate::state::St;
+use crate::views::Client;
 
 pub fn new_token() -> String {
     random_token("imbo_")
@@ -80,6 +81,24 @@ pub fn knows_channels(api: Option<&str>) -> bool {
 }
 
 impl Caller {
+    /// What messages are written for when they go to this client.
+    pub fn client(&self) -> Client {
+        if self.channels {
+            Client::Now
+        } else {
+            self.old_client()
+        }
+    }
+
+    /// The same where even 2.0 gets what 1.x does.
+    pub fn old_client(&self) -> Client {
+        if self.actor.is_none() && (self.web.is_some() || self.app.is_some()) {
+            Client::OldApp
+        } else {
+            Client::OldComputer
+        }
+    }
+
     pub fn is_agent(&self) -> bool {
         self.actor.is_some()
     }
