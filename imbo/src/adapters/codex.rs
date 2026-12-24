@@ -1101,6 +1101,9 @@ const CONFIG: &str = "config.toml";
 
 /// Add Imbo's MCP server in the `CODEX_HOME` `dir`.
 fn add_server(home: &Home, codex: &Path, dir: &Path) -> Result<(), String> {
+    // Codex makes `~/.codex` the first time it runs, but turns down a
+    // `CODEX_HOME` that isn't there.
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let run = |args: &[&str]| {
         run_in(codex, args, |cmd| {
             cmd.env("CODEX_HOME", dir);
