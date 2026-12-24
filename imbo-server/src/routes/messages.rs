@@ -146,9 +146,13 @@ fn session_candidates(peer: &AccountRef, agents: &[AgentRow]) -> Vec<Candidate> 
         .collect()
 }
 
-fn contact_candidate(p: &AccountRef) -> Candidate {
+/// `session`: the one asked for, when it was more than the account.
+fn contact_candidate(p: &AccountRef, session: Option<&str>) -> Candidate {
     Candidate {
-        to: format!("{}/<session>", p.id),
+        to: match session {
+            Some(s) => format!("{}/{s}", p.id),
+            None => p.id.to_string(),
+        },
         label: format!("{} ({})", p.name, p.id),
         online: None,
     }
@@ -323,7 +327,12 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
                         ErrorCode::RecipientNotFound,
                         format!("No contact named {who}."),
                     )
-                    .candidates(contacts.iter().map(contact_candidate).collect()));
+                    .candidates(
+                        contacts
+                            .iter()
+                            .map(|p| contact_candidate(p, Some(&session)))
+                            .collect(),
+                    ));
                 }
                 many => {
                     return Err(err(
@@ -333,7 +342,11 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
                             many.len()
                         ),
                     )
-                    .candidates(many.iter().map(|p| contact_candidate(p)).collect()));
+                    .candidates(
+                        many.iter()
+                            .map(|p| contact_candidate(p, Some(&session)))
+                            .collect(),
+                    ));
                 }
             };
             let agents = agents_of(db, peer.id, me.id).await?;
@@ -423,10 +436,12 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
                 }
                 _ => {
                     let mut c: Vec<Candidate> = groups.iter().map(group_candidate).collect();
-                    c.extend(people.iter().map(contact_candidate));
+                    c.extend(people.iter().map(|p| contact_candidate(p, None)));
                     Err(err(
                         ErrorCode::AmbiguousRecipient,
-                        format!("\"{name}\" matches more than one group or contact."),
+                        format!(
+                            "\"{name}\" matches more than one group or contact. Use the ID instead."
+                        ),
                     )
                     .candidates(c))
                 }

@@ -118,7 +118,7 @@ pub fn report(p: &Problem) -> anyhow::Error {
     ui::error_line(&ui::heading(&p.title));
     let detail = crate::render::unseen(p, "--seen ").unwrap_or_else(|| p.detail.clone());
     eprintln!("  {}", ui::s(ui::text(), detail));
-    if let Some(cands) = &p.candidates {
+    if let Some(cands) = p.candidates.as_deref().filter(|c| !c.is_empty()) {
         eprintln!();
         eprintln!("  {}", ui::dim("Did you mean:"));
         for c in cands {
