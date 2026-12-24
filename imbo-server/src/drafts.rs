@@ -215,13 +215,11 @@ impl Session {
 
     /// Why it can't write one now.
     fn cannot(&self, st: &St) -> Option<&'static str> {
-        if !st.hub.connected(self.device_id) {
-            return Some("offline");
-        }
         match st.hub.drafts(self.device_id) {
-            None => Some("outdated"),
-            Some(tools) if tools.contains(&self.tool) => None,
-            Some(_) => Some("tool"),
+            None => Some("offline"),
+            Some(None) => Some("outdated"),
+            Some(Some(tools)) if tools.contains(&self.tool) => None,
+            Some(Some(_)) => Some("tool"),
         }
     }
 }

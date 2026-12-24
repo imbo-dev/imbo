@@ -50,7 +50,7 @@ class Mac(J.Computer):
         self.home = f"mac{Mac.made}/{who}"
         subprocess.run([os.environ["S"], "dev", "seed", "--homes", f"{L}/mac{Mac.made}", "--names", who],
                        check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
-        self.tools, self.drafts, self.drafting = {}, drafts, []
+        self.tools, self.drafts, self.drafting, self.hello = {}, drafts, [], None
         super().__init__(self.home, api=2)
 
     def presence(self):
@@ -59,6 +59,9 @@ class Mac(J.Computer):
     def send(self, f):
         if f["type"] == "hello" and self.drafts is not None:
             f = {**f, "drafts": list(self.drafts), "drafting": self.drafting}
+        if f["type"] == "hello" and self.hello == "keep":
+            self.hello = f
+            return
         super().send(f)
 
     def opens(self, title, tool="claude-code"):
@@ -199,7 +202,8 @@ class Desk:
     def starts(self, who, t, session=None):
         """One that is being written: its ID and what runs for it."""
         n = len(self.runs())
-        s, b = draft(who, t, session)
+        # Just back, the server may still be at its hello.
+        s, b = until(lambda: (r := draft(who, t, session))[0] != 503 and r, 10) or draft(who, t, session)
         assert s == 201, (s, b)
         run = until(lambda: self.runs()[n:], 20)
         assert run, "Claude Code wasn't run"
@@ -362,6 +366,14 @@ def cannot():
     ok("asking one of them says why", [(code(x), x[1].get("reason")) for x in r] == [((503, "unavailable"), w) for w in ("tool", "outdated", "offline")] and rows(t) == 0, r)
     r = draft("cat", t2)
     ok("none that can: the same, without naming one", (code(r), r[1].get("reason")) == ((503, "unavailable"), "offline"), r)
+    away.hello = "keep"
+    away.connect()
+    time.sleep(0.5)
+    v, r = sessions("cat", t2), draft("cat", t2)
+    ok("back, but its hello isn't through: still away, not one that needs a newer Imbo", v == [("c-away", "offline")] and (code(r), r[1].get("reason")) == ((503, "unavailable"), "offline"), [v, r])
+    hello, away.hello = away.hello, None
+    away.send(hello)
+    ok("once it is through, it can", until(lambda: sessions("cat", t2) == [("c-away", None)]), sessions("cat", t2))
     away.connect()
     until(lambda: not dict(sessions("cat", t2))["c-away"])
     ok("its computer back, it can", draft("cat", t2)[0] == 201 and away.got("draft"), sessions("cat", t2))

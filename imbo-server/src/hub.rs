@@ -24,9 +24,9 @@ struct Conn {
     wakes: Vec<String>,
     /// It has said which jobs it has, and can be given more.
     takes_jobs: bool,
-    /// Tools it drafts what came of a topic with (FLOW-DRAFT); `None` from
-    /// daemons that don't know how.
-    drafts: Option<Vec<String>>,
+    /// Tools it drafts what came of a topic with (FLOW-DRAFT): `None` until
+    /// its hello is through, `Some(None)` from daemons that don't know how.
+    drafts: Option<Option<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -108,11 +108,13 @@ impl Hub {
 
     pub fn set_drafts(&self, device: Uuid, tools: Option<Vec<String>>) {
         if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
-            c.drafts = tools;
+            c.drafts = Some(tools);
         }
     }
 
-    pub fn drafts(&self, device: Uuid) -> Option<Vec<String>> {
+    /// `None` of a computer that isn't there yet, `Some(None)` of one whose
+    /// daemon doesn't know how.
+    pub fn drafts(&self, device: Uuid) -> Option<Option<Vec<String>>> {
         self.conns.lock().unwrap().get(&device)?.drafts.clone()
     }
 
