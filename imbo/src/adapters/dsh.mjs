@@ -165,41 +165,49 @@ export async function apply(ctx) {
 		});
 	};
 
+	// A turn only has the tools that are there when it starts, and a session
+	// just opened doesn't have Imbo's yet: it couldn't answer the message.
+	const equipped = (id) => {
+		const late = new Promise((resolve) => setTimeout(resolve, 4000).unref());
+		return Promise.race([servers.get(id)?.await().catch(() => {}), late]);
+	};
+
+	const opened = (id) => {
+		const agent = ctx.agents.get(id);
+		if (!agent || !ours(agent)) throw new Error("no such session open");
+		return agent;
+	};
+
 	// One request per connection, one JSON line each way: `deliver` puts a
 	// message into a session, `info` lists the sessions this dsh has open.
+	const answer = async (line) => {
+		const req = JSON.parse(line);
+		if (req.token !== token) throw new Error("wrong token");
+		if (req.op === "deliver" && typeof req.session === "string" && typeof req.text === "string") {
+			opened(req.session);
+			await equipped(req.session);
+			// An idle session starts a turn; a busy one takes it after the tool
+			// that runs. As the user's kind it shows in full, not as a folded
+			// notice.
+			opened(req.session).steer(createUserMessage({ content: [{ type: "text", text: req.text }], source: { kind: "user" } }));
+			return { ok: true };
+		}
+		if (req.op === "info") return { ok: true, sessions: ctx.agents.list().filter(ours).map((a) => a.id) };
+		throw new Error("unknown request");
+	};
 	const server = createServer((conn) => {
 		let buf = "";
+		let done = false;
 		conn.setEncoding("utf8");
 		conn.on("error", () => {});
 		conn.on("data", (chunk) => {
 			buf += chunk;
 			const nl = buf.indexOf("\n");
-			if (nl < 0) return;
-			let reply;
-			try {
-				const req = JSON.parse(buf.slice(0, nl));
-				if (req.token !== token) {
-					reply = { ok: false, error: "wrong token" };
-				} else if (req.op === "deliver" && typeof req.session === "string" && typeof req.text === "string") {
-					const agent = ctx.agents.get(req.session);
-					if (!agent || !ours(agent)) {
-						reply = { ok: false, error: "no such session open" };
-					} else {
-						// An idle session starts a turn; a busy one takes it after
-						// the tool that runs. As the user's kind it shows in full,
-						// not as a folded notice.
-						agent.steer(createUserMessage({ content: [{ type: "text", text: req.text }], source: { kind: "user" } }));
-						reply = { ok: true };
-					}
-				} else if (req.op === "info") {
-					reply = { ok: true, sessions: ctx.agents.list().filter(ours).map((a) => a.id) };
-				} else {
-					reply = { ok: false, error: "unknown request" };
-				}
-			} catch (e) {
-				reply = { ok: false, error: String(e) };
-			}
-			conn.end(JSON.stringify(reply) + "\n");
+			if (done || nl < 0) return;
+			done = true;
+			answer(buf.slice(0, nl))
+				.catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+				.then((reply) => conn.end(JSON.stringify(reply) + "\n"));
 		});
 	});
 
