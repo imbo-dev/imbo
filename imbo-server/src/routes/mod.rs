@@ -74,6 +74,7 @@ pub fn router(st: St) -> Router {
         .route("/v1/forwards", post(forwards::forward))
         .route("/v1/inbox", get(messages::list_inbox))
         .route("/v1/inbox/pull", post(messages::pull))
+        .route("/v1/inbox/received", post(messages::received))
         .route("/v1/files", post(files::upload))
         .route("/v1/files/{id}", get(files::download))
         .route(

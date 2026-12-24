@@ -9,6 +9,7 @@ mod draft;
 mod end;
 mod files;
 mod folders;
+mod inbox;
 pub mod jobs;
 mod link;
 pub mod listen;
@@ -57,6 +58,9 @@ pub struct Daemon {
     /// Sessions with a delivery sent back to the server: only these pull in
     /// the prompt hooks (API-LOCAL-003).
     pub nacked: Mutex<HashSet<Key>>,
+    taking: Mutex<inbox::Taking>,
+    /// The server heard, or won't, of messages that arrived.
+    told: Notify,
     /// Closed sessions being opened, each by one at a time.
     opening: Mutex<resume::Opening>,
     uploads: Mutex<files::Recent>,
@@ -77,6 +81,35 @@ pub struct Daemon {
 pub type D = Arc<Daemon>;
 
 impl Daemon {
+    fn new(home: Home) -> Self {
+        Self {
+            creds: RwLock::new(home.credentials()),
+            dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
+            sessions: Mutex::new(Sessions::new(home.folders_key(), folders::loose(&home))),
+            out: Mutex::new(None),
+            link: Mutex::new(LinkState::default()),
+            notices: Mutex::new(VecDeque::new()),
+            queues: Mutex::new(HashMap::new()),
+            canceled: Mutex::new(HashSet::new()),
+            lost_acks: Mutex::new(HashSet::new()),
+            nacked: Mutex::new(HashSet::new()),
+            taking: Mutex::default(),
+            told: Notify::new(),
+            opening: Mutex::default(),
+            uploads: Mutex::new(HashMap::new()),
+            fetch_locks: Mutex::new(HashMap::new()),
+            upload_locks: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(jobs::Jobs::load(&home)),
+            asks: Mutex::default(),
+            spawns: Mutex::default(),
+            drafts: Mutex::default(),
+            home,
+            reload: watch::Sender::new(()),
+            presence_dirty: Notify::new(),
+            shutdown: Notify::new(),
+        }
+    }
+
     pub fn creds(&self) -> Option<Credentials> {
         self.creds.read().unwrap().clone()
     }
@@ -481,30 +514,7 @@ pub async fn run() -> anyhow::Result<()> {
     std::fs::write(home.pid_file(), std::process::id().to_string())?;
     crate::files::sweep_outbox(&home);
     resume::sweep(&home);
-    let daemon = Arc::new(Daemon {
-        creds: RwLock::new(home.credentials()),
-        dedupe: Mutex::new(dedupe::Dedupe::load(home.state().join("delivered.log"))),
-        home: home.clone(),
-        sessions: Mutex::new(Sessions::new(home.folders_key(), folders::loose(&home))),
-        out: Mutex::new(None),
-        link: Mutex::new(LinkState::default()),
-        notices: Mutex::new(VecDeque::new()),
-        queues: Mutex::new(HashMap::new()),
-        canceled: Mutex::new(HashSet::new()),
-        lost_acks: Mutex::new(HashSet::new()),
-        nacked: Mutex::new(HashSet::new()),
-        opening: Mutex::default(),
-        uploads: Mutex::new(HashMap::new()),
-        fetch_locks: Mutex::new(HashMap::new()),
-        upload_locks: Mutex::new(HashMap::new()),
-        jobs: Mutex::new(jobs::Jobs::load(&home)),
-        asks: Mutex::default(),
-        spawns: Mutex::default(),
-        drafts: Mutex::default(),
-        reload: watch::Sender::new(()),
-        presence_dirty: Notify::new(),
-        shutdown: Notify::new(),
-    });
+    let daemon = Arc::new(Daemon::new(home.clone()));
     info!(version = crate::VERSION, home = %home.dir.display(), "imbo daemon starting");
     let listener = socket::bind(&home)?;
     tokio::spawn(socket::serve(daemon.clone(), listener));
