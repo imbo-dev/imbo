@@ -6,7 +6,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use imbo_proto::frames::ClientFrame;
 use imbo_proto::local::{
     LocalTool, MoreChange, ToolChange, ToolConnected, ToolDisconnected, ToolHome, ToolLeft,
 };
@@ -160,17 +159,10 @@ pub async fn disconnect(
     how
 }
 
-/// Tell the server which tools are connected now. While they can be opened
-/// from elsewhere, which ones can is said in a hello, so this says a new one.
-/// Offline, the next hello says it.
+/// Tell the server which tools are connected now, and which can be opened from
+/// elsewhere. Offline, the next hello says it.
 pub(super) fn tell(d: &D) {
-    if super::spawn::allowed(&d.home) {
-        d.reload_creds();
-    } else {
-        d.send_frame(ClientFrame::Tools {
-            tools: super::link::tools(d),
-        });
-    }
+    d.send_frame(super::link::offers(d));
 }
 
 fn still((path, what): Change, home: Option<String>) -> ToolLeft {

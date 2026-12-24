@@ -285,8 +285,7 @@ pub fn allow(d: &D, on: bool) -> LocalResponse {
     if !on {
         d.spawns.lock().unwrap().drop_asks();
     }
-    // The next hello says it.
-    d.reload_creds();
+    super::tools::tell(d);
     done()
 }
 

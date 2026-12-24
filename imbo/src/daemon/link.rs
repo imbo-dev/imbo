@@ -133,12 +133,22 @@ pub async fn run(d: D) {
 }
 
 /// The tools on this computer, for the server.
-pub(super) fn tools(d: &D) -> Vec<DeviceTool> {
+fn tools(d: &D) -> Vec<DeviceTool> {
     let connected = |tool| DeviceTool {
         tool,
         connected: true,
     };
     d.home.tools().into_iter().map(connected).collect()
+}
+
+/// The tools here, and what may be opened with them from elsewhere.
+pub(super) fn offers(d: &D) -> ClientFrame {
+    ClientFrame::Tools {
+        tools: tools(d),
+        spawn: Some(super::spawn::offer(&d.home)),
+        wakes: super::spawn::wakes(&d.home),
+        drafts: Some(super::draft::offer(&d.home)),
+    }
 }
 
 /// Returns whether another connection of this computer took its place.
@@ -147,14 +157,14 @@ async fn session(d: &D, ws: Ws, creds: &Credentials, reload: &mut watch::Receive
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientFrame>();
     let hello = d.told(Sessions::hello);
     let n = hello.len();
-    let told = tools(d);
+    let told = text(&offers(d));
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
         api: Some(imbo_proto::API_CHANNELS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
         wakes: super::spawn::wakes(&d.home),
-        tools: Some(told.clone()),
+        tools: Some(tools(d)),
         programs: super::jobs::places(&d.home).into_keys().collect(),
         jobs: d.jobs.lock().unwrap().ids(),
         asks: d.asks.lock().unwrap().ids(),
@@ -178,9 +188,9 @@ async fn session(d: &D, ws: Ws, creds: &Credentials, reload: &mut watch::Receive
     super::spawn::connected(d);
     super::draft::connected(d);
     // Connected while the hello went out, before `out` was there to tell.
-    let now = tools(d);
-    if now != told {
-        d.send_frame(ClientFrame::Tools { tools: now });
+    let now = offers(d);
+    if text(&now) != told {
+        d.send_frame(now);
     }
 
     let mut heard = Instant::now();

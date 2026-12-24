@@ -144,7 +144,10 @@ async fn next<E>(
     stream: &mut (impl Stream<Item = Result<Message, E>> + Unpin),
     until: &mut Instant,
 ) -> Option<Message> {
-    let msg = tokio::time::timeout_at(*until, stream.next()).await.ok()??.ok()?;
+    let msg = tokio::time::timeout_at(*until, stream.next())
+        .await
+        .ok()??
+        .ok()?;
     *until = Instant::now() + SILENT;
     Some(msg)
 }
@@ -253,12 +256,25 @@ async fn handle(
             st.events.send(caller.account_id, "agents");
             st.events.send(caller.account_id, "devices");
         }
-        ClientFrame::Tools { tools } => {
+        ClientFrame::Tools {
+            tools,
+            spawn,
+            wakes,
+            drafts,
+        } => {
             sqlx::query("UPDATE devices SET tools = $2 WHERE id = $1")
                 .bind(caller.device_id)
                 .bind(kept(tools))
                 .execute(&st.db)
                 .await?;
+            if drafts.is_some() {
+                st.hub.set_drafts(caller.device_id, drafts);
+            }
+            if let Some(spawn) = spawn
+                && st.hub.set_spawn(caller.device_id, spawn, wakes)
+            {
+                st.events.send(caller.account_id, "devices");
+            }
         }
         ClientFrame::Presence { sessions } => {
             let (online, opened) = apply_presence(st, caller, &sessions).await?;

@@ -93,11 +93,14 @@ impl Hub {
         self.conns.lock().unwrap().keys().copied().collect()
     }
 
-    pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>, wakes: Vec<String>) {
-        if let Some(c) = self.conns.lock().unwrap().get_mut(&device) {
-            c.spawn = tools;
-            c.wakes = wakes;
-        }
+    /// Whether the tools that can be opened there are other ones now.
+    pub fn set_spawn(&self, device: Uuid, tools: Vec<SpawnTool>, wakes: Vec<String>) -> bool {
+        let mut conns = self.conns.lock().unwrap();
+        let Some(c) = conns.get_mut(&device) else {
+            return false;
+        };
+        c.wakes = wakes;
+        std::mem::replace(&mut c.spawn, tools) != c.spawn
     }
 
     pub fn set_takes_jobs(&self, device: Uuid) {

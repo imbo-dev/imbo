@@ -271,7 +271,7 @@ def call(method, path, body=None, bearer=None):
 
 
 def computer(token):
-    """The one that is there; it connects again when its switch is turned."""
+    """The one that is there."""
     return until(lambda: next((d for d in call("GET", "/v1/devices", bearer=token)[1]["devices"] if d["online"]), None), 15)
 
 

@@ -99,9 +99,17 @@ pub enum ClientFrame {
     Activity {
         sessions: Vec<ActivityItem>,
     },
-    /// The tools on this computer changed; all of them.
+    /// The tools on this computer changed, or what may be opened here from
+    /// elsewhere; all of them, as in `hello`. Daemons from before only say
+    /// `tools`.
     Tools {
         tools: Vec<DeviceTool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spawn: Option<Vec<SpawnTool>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wakes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drafts: Option<Vec<String>>,
     },
     Ack {
         message_id: MessageId,
