@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""TC-054, TC-056 to TC-059, TC-064, TC-075 and TC-628 (docs/TEST.md): files sent
-from a session and from a terminal, what the server refuses, who can fetch
-them, how long they are kept and how much goes up in a day (FLOW-FILE,
+"""TC-054, TC-056 to TC-059, TC-064, TC-075, TC-628 and, as `range`,
+TC-FILE-LOCAL-001 (docs/TEST.md): files sent from a session and from a
+terminal, what the server refuses, who can fetch them, going on with half a
+download, how long they are kept and how much goes up in a day (FLOW-FILE,
 API-026, API-027), against the local server.
 
     . crates/scripts/local-env.sh
@@ -103,6 +104,16 @@ def fetch(who, file):
     c.request("GET", f"/v1/files/{file}", headers={"authorization": f"Bearer {token(who)}"})
     r = c.getresponse()
     out = r.status, r.read(), r.getheader("imbo-file-sha256")
+    c.close()
+    return out
+
+
+def part(who, file, asked, stop=None):
+    """GET /v1/files/<file> with a Range, hanging up after `stop` bytes: (status, bytes, headers)."""
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request("GET", f"/v1/files/{file}", headers={"authorization": f"Bearer {token(who)}", **({"range": asked} if asked else {})})
+    r = c.getresponse()
+    out = r.status, r.read(stop), {k.lower(): v for k, v in r.getheaders()}
     c.close()
     return out
 
@@ -250,6 +261,32 @@ def tc059():
     check("059", 5, "nor her own a second time", s == 404 and typ(b) == "/errors/not-found", f"{s} {typ(b)}: {b.get('detail')}")
 
 
+def tcrange():
+    B, raw = made()["bob"], read(f"{W}/report.pdf")
+    size = len(raw)
+    n = number(r"Sent #(\d+)", imbo("alice", "send", str(B), "续传", "--file", f"{W}/report.pdf")[1])
+    f = files_of("bob", n)[0]["id"]
+    s, half, h = part("bob", f, None, 700001)
+    check("FILE-LOCAL-001", 1, "the whole file, and it says parts can be asked for", s == 200 and h["content-length"] == str(size) and h.get("accept-ranges") == "bytes" and "content-range" not in h,
+          f"{s}, content-length {h['content-length']}, accept-ranges {h.get('accept-ranges')}; hung up after {len(half)} bytes")
+    s, rest, h = part("bob", f, f"bytes={len(half)}-")
+    check("FILE-LOCAL-001", 2, "the rest, from where it broke off", s == 206 and h["content-range"] == f"bytes {len(half)}-{size - 1}/{size}" and h["content-length"] == str(len(rest)) == str(size - len(half)),
+          f"{s}, content-range {h.get('content-range')}, {len(rest)} bytes")
+    check("FILE-LOCAL-001", 3, "both halves make the file its header gives the hash of", half + rest == raw and h["imbo-file-sha256"] == sha(half + rest), f"the same bytes: {half + rest == raw}; the hash: {h['imbo-file-sha256'] == sha(raw)}")
+    got = [part("bob", f, a) for a in ("bytes=10-19", f"bytes={size - 5}-{size + 100}", "bytes=-7")]
+    check("FILE-LOCAL-001", 4, "a piece in the middle, one past the end, the last seven", [s for s, _, _ in got] == [206] * 3 and [b for _, b, _ in got] == [raw[10:20], raw[-5:], raw[-7:]],
+          [(s, h.get("content-range")) for s, _, h in got])
+    wrong = [f"bytes={size}-", "bytes=9-3", "bytes=x-", "bytes=0-1,5-6"]
+    got = [part("bob", f, a) for a in wrong]
+    check("FILE-LOCAL-001", 5, "written wrong, or past the end", all(s == 416 and h.get("content-range") == f"bytes */{size}" and typ(json.loads(b)) == "/errors/invalid-request" for s, b, h in got),
+          [(a, s, h.get("content-range")) for a, (s, _, h) in zip(wrong, got)])
+    s, b, h = part("carol", f, "bytes=0-9")
+    check("FILE-LOCAL-001", 6, "who can't see the message gets no piece of it either", s == 404 and typ(json.loads(b)) == "/errors/not-found", f"{s} {typ(json.loads(b))}")
+    age("--message", str(n), "--hours", "169")
+    s, b, h = part("bob", f, f"bytes={len(half)}-")
+    check("FILE-LOCAL-001", 7, "seven days later there is nothing to go on with", s == 410 and typ(json.loads(b)) == "/errors/file-expired", f"{s} {typ(json.loads(b))}")
+
+
 def tc064():
     B = made()["bob"]
     sid = fake("alice", "55555555-aaaa-bbbb-cccc-000000064001", "粘贴测试")
@@ -334,7 +371,7 @@ def tc628():
 
 def main():
     run = sys.argv[1]
-    want = sys.argv[2:] or ["057", "054", "059", "064", "056", "058", "628", "075"]
+    want = sys.argv[2:] or ["057", "054", "059", "range", "064", "056", "058", "628", "075"]
     head = os.environ.get("RUN_HEADER")
     root = os.path.dirname(os.path.dirname(HERE))
     try:

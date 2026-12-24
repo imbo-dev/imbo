@@ -2,7 +2,7 @@
 //! (ENT-File, ADR-011, ADR-077). Content lives in `AppState::files_dir`;
 //! `file.cleanup` in `delivery` removes it.
 
-use std::io::Cursor;
+use std::io::{Cursor, SeekFrom};
 use std::path::Path as FsPath;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use imbo_proto::{
     DAILY_UPLOAD_BYTES, ErrorCode, HEADER_FILE_NAME, HEADER_FILE_SHA256, MAX_MESSAGE_FILE_BYTES,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -349,10 +349,64 @@ async fn readable(st: &St, raw: &str, account: i32) -> ApiResult<Readable> {
     }
 }
 
+/// The bytes a `Range` header asks for, first and last. `None` asks for the
+/// whole file. An error is a range written wrong or past the end, or more
+/// than one at once.
+fn range(asked: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(asked) = asked else { return Ok(None) };
+    let asked = asked.to_str().map_err(|_| ())?;
+    // A unit nobody defined is as if the header weren't there (RFC 9110 §14.2).
+    let Some(asked) = asked.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    let (first, last) = asked.trim().split_once('-').ok_or(())?;
+    let number = |s: &str| match s.bytes().all(|b| b.is_ascii_digit()) {
+        true => s.parse::<u64>().map_err(|_| ()),
+        false => Err(()),
+    };
+    let end = size.checked_sub(1).ok_or(())?;
+    let (first, last) = match (first, last) {
+        // The last so many bytes.
+        ("", n) => match number(n)? {
+            0 => return Err(()),
+            n => (size.saturating_sub(n), end),
+        },
+        (first, "") => (number(first)?, end),
+        (first, last) => {
+            let (first, last) = (number(first)?, number(last)?);
+            if last < first {
+                return Err(());
+            }
+            (first, last.min(end))
+        }
+    };
+    match first <= end {
+        true => Ok(Some((first, last))),
+        false => Err(()),
+    }
+}
+
+/// 416, with the size to ask within.
+fn no_such_range(size: u64) -> Response {
+    let mut e = err(
+        ErrorCode::InvalidRequest,
+        format!("Range must be one range of bytes within the file's {size}, such as bytes=1000-."),
+    );
+    e.0.status = StatusCode::RANGE_NOT_SATISFIABLE.as_u16();
+    let mut res = e.into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+        res.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
+    res
+}
+
+/// With a `Range` it goes on from where an earlier download broke off; the
+/// hash in the header is always that of the whole file.
 pub async fn download(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let Readable {
         id,
@@ -361,14 +415,24 @@ pub async fn download(
         sha256: sha,
         ..
     } = readable(&st, &id, c.account_id).await?;
-    let file = match tokio::fs::File::open(st.files_dir().join(id.to_string())).await {
+    let size = size as u64;
+    let Ok(part) = range(headers.get(header::RANGE), size) else {
+        return Ok(no_such_range(size));
+    };
+    let mut file = match tokio::fs::File::open(st.files_dir().join(id.to_string())).await {
         Ok(f) => f,
         Err(e) => {
             warn!(file = %id, error = %e, "file content missing");
             return Err(no_such_file());
         }
     };
-    let stream = futures::stream::unfold(Some(file), |f| async move {
+    let (first, len) = part.map_or((0, size), |(first, last)| (first, last - first + 1));
+    if first > 0 {
+        file.seek(SeekFrom::Start(first))
+            .await
+            .map_err(anyhow::Error::from)?;
+    }
+    let stream = futures::stream::unfold(Some(file.take(len)), |f| async move {
         let mut f = f?;
         let mut buf = vec![0u8; 64 * 1024];
         match f.read(&mut buf).await {
@@ -386,12 +450,21 @@ pub async fn download(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some((first, last)) = part
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes {first}-{last}/{size}"))
+    {
+        h.insert(header::CONTENT_RANGE, v);
+    }
     if let Ok(v) = HeaderValue::from_str(&hex::encode(sha)) {
         h.insert(HEADER_FILE_SHA256, v);
     }
     if let Ok(v) = HeaderValue::from_str(&attachment(&name)) {
         h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if part.is_some() {
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
     Ok(res)
 }
@@ -523,6 +596,33 @@ mod tests {
         // One minute later it's the 26th in Beijing.
         let (start, _) = upload_day(t + TimeDelta::minutes(1));
         assert_eq!(start.to_rfc3339(), "2026-10-25T16:00:00+00:00");
+    }
+
+    #[test]
+    fn ranges() {
+        let ask = |r: &str, size| range(Some(&HeaderValue::from_str(r).unwrap()), size);
+        assert_eq!(range(None, 100), Ok(None));
+        assert_eq!(ask("bytes=0-", 100), Ok(Some((0, 99))));
+        assert_eq!(ask("bytes=40-", 100), Ok(Some((40, 99))));
+        assert_eq!(ask("bytes=40-49", 100), Ok(Some((40, 49))));
+        assert_eq!(ask("bytes=40-500", 100), Ok(Some((40, 99))));
+        assert_eq!(ask("bytes=-10", 100), Ok(Some((90, 99))));
+        assert_eq!(ask("bytes=-500", 100), Ok(Some((0, 99))));
+        assert_eq!(ask("lines=1-2", 100), Ok(None));
+        for bad in [
+            "bytes=100-",
+            "bytes=50-40",
+            "bytes=-0",
+            "bytes=-",
+            "bytes=",
+            "bytes=x-9",
+            "bytes=+1-9",
+            "bytes=0-1,5-6",
+            "bytes=99999999999999999999-",
+        ] {
+            assert_eq!(ask(bad, 100), Err(()), "{bad}");
+        }
+        assert_eq!(ask("bytes=0-", 0), Err(()));
     }
 
     #[test]
