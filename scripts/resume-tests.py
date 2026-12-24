@@ -11,7 +11,8 @@ window (`IMBO_FAULT_INJECT=no-window`): this script runs the file it wrote in
 a terminal of its own, as the terminal App would. The tools are played by one
 program, which notes how it was started. All cases share one server and seed;
 each writes its lines to docs/test-runs/<run>-resume-<case>.txt; exits 1 when
-any step failed. About half a minute in all.
+any step failed. `wait` sits out the two minutes a window has to come; the
+others take about half a minute in all.
 """
 
 import datetime
@@ -30,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("spawn", os.path.join(HERE, "spawn-tests.py"))
 S = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(S)
-A, P, L, OUT, HOME, H, until = S.A, S.P, S.L, S.OUT, S.HOME, S.H, S.until
+A, J, P, L, OUT, HOME, H, until = S.A, S.J, S.P, S.L, S.OUT, S.HOME, S.H, S.until
 CASE, STEP = "", 0
 # A folder to go on in, as people name them.
 WORK = "my work's 项目"
@@ -71,6 +72,12 @@ if name == "claude":
     online(next((a["sessionId"] for a in known if a["id"] == args[1]), args[1]))
 time.sleep(600)
 '''
+
+# Claude Code as a job needs it: opens new sessions too, and hears what is
+# said to them. Goes on with a closed one as itself.
+WORKER = S.CLAUDE.replace("    id = str(uuid.uuid4())\n", """    id = args[2] if args[1:2] == ["--resume"] else str(uuid.uuid4())
+    open(f"{home}/opened", "a").write(json.dumps(args) + "\\n")
+""")
 
 # A window of the terminal App: runs the file, shows what it says, and
 # presses Return once told to.
@@ -345,6 +352,48 @@ def case_rules(app):
     w = Window(kept(text))
     ok("那扇窗口来晚了，说清楚再停住", w.says("came too late") and w.ended() is None and w.press_return() == 1, w.text())
     ok("会话没被占着，再点就能开", can(s) == [None] and os.path.exists(click(*s)), can(s))
+
+
+def case_wait(app):
+    """Nobody comes with the ticket: the window holds its session for two
+    minutes, and the owner's answer to the job in it goes in after that."""
+    open(f"{H}/bin/claude", "w").write(WORKER)
+    shop, token = os.path.realpath(f"{H}/code/shop"), P.computer_token(HOME)
+    _, b, _ = J.req("POST", "/v1/programs", token, {"name": "Monitor", "tool": CLAUDE, "folder": shop})
+    json.dump({b["program"]["id"]: {"name": "Monitor", "tool": CLAUDE, "path": shop, "config": f"{H}/.claude"}}, open(f"{HOME}/programs.json", "w"))
+    key = b["key"]
+    id = J.start(key, "Write the report.")[1]["job"]["id"]
+    held = until(lambda: os.path.exists(f"{HOME}/state/jobs/{id}.json") and json.load(open(f"{HOME}/state/jobs/{id}.json")), 20)
+    job = (CLAUDE, held["session"])
+    actor = ":".join(job)
+    asks = {"action": "ask", "about": "send_out", "content": {"question": "Send it?"}}
+    until(lambda: J.req("POST", f"/v1/jobs/{id}/report", token, asks, actor)[0] == 200)
+    os.makedirs(f"{H}/.claude/projects/x", exist_ok=True)
+    open(f"{H}/.claude/projects/x/{job[1]}.jsonl", "w").write(json.dumps({"type": "user", "cwd": shop}) + "\n")
+    end = lambda: subprocess.run([f"{H}/bin/claude", "stop", job[1][:8]], env={**os.environ, "HOME": H})
+    end()
+    other = codex(work())
+    ok("活停下来问本人，它的会话关掉以后能接着用", J.job(key, id)["state"] == "waiting" and until(lambda: can(job, other) == [None] * 2, 15),
+       (J.job(key, id)["state"], can(job, other)))
+
+    windows = [click(*s) for s in (job, other)]
+    since, text = time.time(), open(windows[1]).read()
+    s = J.req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": 1, "allow": True, "content": {}})[0]
+    time.sleep(110 - (time.time() - since))
+    ok("两扇窗口都没人来，本人的回答到了：快两分钟时会话还占着，回答没送，后台也没开它",
+       s == 200 and can(job, other) == ["opening"] * 2 and sorted(files()) == sorted(windows) and S.heard(job[1])[1:] == [] and not S.lines("opened")[1:],
+       (s, can(job, other), len(S.heard(job[1])), S.lines("opened")))
+    until(lambda: can(other) == [None], 30)
+    took = time.time() - since
+    ok("满两分钟就放开，窗口文件收掉了", can(other) == [None] and files() == [] and 119 < took < 125, f"{took:.1f} 秒")
+    said = until(lambda: S.heard(job[1])[1:], 20) or []
+    ok("放开以后后台开了它一次，回答送进去一次", len(said) == 1 and "The owner answered question 1 of your job: yes." in said[0]
+       and [json.loads(l)[:3] for l in S.lines("opened")[1:]] == [["--bg", "--resume", job[1]]] and J.job(key, id)["state"] == "working",
+       (said, S.lines("opened"), J.job(key, id)["state"]))
+    w = Window(kept(text))
+    ok("窗口这时才来，说来晚了，会话照样能再接", w.says("came too late") and w.press_return() == 1 and can(other) == [None], w.text())
+    J.req("POST", f"/v1/jobs/{id}/report", token, {"action": "done", "content": {"result": "sent"}}, actor)
+    end()
 
 
 def main():
