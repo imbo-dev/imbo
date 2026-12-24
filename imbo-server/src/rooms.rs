@@ -420,7 +420,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
 /// `one`: a single conversation on its own, with everyone in it.
 async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Chat>, sqlx::Error> {
     let last: Vec<i64> = rows.iter().filter_map(|r| r.last_id).collect();
-    let mut last: HashMap<i64, _> = views::messages(st, &last, me, true)
+    let mut last: HashMap<i64, _> = views::messages(st, &last, me, views::Client::Now)
         .await?
         .into_iter()
         .map(|m| (m.id, m))

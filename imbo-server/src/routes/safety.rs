@@ -20,6 +20,7 @@ use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
 use crate::forwards::{self, Part};
 use crate::state::St;
+use crate::views::Client;
 use crate::{delivery, safety, views};
 
 const REASONS: [&str; 4] = ["spam", "harassment", "inappropriate_avatar", "other"];
@@ -252,7 +253,7 @@ async fn snapshot(
     let cards = forwards::cards(&mut *tx, &st.cfg, &which, me, Part::All(MAX_BODY_CHARS)).await?;
     for (id, _, body, _) in &mut rows {
         if let Some(card) = of.get(id).and_then(|c| cards.get(c)) {
-            *body = forwards::as_text(body, card);
+            *body = forwards::as_text(body, card, Client::OldComputer);
         }
     }
     let files: Vec<(i64, String, i64)> = sqlx::query_as(
