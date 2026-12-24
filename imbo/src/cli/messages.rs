@@ -374,15 +374,26 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
     }
     // Outside a session, new inbox messages are shown once and
     // count as read (ADR-010); inside one, only that session is listed.
+    let path = if all {
+        "/v1/inbox?all=true"
+    } else {
+        "/v1/inbox"
+    };
+    let list = api_as::<InboxResponse>("GET", path, None);
     let mut taken = None;
-    if matches!(env_actor(), Ok(None)) {
-        match Local::new().take(None).await {
+    let list = if matches!(env_actor(), Ok(None)) {
+        let local = Local::new();
+        let (took, list) = tokio::join!(local.take(None), list);
+        match took {
             Ok(t) => taken = Some(t),
             // Servers before v0.1.1 have no inbox and refuse this pull.
             Err(p) if p.is(ErrorCode::Forbidden) => {}
             Err(p) => return Err(report(&p)),
         }
-    }
+        list
+    } else {
+        list.await
+    };
     let fresh = taken.as_ref().map_or(&[][..], |t| &t.messages);
     let fresh: Vec<_> = fresh.iter().map(|m| m.id).collect();
     if let Some(t) = taken.filter(|t| !t.messages.is_empty()) {
@@ -396,13 +407,8 @@ pub async fn inbox(id: Option<i64>, all: bool) -> anyhow::Result<()> {
         }
         t.given().await;
     }
-    let path = if all {
-        "/v1/inbox?all=true"
-    } else {
-        "/v1/inbox"
-    };
-    let r: InboxResponse = api_as("GET", path, None).await?;
-    // The messages just shown above are already marked read.
+    let r = list?;
+    // The messages just shown above are in this list too, or marked read in it.
     let items: Vec<_> = r
         .items
         .iter()

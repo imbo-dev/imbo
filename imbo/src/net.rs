@@ -52,9 +52,7 @@ pub fn slow(server: &str, waited: Duration) -> Problem {
     let secs = waited.as_secs();
     let mut p = Problem::new(
         ErrorCode::ServerUnreachable,
-        format!(
-            "The Imbo server at {server} didn't answer within {secs} seconds."
-        ),
+        format!("The Imbo server at {server} didn't answer within {secs} seconds."),
     );
     p.title = "The Imbo server is slow to answer".into();
     p.status = 504;
