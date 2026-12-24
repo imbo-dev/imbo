@@ -791,9 +791,9 @@ def tc179():
     check(179, 2, a[1]["total"] == 11 and p2[1]["reports"] == [] and p2[1]["total"] == 11
           and problem(bad, 400, "invalid-request"),
           "status=all: 11; page 2: empty, total 11; status=bogus: 400", (a[1]["total"], p2[1], brief(bad)))
-    h = call("GET", "/v1/health")
-    check(179, 3, isinstance(h[1].get("oldest_open_report_h"), (int, float)) and h[1]["oldest_open_report_h"] >= 0,
-          "/v1/health carries oldest_open_report_h", h[1])
+    f = call("GET", "/v1/admin/stats", cookie=CK["admin"])[1]["server"]
+    check(179, 3, isinstance(f.get("oldest_open_report_h"), (int, float)) and f["oldest_open_report_h"] >= 0,
+          "/v1/admin/stats carries oldest_open_report_h", f)
     td = DAVE_APP[0]
     small = f"{PIC}/p179.png"
     open(small, "wb").write(png(64, 64, lambda x, y: RED))

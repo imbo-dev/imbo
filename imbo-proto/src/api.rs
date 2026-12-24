@@ -1766,26 +1766,39 @@ pub struct MySessionsResponse {
 
 // ---- health ----
 
+/// API-025: anyone can ask, so it says that something is off, not what. The
+/// figures are in API-068. `deploy/install.sh` looks for `name` and `version`
+/// next to each other.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub status: String,
     pub name: String,
     pub version: String,
     pub db: String,
-    pub ws_devices: usize,
+    /// One of the figures is past its limit.
+    pub needs_attention: bool,
+}
+
+/// How the server is doing, for its admins (DESIGN §21). What can't be told
+/// is left out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Figures {
+    pub computers_online: usize,
+    pub stuck_deliveries: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stuck_deliveries: Option<i64>,
+    pub ack_p95_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_age_h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ack_p95_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing_webhook_errors_24h: Option<i64>,
     /// Hours the oldest open report has waited; absent when none is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_open_report_h: Option<f64>,
+    /// Those of the fields above that are past their limit.
+    #[serde(default)]
+    pub over: Vec<String>,
 }
 
 /// API-074: what the website shows; no account or session details.
@@ -1994,6 +2007,7 @@ pub struct StatsResponse {
     pub paid: i64,
     pub messages_today: i64,
     pub days: Vec<StatsDay>,
+    pub server: Figures,
 }
 
 // ---- programs and their jobs ----

@@ -471,9 +471,8 @@ def tc246():
     check(246, 1, "whoami says nothing of a plan", rc == 0 and "alice" in t and "plan" not in t.lower(), f"exit {rc}; {t!r}")
     rc, t = imbo("alice", "send", str(B), "T246")
     check(246, 2, "60 days on, she still sends", rc == 0 and "Sent" in t, f"exit {rc}; {t!r}")
-    r, h = computer("alice", "GET", "/v1/billing"), ask("GET", "/v1/health")
-    check(246, 3, "free, no billing in health", r == (200, {"enabled": False, "access": {"state": "free"}, "alipay": False})
-          and h[0] == 200 and "billing_webhook_errors_24h" not in h[1], f"{said(r)}; health {sorted(h[1])}")
+    r = computer("alice", "GET", "/v1/billing")
+    check(246, 3, "free", r == (200, {"enabled": False, "access": {"state": "free"}, "alipay": False}), said(r))
     subprocess.run(["sh", ENV, "server"], check=True, capture_output=True, env={**os.environ, "IMBO_WEB_ORIGIN": WEB})
     rs = [web("alice", "POST", "/v1/billing/checkout", {"plan": "monthly"}), ask("POST", "/v1/billing/waffo/webhook", {})]
     check(246, 4, "nothing to pay with", all(refused(r, 404, "not-found", "This server does not take payments.") for r in rs),

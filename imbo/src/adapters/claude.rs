@@ -21,10 +21,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tracing::{info, warn};
 
+use super::homes::{self, Homes, Row};
 use super::{
     Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
     Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, in_a_window, no_record, on_path, open_elsewhere, other, run, run_in, server_env,
+    hook_command, in_a_window, no_record, open_elsewhere, other, run_in, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -62,6 +63,8 @@ struct Session {
     socket: Option<String>,
     token: Option<String>,
     failures: u32,
+    /// Not listed yet, see [`is_spare`].
+    spare: bool,
 }
 
 /// Liveness and title of a session's Claude Code process.
@@ -162,19 +165,21 @@ impl Adapter for Claude {
             }
             _ => 0,
         };
+        let known = map.get(&r.session_id).is_some_and(|s| !s.spare);
         let session = Session {
             pid: r.pid,
+            spare: !known && is_spare(&r.session_id, r.pid, &dir),
             dir,
             socket: r.messaging_socket,
             token: r.messaging_token,
             failures,
         };
-        let f = found(&r.session_id, session.pid, &session.dir);
+        let f = (!session.spare).then(|| found(&r.session_id, session.pid, &session.dir));
         if map.get(&r.session_id).map(|s| &s.dir) != Some(&session.dir) {
             super::remember_dir(DIRS, &r.session_id, &session.dir);
         }
         map.insert(r.session_id, session);
-        Some(f)
+        f
     }
 
     /// A terminal command inside a session that hasn't registered: found
@@ -201,12 +206,14 @@ impl Adapter for Claude {
                         socket: None,
                         token: None,
                         failures: 0,
+                        spare: false,
                     };
                     map.insert(session_id.into(), session);
                 }
             }
         }
-        let s = &map[session_id];
+        let s = map.get_mut(session_id)?;
+        s.spare = false;
         Some(found(session_id, s.pid, &s.dir))
     }
 
@@ -228,7 +235,11 @@ impl Adapter for Claude {
         for (before, now) in switched {
             switch(&mut map, &mut self.moved.lock().unwrap(), &before, &now);
         }
-        let list = map.iter().map(|(id, s)| found(id, s.pid, &s.dir)).collect();
+        for (id, s) in map.iter_mut().filter(|(_, s)| s.spare) {
+            s.spare = is_spare(id, s.pid, &s.dir);
+        }
+        let open = map.iter().filter(|(_, s)| !s.spare);
+        let list = open.map(|(id, s)| found(id, s.pid, &s.dir)).collect();
         Box::pin(std::future::ready(Ok(list)))
     }
 
@@ -576,7 +587,17 @@ impl Adapter for Claude {
     }
 
     fn find(&self) -> Install {
-        on_path("claude")
+        let bin = crate::paths::which("claude").or_else(|| in_apps(&user_home()));
+        bin.map_or(Install::Missing, Install::Found)
+    }
+
+    fn app(&self) -> Option<&'static str> {
+        let on_path = crate::paths::which("claude").is_some();
+        let bin = in_apps(&user_home()).filter(|_| !on_path)?;
+        let editor = EDITORS
+            .iter()
+            .find(|(dir, _)| bin.starts_with(user_home().join(dir)));
+        Some(editor.map_or("Claude", |(_, name)| name))
     }
 
     fn processes(&self) -> &'static [&'static str] {
@@ -584,10 +605,91 @@ impl Adapter for Claude {
     }
 
     fn changes(&self) -> Vec<Change> {
+        self.changes_in(&config_dir())
+    }
+
+    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        self.connect_in(home, bin, &[config_dir()])
+    }
+
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        self.disconnect_in(home, bin, &imbo_dirs(home));
+    }
+
+    fn left(&self, home: &Home) -> Vec<Change> {
+        let market = marketplace_name(home);
+        // The mark of a file goes once it could be edited.
+        let inbound = if inbound_marker(home).exists() {
+            format!(", \"{INBOUND}\"")
+        } else {
+            String::new()
+        };
+        let what = format!(
+            "\"imbo@{market}\", \"{market}\" under {}, \"{CLAUDE_RULE}\"{inbound}",
+            PLUGIN_KEYS[1]
+        );
+        let has = |file: &PathBuf| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            without_imbo(&text, &market, false)
+                .map_or_else(|_| text.contains(CLAUDE_RULE), |new| new.is_some())
+        };
+        let files = imbo_dirs(home).into_iter().map(|d| d.join(SETTINGS));
+        files.filter(has).map(|f| (f, what.clone())).collect()
+    }
+
+    fn homes(&self) -> Option<&dyn Homes> {
+        Some(self)
+    }
+}
+
+impl Homes for Claude {
+    fn var(&self) -> &'static str {
+        "CLAUDE_CONFIG_DIR"
+    }
+
+    fn name(&self) -> &'static str {
+        ".claude"
+    }
+
+    fn settings(&self) -> &'static str {
+        SETTINGS
+    }
+
+    fn own(&self) -> PathBuf {
+        config_dir()
+    }
+
+    fn known(&self) -> Vec<(String, PathBuf)> {
+        super::dirs_by_session(DIRS)
+    }
+
+    /// `~/.claude` keeps `.claude.json` beside it, and other programs keep
+    /// a `settings.json` too.
+    fn is_one(&self, dir: &Path) -> bool {
+        let has = |name: &str| dir.join(name).symlink_metadata().is_ok();
+        has(".claude.json")
+            || has("projects") && (has("history.jsonl") || has("sessions"))
+            || has(SETTINGS)
+                && ["projects", "plugins", "history.jsonl"]
+                    .into_iter()
+                    .any(has)
+    }
+
+    fn switchers(&self) -> &'static [&'static str] {
+        &[".ccs/instances"]
+    }
+
+    fn has_imbo(&self, home: &Home, dir: &Path) -> bool {
+        let text = std::fs::read_to_string(dir.join(SETTINGS)).unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        v[PLUGIN_KEYS[0]][format!("imbo@{}", marketplace_name(home))] == true
+    }
+
+    fn changes_in(&self, dir: &Path) -> Vec<Change> {
         vec![
-            (config_dir().join("plugins"), "plugin imbo".into()),
+            (dir.join("plugins"), "plugin imbo".into()),
             (
-                settings(),
+                dir.join(SETTINGS),
                 format!("{CLAUDE_RULE} in permissions.allow; {INBOUND}: accept unless you set it"),
             ),
         ]
@@ -596,13 +698,19 @@ impl Adapter for Claude {
     /// The plugin brings the MCP server and the hooks; the allow rule
     /// lets its tools run without asking (ADR-013), and `crossSessionInbound`
     /// lets Imbo's messages in without asking (ADR-055).
-    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
-        super::remember_dir(DIRS, CONNECTED, &config_dir());
-        add_plugin(home, bin)?;
-        let warning = allow_tools().and_then(|()| accept_inbound(home)).err().map(|e| {
+    fn connect_in(&self, home: &Home, bin: &Path, dirs: &[PathBuf]) -> Result<Connected, String> {
+        // The same settings file, though each can have plugins of its own.
+        for dir in each_plugins(dirs) {
+            super::remember_dir(DIRS, CONNECTED, dir);
+            add_plugin(home, bin, dir)?;
+        }
+        let settings = dirs[0].join(SETTINGS);
+        let set = edit_settings(&settings, edit_allow);
+        let set = set.and_then(|_| accept_inbound(home, &settings));
+        let warning = set.err().map(|e| {
             format!(
                 "Couldn't edit {} ({e})  {}",
-                tilde(&settings()),
+                tilde(&settings),
                 ui::dim(format!(
                     "add \"{CLAUDE_RULE}\" to permissions.allow and set \"{INBOUND}\": \"accept\" there, or Claude Code asks before each Imbo tool and may hold Imbo's messages"
                 ))
@@ -616,49 +724,38 @@ impl Adapter for Claude {
 
     /// Every directory's settings go first: a session opened in one that
     /// still has the plugin on installs it again.
-    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
-        let dirs = imbo_dirs(home);
-        for dir in &dirs {
+    fn disconnect_in(&self, home: &Home, bin: Option<&Path>, dirs: &[PathBuf]) {
+        let of = |dir: &PathBuf| homes::settings_of(self, dir);
+        let going: HashSet<PathBuf> = dirs.iter().map(of).collect();
+        let stays = imbo_dirs(home)
+            .into_iter()
+            .filter(|d| !going.contains(&of(d)) && self.has_imbo(home, d));
+        let used: HashSet<PathBuf> = stays.filter_map(|d| plugins_of(&d)).collect();
+        for dir in dirs {
             if let Err(e) = take_out(home, dir) {
                 warn!(dir = %dir.display(), error = %e, "couldn't edit the settings");
             }
         }
         let Some(bin) = bin else { return };
-        let mut seen = HashSet::new();
-        for dir in dirs {
-            // Profile switchers link this folder to `~/.claude`'s.
-            if std::fs::canonicalize(dir.join("plugins")).is_ok_and(|p| seen.insert(p)) {
-                remove_plugin(home, bin, &dir);
+        for dir in each_plugins(dirs) {
+            if plugins_of(dir).is_some_and(|p| !used.contains(&p)) {
+                remove_plugin(home, bin, dir);
             }
         }
     }
+}
 
-    fn left(&self, home: &Home) -> Option<String> {
-        let market = marketplace_name(home);
-        let has = |file: &PathBuf| {
-            let text = std::fs::read_to_string(file).unwrap_or_default();
-            without_imbo(&text, &market, false)
-                .map_or_else(|_| text.contains(CLAUDE_RULE), |new| new.is_some())
-        };
-        let files = imbo_dirs(home).into_iter().map(|d| d.join("settings.json"));
-        let files: Vec<String> = files.filter(has).map(|f| tilde(&f)).collect();
-        // The mark of a file goes once it could be edited.
-        let inbound = if inbound_marker(home).exists() {
-            format!(", \"{INBOUND}\"")
-        } else {
-            String::new()
-        };
-        (!files.is_empty()).then(|| {
-            format!(
-                "Imbo is still in {}  {}",
-                files.join(", "),
-                ui::dim(format!(
-                    "delete \"imbo@{market}\", \"{market}\" under {}, \"{CLAUDE_RULE}\"{inbound} there",
-                    PLUGIN_KEYS[1]
-                ))
-            )
-        })
-    }
+/// The folder with the plugins of `dir`, by its real path: profile switchers
+/// link it to `~/.claude`'s.
+fn plugins_of(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir.join("plugins")).ok()
+}
+
+/// Those of `dirs` that have plugins of their own, or none yet.
+fn each_plugins(dirs: &[PathBuf]) -> impl Iterator<Item = &PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.iter()
+        .filter(move |d| plugins_of(d).is_none_or(|p| seen.insert(p)))
 }
 
 impl Drafter for Claude {
@@ -815,6 +912,10 @@ struct SessionFile {
     waiting_for: Option<String>,
     /// When `status` last changed, in milliseconds.
     status_updated_at: Option<i64>,
+    /// What started it: `cli`, `claude-desktop…`, `sdk-…`.
+    entrypoint: Option<String>,
+    /// When its person last said something.
+    prompted_at: Option<i64>,
     /// The background service's name for the session.
     job_id: Option<String>,
 }
@@ -931,11 +1032,11 @@ fn record_dirs(session_id: &str) -> Vec<PathBuf> {
     search_dirs(session_id, &known, default_dir(), config_dir())
 }
 
-/// The directories Imbo can be in, each once by its real path: the ones it
-/// was connected in or a session registered from, the default and this
-/// process's own.
+/// The directories Imbo can be in, each once by its real path: every one
+/// there is, and what is noted of those it was connected in.
 fn imbo_dirs(home: &Home) -> Vec<PathBuf> {
     let mut dirs = record_dirs(CONNECTED);
+    dirs.extend(homes::find(&CLAUDE, &[]).iter().flat_map(Row::dirs));
     // Older versions noted only these when they connected.
     let noted = std::fs::read_to_string(inbound_marker(home)).unwrap_or_default();
     dirs.extend(
@@ -1078,6 +1179,81 @@ fn claude_bin() -> Option<PathBuf> {
         ]
         .into_iter()
         .find(|p| p.is_file())
+        .or_else(|| in_apps(&home))
+    })
+}
+
+/// Where Claude's App keeps the Claude Code it downloads, by whether its
+/// person is signed in, and the editors that take the VS Code extension.
+const APPS: [&str; 4] = [
+    "Library/Application Support/Claude",
+    "Library/Application Support/Claude-3p",
+    ".config/Claude",
+    ".config/Claude-3p",
+];
+const EDITORS: [(&str, &str); 4] = [
+    (".vscode", "VS Code"),
+    (".vscode-insiders", "VS Code"),
+    (".cursor", "Cursor"),
+    (".windsurf", "Windsurf"),
+];
+
+/// The newest Claude Code that Apps bring along. An update puts it in
+/// another folder and takes the old one away, so the path isn't kept.
+fn in_apps(home: &Path) -> Option<PathBuf> {
+    let inside = |dir: PathBuf| {
+        let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        all.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+    };
+    let version = |s: &str| -> Option<Vec<u32>> {
+        let numbers = s.split('-').next()?.split('.');
+        numbers.map(|n| n.parse().ok()).collect()
+    };
+    let mut all = vec![];
+    for app in APPS {
+        for (name, dir) in inside(home.join(app).join("claude-code")) {
+            let Some(v) = version(&name) else { continue };
+            // An older App has no folder between.
+            let dirs = inside(dir.clone()).map(|(_, d)| d).chain([dir]);
+            for d in dirs.filter(|d| d.join(".verified").exists()) {
+                all.push((v.clone(), d.join("claude.app/Contents/MacOS/claude")));
+                all.push((v.clone(), d.join("claude")));
+            }
+        }
+    }
+    for (editor, _) in EDITORS {
+        for (name, dir) in inside(home.join(editor).join("extensions")) {
+            let of = name.strip_prefix("anthropic.claude-code-");
+            if let Some(v) = of.and_then(version) {
+                all.push((v, dir.join("resources/native-binary/claude")));
+            }
+        }
+    }
+    all.retain(|(_, p)| crate::paths::runs(p));
+    all.into_iter().max().map(|(_, p)| p)
+}
+
+/// Whether the session is one Claude's App started ahead of time and nobody
+/// has said anything in yet: it becomes the next one the person begins, or
+/// goes away again.
+fn is_spare(session_id: &str, pid: u32, dir: &Path) -> bool {
+    let Some(f) = read(&dir.join("sessions").join(format!("{pid}.json"))) else {
+        return false;
+    };
+    let app = f
+        .entrypoint
+        .is_some_and(|e| e.starts_with("claude-desktop"));
+    app && f.prompted_at.is_none() && !is_begun(dir, session_id)
+}
+
+/// Whether the person's words are in the session's transcript.
+fn is_begun(dir: &Path, session_id: &str) -> bool {
+    let file = find_in(vec![dir.into()], session_id).and_then(|(_, p)| std::fs::File::open(p).ok());
+    let lines = file.map(|f| std::io::BufReader::new(f).lines());
+    let mut lines = lines.into_iter().flatten().map_while(Result::ok);
+    lines.any(|l| {
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        v["type"] == "user" && v["isMeta"] != true
     })
 }
 
@@ -1485,24 +1661,15 @@ fn marketplace_name(home: &Home) -> String {
     }
 }
 
-fn add_plugin(home: &Home, claude: &Path) -> Result<(), String> {
-    let dir = write_marketplace(home).map_err(|e| e.to_string())?;
+/// Add the plugin in the config directory `dir`.
+fn add_plugin(home: &Home, claude: &Path, dir: &Path) -> Result<(), String> {
+    let from = write_marketplace(home).map_err(|e| e.to_string())?;
     let market = marketplace_name(home);
-    let _ = run(claude, &["plugin", "marketplace", "remove", &market]);
-    run(
-        claude,
-        &["plugin", "marketplace", "add", &dir.to_string_lossy()],
-    )?;
-    run(
-        claude,
-        &[
-            "plugin",
-            "install",
-            &format!("imbo@{market}"),
-            "--scope",
-            "user",
-        ],
-    )?;
+    let run = |args: &[&str]| run_in(claude, args, |cmd| in_dir(cmd, dir));
+    let _ = run(&["plugin", "marketplace", "remove", &market]);
+    run(&["plugin", "marketplace", "add", &from.to_string_lossy()])?;
+    let plugin = format!("imbo@{market}");
+    run(&["plugin", "install", &plugin, "--scope", "user"])?;
     Ok(())
 }
 
@@ -1510,7 +1677,7 @@ fn add_plugin(home: &Home, claude: &Path) -> Result<(), String> {
 fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
     let market = marketplace_name(home);
     let plugin = format!("imbo@{market}");
-    let settings = dir.join("settings.json");
+    let settings = dir.join(SETTINGS);
     let was = std::fs::read(&settings).ok();
     for args in [
         &["plugin", "uninstall", &plugin, "--scope", "user"][..],
@@ -1534,9 +1701,8 @@ fn remove_plugin(home: &Home, claude: &Path, dir: &Path) {
 /// Claude Code permission rule covering every tool of the imbo plugin's MCP server.
 const CLAUDE_RULE: &str = "mcp__plugin_imbo_imbo";
 
-fn settings() -> PathBuf {
-    config_dir().join("settings.json")
-}
+/// The settings file in a config directory.
+const SETTINGS: &str = "settings.json";
 
 /// Claude Code settings text with `CLAUDE_RULE` added to `permissions.allow`,
 /// everything else kept; `None` when it's there already.
@@ -1576,11 +1742,6 @@ fn edit_json(
     let mut out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some(out))
-}
-
-/// Let Claude Code run Imbo's tools without asking each time (ADR-013).
-fn allow_tools() -> Result<(), String> {
-    edit_settings(&settings(), edit_allow).map(|_| ())
 }
 
 /// Rewrites the settings file at `path` with `edit`; true when it changed.
@@ -1680,12 +1841,12 @@ fn inbound_marker(home: &Home) -> PathBuf {
     home.state().join("claude-inbound")
 }
 
-fn accept_inbound(home: &Home) -> Result<(), String> {
-    if !edit_settings(&settings(), edit_inbound)? {
+fn accept_inbound(home: &Home, settings: &Path) -> Result<(), String> {
+    if !edit_settings(settings, edit_inbound)? {
         return Ok(());
     }
     let marker = inbound_marker(home);
-    let path = settings().to_string_lossy().into_owned();
+    let path = settings.to_string_lossy().into_owned();
     let mut text = std::fs::read_to_string(&marker).unwrap_or_default();
     if !text.lines().any(|l| l == path) {
         text.push_str(&path);
@@ -1697,7 +1858,7 @@ fn accept_inbound(home: &Home) -> Result<(), String> {
 
 /// Take what connecting put in the settings in `dir` out again.
 fn take_out(home: &Home, dir: &Path) -> Result<(), String> {
-    let settings = dir.join("settings.json");
+    let settings = dir.join(SETTINGS);
     let Ok(real) = std::fs::canonicalize(&settings) else {
         return Ok(());
     };
@@ -1949,6 +2110,95 @@ mod tests {
     }
 
     #[test]
+    fn a_session_the_app_keeps_ready_is_listed_once_someone_speaks() {
+        let dir = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
+        let pid = std::process::id();
+        for sub in ["sessions", "projects/-w"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let session = |more: Value| {
+            let mut v = json!({ "pid": pid, "sessionId": "s1", "entrypoint": "claude-desktop-3p" });
+            v.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            std::fs::write(dir.join(format!("sessions/{pid}.json")), v.to_string()).unwrap();
+        };
+        let says = |lines: &str| std::fs::write(dir.join("projects/-w/s1.jsonl"), lines).unwrap();
+        let ready = || is_spare("s1", pid, &dir);
+        assert!(!ready());
+        session(json!({}));
+        assert!(ready());
+        says("{\"type\":\"user\",\"isMeta\":true}\n{\"type\":\"system\"}\n");
+        assert!(ready());
+
+        let c = Claude {
+            sessions: Mutex::default(),
+            moved: Mutex::default(),
+            turns: Mutex::default(),
+        };
+        let kept = Session {
+            pid,
+            dir: dir.clone(),
+            socket: None,
+            token: None,
+            failures: 0,
+            spare: true,
+        };
+        c.sessions.lock().unwrap().insert("s1".into(), kept);
+        let listed = || {
+            let all = futures::executor::block_on(c.discover()).unwrap();
+            all.len()
+        };
+        assert_eq!(listed(), 0);
+        says("{\"type\":\"user\",\"message\":{}}\n");
+        assert_eq!(listed(), 1);
+        std::fs::remove_file(dir.join("projects/-w/s1.jsonl")).unwrap();
+        // Once listed it stays, whatever is in its files.
+        assert_eq!(listed(), 1);
+        session(json!({ "promptedAt": 1 }));
+        assert!(!ready());
+        session(json!({ "entrypoint": "cli" }));
+        assert!(!ready());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_newest_claude_code_of_the_apps_is_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
+        let make = |p: &str, mode: u32| {
+            let p = home.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert_eq!(in_apps(&home), None);
+        // 2.1.99 is older than 2.1.358 whatever the letters say.
+        let ext = |v: &str| {
+            let dir = format!(".vscode/extensions/anthropic.claude-code-{v}-darwin-arm64");
+            make(&format!("{dir}/resources/native-binary/claude"), 0o755)
+        };
+        ext("2.1.99");
+        let editor = ext("2.1.358");
+        assert_eq!(in_apps(&home), Some(editor.clone()));
+
+        let app = "Library/Application Support/Claude/claude-code";
+        let new = format!("{app}/2.1.360/0a1b2c3d4e5f");
+        let bin = make(&format!("{new}/claude.app/Contents/MacOS/claude"), 0o755);
+        // Still coming down.
+        assert_eq!(in_apps(&home), Some(editor.clone()));
+        make(&format!("{new}/.verified"), 0o644);
+        assert_eq!(in_apps(&home), Some(bin.clone()));
+        make(".config/Claude-3p/claude-code/2.1.361/.verified", 0o644);
+        make(".config/Claude-3p/claude-code/2.1.361/claude", 0o644);
+        assert_eq!(in_apps(&home), Some(bin));
+        let old = make(".config/Claude-3p/claude-code/2.1.361/claude", 0o755);
+        assert_eq!(in_apps(&home), Some(old));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn a_draft_is_told_from_what_stopped_it() {
         let read = |v| Drafter::read(&CLAUDE, &printed(v));
         // The words of an error are fine in a draft.
@@ -2028,6 +2278,7 @@ mod tests {
             socket: socket.map(String::from),
             token: socket.map(String::from),
             failures: 0,
+            spare: false,
         }
     }
 

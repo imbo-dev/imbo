@@ -9,6 +9,7 @@ use imbo_proto::{ErrorCode, TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE}
 
 use super::Reported;
 use super::login::{choose_server, need_terminal, reload_daemon, sign_in};
+use crate::adapters::homes::{self, Homes, Row};
 use crate::adapters::{self, Adapter, Install};
 use crate::local::Local;
 use crate::paths::{Credentials, Home, exe, tilde};
@@ -25,6 +26,10 @@ pub struct SetupArgs {
     /// Server to use (default https://api.imbo.dev).
     #[arg(long)]
     pub server: Option<String>,
+    /// Connect every folder a tool keeps its settings in, not only the one
+    /// this terminal uses.
+    #[arg(long)]
+    pub all_folders: bool,
     /// Run by `imbo update` with the new program: restart the daemon and
     /// reconnect the tools the last setup connected, without asking.
     #[arg(long, hide = true)]
@@ -105,6 +110,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     // The person uses the command line themselves now: it outlives the App.
     let _ = std::fs::remove_file(home.brought_path());
     cliclack::intro(ui::heading("imbo setup"))?;
+    let all_folders = a.all_folders;
     let server = choose_server(&home, a.server)?;
 
     // 1. Sign in, unless this computer already is (on the same server).
@@ -182,8 +188,14 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             Install::Found(bin) => chosen.push((*a, bin)),
             Install::Missing => missing.push(*a),
             Install::Unsupported(why) => {
-                cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(why)))?
+                cliclack::log::warning(format!("{} skipped  {}", a.listed(), ui::dim(why)))?
             }
+            Install::NeedsCli { app, cli } => cliclack::log::info(format!(
+                "{app}  {}",
+                ui::dim(format!(
+                    "Imbo can't connect the App yet. Install its CLI, `{cli}`, then run `imbo setup` again."
+                ))
+            ))?,
         }
     }
     let again = ui::dim("Install one, then run `imbo setup` again.");
@@ -199,7 +211,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     if !chosen.is_empty() && console::Term::stderr().is_term() {
         let mut pick = cliclack::multiselect("Which tools do you use Imbo in?").required(false);
         for (a, _) in &chosen {
-            pick = pick.item(a.id(), a.name(), "");
+            pick = pick.item(a.id(), a.listed(), "");
         }
         let ticked = chosen.iter().map(|(a, _)| a.id()).collect();
         let picked = pick.initial_values(ticked).interact()?;
@@ -217,7 +229,7 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         if let Some(m) = more.as_ref().filter(|m| !m.optional)
             && !asked(&m.question)?
         {
-            cliclack::log::warning(format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))?;
+            cliclack::log::warning(format!("{} skipped  {}", a.listed(), ui::dim(NEEDS_YES)))?;
             continue;
         }
         agreed.push((a, bin, more.filter(|m| m.optional)));
@@ -232,11 +244,15 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     }
     let mut connected = vec![];
     for (a, bin, more) in &chosen {
-        let sp = Step::start(format!("Connecting {}", a.name()));
-        match adapters::connect(&home, *a, bin) {
+        let sp = Step::start(format!("Connecting {}", a.listed()));
+        match adapters::connect(&home, *a, bin, &[]) {
             Ok(done) => {
                 connected.push(a.id());
-                sp.done(format!("{} connected  {}", a.name(), ui::dim(done.detail)));
+                sp.done(format!(
+                    "{} connected  {}",
+                    a.listed(),
+                    ui::dim(done.detail)
+                ));
                 if let Some(w) = done.warning {
                     cliclack::log::warning(w)?;
                 }
@@ -250,7 +266,39 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
                     })?;
                 }
             }
-            Err(e) => sp.fail(format!("{}: {e}", a.name())),
+            Err(e) => sp.fail(format!("{}: {e}", a.listed())),
+        }
+        let others = other_folders(&home, *a);
+        if others.is_empty() {
+            continue;
+        }
+        if !all_folders {
+            let n = others.len();
+            cliclack::log::info(format!(
+                "{} keeps settings in {n} more {}: {}\n{}",
+                a.listed(),
+                if n == 1 { "folder" } else { "folders" },
+                in_line(&others),
+                ui::dim(
+                    "Sessions opened with those aren't connected. `imbo setup --all-folders` connects them too."
+                )
+            ))?;
+            continue;
+        }
+        for row in others {
+            let sp = Step::start(format!("Connecting {} in {}", a.listed(), tilde(&row.dir)));
+            match adapters::connect(&home, *a, bin, &row.dirs()) {
+                Ok(done) => {
+                    if !connected.contains(&a.id()) {
+                        connected.push(a.id());
+                    }
+                    sp.done(format!("{} connected in {}", a.listed(), tilde(&row.dir)));
+                    if let Some(w) = done.warning {
+                        cliclack::log::warning(w)?;
+                    }
+                }
+                Err(e) => sp.fail(format!("{}: {e}", a.listed())),
+            }
         }
     }
     home.save_tools(&connected);
@@ -259,6 +307,9 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         cliclack::log::remark(ui::dim(
             "Sessions that were already open pick Imbo up after a restart.",
         ))?;
+        for app in chosen.iter().filter_map(|(a, ..)| a.restart(&[])) {
+            cliclack::log::remark(format!("{app} is open. Quit it and open it again."))?;
+        }
     }
     if let Some(line) = path_line() {
         cliclack::log::warning(format!(
@@ -327,9 +378,16 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
             _ => None,
         };
         a.disconnect(&home, bin.as_deref());
-        if let Some(how) = a.left(&home) {
-            ui::warn_line(&format!("{}: {how}", a.name()));
-        } else if bin.is_some() {
+        let left = a.left(&home);
+        for (file, what) in &left {
+            ui::warn_line(&format!(
+                "{}: Imbo is still in {}  {}",
+                a.name(),
+                tilde(file),
+                ui::dim(format!("delete {what} there"))
+            ));
+        }
+        if left.is_empty() && bin.is_some() {
             ui::ok_line(&format!("{} disconnected", a.name()));
         }
     }
@@ -396,6 +454,41 @@ async fn refresh(home: &Home) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The folders `a` keeps its settings in that Imbo isn't connected in, but
+/// for copies someone put aside.
+fn other_folders(home: &Home, a: &dyn Adapter) -> Vec<Row> {
+    let Some(h) = a.homes() else { return vec![] };
+    let mut rows = homes::find(h, &[]);
+    let own = homes::settings_of(h, &h.own());
+    rows.retain(|row| {
+        homes::settings_of(h, &row.dir) != own
+            && !homes::is_copy(&row.dir)
+            && !h.has_imbo(home, &row.dir)
+    });
+    rows
+}
+
+/// Folders in one line, a long list as its first and a number.
+fn in_line(rows: &[Row]) -> String {
+    let shown: Vec<String> = rows.iter().take(3).map(|r| tilde(&r.dir)).collect();
+    match rows.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// Where Imbo is in `a` now, for connecting it again: the folders it is
+/// connected in, or whichever the tool uses.
+fn places(home: &Home, a: &dyn Adapter) -> Vec<Vec<PathBuf>> {
+    let of = |h: &dyn Homes| -> Vec<Vec<PathBuf>> {
+        let rows = homes::find(h, &[]).into_iter();
+        let had = rows.filter(|row| h.has_imbo(home, &row.dir));
+        had.map(|row| row.dirs()).collect()
+    };
+    let had = a.homes().map(of).unwrap_or_default();
+    if had.is_empty() { vec![vec![]] } else { had }
+}
+
 /// Connect the tools the last setup connected again; whether any was.
 fn reconnect(home: &Home) -> bool {
     let mut reconnected = false;
@@ -405,23 +498,31 @@ fn reconnect(home: &Home) -> bool {
         };
         match a.find() {
             Install::Found(_) if a.more(home).is_some_and(|m| !m.optional) => {
-                ui::warn_line(&format!("{} skipped  {}", a.name(), ui::dim(NEEDS_YES)))
+                ui::warn_line(&format!("{} skipped  {}", a.listed(), ui::dim(NEEDS_YES)))
             }
-            Install::Found(bin) => match adapters::connect(home, a, &bin) {
-                Ok(done) => {
-                    reconnected = true;
-                    ui::ok_line(&format!(
-                        "{} reconnected  {}",
-                        a.name(),
-                        ui::dim(done.detail)
-                    ));
-                    if let Some(w) = done.warning {
-                        ui::warn_line(&w);
+            Install::Found(bin) => {
+                let places = places(home, a);
+                let several = places.len() > 1;
+                for dirs in places {
+                    let at = dirs.first().filter(|_| several);
+                    let at = at.map_or(String::new(), |d| format!(" in {}", tilde(d)));
+                    match adapters::connect(home, a, &bin, &dirs) {
+                        Ok(done) => {
+                            reconnected = true;
+                            ui::ok_line(&format!(
+                                "{} reconnected{at}  {}",
+                                a.listed(),
+                                ui::dim(done.detail)
+                            ));
+                            if let Some(w) = done.warning {
+                                ui::warn_line(&w);
+                            }
+                        }
+                        Err(e) => ui::error_line(&format!("{}: {e}", a.listed())),
                     }
                 }
-                Err(e) => ui::error_line(&format!("{}: {e}", a.name())),
-            },
-            _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.name())),
+            }
+            _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.listed())),
         }
     }
     reconnected

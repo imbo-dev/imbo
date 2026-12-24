@@ -9,7 +9,7 @@ The daemon is the real one, with a home folder of its own and tools played by
 programs of their names; the login shell is a script that knows one more
 folder. Each case starts its own server and seed and writes its lines to
 docs/test-runs/<run>-tools-<case>.txt; exits 1 when any step failed. About a
-minute in all.
+minute and a half in all.
 """
 
 import importlib.util
@@ -180,6 +180,39 @@ def case_connect():
     ok("都记着", until(lambda: set(told(app)) == {"cursor", "qwen-code", "kimi-code", "claude-code"}), told(app))
 
 
+def cut(tool, **more):
+    return desk(op="disconnect_tool", tool=tool, **more)
+
+
+def case_disconnect():
+    app = begin()
+    os.makedirs(f"{H}/.cursor")
+    json.dump({"mcpServers": {"mine": {"command": "true"}}}, open(f"{H}/.cursor/mcp.json", "w"))
+    os.makedirs(f"{H}/.kimi-code")
+    open(f"{H}/.kimi-code/config.toml", "w").write('theme = "dark"\n')
+    for tool, more in (("cursor", None), ("kimi-code", True)):
+        connect(tool, more)
+    until(lambda: set(told(app)) == {"cursor", "kimi-code"})
+    n = files()
+    r = A.inside(op="disconnect_tool", tool="cursor")
+    ok("会话断不了工具", r["problem"]["type"] == "/errors/forbidden" and files() == n, r)
+    r = cut("kimi-code")
+    ok("断开一个：它的设置和接之前一样，别的工具不动", r == {"connected": False} and open(f"{H}/.kimi-code/config.toml").read() == 'theme = "dark"\n' and "imbo" in read(".cursor/mcp.json")["mcpServers"], r)
+    ok("手机上看得到少了一个", until(lambda: told(app) == ["cursor"]), told(app))
+    os.chmod(f"{H}/.cursor/mcp.json", 0o444)
+    os.chmod(f"{H}/.cursor", 0o555)
+    r = cut("cursor")
+    left = r.get("left", [{}])
+    ok("文件夹只读：没断干净，说是哪个、为什么、手工删什么", r["connected"] and "~/.cursor/mcp.json" in [x["path"] for x in left] and "can't be written" in left[0]["why"] and left[0]["what"] == "mcpServers.imbo" and "home" not in left[0], r)
+    ok("它还算接着", told(app) == ["cursor"] and found()["cursor"]["connected"])
+    os.chmod(f"{H}/.cursor", 0o755)
+    os.chmod(f"{H}/.cursor/mcp.json", 0o644)
+    r = cut("cursor")
+    ok("能写了再断一次，用户自己的留着", r == {"connected": False} and list(read(".cursor/mcp.json")["mcpServers"]) == ["mine"] and until(lambda: told(app) == []), r)
+    ok("没接过的、不认识的", cut("qwen-code") == {"connected": False} and cut("no-such-tool")["problem"]["type"] == "/errors/invalid-request")
+    ok("没有目录可选的工具，不能加目录", desk(op="check_home", tool="cursor", path=f"{H}/.cursor") is None and "homes" not in found()["cursor"])
+
+
 def case_asks():
     app = begin()
     os.makedirs(f"{H}/.copilot")
@@ -190,10 +223,11 @@ def case_asks():
     r = connect("copilot-cli", False)
     ok("说不改：跳过，照旧没动", r == {"state": "skipped"} and files() == n and not told(app), r)
     r = connect("copilot-cli", True)
-    ok("说改：接上，他原来的设置还在", r == {"state": "connected"} and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
+    done = {"state": "connected", "allow_in": ["Copilot CLI"]}
+    ok("说改：接上，他原来的设置还在，说第一次要在 Copilot 里允许", r == done and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
     kept = f"{HOME}/state/before/copilot-cli{H}/.copilot/settings.json"
     ok("改之前的那份留着，只有本人读得到", json.load(open(kept)) == {"theme": "dark"} and os.stat(kept).st_mode & 0o777 == 0o600, oct(os.stat(kept).st_mode))
-    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == {"state": "connected"} and json.load(open(kept)) == {"theme": "dark"})
+    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == done and json.load(open(kept)) == {"theme": "dark"})
 
     config = lambda: open(f"{H}/.kimi-code/config.toml").read()
     r = connect("kimi-code")
@@ -205,6 +239,80 @@ def case_asks():
     r = connect("kimi-code", True)
     ok("说改：改了那一行", r == {"state": "connected"} and more["line"] in config(), r)
     ok("改过以后不再问", connect("kimi-code") == {"state": "connected"})
+
+
+def case_apps():
+    """Only Apps, each with the command it brings along. Not on a computer that has them: those in /Applications go first."""
+    begin()
+    for name in ("claude", "copilot"):
+        os.remove(f"{H}/bin/{name}")
+    app = f"{H}/Applications"
+    editor = lambda v: f"{H}/.vscode/extensions/anthropic.claude-code-{v}-darwin-arm64"
+    def brought(path, says):
+        program(path, f'#!/bin/sh\necho "$0" >> "$HOME/ran"\n{says}\n')
+    brought(f"{editor('2.1.350')}/resources/native-binary/claude", SAYS["claude"])
+    brought(f"{app}/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", '[ "$1 $2" = "mcp add" ] && printf "[mcp_servers.imbo]\\ncommand = \\"x\\"\\n" >> "$CODEX_HOME/config.toml"; echo codex-cli 0.180.0')
+    brought(f"{app}/OpenCode.app/Contents/Resources/opencode-cli", "echo 2.1.4")
+    os.makedirs(f"{app}/Antigravity.app")
+    code = f"{app}/Visual Studio Code.app/Contents/Resources/app"
+    ours, theirs = f"{H}/.copilot/extensions/imbo/extension.mjs", f"{H}/.copilot/settings.json"
+    def vs_code(version):
+        os.makedirs(f"{code}/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64", exist_ok=True)
+        json.dump({"version": version}, open(f"{code}/package.json", "w"))
+    vs_code("1.147.0")
+
+    t = found()
+    apps = {"claude-code", "codex", "opencode"}
+    ok("App 自带命令行的都列出来，标着只装了 App", {k for k, x in t.items() if x.get("app_only")} == apps | {"antigravity", "copilot-cli"} and not any("unsupported" in t[k] for k in apps), t)
+    ok("各写是哪个 App", {k: x["app"] for k, x in t.items() if "app" in x} == {"claude-code": "VS Code", "codex": "ChatGPT", "opencode": "OpenCode", "copilot-cli": "VS Code", "antigravity": "Antigravity"}, t)
+    a = t["antigravity"]
+    ok("Antigravity 说要装 agy，接它是没装", (a["name"], a["needs_cli"]) == ("Antigravity", "agy") and "needs_cli" not in t["codex"] and connect("antigravity") == {"state": "missing"}, a)
+    ok("VS Code 太旧：写要哪一版，接不上", "1.147.0 is too old" in t["copilot-cli"]["unsupported"] and connect("copilot-cli")["state"] == "unsupported", t["copilot-cli"])
+    config = os.path.expanduser(t["codex"]["changes"][0]["path"].replace("~", H, 1))
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    r = {k: connect(k)["state"] for k in apps}
+    ok("三个都接得上，改的是和命令行同一份设置", set(r.values()) == {"connected"} and "[mcp_servers.imbo]" in open(config).read(), (r, config))
+    os.remove(f"{H}/ran")
+    os.rename(editor("2.1.350"), editor("2.1.358"))
+    r = connect("claude-code")
+    ran = open(f"{H}/ran").read()
+    ok("扩展更新换了文件夹，照样找得到", r["state"] == "connected" and editor("2.1.358") in ran and "2.1.350" not in ran, (r, ran))
+
+    vs_code("1.151.1")
+    r = found()["copilot-cli"]
+    ok("VS Code 够新：能接，不用改设置", r.get("app_only") and r["name"] == "GitHub Copilot" and "unsupported" not in r and [c["path"] for c in r["changes"]] == ["~/.copilot/extensions/imbo"], r)
+    r = connect("copilot-cli")
+    ok("不问实验模式，直接接上，说第一次要在 VS Code 里允许", r == {"state": "connected", "allow_in": ["VS Code"]} and os.path.exists(ours) and not os.path.exists(theirs), r)
+    program(f"{H}/bin/copilot", "#!/bin/sh\necho GitHub Copilot CLI was not found >&2\nexit 1\n")
+    ok("PATH 上只会说没装的那个，不当命令行", found()["copilot-cli"].get("app_only"))
+    program(f"{H}/bin/copilot", f"#!/bin/sh\n{SAYS['copilot']}\n")
+    time.sleep(5.5)
+    ok("后来装了命令行：不再是只有 App，再接要问实验模式", not found()["copilot-cli"].get("app_only") and connect("copilot-cli")["state"] == "asks", found()["copilot-cli"])
+    r = connect("copilot-cli", True)
+    ok("两处都要允许", r == {"state": "connected", "allow_in": ["Copilot CLI", "VS Code"]}, r)
+    ok("两处都有的，名单里也叫 GitHub Copilot", found()["copilot-cli"]["name"] == "GitHub Copilot")
+    ok("断开，扩展删掉，设置还原", cut("copilot-cli") == {"connected": False} and not os.path.exists(ours) and read(".copilot/settings.json") == {}, read(".copilot/settings.json"))
+
+
+def case_renamed():
+    """The Cursor CLI's `agent` becomes Grok Build under someone who only connected Cursor."""
+    begin()
+    def said():
+        env = {**os.environ, "HOME": H, "IMBO_HOME": HOME, "PATH": f"{H}/bin:/usr/bin:/bin"}
+        return subprocess.run([P.IMBO, "status"], env=env, capture_output=True, text=True).stdout
+    marked = lambda: found().get("grok", {}).get("replaces")
+    connect("cursor")
+    program(f"{H}/bin/grok", "#!/bin/sh\necho 'grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]'\n")
+    ok("多装了一个 Grok，Cursor 的命令没变：不提", marked() is None and "is Grok Build now" not in said())
+    os.symlink(f"{H}/bin/grok", f"{H}/bin/agent")
+    ok("agent 换成了 Grok：Grok 那一行标出来，状态里也说", marked() == "cursor" and "`agent` is Grok Build now" in said(), (found()["grok"], said()))
+    ok("只提醒，没替他接", not found()["grok"]["connected"] and not os.path.exists(f"{H}/.grok"))
+    connect("grok")
+    ok("接上 Grok 以后不再说，Cursor 还接着", marked() is None and "is Grok Build now" not in said() and found()["cursor"]["connected"], (found()["grok"], said()))
+    cut("grok")
+    ok("断开 Grok 又提醒", marked() == "cursor")
+    cut("cursor")
+    ok("Cursor 也断开就不提了", marked() is None and "is Grok Build now" not in said())
 
 
 def case_fails():

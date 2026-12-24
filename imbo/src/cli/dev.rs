@@ -45,7 +45,7 @@ pub async fn run(cmd: DevCmd) -> anyhow::Result<()> {
             let Install::Found(bin) = a.find() else {
                 anyhow::bail!("{} isn't installed", a.name());
             };
-            match a.connect(&Home::resolve(), &bin) {
+            match crate::adapters::connect(&Home::resolve(), a, &bin, &[]) {
                 Ok(done) => {
                     ui::ok_line(&format!("{} connected  {}", a.name(), done.detail));
                     if let Some(w) = done.warning {

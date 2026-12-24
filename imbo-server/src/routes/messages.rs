@@ -1402,6 +1402,15 @@ async fn check_reply(
     q: &Quote,
     group: bool,
 ) -> ApiResult<()> {
+    if q.text.is_some() {
+        // Whoever said it deleting their account either finds this reply,
+        // and clears the passage, or is waited for. They may have left the
+        // room, which only locks those who are in it.
+        sqlx::query("SELECT 1 FROM accounts WHERE id = (SELECT from_account FROM messages WHERE id = $1) FOR SHARE")
+            .bind(q.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let original: Option<(String, Option<i64>)> = sqlx::query_as(
         "SELECT m.body, m.forward_id FROM messages m WHERE m.id = $1 AND m.conversation_id = $2
            AND NOT ($4 AND m.from_account IN (SELECT blocked_id FROM blocks WHERE account_id = $3))",

@@ -1,14 +1,14 @@
 //! Codex: sessions loaded in an app-server the daemon watches count as online
 //! (ADR-005). Codex runs one app-server per `CODEX_HOME`; the daemon watches
 //! its own and the ones its tool processes report (ADR-083). Busy sessions get
-//! `turn/steer`, idle ones `turn/start`; sessions that were never on any of
-//! them get `codex queue`.
+//! `turn/steer`, idle ones `turn/start`; sessions open in something else, like
+//! Codex's App, get `codex queue`.
 
 mod asks;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -24,13 +24,14 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
+use super::homes::{self, Homes};
 use super::{
     Adapter, Ask, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch,
     NoDraft, Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window,
-    no_record, on_path, open_elsewhere, run, run_in,
+    no_record, open_elsewhere, run_in,
 };
-use crate::paths::{Home, exe, tilde, user_home};
-use crate::{render, ui};
+use crate::paths::{Home, exe, user_home};
+use crate::render;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session seen only through its own tool calls stays online this long:
@@ -43,6 +44,9 @@ const HOME_TTL: Duration = Duration::from_secs(2 * 60);
 const NO_RECORD: &str = "thread not loaded";
 /// The `CODEX_HOME` each session was seen in, and those Imbo was connected in.
 const HOMES: &str = "codex-homes";
+/// Where, in a `CODEX_HOME`, there is a file for each thread that whatever
+/// has it loaded holds locked.
+const LOCKS: &str = "thread-writer-locks";
 
 /// What a thread says word by word, which comes whole at the end.
 const PIECES: [&str; 6] = [
@@ -58,6 +62,7 @@ pub static CODEX: Codex = Codex {
     state: Mutex::new(State {
         adopted: BTreeMap::new(),
         loaded: BTreeMap::new(),
+        elsewhere: BTreeMap::new(),
         homes: BTreeMap::new(),
         noted: BTreeSet::new(),
     }),
@@ -77,6 +82,9 @@ struct State {
     /// Threads loaded in a watched app-server at the last discovery, and
     /// the `CODEX_HOME` of that app-server.
     loaded: BTreeMap<String, PathBuf>,
+    /// Threads something else has open: Codex's App, or a window without the
+    /// app-server.
+    elsewhere: BTreeMap<String, Elsewhere>,
     /// `CODEX_HOME`s tool processes reported, and when they last did.
     homes: BTreeMap<PathBuf, Instant>,
     /// Threads whose `CODEX_HOME` is on disk in `HOMES`.
@@ -86,6 +94,13 @@ struct State {
 struct Adopted {
     at: Instant,
     home: Option<PathBuf>,
+}
+
+struct Elsewhere {
+    home: PathBuf,
+    /// The folder it was begun in; `None` when it isn't a person's, or has
+    /// no message yet.
+    folder: Option<PathBuf>,
 }
 
 impl Adapter for Codex {
@@ -173,61 +188,20 @@ impl Adapter for Codex {
         Duration::from_secs(5)
     }
 
-    /// Threads loaded in the watched app-servers, plus threads that called
-    /// within `ADOPTED_TTL`. One that Codex unloaded, a minute after its last
-    /// window closed, is offline however lately it called.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
-        Box::pin(async move {
-            let mut loaded = BTreeMap::new();
-            let mut threads = vec![];
-            for home in self.homes() {
-                let (ids, top) = loaded_threads(&home).await?.unwrap_or_default();
-                loaded.extend(ids.into_iter().map(|id| (id, home.clone())));
-                threads.extend(top);
+        Box::pin(self.open_in(self.homes()))
+    }
+
+    /// `codex queue` keeps a message until the turn is over, and a
+    /// `codex exec` is over with its turn.
+    fn occupied(&self, session_id: &str) -> bool {
+        match self.home_of(session_id) {
+            Where::Loaded(_) | Where::Called(None) => false,
+            Where::Elsewhere(home) | Where::Called(Some(home)) => {
+                is_held(&home, session_id)
+                    && (in_turn(&home, session_id) || by_exec(&lock_of(&home, session_id)))
             }
-            let mut st = self.state.lock().unwrap();
-            let ttl = if super::fault("short-stay") {
-                Duration::from_secs(10)
-            } else {
-                ADOPTED_TTL
-            };
-            let before = std::mem::replace(&mut st.loaded, loaded);
-            let State {
-                adopted,
-                loaded,
-                noted,
-                ..
-            } = &mut *st;
-            adopted.retain(|id, a| {
-                a.at.elapsed() < ttl && (loaded.contains_key(id) || !before.contains_key(id))
-            });
-            let called = adopted
-                .iter()
-                .filter_map(|(id, a)| Some((id, a.home.as_ref()?)));
-            let open = threads.iter().map(|t| (&t.id, &loaded[&t.id]));
-            for (id, home) in open.chain(called) {
-                if noted.insert(id.clone()) {
-                    super::remember_dir(HOMES, id, home);
-                }
-            }
-            let mut list: Vec<Found> = adopted
-                .keys()
-                .filter(|id| !threads.iter().any(|t| t.id == **id))
-                .map(|id| Found {
-                    session_id: id.clone(),
-                    title: String::new(),
-                    online: true,
-                    folder: None,
-                })
-                .collect();
-            list.extend(threads.into_iter().map(|t| Found {
-                session_id: t.id,
-                title: t.title,
-                online: true,
-                folder: Some(t.cwd),
-            }));
-            Ok(list)
-        })
+        }
     }
 
     fn channel(&self, session_id: &str) -> &'static str {
@@ -289,8 +263,9 @@ impl Adapter for Codex {
         })
     }
 
+    /// Codex's background server doesn't start from the copy in its App.
     fn opens(&self) -> bool {
-        true
+        self.app().is_none()
     }
 
     /// Trust covers this folder only.
@@ -336,7 +311,7 @@ impl Adapter for Codex {
     }
 
     fn launch(&self, folder: &Folder, _first: &str) -> Option<Launch> {
-        let codex = crate::paths::which("codex")?;
+        let codex = bin()?;
         Some(Launch {
             argv: clean_argv(
                 &[("CODEX_HOME", &folder.config)],
@@ -419,13 +394,13 @@ impl Adapter for Codex {
     }
 
     fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
-        crate::paths::which("codex").ok_or_else(no_program)?;
+        bin().ok_or_else(no_program)?;
         closed_in(self.config_of(session_id), session_id)
     }
 
     /// An archived one asks in the window whether to take it out again.
     fn resume(&self, folder: &Folder, session_id: &str) -> Result<ResumeCommand, NoResume> {
-        let codex = crate::paths::which("codex").ok_or_else(no_program)?;
+        let codex = bin().ok_or_else(no_program)?;
         Ok(resuming(&codex, folder, session_id))
     }
 
@@ -500,7 +475,24 @@ impl Adapter for Codex {
     }
 
     fn find(&self) -> Install {
-        on_path("codex")
+        bin().map_or(Install::Missing, Install::Found)
+    }
+
+    fn app(&self) -> Option<&'static str> {
+        let on_path = crate::paths::which("codex").is_some();
+        in_app().filter(|_| !on_path).map(|_| "ChatGPT")
+    }
+
+    /// New sessions in it have Imbo's tools at once, those from before don't.
+    /// It reads the one `CODEX_HOME` of its own.
+    fn restart(&self, dirs: &[PathBuf]) -> Option<&'static str> {
+        if dirs.iter().any(|d| real(d) != real(&config_dir())) {
+            return None;
+        }
+        let codex = real(&in_app()?);
+        let runs = |pid| crate::procs::exe(pid).is_some_and(|exe| exe == codex);
+        let mut pids = crate::procs::pids().into_iter();
+        pids.any(runs).then_some("ChatGPT")
     }
 
     fn processes(&self) -> &'static [&'static str] {
@@ -508,40 +500,90 @@ impl Adapter for Codex {
     }
 
     fn changes(&self) -> Vec<Change> {
+        self.changes_in(&config_dir())
+    }
+
+    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
+        self.connect_in(home, bin, &[config_dir()])
+    }
+
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        self.disconnect_in(home, bin, &imbo_homes(home));
+    }
+
+    fn left(&self, home: &Home) -> Vec<Change> {
+        let files = imbo_homes(home).into_iter().map(|d| d.join(CONFIG));
+        let what = "[mcp_servers.imbo] and what is under it";
+        files.map(|f| (f, what.into())).collect()
+    }
+
+    fn homes(&self) -> Option<&dyn Homes> {
+        Some(self)
+    }
+}
+
+impl Homes for Codex {
+    fn var(&self) -> &'static str {
+        "CODEX_HOME"
+    }
+
+    fn name(&self) -> &'static str {
+        ".codex"
+    }
+
+    fn settings(&self) -> &'static str {
+        CONFIG
+    }
+
+    fn own(&self) -> PathBuf {
+        config_dir()
+    }
+
+    fn known(&self) -> Vec<(String, PathBuf)> {
+        super::dirs_by_session(HOMES)
+    }
+
+    fn is_one(&self, dir: &Path) -> bool {
+        let has = |name: &str| dir.join(name).exists();
+        let used = [
+            "sessions",
+            "installation_id",
+            "history.jsonl",
+            "version.json",
+        ];
+        has("auth.json") || has(CONFIG) && used.into_iter().any(has)
+    }
+
+    fn has_imbo(&self, home: &Home, dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join(CONFIG)).is_ok_and(|text| names(&text, home))
+    }
+
+    fn changes_in(&self, dir: &Path) -> Vec<Change> {
         vec![(
-            config_file(),
+            dir.join(CONFIG),
             format!("[mcp_servers.imbo] with {}", keys_text()),
         )]
     }
 
-    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
-        super::remember_dir(HOMES, CONNECTED, &config_dir());
-        add_server(home, bin)?;
+    fn connect_in(&self, home: &Home, bin: &Path, dirs: &[PathBuf]) -> Result<Connected, String> {
+        super::remember_dir(HOMES, CONNECTED, &dirs[0]);
+        add_server(home, bin, &dirs[0])?;
         Ok(Connected {
             detail: "MCP server imbo",
             warning: None,
         })
     }
 
-    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+    fn disconnect_in(&self, _home: &Home, bin: Option<&Path>, dirs: &[PathBuf]) {
         let Some(bin) = bin else { return };
-        for dir in imbo_homes(home) {
-            let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
-                cmd.env("CODEX_HOME", &dir);
-            });
+        let mut seen = BTreeSet::new();
+        for dir in dirs {
+            if seen.insert(homes::settings_of(self, dir)) {
+                let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
+                    cmd.env("CODEX_HOME", dir);
+                });
+            }
         }
-    }
-
-    fn left(&self, home: &Home) -> Option<String> {
-        let files = imbo_homes(home).into_iter().map(|d| d.join("config.toml"));
-        let files: Vec<String> = files.map(|f| tilde(&f)).collect();
-        (!files.is_empty()).then(|| {
-            format!(
-                "Imbo is still in {}  {}",
-                files.join(", "),
-                ui::dim("delete [mcp_servers.imbo] and what is under it there")
-            )
-        })
     }
 }
 
@@ -577,20 +619,107 @@ impl Codex {
         Ok(())
     }
 
-    /// Where a thread is: the app-server it was loaded in at the last
-    /// discovery, else the `CODEX_HOME` it called from.
+    /// Threads loaded in the watched app-servers, those open elsewhere, plus
+    /// threads that called within `ADOPTED_TTL`. One that was seen closing is
+    /// offline however lately it called; Codex unloads one a minute after its
+    /// last window closed.
+    async fn open_in(&self, homes: Vec<PathBuf>) -> Result<Vec<Found>, String> {
+        let mut loaded = BTreeMap::new();
+        let mut threads = vec![];
+        let mut held = vec![];
+        for home in homes {
+            let (ids, top) = loaded_threads(&home).await?.unwrap_or_default();
+            loaded.extend(ids.into_iter().map(|id| (id, home.clone())));
+            threads.extend(top);
+            held.extend(held_in(&home).into_iter().map(|id| (id, home.clone())));
+        }
+        held.retain(|(id, _)| !loaded.contains_key(id));
+        let mut st = self.state.lock().unwrap();
+        let ttl = if super::fault("short-stay") {
+            Duration::from_secs(10)
+        } else {
+            ADOPTED_TTL
+        };
+        let mut open = std::mem::take(&mut st.elsewhere);
+        for (id, home) in held {
+            let folder = open.remove(&id).and_then(|e| e.folder);
+            let folder = folder.or_else(|| begun_by_a_person(&home, &id));
+            st.elsewhere.insert(id, Elsewhere { home, folder });
+        }
+        let before = std::mem::replace(&mut st.loaded, loaded);
+        let State {
+            adopted,
+            loaded,
+            elsewhere,
+            noted,
+            ..
+        } = &mut *st;
+        adopted.retain(|id, a| {
+            let open_now = loaded.contains_key(id) || elsewhere.contains_key(id);
+            // One that has its threads locked says when they close.
+            let home = a.home.as_ref().filter(|h| h.join(LOCKS).exists());
+            let unlocked = home.is_some_and(|h| !is_held(h, id));
+            let closed = unlocked || before.contains_key(id) || open.contains_key(id);
+            a.at.elapsed() < ttl && (open_now || !closed)
+        });
+        let mut titles = HashMap::new();
+        for (id, e) in elsewhere.iter() {
+            let Some(folder) = &e.folder else { continue };
+            let of = titles
+                .entry(&e.home)
+                .or_insert_with(|| index_titles(&e.home));
+            threads.push(Thread {
+                id: id.clone(),
+                title: of.remove(id).unwrap_or_default(),
+                cwd: folder.clone(),
+            });
+        }
+        let called = adopted
+            .iter()
+            .filter_map(|(id, a)| Some((id, a.home.as_ref()?)));
+        let home_of = |id| loaded.get(id).unwrap_or_else(|| &elsewhere[id].home);
+        let open = threads.iter().map(|t| (&t.id, home_of(&t.id)));
+        for (id, home) in open.chain(called) {
+            if noted.insert(id.clone()) {
+                super::remember_dir(HOMES, id, home);
+            }
+        }
+        let mut list: Vec<Found> = adopted
+            .keys()
+            .filter(|id| !threads.iter().any(|t| t.id == **id))
+            .map(|id| Found {
+                session_id: id.clone(),
+                title: String::new(),
+                online: true,
+                folder: None,
+            })
+            .collect();
+        list.extend(threads.into_iter().map(|t| Found {
+            session_id: t.id,
+            title: t.title,
+            online: true,
+            folder: Some(t.cwd),
+        }));
+        Ok(list)
+    }
+
+    /// Where a thread is: what it was open in at the last discovery, else the
+    /// `CODEX_HOME` it called from.
     fn home_of(&self, thread: &str) -> Where {
         let st = self.state.lock().unwrap();
-        match st.loaded.get(thread) {
-            Some(home) => Where::Loaded(home.clone()),
-            None => Where::Called(st.adopted.get(thread).and_then(|a| a.home.clone())),
+        if let Some(home) = st.loaded.get(thread) {
+            return Where::Loaded(home.clone());
         }
+        if let Some(e) = st.elsewhere.get(thread) {
+            return Where::Elsewhere(e.home.clone());
+        }
+        Where::Called(st.adopted.get(thread).and_then(|a| a.home.clone()))
     }
 
     /// The `CODEX_HOME` a thread belongs to, open or closed.
     fn config_of(&self, thread: &str) -> PathBuf {
         match self.home_of(thread) {
-            Where::Loaded(home) | Where::Called(Some(home)) => home,
+            Where::Loaded(home) | Where::Elsewhere(home) | Where::Called(Some(home)) => home,
             Where::Called(None) => last_home(thread),
         }
     }
@@ -632,7 +761,7 @@ impl Drafter for Codex {
         rules: &str,
         _scratch: &Path,
     ) -> Result<std::process::Command, String> {
-        let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
+        let codex = bin().ok_or("Codex isn't on PATH.")?;
         let mut cmd = std::process::Command::new(codex);
         cmd.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check"])
             .args(["--sandbox", "read-only", "--no-subagents"])
@@ -733,23 +862,12 @@ fn last_home(session_id: &str) -> PathBuf {
         .map_or_else(|| real(&config_dir()), |(_, home)| PathBuf::from(home))
 }
 
-/// Every `CODEX_HOME` with Imbo in it: of the ones it was connected in or a
-/// session was seen in, the default and this process's own. Several can share
-/// one `config.toml`; one of those is enough.
+/// Every `CODEX_HOME` with Imbo in it. Several can share one `config.toml`;
+/// one of those is enough.
 fn imbo_homes(home: &Home) -> Vec<PathBuf> {
-    let known = super::remembered_dirs(HOMES);
-    let known = known
-        .lines()
-        .filter_map(|l| Some(l.split_once(' ')?.1.into()));
-    let mut seen = BTreeSet::new();
-    [config_dir(), user_home().join(".codex")]
-        .into_iter()
-        .chain(known)
-        .filter(|dir| {
-            let config = dir.join("config.toml");
-            std::fs::canonicalize(&config).is_ok_and(|real| seen.insert(real))
-                && std::fs::read_to_string(&config).is_ok_and(|text| names(&text, home))
-        })
+    let rows = homes::find(&CODEX, &[]).into_iter();
+    rows.map(|row| row.dir)
+        .filter(|dir| CODEX.has_imbo(home, dir))
         .collect()
 }
 
@@ -771,12 +889,8 @@ fn closed_in(config: PathBuf, session_id: &str) -> Result<Folder, NoResume> {
     let path = record(&config, session_id)
         .and_then(|r| begun_in(&r))
         .ok_or_else(no_record)?;
-    // Whatever has the thread loaded holds this, an app-server of another
-    // program too: a second one could only read along.
-    let lock = config
-        .join("thread-writer-locks")
-        .join(format!("{session_id}.lock"));
-    if crate::procs::locked(&lock) {
+    // A second program could only read along.
+    if is_held(&config, session_id) {
         return Err(open_elsewhere());
     }
     Ok(Folder { path, config })
@@ -813,20 +927,126 @@ fn record(home: &Path, thread: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// The folder in the first line of a record.
-fn begun_in(record: &Path) -> Option<PathBuf> {
+/// How a thread began: what the first line of its record says.
+fn beginning(record: &Path) -> Option<Value> {
     let mut first = String::new();
     std::io::BufReader::new(std::fs::File::open(record).ok()?)
         .read_line(&mut first)
         .ok()?;
-    let v: Value = serde_json::from_str(&first).ok()?;
-    v["payload"]["cwd"].as_str().map(PathBuf::from)
+    let mut v: Value = serde_json::from_str(&first).ok()?;
+    Some(v["payload"].take())
+}
+
+/// The folder a thread was begun in.
+fn begun_in(record: &Path) -> Option<PathBuf> {
+    beginning(record)?["cwd"].as_str().map(PathBuf::from)
+}
+
+/// Its folder, unless it is a script's (`codex exec`) or belongs to another
+/// thread.
+fn begun_by_a_person(home: &Path, thread: &str) -> Option<PathBuf> {
+    let began = beginning(&record(home, thread)?)?;
+    let own = began["parent_thread_id"].is_null() && began["source"] != "exec";
+    began["cwd"].as_str().filter(|_| own).map(PathBuf::from)
+}
+
+fn lock_of(home: &Path, thread: &str) -> PathBuf {
+    home.join(LOCKS).join(format!("{thread}.lock"))
+}
+
+fn is_held(home: &Path, thread: &str) -> bool {
+    !crate::procs::locked(vec![lock_of(home, thread)]).is_empty()
+}
+
+/// Whether a `codex exec` has the thread of this lock open. It is over with
+/// its turn, and what is queued for it by then is never seen.
+fn by_exec(lock: &Path) -> bool {
+    let lock = real(lock);
+    let exec = |pid: &u32| {
+        let args = crate::procs::args(*pid);
+        args.iter().skip(1).any(|a| a == "exec" || a == "e")
+    };
+    let mut pids = crate::procs::pids().into_iter().filter(exec);
+    pids.any(|pid| crate::procs::open_files(pid).contains(&lock))
+}
+
+/// Whether the program that has the thread open is at a turn of it. Codex
+/// touches the lock when it opens a thread, which tells a turn it is at from
+/// one that ended with the program before.
+fn in_turn(home: &Path, thread: &str) -> bool {
+    const TAIL: u64 = 256 << 10;
+    let opened = std::fs::metadata(lock_of(home, thread)).and_then(|m| m.modified());
+    let Some((opened, mut file)) = opened
+        .ok()
+        .zip(record(home, thread).and_then(|p| std::fs::File::open(p).ok()))
+    else {
+        return false;
+    };
+    type Time = chrono::DateTime<chrono::Utc>;
+    let opened = Time::from(opened) - chrono::Duration::seconds(1);
+    let about = file.metadata().ok();
+    let size = about.as_ref().map_or(0, |m| m.len());
+    let mut tail = vec![];
+    let _ = file.seek(SeekFrom::Start(size.saturating_sub(TAIL)));
+    let _ = file.read_to_end(&mut tail);
+    let tail = String::from_utf8_lossy(&tail);
+    let lines = tail.lines().rev();
+    let mut lines = lines
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .peekable();
+    let at = |v: &Value| v["timestamp"].as_str()?.parse::<Time>().ok();
+    let last = match lines.peek() {
+        Some(v) => at(v),
+        // One line longer than that.
+        None => about.and_then(|m| m.modified().ok()).map(Time::from),
+    };
+    if last.is_none_or(|at| at < opened) {
+        return false;
+    }
+    let mark = lines
+        .take_while(|v| at(v).is_some_and(|at| at >= opened))
+        .find_map(|v| match v["payload"]["type"].as_str()? {
+            "task_started" | "turn_started" => Some(true),
+            "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
+            _ => None,
+        });
+    // The end of a turn is near the end of the file, its start need not be.
+    mark.unwrap_or(size > TAIL)
+}
+
+/// The threads any program has open in `home`. A program that was killed
+/// leaves its files behind, unlocked.
+fn held_in(home: &Path) -> Vec<String> {
+    let id = |p: &Path| {
+        let name = p.file_name()?.to_str()?.strip_suffix(".lock")?;
+        uuid::Uuid::parse_str(name).ok().map(|_| name.to_string())
+    };
+    let files = std::fs::read_dir(home.join(LOCKS)).into_iter().flatten();
+    let files = files.flatten().map(|e| e.path());
+    let held = crate::procs::locked(files.filter(|p| id(p).is_some()).collect());
+    held.iter().filter_map(|p| id(p)).collect()
+}
+
+/// The command, or the one Codex's App brings along.
+fn bin() -> Option<PathBuf> {
+    crate::paths::which("codex").or_else(in_app)
+}
+
+fn in_app() -> Option<PathBuf> {
+    super::in_app(
+        Path::new("/"),
+        &user_home(),
+        "ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "usr/lib/chatgpt/resources/codex",
+    )
 }
 
 enum Where {
     Loaded(PathBuf),
-    /// Not loaded in a watched app-server; the home is unknown when its tool
-    /// process didn't get `CODEX_HOME`.
+    /// Open in something other than a watched app-server.
+    Elsewhere(PathBuf),
+    /// Only its calls tell of it; the home is unknown when its tool process
+    /// didn't get `CODEX_HOME`.
     Called(Option<PathBuf>),
 }
 
@@ -868,12 +1088,17 @@ fn config_dir() -> PathBuf {
         .unwrap_or_else(|| user_home().join(".codex"))
 }
 
-fn config_file() -> PathBuf {
-    config_dir().join("config.toml")
-}
+/// Its settings file.
+const CONFIG: &str = "config.toml";
 
-fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
-    let _ = run(codex, &["mcp", "remove", "imbo"]);
+/// Add Imbo's MCP server in the `CODEX_HOME` `dir`.
+fn add_server(home: &Home, codex: &Path, dir: &Path) -> Result<(), String> {
+    let run = |args: &[&str]| {
+        run_in(codex, args, |cmd| {
+            cmd.env("CODEX_HOME", dir);
+        })
+    };
+    let _ = run(&["mcp", "remove", "imbo"]);
     let exe = exe().to_string_lossy().into_owned();
     let env = format!("IMBO_HOME={}", home.dir.display());
     let host = format!("IMBO_HOST={}", imbo_proto::TOOL_CODEX);
@@ -882,8 +1107,8 @@ fn add_server(home: &Home, codex: &Path) -> Result<(), String> {
         args.extend(["--env", env.as_str()]);
     }
     args.extend(["--", exe.as_str(), "mcp"]);
-    run(codex, &args)?;
-    let config = config_file();
+    run(&args)?;
+    let config = dir.join(CONFIG);
     let text = std::fs::read_to_string(&config).map_err(|e| e.to_string())?;
     let with_keys = add_keys(&text);
     if with_keys != text {
@@ -1154,7 +1379,7 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
         return Err("fault injected".into());
     }
     let home = match &at {
-        Where::Loaded(home) => home.clone(),
+        Where::Loaded(home) | Where::Elsewhere(home) => home.clone(),
         Where::Called(home) => home.clone().unwrap_or_else(config_dir),
     };
     if socket_path(&home).exists()
@@ -1168,12 +1393,19 @@ async fn deliver(thread: &str, text: &str, at: Where) -> Result<&'static str, St
         }
         rpc.close().await;
     }
-    match at {
-        // Unloaded since the last discovery. `codex queue` would take the
-        // message, and keep it unseen until someone opens the thread.
-        Where::Loaded(_) => Err("Codex closed the session".into()),
-        Where::Called(home) => queue(thread, text, home.as_deref()).await,
+    // Closed since the last discovery. `codex queue` would take the message,
+    // and keep it unseen until someone opens the thread.
+    let closed = match &at {
+        Where::Loaded(_) => true,
+        Where::Elsewhere(_) | Where::Called(_) => {
+            home.join(LOCKS).exists()
+                && (!is_held(&home, thread) || by_exec(&lock_of(&home, thread)))
+        }
+    };
+    if closed {
+        return Err("Codex closed the session".into());
     }
+    queue(thread, text, &home).await
 }
 
 /// Into a loaded thread: its running turn, or a new one.
@@ -1250,7 +1482,7 @@ fn archived(thread: &Value) -> bool {
 
 /// Connect to the app-server of `home`, started if it isn't running.
 async fn serve(home: &Path) -> Result<Rpc, String> {
-    let codex = crate::paths::which("codex").ok_or("Codex isn't on PATH.")?;
+    let codex = bin().ok_or("Codex isn't on PATH.")?;
     let started = tokio::process::Command::new(codex)
         .args(["app-server", "daemon", "start"])
         .env("CODEX_HOME", home)
@@ -1264,16 +1496,13 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
     Rpc::connect(home).await
 }
 
-/// `home` is the thread's `CODEX_HOME` when known; otherwise `codex` uses
-/// the daemon's own.
-async fn queue(thread: &str, text: &str, home: Option<&Path>) -> Result<&'static str, String> {
-    let mut cmd = tokio::process::Command::new("codex");
+async fn queue(thread: &str, text: &str, home: &Path) -> Result<&'static str, String> {
+    let codex = bin().ok_or("Codex isn't on PATH.")?;
+    let mut cmd = tokio::process::Command::new(codex);
     cmd.args(["queue", "--thread", thread, "--message", text])
         .env("PATH", crate::paths::path())
+        .env("CODEX_HOME", home)
         .kill_on_drop(true);
-    if let Some(home) = home {
-        cmd.env("CODEX_HOME", home);
-    }
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "codex queue timed out".to_string())?
@@ -1434,7 +1663,6 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_thread_something_else_has_loaded_isnt_closed() {
         use std::os::fd::AsRawFd;
@@ -1461,6 +1689,114 @@ mod tests {
         assert_eq!(r, Err("Codex closed the session".into()));
     }
 
+    #[test]
+    fn a_turn_cut_short_isnt_taken_for_one_it_is_at() {
+        const THREAD: &str = "01a29e39-36d3-76b1-bca1-cdc1373075d8";
+        let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("archived_sessions")).unwrap();
+        std::fs::create_dir_all(home.join(LOCKS)).unwrap();
+        let record = home.join(format!("archived_sessions/rollout-{THREAD}.jsonl"));
+        let now = chrono::Utc::now();
+        let line = |secs: i64, kind: &str, more: usize| {
+            let at = (now + chrono::Duration::seconds(secs)).to_rfc3339();
+            let payload = json!({ "type": kind, "text": "x".repeat(more) });
+            json!({ "timestamp": at, "payload": payload }).to_string() + "\n"
+        };
+        let busy = |lines: &[String]| {
+            std::fs::write(&record, lines.concat()).unwrap();
+            in_turn(&home, THREAD)
+        };
+        let cut = line(-60, "task_started", 0);
+        assert!(!busy(std::slice::from_ref(&cut)), "not open anywhere");
+        std::fs::write(lock_of(&home, THREAD), "").unwrap();
+        assert!(!busy(&[]));
+        assert!(!busy(std::slice::from_ref(&cut)), "the program was killed");
+        let started = line(1, "task_started", 0);
+        assert!(busy(&[cut.clone(), started.clone()]));
+        // What it has done since is more than what is read.
+        let long = line(2, "function_call_output", 300 << 10);
+        assert!(busy(&[started.clone(), long.clone()]));
+        for end in ["task_complete", "turn_aborted"] {
+            let end = line(3, end, 0);
+            let after = line(4, "token_count", 0);
+            assert!(!busy(&[started.clone(), long.clone(), end, after]));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_thread_open_in_the_app_is_online_until_it_closes() {
+        use std::os::fd::AsRawFd;
+        const CHAT: &str = "01a29e39-36df-76b1-bca1-cdc1373075d8";
+        const SCRIPT: &str = "01a29e39-36d0-76b1-bca1-cdc1373075d8";
+        const PART: &str = "01a29e39-36d1-76b1-bca1-cdc1373075d8";
+        const NEW: &str = "01a29e39-36d2-76b1-bca1-cdc1373075d8";
+        let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
+        for dir in ["archived_sessions", LOCKS] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for (id, source, parent) in [
+            (CHAT, json!("vscode"), Value::Null),
+            (SCRIPT, json!("exec"), Value::Null),
+            (PART, json!({ "subagent": {} }), json!(CHAT)),
+        ] {
+            let began = json!({ "cwd": "/w/demo", "source": source, "parent_thread_id": parent });
+            let line = json!({ "type": "session_meta", "payload": began }).to_string();
+            let record = home.join(format!("archived_sessions/rollout-{id}.jsonl"));
+            std::fs::write(record, line).unwrap();
+        }
+        let name = json!({ "id": CHAT, "thread_name": "登录页" }).to_string();
+        std::fs::write(home.join("session_index.jsonl"), name).unwrap();
+        std::fs::write(home.join(LOCKS).join(".coordination.lock"), "").unwrap();
+        let lock = |id| {
+            let file = std::fs::File::create(lock_of(&home, id)).unwrap();
+            unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
+            file
+        };
+        let locks = [CHAT, SCRIPT, PART, NEW].map(lock);
+        let c = codex();
+        // What isn't noted yet goes into Imbo's own folder.
+        c.state.lock().unwrap().noted.insert(CHAT.into());
+        let open = async || {
+            let mut all = c.open_in(vec![home.clone()]).await.unwrap();
+            all.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            all
+        };
+        let all = open().await;
+        assert_eq!(all.len(), 1);
+        assert_eq!((&*all[0].session_id, &*all[0].title), (CHAT, "登录页"));
+        assert_eq!(all[0].folder.as_deref(), Some(Path::new("/w/demo")));
+        assert_eq!(c.channel(CHAT), "queue");
+        assert!(matches!(c.home_of(CHAT), Where::Elsewhere(h) if h == home));
+
+        // A script is there once it has called, both go when they close.
+        c.adopt(SCRIPT);
+        c.adopt(CHAT);
+        assert_eq!(open().await.len(), 2);
+        // Closing the file isn't enough: a process another test starts at that
+        // moment has it too.
+        for file in locks {
+            unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_UN), 0) };
+        }
+        let r = deliver(CHAT, "hi", c.home_of(CHAT)).await;
+        assert_eq!(r, Err("Codex closed the session".into()));
+        assert!(open().await.is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn codex() -> Codex {
+        Codex {
+            state: Mutex::new(State {
+                adopted: BTreeMap::new(),
+                loaded: BTreeMap::new(),
+                elsewhere: BTreeMap::new(),
+                homes: BTreeMap::new(),
+                noted: BTreeSet::new(),
+            }),
+            turns: Mutex::default(),
+        }
+    }
+
     fn reg(session_id: &str, home: Option<&Path>) -> Registration {
         Registration {
             session_id: session_id.into(),
@@ -1480,15 +1816,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&home, &link).unwrap();
-        let c = Codex {
-            state: Mutex::new(State {
-                adopted: BTreeMap::new(),
-                loaded: BTreeMap::new(),
-                homes: BTreeMap::new(),
-                noted: BTreeSet::new(),
-            }),
-            turns: Mutex::default(),
-        };
+        let c = codex();
         assert!(c.register(reg("", Some(&home))).is_none());
         c.register(reg("", Some(&link)));
         c.register(reg("", None));

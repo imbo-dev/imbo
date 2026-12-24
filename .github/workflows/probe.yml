@@ -11,15 +11,20 @@ jobs:
     steps:
       - name: GET /v1/health
         run: |
+          # This log is public: it says whether something is off, never what. An admin sees that at
+          # https://app.imbo.dev/admin/dashboard, or before 2.0 in the answer itself.
           check() {
             body=$(curl -fsS --max-time 10 https://api.imbo.dev/v1/health) || return 1
-            echo "$body"
-            # Alert thresholds from DESIGN §21.
-            echo "$body" | jq -e '.status == "ok" and .db == "ok"
-              and (.stuck_deliveries // 0) <= 20
-              and (.ack_p95_ms // 0) <= 10000
-              and (.backup_age_h // 0) <= 30
-              and (.disk_free_pct // 100) >= 15' > /dev/null
+            # From 2.0 on the server judges its figures itself. One before that gives them, to be held
+            # against the limits of DESIGN §21 here.
+            echo "$body" | jq -e '.status == "ok" and .db == "ok" and
+              if has("needs_attention") then .needs_attention == false
+              else (.stuck_deliveries // 0) <= 20
+                and (.ack_p95_ms // 0) <= 10000
+                and (.backup_age_h // 0) <= 30
+                and (.disk_free_pct // 100) >= 15 end' > /dev/null && echo "all well" && return
+            echo "up, but needs attention"
+            return 1
           }
           check && exit 0
           sleep 60

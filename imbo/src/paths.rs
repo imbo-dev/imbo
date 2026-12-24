@@ -207,6 +207,12 @@ impl Home {
         }
     }
 
+    pub fn remove_tool(&self, id: &str) {
+        let mut all = self.tools();
+        all.retain(|t| t != id);
+        self.save_tools(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
     /// Folders to look for commands in besides PATH, one a line: those of
     /// tools installed after the service was set up with the PATH of then.
     pub fn more_path(&self) -> PathBuf {
@@ -325,15 +331,26 @@ pub fn path() -> OsString {
     std::env::join_paths(std::env::split_paths(&own).chain(more)).unwrap_or(own)
 }
 
+/// The path `tilde` wrote as `p`.
+pub fn untilde(p: &str) -> PathBuf {
+    match p.strip_prefix('~') {
+        Some("") => user_home(),
+        Some(rest) if rest.starts_with('/') => user_home().join(&rest[1..]),
+        _ => p.into(),
+    }
+}
+
 /// Find an executable on [`path`].
 pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path())
         .map(|d| d.join(name))
-        .find(|p| {
-            p.metadata()
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        })
+        .find(|p| runs(p))
+}
+
+/// Whether `path` is a program.
+pub fn runs(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
