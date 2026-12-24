@@ -2,7 +2,8 @@
 //!
 //!   find-lab gen <corpus dir> <out dir> <messages>    make up messages as long as the real ones
 //!   find-lab ask <out dir>                            make up queries from them
-//!   find-lab scan|like|fts <out dir> [threads]        time one way
+//!   find-lab scan <out dir> <threads> [kind]          time this library
+//!   find-lab like|fts <out dir>                       time another way
 
 mod data;
 mod fts;
@@ -10,7 +11,7 @@ mod fts;
 use std::time::Instant;
 
 use data::{Ask, Msg};
-use imbo_find::{Entry, Query, Stream, Want};
+use imbo_find::{Entry, Parts, Query, Stream, Want};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -18,15 +19,14 @@ fn main() {
     match arg(0) {
         "gen" => data::generate(arg(1), arg(2), arg(3).parse().unwrap()),
         "ask" => data::asks(arg(1)),
-        "scan" => scan(arg(1), arg(2).parse().unwrap_or(4)),
+        "scan" => scan(arg(1), arg(2).parse().unwrap_or(4), arg(3)),
         "like" => fts::like(arg(1)),
         "fts" => fts::fts(arg(1)),
-        "postgres" => fts::postgres(arg(1)),
         x => panic!("{x}?"),
     }
 }
 
-fn scan(dir: &str, threads: usize) {
+fn scan(dir: &str, threads: usize, kind: &str) {
     let list = data::load(dir);
     let mut s = Stream::new();
     let (t, before) = (Instant::now(), used());
@@ -42,21 +42,29 @@ fn scan(dir: &str, threads: usize) {
         s.size() as f64 / 1e6,
         took.as_secs_f64() * 1e6 / list.len() as f64
     );
-    for threads in [1, threads] {
+    let all = Parts::new(vec![s.part()]);
+    let mut asks = data::load_asks(dir);
+    asks.retain(|a| a.kind.starts_with(kind));
+    for threads in if threads > 1 {
+        vec![1, threads]
+    } else {
+        vec![1]
+    } {
         println!("-- {threads} thread(s)");
         let want = Want {
             most: 200,
             keep: &|_| true,
             boost: &|_| 0,
             threads,
+            stop: None,
         };
-        time(&data::load_asks(dir), |ask| {
+        time(&asks, |ask| {
             let Some(q) = Query::new(&ask.typed) else {
                 return 0;
             };
-            let mut f = s.search(&q, &want);
+            let mut f = all.search(&q, &want);
             if f.len() < 10 {
-                f.extend(s.nearly(&q, &want));
+                f.extend(all.nearly(&q, &want));
             }
             // What is shown is judged on the text itself, which also gives what to light up
             let shown = f

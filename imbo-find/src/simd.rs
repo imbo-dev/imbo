@@ -40,6 +40,13 @@ impl Set {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The class, when there is just one.
+    #[cfg(target_arch = "aarch64")]
+    fn only(&self) -> Option<u8> {
+        let mut all = (0..=255).filter(|c| self.has(*c));
+        all.next().filter(|_| all.next().is_none())
+    }
 }
 
 /// Two neighbours; without the second, any.
@@ -155,6 +162,24 @@ mod neon {
         pairs: &[Pair],
         see: &mut impl FnMut(usize) -> usize,
     ) {
+        let one = |p: &Pair| Some((p.a.only()?, p.b.as_ref()?.only()?));
+        if let Some(list) = pairs.iter().map(one).collect::<Option<Vec<_>>>() {
+            // SAFETY: the same loads as below.
+            return unsafe { letters(class, at, end, &list, see) };
+        }
+        // Anything that could start any of them, next to anything that could go on: most stretches
+        // have none, and only the others are looked at pair by pair.
+        let mut wide = Pair {
+            a: Set::default(),
+            b: Some(Set::default()),
+        };
+        for p in pairs {
+            wide.a.or(&p.a);
+            wide.b = wide.b.zip(p.b).map(|(mut w, b)| {
+                w.or(&b);
+                w
+            });
+        }
         unsafe {
             let bits = vld1q_u8(BITS.as_ptr());
             let f = vdupq_n_u8(15);
@@ -162,20 +187,54 @@ mod neon {
                 let upper = vcltzq_s8(vreinterpretq_s8_u8(v));
                 (vandq_u8(v, f), vqtbl1q_u8(bits, vshrq_n_u8::<4>(v)), upper)
             };
-            let all: Vec<_> = pairs
-                .iter()
-                .map(|p| (Table::new(&p.a), p.b.as_ref().map(|b| Table::new(b))))
-                .collect();
+            let table = |p: &Pair| (Table::new(&p.a), p.b.as_ref().map(|b| Table::new(b)));
+            let wide = table(&wide);
+            let all: Vec<_> = pairs.iter().map(table).collect();
             while at < end {
                 let (l0, b0, u0) = split(vld1q_u8(class.as_ptr().add(at)));
                 let (l1, b1, u1) = split(vld1q_u8(class.as_ptr().add(at + 1)));
-                let mut any = vdupq_n_u8(0);
-                for (a, b) in &all {
-                    let mut x = a.has(l0, b0, u0);
-                    if let Some(b) = b {
-                        x = vandq_u8(x, b.has(l1, b1, u1));
+                let fits = |(a, b): &(Table, Option<Table>)| {
+                    let x = a.has(l0, b0, u0);
+                    match b {
+                        Some(b) => vandq_u8(x, b.has(l1, b1, u1)),
+                        None => x,
                     }
-                    any = vorrq_u8(any, x);
+                };
+                let mut any = fits(&wide);
+                if vmaxvq_u8(any) == 0 {
+                    at += 16;
+                    continue;
+                }
+                if all.len() > 1 {
+                    any = all.iter().fold(vdupq_n_u8(0), |m, p| vorrq_u8(m, fits(p)));
+                }
+                at = walk(mask(any), at, 16, end, see);
+            }
+        }
+    }
+
+    /// Pairs of one class each.
+    unsafe fn letters(
+        class: &[u8],
+        mut at: usize,
+        end: usize,
+        pairs: &[(u8, u8)],
+        see: &mut impl FnMut(usize) -> usize,
+    ) {
+        unsafe {
+            let all: Vec<_> = pairs
+                .iter()
+                .map(|(a, b)| (vdupq_n_u8(*a), vdupq_n_u8(*b)))
+                .collect();
+            while at < end {
+                let v = vld1q_u8(class.as_ptr().add(at));
+                let w = vld1q_u8(class.as_ptr().add(at + 1));
+                let any = all.iter().fold(vdupq_n_u8(0), |m, (a, b)| {
+                    vorrq_u8(m, vandq_u8(vceqq_u8(v, *a), vceqq_u8(w, *b)))
+                });
+                if vmaxvq_u8(any) == 0 {
+                    at += 16;
+                    continue;
                 }
                 at = walk(mask(any), at, 16, end, see);
             }
@@ -260,7 +319,8 @@ mod tests {
             let at = next() as usize % len;
             let set = |next: &mut dyn FnMut() -> u32| {
                 let mut s = Set::default();
-                (0..1 + next() % 5).for_each(|_| s.add((next() % few * 7) as u8));
+                (0..1 + next() % if round % 4 == 0 { 1 } else { 5 })
+                    .for_each(|_| s.add((next() % few * 7) as u8));
                 s
             };
             let list: Vec<Pair> = (0..1 + next() % 3)

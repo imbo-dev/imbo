@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use imbo_find::{Entry, Query, Stream, Want};
+use imbo_find::{Entry, Parts, Query, Stream, Want};
 
 #[test]
 fn the_right_ones_come_first() {
@@ -20,11 +20,13 @@ fn the_right_ones_come_first() {
         };
         stream.push(e, text);
     }
+    let parts = Parts::new(vec![stream.part()]);
     let want = Want {
         most: 10,
         keep: &|_| true,
         boost: &|_| 0,
         threads: 1,
+        stop: None,
     };
     let mut score: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     let mut wrong = Vec::new();
@@ -41,7 +43,7 @@ fn the_right_ones_come_first() {
         let (wanted, never) = (ids(f[2]), ids(f.get(3).unwrap_or(&"")));
         let first = f[2].contains('!');
         let got: Vec<i64> = Query::new(f[1])
-            .map(|q| stream.find(&q, &want, |e| Some(texts[&e.id].to_owned())))
+            .map(|q| parts.find(&q, &want, |e| Some(texts[&e.id].to_owned())))
             .unwrap_or_default()
             .iter()
             .map(|(e, _)| e.id)

@@ -1,8 +1,12 @@
 //! Every message one after another, a byte and a code per letter or character, gone through from
 //! the newest back. There is no index: a message costs three bytes a character and nothing else,
 //! and any search costs about the same.
+//!
+//! [`Stream`] takes messages in; [`Part`] is what a search goes through, one in memory or one that
+//! was written out and mapped back; [`Parts`] searches several at once.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::fold::{self, BREAK, END};
 use crate::query::{EXACT, Fit, INSIDE, Mark, Query, Start, Word, bare};
@@ -11,6 +15,7 @@ use crate::table;
 
 /// What is known of a message besides its words.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct Entry {
     pub id: i64,
     pub chat: u32,
@@ -18,13 +23,36 @@ pub struct Entry {
     /// Seconds
     pub at: u32,
     /// Whatever the caller sorts them by: text, picture, file
-    pub kind: u8,
+    pub kind: u32,
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Doc {
-    start: u32,
     e: Entry,
+    start: u32,
+    // No byte of it is left unset, for writing it out
+    rest: u32,
+}
+
+/// A stretch of messages, wherever its bytes are.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    class: &'a [u8],
+    code: &'a [u16],
+    docs: &'a [Doc],
+    often: &'a [u32],
+}
+
+/// At the head of one written out; the last digit goes up when what follows changes.
+const MAGIC: u64 = u64::from_le_bytes(*b"imbofnd1");
+const HEAD: usize = 24 + 256 * 4;
+
+/// Several stretches searched as one.
+pub struct Parts<'a> {
+    parts: Vec<Part<'a>>,
+    often: Vec<u64>,
+    all: usize,
 }
 
 #[derive(Default)]
@@ -36,6 +64,9 @@ pub struct Stream {
     often: Vec<u32>,
 }
 
+/// Whether a word fits at a place of a part, given its codes up to the end of the message.
+type Fits<'a> = dyn Fn(&Word, &Plan, &Part, &[u16], usize) -> Option<(usize, Fit)> + Sync + 'a;
+
 /// How much to look for, and among what.
 pub struct Want<'a> {
     pub most: usize,
@@ -43,6 +74,8 @@ pub struct Want<'a> {
     /// Seconds by which a message counts as newer than it is
     pub boost: &'a (dyn Fn(&Entry) -> u32 + Sync),
     pub threads: usize,
+    /// Set by another thread when nobody waits for the answer any more
+    pub stop: Option<&'a AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +122,35 @@ impl Stream {
         self.class.len() + self.code.len() * 2 + self.docs.len() * size_of::<Doc>()
     }
 
-    /// Messages come in the order they were said.
+    /// Units it holds, a third of the bytes.
+    pub fn units(&self) -> usize {
+        self.code.len()
+    }
+
+    pub fn part(&self) -> Part<'_> {
+        Part {
+            class: &self.class,
+            code: &self.code,
+            docs: &self.docs,
+            often: &self.often,
+        }
+    }
+
+    /// Everything of `p` after what is here.
+    pub fn append(&mut self, p: &Part) {
+        let start = self.code.len();
+        self.code.extend_from_slice(p.code);
+        self.class.truncate(start);
+        self.class.extend_from_slice(p.class);
+        for (a, b) in self.often.iter_mut().zip(p.often) {
+            *a += b;
+        }
+        self.docs.extend(p.docs.iter().map(|d| Doc {
+            start: d.start + start as u32,
+            ..*d
+        }));
+    }
+
     pub fn push(&mut self, e: Entry, text: &str) {
         let start = self.code.len();
         fold::codes(text, &mut self.code);
@@ -104,13 +165,185 @@ impl Stream {
         self.docs.push(Doc {
             start: start as u32,
             e,
+            rest: 0,
         });
+    }
+}
+
+/// The bytes of plain numbers.
+fn raw<T: Copy>(list: &[T]) -> &[u8] {
+    // SAFETY: only called for u8, u16, u32 and `Doc`, none of which has a byte left unset.
+    unsafe { std::slice::from_raw_parts(list.as_ptr().cast(), size_of_val(list)) }
+}
+
+/// The first `n` of `T` in `bytes`, and what comes after.
+fn cut<T: Copy>(bytes: &[u8], n: usize) -> Option<(&[T], &[u8])> {
+    let (a, b) = bytes.split_at_checked(n.checked_mul(size_of::<T>())?)?;
+    if a.as_ptr().align_offset(align_of::<T>()) != 0 {
+        return None;
+    }
+    // SAFETY: as long and aligned as it has to be, and any bytes make a u8, u16, u32 or `Doc`.
+    Some((
+        unsafe { std::slice::from_raw_parts(a.as_ptr().cast(), n) },
+        b,
+    ))
+}
+
+impl<'a> Part<'a> {
+    /// Written out for `read`, on the same kind of machine.
+    pub fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let head = [MAGIC, self.docs.len() as u64, self.code.len() as u64];
+        for n in head {
+            out.write_all(&n.to_ne_bytes())?;
+        }
+        out.write_all(raw(self.often))?;
+        out.write_all(raw(self.docs))?;
+        out.write_all(raw(self.code))?;
+        out.write_all(self.class)
+    }
+
+    /// `None` for bytes `write` didn't make in full. They start at a multiple of 8.
+    pub fn read(bytes: &'a [u8]) -> Option<Self> {
+        let (head, rest) = cut::<u64>(bytes, 3)?;
+        let (docs, units) = (
+            usize::try_from(head[1]).ok()?,
+            usize::try_from(head[2]).ok()?,
+        );
+        let (often, rest) = cut::<u32>(rest, 256)?;
+        let (docs, rest) = cut::<Doc>(rest, docs)?;
+        let (code, class) = cut::<u16>(rest, units)?;
+        let whole = head[0] == MAGIC
+            && class.len() == units + TAIL
+            && docs.first().is_none_or(|d| d.start == 0)
+            && docs.windows(2).all(|d| d[0].start < d[1].start)
+            && docs.last().is_none_or(|d| (d.start as usize) < units);
+        whole.then_some(Self {
+            class,
+            code,
+            docs,
+            often,
+        })
+    }
+
+    /// Bytes `write` makes.
+    pub fn size(&self) -> usize {
+        HEAD + size_of_val(self.docs) + size_of_val(self.code) + self.class.len()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &'a Entry> {
+        self.docs.iter().map(|d| &d.e)
     }
 
     fn end(&self, doc: usize) -> usize {
         self.docs
             .get(doc + 1)
             .map_or(self.code.len(), |d| d.start as usize)
+    }
+
+    /// The messages that start in one block, as places in `docs`.
+    fn block(&self, n: usize) -> std::ops::Range<usize> {
+        let at = |n: usize| {
+            self.docs
+                .partition_point(|d| (d.start as usize) < n * BLOCK)
+        };
+        at(n)..at(n + 1)
+    }
+
+    /// Goes through some of the messages.
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &self,
+        q: &Query,
+        plans: &[Plan],
+        lead: usize,
+        docs: std::ops::Range<usize>,
+        want: &Want,
+        fits: &Fits,
+        found: &mut Vec<Found>,
+    ) {
+        let (from, to) = (self.docs[docs.start].start as usize, self.end(docs.end - 1));
+        let mut doc = docs.start;
+        let mut best: Option<(usize, Fit)> = None;
+        let mut close = |doc: usize, best: &mut Option<(usize, Fit)>| {
+            let Some((_, f)) = best.take() else { return };
+            let e = self.docs[doc].e;
+            let (from, to) = (self.docs[doc].start as usize, self.end(doc));
+            let mut grade = f.grade;
+            for (i, w) in q.words.iter().enumerate().filter(|(i, _)| *i != lead) {
+                let mut least = None;
+                plans[i].run(self.class, from, to, |at| {
+                    if let Some((_, f)) = fits(w, &plans[i], self, &self.code[..to], at) {
+                        least = Some(least.map_or(f.grade, |l: u8| l.min(f.grade)));
+                        if f.grade == EXACT {
+                            return to;
+                        }
+                    }
+                    0
+                });
+                let Some(least) = least else { return };
+                grade = grade.max(least);
+            }
+            found.push(Found { entry: e, grade });
+        };
+        plans[lead].run(self.class, from, to, |at| {
+            if at >= self.end(doc) {
+                close(doc, &mut best);
+                while at >= self.end(doc) {
+                    doc += 1;
+                }
+            }
+            let end = self.end(doc);
+            if !(want.keep)(&self.docs[doc].e) {
+                return end;
+            }
+            let start = self.docs[doc].start as usize;
+            if let Some((p, f)) = fits(&q.words[lead], &plans[lead], self, &self.code[..end], at)
+                && p >= start
+                && best.is_none_or(|b| f.grade < b.1.grade)
+            {
+                best = Some((p, f));
+                if f.grade == EXACT {
+                    return end;
+                }
+            }
+            0
+        });
+        close(doc, &mut best);
+    }
+}
+
+/// Of what a search came up with, each once with what to light up in it, best first.
+pub fn best(
+    q: &Query,
+    want: &Want,
+    found: Vec<Found>,
+    mut read: impl FnMut(&Entry) -> Option<String>,
+) -> Vec<(Entry, Mark)> {
+    let mut out: Vec<(Entry, Mark)> = Vec::new();
+    for f in found {
+        if !out
+            .iter()
+            .any(|o| o.0.id == f.entry.id && o.0.kind == f.entry.kind)
+            && let Some(m) = read(&f.entry).and_then(|t| q.judge(&t))
+        {
+            out.push((f.entry, m));
+        }
+    }
+    out.sort_by_key(|(e, m)| (m.rank, std::cmp::Reverse((e.at + (want.boost)(e), e.id))));
+    out.truncate(want.most);
+    out
+}
+
+impl<'a> Parts<'a> {
+    pub fn new(parts: Vec<Part<'a>>) -> Self {
+        let mut often = vec![0; 256];
+        for p in &parts {
+            for (a, b) in often.iter_mut().zip(p.often) {
+                *a += u64::from(*b);
+            }
+        }
+        let all = parts.iter().map(|p| p.code.len()).sum::<usize>().max(1);
+        Self { parts, often, all }
     }
 
     /// The best and newest with what to light up in each, best first. `read` gives a text.
@@ -120,26 +353,26 @@ impl Stream {
         want: &Want,
         mut read: impl FnMut(&Entry) -> Option<String>,
     ) -> Vec<(Entry, Mark)> {
-        // The text itself tells `user_id` from `userId`, so look at a few more than are shown
+        best(q, want, self.hits(q, want), &mut read)
+    }
+
+    /// What `best` picks from. The text itself tells `user_id` from `userId`, so there are a few
+    /// more than are shown.
+    pub fn hits(&self, q: &Query, want: &Want) -> Vec<Found> {
         let wide = Want {
             most: want.most * 4,
             ..*want
         };
         let mut found = self.search(q, &wide);
         if found.len() < FEW {
-            found.extend(self.nearly(q, &wide));
-        }
-        let mut out: Vec<(Entry, Mark)> = Vec::new();
-        for f in found {
-            if !out.iter().any(|o| o.0.id == f.entry.id)
-                && let Some(m) = read(&f.entry).and_then(|t| q.judge(&t))
-            {
-                out.push((f.entry, m));
+            for f in self.nearly(q, &wide) {
+                let same = |o: &Found| (o.entry.id, o.entry.kind) == (f.entry.id, f.entry.kind);
+                if !found.iter().any(same) {
+                    found.push(f);
+                }
             }
         }
-        out.sort_by_key(|(e, m)| (m.rank, std::cmp::Reverse((e.at + (want.boost)(e), e.id))));
-        out.truncate(want.most);
-        out
+        found
     }
 
     /// The best and newest, best first.
@@ -159,7 +392,7 @@ impl Stream {
     pub fn nearly(&self, q: &Query, want: &Want) -> Vec<Found> {
         let mut out = Vec::new();
         let plans: Vec<Plan> = q.words.iter().map(|w| self.pieces(w)).collect();
-        self.go(q, &plans, want, &mut out, &|w, p, code, at| {
+        self.go(q, &plans, want, &mut out, &|w, p, _, code, at| {
             near(w, p, code, at)
         });
         self.sort(&mut out, want);
@@ -170,15 +403,15 @@ impl Stream {
         let when = |f: &Found| u64::from(f.entry.at) + u64::from((want.boost)(&f.entry));
         out.sort_by_key(|f| (f.grade, std::cmp::Reverse((when(f), f.entry.id))));
         let mut seen = std::collections::HashSet::new();
-        out.retain(|f| seen.insert(f.entry.id));
+        out.retain(|f| seen.insert((f.entry.id, f.entry.kind)));
         out.truncate(want.most);
     }
 
     fn pass(&self, q: &Query, plans: &[Plan], loose: bool, want: &Want, out: &mut Vec<Found>) {
-        self.go(q, plans, want, out, &|w, p, code, at| {
+        self.go(q, plans, want, out, &|w, p, part, code, at| {
             let at = at.checked_sub(p.off)?;
             if loose {
-                let may = p.sieve.as_ref().is_none_or(|s| s.lets(&self.class[at..]));
+                let may = p.sieve.as_ref().is_none_or(|s| s.lets(&part.class[at..]));
                 return may.then(|| w.fits(code, at)).flatten().map(|f| (at, f));
             }
             let fit = |grade| Fit {
@@ -192,33 +425,48 @@ impl Stream {
         });
     }
 
-    fn go(
-        &self,
-        q: &Query,
-        plans: &[Plan],
-        want: &Want,
-        out: &mut Vec<Found>,
-        fits: &(dyn Fn(&Word, &Plan, &[u16], usize) -> Option<(usize, Fit)> + Sync),
-    ) {
+    fn go(&self, q: &Query, plans: &[Plan], want: &Want, out: &mut Vec<Found>, fits: &Fits) {
         let Some(lead) = (0..plans.len()).min_by(|a, b| plans[*a].cost.total_cmp(&plans[*b].cost))
         else {
             return;
         };
-        let blocks = self.code.len().div_ceil(BLOCK);
-        let (next, enough) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // Newest first, each with when its newest message was said
+        let mut blocks: Vec<(u32, usize, std::ops::Range<usize>)> = Vec::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            for docs in (0..p.code.len().div_ceil(BLOCK)).map(|n| p.block(n)) {
+                if let Some(at) = p.docs[docs.clone()].iter().map(|d| d.e.at).max() {
+                    blocks.push((at, i, docs));
+                }
+            }
+        }
+        blocks.sort_unstable_by_key(|b| std::cmp::Reverse((b.0, b.1, b.2.start)));
+        let next = AtomicUsize::new(0);
+        // When the newest found were said, the oldest of them on top
+        let newest = Mutex::new(std::collections::BinaryHeap::new());
+        let most = want.most.saturating_mul(4);
         let work = || {
-            let mut found = Vec::new();
-            loop {
-                let n = next.fetch_add(1, Relaxed);
-                if n >= blocks || enough.load(Relaxed) >= want.most * 4 {
-                    return found;
+            let mut found: Vec<Found> = Vec::new();
+            while let Some((at, part, docs)) = blocks.get(next.fetch_add(1, Relaxed)) {
+                if want.stop.is_some_and(|s| s.load(Relaxed)) {
+                    break;
                 }
                 let had = found.len();
-                self.block(q, plans, lead, blocks - 1 - n, want, fits, &mut found);
-                enough.fetch_add(found.len() - had, Relaxed);
+                self.parts[*part].look(q, plans, lead, docs.clone(), want, fits, &mut found);
+                let mut newest = newest.lock().expect("no search thread panics");
+                for f in &found[had..] {
+                    newest.push(std::cmp::Reverse(f.entry.at));
+                    if newest.len() > most {
+                        newest.pop();
+                    }
+                }
+                let older = newest.peek().is_some_and(|o| o.0 >= *at);
+                if newest.len() == most && older {
+                    break;
+                }
             }
+            found
         };
-        let threads = want.threads.min(blocks);
+        let threads = want.threads.min(blocks.len());
         if threads <= 1 {
             return out.extend(work());
         }
@@ -231,90 +479,18 @@ impl Stream {
         });
     }
 
-    /// The messages that start in one block.
-    #[allow(clippy::too_many_arguments)]
-    fn block(
-        &self,
-        q: &Query,
-        plans: &[Plan],
-        lead: usize,
-        n: usize,
-        want: &Want,
-        fits: &(dyn Fn(&Word, &Plan, &[u16], usize) -> Option<(usize, Fit)> + Sync),
-        found: &mut Vec<Found>,
-    ) {
-        let first = self
-            .docs
-            .partition_point(|d| (d.start as usize) < n * BLOCK);
-        let last = self
-            .docs
-            .partition_point(|d| (d.start as usize) < (n + 1) * BLOCK);
-        if first == last {
-            return;
-        }
-        let (from, to) = (self.docs[first].start as usize, self.end(last - 1));
-        let mut doc = first;
-        let mut best: Option<(usize, Fit)> = None;
-        let mut close = |doc: usize, best: &mut Option<(usize, Fit)>| {
-            let Some((_, f)) = best.take() else { return };
-            let e = self.docs[doc].e;
-            let (from, to) = (self.docs[doc].start as usize, self.end(doc));
-            let mut grade = f.grade;
-            for (i, w) in q.words.iter().enumerate().filter(|(i, _)| *i != lead) {
-                let mut least = None;
-                plans[i].run(&self.class, from, to, |at| {
-                    if let Some((_, f)) = fits(w, &plans[i], &self.code[..to], at) {
-                        least = Some(least.map_or(f.grade, |l: u8| l.min(f.grade)));
-                        if f.grade == EXACT {
-                            return to;
-                        }
-                    }
-                    0
-                });
-                let Some(least) = least else { return };
-                grade = grade.max(least);
-            }
-            found.push(Found { entry: e, grade });
-        };
-        plans[lead].run(&self.class, from, to, |at| {
-            if at >= self.end(doc) {
-                close(doc, &mut best);
-                while at >= self.end(doc) {
-                    doc += 1;
-                }
-            }
-            let end = self.end(doc);
-            if !(want.keep)(&self.docs[doc].e) {
-                return end;
-            }
-            let start = self.docs[doc].start as usize;
-            if let Some((p, f)) = fits(&q.words[lead], &plans[lead], &self.code[..end], at)
-                && p >= start
-                && best.is_none_or(|b| f.grade < b.1.grade)
-            {
-                best = Some((p, f));
-                if f.grade == EXACT {
-                    return end;
-                }
-            }
-            0
-        });
-        close(doc, &mut best);
-    }
-
     fn share(&self, s: &Set) -> f64 {
         let n: u64 = (0..=255u8)
             .filter(|c| s.has(*c))
-            .map(|c| u64::from(self.often[usize::from(c)]))
+            .map(|c| self.often[usize::from(c)])
             .sum();
-        n as f64 / self.code.len().max(1) as f64
+        n as f64 / self.all as f64
     }
 
     fn plan(&self, w: &Word, loose: bool) -> Plan {
         if !loose {
             let c: Vec<u8> = w.units.iter().map(|u| class(*u)).collect();
-            let rare =
-                |i: usize| f64::from(self.often[usize::from(c[i])]) / self.code.len().max(1) as f64;
+            let rare = |i: usize| self.often[usize::from(c[i])] as f64 / self.all as f64;
             let two = (0..c.len() - 1)
                 .min_by(|a, b| (rare(*a) * rare(*a + 1)).total_cmp(&(rare(*b) * rare(*b + 1))));
             return match two {
@@ -557,9 +733,14 @@ mod tests {
             keep: &|_| true,
             boost: &|_| 0,
             threads: 1,
+            stop: None,
         };
         let q = Query::new(typed).unwrap();
-        s.search(&q, &want).iter().map(|f| f.entry.id).collect()
+        Parts::new(vec![s.part()])
+            .search(&q, &want)
+            .iter()
+            .map(|f| f.entry.id)
+            .collect()
     }
 
     #[test]
@@ -580,5 +761,48 @@ mod tests {
         assert_eq!(found(&["重庆行长"], "chongqing"), [0]);
         assert_eq!(found(&["重庆行长"], "zhongqing"), [0]);
         assert_eq!(found(&["重庆行长"], "hangzhang"), [0]);
+    }
+
+    #[test]
+    fn written_out_and_read_back() {
+        let mut s = Stream::new();
+        for (i, t) in ["今天灰度发布", "回答一下", "灰色的度量"]
+            .iter()
+            .enumerate()
+        {
+            let e = Entry {
+                id: i as i64,
+                at: i as u32,
+                ..Entry::default()
+            };
+            s.push(e, t);
+        }
+        let mut bytes = Vec::new();
+        s.part().write(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), s.part().size());
+        // A map starts at a page
+        let mut page = vec![0u64; bytes.len() / 8 + 1];
+        let n = bytes.len();
+        // SAFETY: as many bytes as were asked for, all of them set.
+        let page = unsafe {
+            std::slice::from_raw_parts_mut(page.as_mut_ptr().cast::<u8>(), page.len() * 8)
+        };
+        page[..n].copy_from_slice(&bytes);
+        let back = Part::read(&page[..n]).expect("all of it");
+        assert!(back.entries().eq(s.part().entries()));
+        assert_eq!((back.code, back.class), (&s.code[..], &s.class[..]));
+        for cut in [0, 8, HEAD, n - 1] {
+            assert!(Part::read(&page[..cut]).is_none(), "{cut} bytes of {n}");
+        }
+        page[0] ^= 1;
+        assert!(Part::read(&page[..n]).is_none());
+        let mut both = Stream::new();
+        both.append(&s.part());
+        both.append(&s.part());
+        assert_eq!(
+            (both.len(), both.part().docs[4].start),
+            (6, s.code.len() as u32 + s.docs[1].start)
+        );
+        assert_eq!(both.class.len(), both.code.len() + TAIL);
     }
 }

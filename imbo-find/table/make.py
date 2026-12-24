@@ -5,8 +5,10 @@ one-byte class the scan looks at first.
     table/make.py <dir with the sources> <text files to count characters in>...
 
 Sources, downloaded by hand:
-  kXHC1983.txt, kMandarin.txt, pinyin.txt   https://github.com/mozillazg/pinyin-data (MIT)
-  TSCharacters.txt                          https://github.com/BYVoid/OpenCC (Apache-2.0)
+  Unihan_Readings.txt   https://www.unicode.org/Public/UCD/latest/ucd/Unihan.zip (Unicode-3.0)
+  TSCharacters.txt      https://github.com/BYVoid/OpenCC (Apache-2.0)
+
+What both ask to be said is in NOTICE at the root of the repository.
 """
 import collections, re, struct, sys, unicodedata
 from pathlib import Path
@@ -25,15 +27,15 @@ SYLLABLE = re.compile(
     "(?:a|o|e|ai|ei|ao|ou|an|en|ang|eng|ong|i|ia|ie|iao|iu|ian|in|iang|ing|iong"
     "|u|ua|uo|uai|ui|uan|un|uang|ue|v|ve|er)")
 
-def load(name):
-    out = {}
-    for line in (src / name).read_text("utf-8").splitlines():
-        m = re.match(r"U\+([0-9A-F]+): ([^#]+)", line)
-        if m:
-            out[int(m[1], 16)] = [r for r in dict.fromkeys(map(plain, m[2].split(","))) if SYLLABLE.fullmatch(r)]
-    return out
-
-xhc, mandarin, wide = load("kXHC1983.txt"), load("kMandarin.txt"), load("pinyin.txt")
+columns = collections.defaultdict(dict)
+for line in (src / "Unihan_Readings.txt").read_text("utf-8").splitlines():
+    if line.startswith("U+"):
+        c, column, value = line.split("\t")
+        if column in ("kMandarin", "kXHC1983", "kTGHZ2013", "kHanyuPinyin"):
+            # A dictionary's readings come behind its page: 0117.100:chán,chàn 0207.100:dān
+            parts = [r for v in value.split() for r in v.split(":")[-1].split(",")]
+            columns[column][int(c[2:], 16)] = [r for r in dict.fromkeys(map(plain, parts)) if SYLLABLE.fullmatch(r)]
+mandarin, modern, standard, wide = (columns[c] for c in ("kMandarin", "kXHC1983", "kTGHZ2013", "kHanyuPinyin"))
 simple = {}
 for line in (src / "TSCharacters.txt").read_text("utf-8").splitlines():
     if line and not line.startswith("#"):
@@ -45,7 +47,7 @@ for line in (src / "TSCharacters.txt").read_text("utf-8").splitlines():
 readings = {}
 for c in range(FIRST, LAST + 1):
     # The commonest reading first; the wide list has centuries of them, so only where the others have none.
-    r = list(dict.fromkeys(mandarin.get(c, []) + xhc.get(c, []))) or wide.get(c, [])[:1]
+    r = list(dict.fromkeys(mandarin.get(c, []) + modern.get(c, []) + standard.get(c, []))) or wide.get(c, [])[:1]
     if r:
         readings[c] = r
 for a, b in simple.items():  # 乾 is written 干 from here on, and still read qian

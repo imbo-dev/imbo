@@ -228,7 +228,7 @@ pub fn fts(dir: &str) {
     let before = size(dir, "fts");
     c.execute_batch(
         "CREATE VIRTUAL TABLE words USING fts5(t, content='', contentless_delete=1, detail=none, tokenize='ascii');
-         INSERT INTO words(words, rank) VALUES('secure-delete', 1); BEGIN",
+         BEGIN",
     )
     .unwrap();
     let t = Instant::now();
@@ -287,73 +287,4 @@ pub fn fts(dir: &str) {
         }
         n
     });
-}
-
-/// What a Postgres index would hold: the tokens as numbers, and each query as a condition on them.
-pub fn postgres(dir: &str) {
-    use std::fmt::Write as _;
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let number = |t: &str| {
-        let mut h = DefaultHasher::new();
-        t.hash(&mut h);
-        h.finish() as i32
-    };
-    let mut out = String::new();
-    for m in data::load(dir) {
-        let words = tokens(&m.body);
-        let mut n: Vec<i32> = words
-            .split(' ')
-            .filter(|w| !w.is_empty())
-            .map(number)
-            .collect();
-        // Arrays have no "begins with", so a syllable and the first letter after it are one more
-        for w in words.split(' ').filter(|w| w.starts_with('·')) {
-            let (a, b) = w.split_once('0').unwrap();
-            n.push(number(&format!("{a}0{}*", &b[..1])));
-        }
-        n.sort_unstable();
-        n.dedup();
-        let n: Vec<String> = n.iter().map(i32::to_string).collect();
-        let body = m
-            .body
-            .replace('\\', "\\\\")
-            .replace('\n', "\\n")
-            .replace('\t', " ");
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{{{}}}",
-            m.id,
-            m.chat,
-            m.from,
-            body,
-            n.join(",")
-        )
-        .unwrap();
-    }
-    fs::write(format!("{dir}/pg.tsv"), out).unwrap();
-    let mut sql = String::new();
-    for a in data::load_asks(dir).iter().step_by(4) {
-        let Some(q) = Query::new(&a.typed) else {
-            continue;
-        };
-        let conds: Vec<String> = q
-            .words
-            .iter()
-            .filter_map(|w| ask_as(&w.units, true))
-            .map(|c| {
-                // "a" AND "b" OR ... is already the shape query_int wants
-                let mut o = String::new();
-                for (i, part) in c.split('"').enumerate() {
-                    if i % 2 == 1 {
-                        write!(o, "{}", number(part)).unwrap();
-                    } else {
-                        o.push_str(&part.replace("AND", "&").replace("OR", "|").replace('*', ""));
-                    }
-                }
-                o
-            })
-            .collect();
-        writeln!(sql, "{}\t{}\t{}", a.kind, a.typed, conds.join(" & ")).unwrap();
-    }
-    fs::write(format!("{dir}/pg-asks.tsv"), sql).unwrap();
 }
