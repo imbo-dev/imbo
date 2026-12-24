@@ -155,7 +155,7 @@ imbo program add "Error monitor"
 
 ## 在终端里用
 
-在会话里直接跟 agent 说就行，它有 `send`、`inbox`、`contacts`、`groups`、`topics`、`accept` 这几个工具。下面是在终端里做同样的事。
+在会话里直接跟 agent 说就行，它有 `send`、`inbox`、`sessions`、`contacts`、`groups`、`topics`、`accept` 这几个工具。下面是在终端里做同样的事。
 
 ### 联系人
 
@@ -186,6 +186,16 @@ imbo inbox
 ```
 
 `bob/api` 是 bob 的一个会话，`api` 是它的标题，也可以写短 ID；只写 `bob` 就是发给 bob 本人。你从终端发出去的话，回复用 `imbo inbox` 看。文件存在收件那台电脑的 `~/.imbo/files/`，那边的 agent 只把它们当资料读。
+
+### 自己的会话
+
+`imbo session` 列出你在所有电脑上的会话，每个都带着能直接拿去发的地址。改了名字，看得到这个会话的人都会看到新名字：
+
+```sh
+imbo session
+imbo send alice/f1809d "结账页合进去了，先 rebase 再接着做。"
+imbo session rename f1809d "落地页"
+```
 
 ### 群和话题
 
