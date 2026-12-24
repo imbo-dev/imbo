@@ -43,6 +43,14 @@ fn systemctl(args: &[&str]) -> Command {
     cmd
 }
 
+/// Whether systemd ends the daemon once the user is logged out everywhere.
+pub fn ends_at_logout() -> bool {
+    Command::new("loginctl")
+        .args(["show-user", &uid().to_string(), "--property=Linger"])
+        .output()
+        .is_ok_and(|o| o.stdout.starts_with(b"Linger=no"))
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
