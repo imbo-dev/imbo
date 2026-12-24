@@ -12,7 +12,7 @@ use imbo_proto::local::LocalFile;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::{Found, Registration, socket_call};
+use super::{Found, Registration, TAKEN_WITHIN, socket_call};
 use crate::paths::{Home, exe};
 use crate::render;
 
@@ -179,9 +179,7 @@ impl Sockets {
     pub async fn note(&self, session_id: &str, text: &str) -> Result<(), String> {
         let (socket, token) = self.inbox(session_id)?;
         let req = json!({ "token": token, "op": "deliver", "text": text });
-        socket_call(&socket, &req, Duration::from_secs(5))
-            .await
-            .map(|_| ())
+        socket_call(&socket, &req, TAKEN_WITHIN).await.map(|_| ())
     }
 }
 

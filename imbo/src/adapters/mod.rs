@@ -1243,6 +1243,11 @@ fn ancestor_session(tool: &str) -> Option<(u32, String)> {
         .find_map(|pid| remembered(tool, pid).map(|s| (pid, s)))
 }
 
+/// A message put in through such a socket is taken within this: a session just
+/// opened may hold it up to 20 s, until it has Imbo's tools to answer with. The
+/// server sends one again after 30 s.
+const TAKEN_WITHIN: Duration = Duration::from_secs(25);
+
 /// One JSON line to a socket that Imbo's extension or plugin listens on
 /// inside a tool, and the one-line answer; `Err` when there is none within
 /// `within` or it says `ok: false`.

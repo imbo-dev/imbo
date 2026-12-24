@@ -21,6 +21,7 @@ export default function (pi: any) {
 	let imbo: ImboTools | undefined;
 	let at: any;
 	const offered = new Set<string>();
+	let equipped: Promise<unknown> = Promise.resolve();
 
 	// What each call that runs is given: a prompt shows only some of it.
 	const calls = new Map<string, any>();
@@ -103,6 +104,9 @@ export default function (pi: any) {
 	// Idle, the session starts a turn; busy, it takes the message after the
 	// step that runs. Taken once it is queued or that turn has begun.
 	const deliver = async (ctx: any, text: string) => {
+		// A turn only has the tools that are there when it starts: read before
+		// Imbo's are, a message couldn't be answered. It comes again later.
+		await Promise.race([equipped, new Promise((_, no) => setTimeout(no, 20_000, new Error("Imbo's tools aren't there yet")).unref())]);
 		const taken = pi.sendUserMessage(text, { deliverAs: "aside", attribution: "agent" }).then(() => true);
 		while (!(await Promise.race([taken, new Promise((r) => setTimeout(r, 50))]))) {
 			if (!ctx.isIdle()) {
@@ -149,23 +153,27 @@ export default function (pi: any) {
 			IMBO_OMP_SOCKET: inbox?.socket ?? "",
 			IMBO_OMP_TOKEN: inbox?.token ?? "",
 		});
-		for (const t of (await imbo.open()).tools) {
-			if (offered.has(t.name)) continue;
-			offered.add(t.name);
-			pi.registerTool({
-				name: t.name,
-				label: `Imbo ${t.name.slice("imbo_".length)}`,
-				description: t.description,
-				parameters: t.inputSchema,
-				// Runs without asking, and is listed with the built-in tools.
-				approval: "read",
-				loadMode: "essential",
-				async execute(_id: string, args: any) {
-					const { content, isError } = await imbo!.call(t.name, args);
-					return { content, isError, details: {} };
-				},
-			});
-		}
+		const offer = imbo.open().then(({ tools }: any) => tools.forEach(add));
+		equipped = offer.catch(() => {});
+		await offer;
+	};
+
+	const add = (t: any) => {
+		if (offered.has(t.name)) return;
+		offered.add(t.name);
+		pi.registerTool({
+			name: t.name,
+			label: `Imbo ${t.name.slice("imbo_".length)}`,
+			description: t.description,
+			parameters: t.inputSchema,
+			// Runs without asking, and is listed with the built-in tools.
+			approval: "read",
+			loadMode: "essential",
+			async execute(_id: string, args: any) {
+				const { content, isError } = await imbo!.call(t.name, args);
+				return { content, isError, details: {} };
+			},
+		});
 	};
 
 	pi.on("session_start", open);

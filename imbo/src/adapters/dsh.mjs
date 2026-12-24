@@ -166,9 +166,10 @@ export async function apply(ctx) {
 	};
 
 	// A turn only has the tools that are there when it starts, and a session
-	// just opened doesn't have Imbo's yet: it couldn't answer the message.
+	// just opened doesn't have Imbo's yet: it couldn't answer the message,
+	// which comes again later.
 	const equipped = (id) => {
-		const late = new Promise((resolve) => setTimeout(resolve, 4000).unref());
+		const late = new Promise((_, reject) => setTimeout(reject, 20_000, new Error("Imbo's tools aren't there yet")).unref());
 		return Promise.race([servers.get(id)?.await().catch(() => {}), late]);
 	};
 

@@ -17,8 +17,9 @@ use tracing::{info, warn};
 
 use super::told::Told;
 use super::{
-    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, changed, command,
-    env, now, on_path, other, run, server_env, socket_call, typed, visible, write_text, written,
+    Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, TAKEN_WITHIN,
+    changed, command, env, now, on_path, other, run, server_env, socket_call, typed, visible,
+    write_text, written,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -232,7 +233,7 @@ impl Adapter for Dsh {
                 "session": session_id,
                 "text": render::for_codex(m, files),
             });
-            match socket_call(&s.socket, &req, Duration::from_secs(5)).await {
+            match socket_call(&s.socket, &req, TAKEN_WITHIN).await {
                 Ok(_) => {
                     info!(msg = m.id, session = %session_id, "delivered into DeepSeek Harness session");
                     Ok(())
@@ -252,9 +253,7 @@ impl Adapter for Dsh {
             };
             let req =
                 json!({ "token": s.token, "op": "deliver", "session": session_id, "text": text });
-            socket_call(&s.socket, &req, Duration::from_secs(5))
-                .await
-                .map(|_| ())
+            socket_call(&s.socket, &req, TAKEN_WITHIN).await.map(|_| ())
         })
     }
 
