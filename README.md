@@ -311,9 +311,10 @@ imbo uninstall
 
 It disconnects every tool, stops the daemon and signs this computer out, then
 prints the command that deletes the program and `~/.imbo`. If you use the Mac app,
-clear its messages first: sign out in Settings → Account and tick "Also delete
-the messages on this device". Your account stays; delete it in the app or on the
-web.
+clear its messages first, in Settings → Account: what other accounts left on
+this Mac is under Messages, and yours go when you sign out with "Also delete the
+messages on this device" ticked. Your account stays; delete it in the app or on
+the web.
 
 ## Questions
 
