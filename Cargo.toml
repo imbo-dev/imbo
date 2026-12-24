@@ -12,6 +12,7 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 imbo-proto = { path = "imbo-proto" }
+imbo-find = { path = "imbo-find" }
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }

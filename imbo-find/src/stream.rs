@@ -55,7 +55,7 @@ pub struct Parts<'a> {
     all: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Stream {
     class: Vec<u8>,
     code: Vec<u16>,
@@ -71,8 +71,8 @@ type Fits<'a> = dyn Fn(&Word, &Plan, &Part, &[u16], usize) -> Option<(usize, Fit
 pub struct Want<'a> {
     pub most: usize,
     pub keep: &'a (dyn Fn(&Entry) -> bool + Sync),
-    /// Seconds by which a message counts as newer than it is
-    pub boost: &'a (dyn Fn(&Entry) -> u32 + Sync),
+    /// Seconds by which what was said in a chat counts as newer than it is
+    pub boost: &'a (dyn Fn(u32) -> u32 + Sync),
     pub threads: usize,
     /// Set by another thread when nobody waits for the answer any more
     pub stop: Option<&'a AtomicBool>,
@@ -230,6 +230,10 @@ impl<'a> Part<'a> {
         HEAD + size_of_val(self.docs) + size_of_val(self.code) + self.class.len()
     }
 
+    pub fn units(&self) -> usize {
+        self.code.len()
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &'a Entry> {
         self.docs.iter().map(|d| &d.e)
     }
@@ -312,6 +316,13 @@ impl<'a> Part<'a> {
     }
 }
 
+impl Want<'_> {
+    /// When it counts as said.
+    fn when(&self, e: &Entry) -> u64 {
+        u64::from(e.at) + u64::from((self.boost)(e.chat))
+    }
+}
+
 /// Of what a search came up with, each once with what to light up in it, best first.
 pub fn best(
     q: &Query,
@@ -329,7 +340,7 @@ pub fn best(
             out.push((f.entry, m));
         }
     }
-    out.sort_by_key(|(e, m)| (m.rank, std::cmp::Reverse((e.at + (want.boost)(e), e.id))));
+    out.sort_by_key(|(e, m)| (m.rank, std::cmp::Reverse((want.when(e), e.id))));
     out.truncate(want.most);
     out
 }
@@ -400,8 +411,12 @@ impl<'a> Parts<'a> {
     }
 
     fn sort(&self, out: &mut Vec<Found>, want: &Want) {
-        let when = |f: &Found| u64::from(f.entry.at) + u64::from((want.boost)(&f.entry));
-        out.sort_by_key(|f| (f.grade, std::cmp::Reverse((when(f), f.entry.id))));
+        out.sort_by_key(|f| {
+            (
+                f.grade,
+                std::cmp::Reverse((want.when(&f.entry), f.entry.id)),
+            )
+        });
         let mut seen = std::collections::HashSet::new();
         out.retain(|f| seen.insert((f.entry.id, f.entry.kind)));
         out.truncate(want.most);
@@ -430,18 +445,26 @@ impl<'a> Parts<'a> {
         else {
             return;
         };
-        // Newest first, each with when its newest message was said
-        let mut blocks: Vec<(u32, usize, std::ops::Range<usize>)> = Vec::new();
+        // Newest first, each with when its newest message counts as said
+        let mut blocks: Vec<(u64, usize, std::ops::Range<usize>)> = Vec::new();
+        let mut same = (0, (want.boost)(0));
         for (i, p) in self.parts.iter().enumerate() {
             for docs in (0..p.code.len().div_ceil(BLOCK)).map(|n| p.block(n)) {
-                if let Some(at) = p.docs[docs.clone()].iter().map(|d| d.e.at).max() {
+                let when = p.docs[docs.clone()].iter().map(|d| {
+                    // Mostly one chat after another
+                    if same.0 != d.e.chat {
+                        same = (d.e.chat, (want.boost)(d.e.chat));
+                    }
+                    u64::from(d.e.at) + u64::from(same.1)
+                });
+                if let Some(at) = when.max() {
                     blocks.push((at, i, docs));
                 }
             }
         }
         blocks.sort_unstable_by_key(|b| std::cmp::Reverse((b.0, b.1, b.2.start)));
         let next = AtomicUsize::new(0);
-        // When the newest found were said, the oldest of them on top
+        // When the newest found count as said, the oldest of them on top
         let newest = Mutex::new(std::collections::BinaryHeap::new());
         let most = want.most.saturating_mul(4);
         let work = || {
@@ -454,7 +477,7 @@ impl<'a> Parts<'a> {
                 self.parts[*part].look(q, plans, lead, docs.clone(), want, fits, &mut found);
                 let mut newest = newest.lock().expect("no search thread panics");
                 for f in &found[had..] {
-                    newest.push(std::cmp::Reverse(f.entry.at));
+                    newest.push(std::cmp::Reverse(want.when(&f.entry)));
                     if newest.len() > most {
                         newest.pop();
                     }
@@ -804,5 +827,33 @@ mod tests {
             (6, s.code.len() as u32 + s.docs[1].start)
         );
         assert_eq!(both.class.len(), both.code.len() + TAIL);
+    }
+
+    #[test]
+    fn stops_only_when_nothing_older_can_come_before() {
+        // Chat 1 is older by a day and counts as newer by two; both fill more than one block
+        let mut parts = [Stream::new(), Stream::new()];
+        let long = "灰度".repeat(BLOCK / 64);
+        for i in 0..400u32 {
+            let chat = i % 2;
+            let e = Entry {
+                id: i64::from(i),
+                chat,
+                at: 1_000_000 + i - chat * 86_400,
+                ..Entry::default()
+            };
+            parts[chat as usize].push(e, &long);
+        }
+        let want = Want {
+            most: 5,
+            keep: &|_| true,
+            boost: &|chat| chat * 2 * 86_400,
+            threads: 1,
+            stop: None,
+        };
+        let q = Query::new("灰度").unwrap();
+        let found = Parts::new(parts.iter().map(Stream::part).collect()).search(&q, &want);
+        let ids: Vec<i64> = found.iter().map(|f| f.entry.id).collect();
+        assert_eq!(ids, [399, 397, 395, 393, 391]);
     }
 }
