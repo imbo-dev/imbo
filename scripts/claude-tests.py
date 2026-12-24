@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What real Claude Code sessions do with Imbo messages: TC-020, TC-022,
 TC-023, TC-027, TC-029 (what the window shows), TC-030, TC-053, TC-060,
-TC-065, TC-135, TC-309, TC-316, TC-356, TC-357, TC-358, TC-360, TC-511 and
-TC-526 (docs/TEST.md), against the local server.
+TC-065, TC-135, TC-309, TC-316, TC-356, TC-357, TC-358, TC-360, TC-374 (a real
+model only), TC-511 and TC-526 (docs/TEST.md), against the local server.
 
     . crates/scripts/local-env.sh
     python3 crates/scripts/claude-tests.py <RUN-ID> [020 022 ...]
@@ -230,6 +230,10 @@ def sid(name):
     return until(find, 10)
 
 
+def words(content):
+    return content if isinstance(content, str) else "".join(p.get("text", "") for p in content or [])
+
+
 def record(session):
     """What `session` was told, called and said, in order: (kind, words)."""
     for f in glob.glob(f"{CONFIG}/projects/*/{session}.jsonl"):
@@ -250,8 +254,7 @@ def record(session):
                 elif b.get("type") == "tool_use":
                     yield "calls", f"{b['name']} {json.dumps(b['input'], ensure_ascii=False)}"
                 elif b.get("type") == "tool_result":
-                    r = b.get("content")
-                    yield "gets", r if isinstance(r, str) else "".join(p.get("text", "") for p in r or [])
+                    yield "gets", words(b.get("content"))
 
 
 def told(session, word):
@@ -717,6 +720,51 @@ def tc360():
     bg = background(s)
     check("360", 3, "no copy was made", len(bg) == 1 and "id" not in bg[0] and len(glob.glob(f"{CONFIG}/projects/*/*.jsonl")) == records, bg)
     shut("w360")
+
+
+def tc374():
+    if not REAL:
+        line = "SKIP TC-374 only a real model decides to talk it over first; see KEEP_ANTHROPIC_AUTH_TOKEN above"
+        print(line)
+        OUT.append(line)
+        return
+    web = pages("bob")
+    for w in ("front", "back"):
+        opened(w, "--name", w)
+    for w in ("front", "back"):
+        live(w)
+    ours = {w: mine(web, w) for w in ("front", "back")}
+    P.imbo("alice", "group", "create", "t374")
+    P.imbo("alice", "group", "invite", "t374", str(P.ids()["bob"]))
+    P.imbo("bob", "group", "join", "t374", "--sessions", ",".join(a["short_id"] for a in ours.values()))
+    code, said = P.imbo("alice", "send", "#" + str(P.group_id(P.computer_token(f"{L}/alice"), "t374")), "17 乘 23 等于多少?T374")
+    check("374", 1, "it goes to front and back", code == 0 and "2 sessions" in said, said)
+    front, back = sid("front"), sid("back")
+
+    def sends(s):
+        """What `s` sent with Imbo: (number, to, words)."""
+        calls, sent = {}, {}
+        for f in glob.glob(f"{CONFIG}/projects/*/{s}.jsonl"):
+            for x in (json.loads(line) for line in open(f) if line.endswith("\n")):
+                c = (x.get("message") or {}).get("content")
+                for b in c if isinstance(c, list) else []:
+                    if b.get("type") == "tool_use" and b["name"].endswith("__send"):
+                        calls[b["id"]] = b["input"]
+                    elif b.get("type") == "tool_result" and b["tool_use_id"] in calls:
+                        if n := re.match(r"Sent.*?message #(\d+)", words(b.get("content"))):
+                            sent[b["tool_use_id"]] = int(n[1])
+        return sorted((n, calls[i]["to"], calls[i]["body"]) for i, n in sent.items())
+
+    group = str(P.group_id(P.computer_token(f"{L}/alice"), "t374"))
+    until(lambda: any(group in to and "391" in b for s in (front, back) for _, to, b in sends(s)), 240, 2)
+    time.sleep(20)
+    both = {"front": sends(front), "back": sends(back)}
+    private = [n for x in both.values() for n, to, _ in x if group not in to]
+    said = [(n, b) for x in both.values() for n, to, b in x if group in to]
+    check("374", 2, "front and back wrote to each other first", bool(private), both)
+    check("374", 3, "391 in the group, after that", said and all("391" in b for _, b in said) and private and min(n for n, _ in said) > min(private), said)
+    OUT.extend(f"{w} {k}: {t[:1500]}" for w, x in (("front", front), ("back", back)) for k, t in record(x))
+    shut("front", "back")
 
 
 CASES = [n[2:] for n in globals() if re.fullmatch(r"tc\d+", n)]
