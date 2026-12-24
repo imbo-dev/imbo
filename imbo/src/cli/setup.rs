@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use imbo_proto::local::{DaemonStatus, LocalRequest};
-use imbo_proto::{TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE};
+use imbo_proto::{ErrorCode, TOOL_CLAUDE, TOOL_CODEX, TOOL_CURSOR, TOOL_OPENCODE};
 
 use super::Reported;
 use super::login::{choose_server, need_terminal, reload_daemon, sign_in};
 use crate::adapters::{self, Adapter, Install};
 use crate::local::Local;
-use crate::paths::{Home, exe, tilde};
-use crate::{service, ui};
+use crate::paths::{Credentials, Home, exe, tilde};
+use crate::{net, service, ui};
 
 /// How long the daemon may take to start: on a Mac at a load of 130 it took
 /// longer than 5 s.
@@ -84,6 +84,13 @@ pub(super) async fn daemon_status() -> Option<DaemonStatus> {
     serde_json::from_value(res.body).ok()
 }
 
+/// Whether the server no longer takes this sign-in. No while it can't be asked.
+async fn signed_out(c: &Credentials) -> bool {
+    net::request(&c.server, "GET", "/v1/me", Some(&c.token), None, None)
+        .await
+        .is_err_and(|p| p.is(ErrorCode::Unauthorized))
+}
+
 pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     let home = Home::resolve();
     home.ensure()?;
@@ -101,7 +108,13 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
     let server = choose_server(&home, a.server)?;
 
     // 1. Sign in, unless this computer already is (on the same server).
-    let creds = match home.credentials().filter(|c| c.server == server) {
+    // Signed out from the App, it still has its credentials.
+    let kept = home.credentials().filter(|c| c.server == server);
+    let out = match &kept {
+        Some(c) => signed_out(c).await,
+        None => false,
+    };
+    let creds = match kept.filter(|_| !out) {
         Some(c) => {
             cliclack::log::success(format!(
                 "Signed in as {} {}  {}",
@@ -113,6 +126,9 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
         }
         None => {
             need_terminal("imbo setup")?;
+            if out {
+                cliclack::log::info("This computer was signed out.")?;
+            }
             sign_in(&home, &server, None).await?
         }
     };
