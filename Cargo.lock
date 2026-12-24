@@ -1729,6 +1729,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "imbo-find"
+version = "2.0.0-alpha.1"
+
+[[package]]
 name = "imbo-proto"
 version = "2.0.0-alpha.1"
 dependencies = [

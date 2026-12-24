@@ -1,0 +1,99 @@
+1	结账页的灰度发布先开到 5%，没有报错再全量
+2	灰色按钮的对比度不够，读屏软件也没念出来
+3	周五发版前把回归用例再跑一遍
+4	重庆的服务器今天凌晨重启过一次
+5	银行行长说这笔款项下周二到账
+6	还没还钱的那几单，先别关闭
+7	长城那张图太长了，裁一下再传
+8	乐队的音乐会改到了下个月
+9	朝阳区的仓库今朝开始盘点
+10	单于是匈奴首领的称号，不是单位的单
+11	這個問題已經修復，請重新整理頁面再試一次
+12	簡體和繁體要能互相找到
+13	ＡＢＣ公司的发票抬头写错了
+14	Refund failed for order 88213, customer was charged twice
+15	The checkout page throws a TypeError when the coupon field is empty
+16	Please review the authentication middleware before we merge
+17	getUserById 返回空的时候没有判断，user_id 传的是字符串
+18	const userId = session.user.id; // 这里可能是 undefined
+19	数据库里 user_profiles 这张表缺一个索引
+20	https://github.com/imbo-dev/imbo/pull/482 这个 PR 可以合了
+21	日志在 /var/log/nginx/error.log，最后一百行就够
+22	src/components/Checkout/CouponField.tsx 第 42 行
+23	docker compose up -d 之后等三十秒
+24	npm ERR! code ERESOLVE，换成 pnpm 就好了
+25	把超时从 3000ms 改到 8000ms
+26	v2.14.3 已经打好标签
+27	他在会议上提到了预算超支
+28	会计说发票要重开
+29	昨天的会开了三个小时，结论是延期两周
+30	海报的主色改成深蓝，标题放大一号
+31	客服反馈退款要三到五个工作日
+32	用户说收不到验证码，查一下短信通道
+33	验证码的有效期改成十分钟
+34	把头像裁成圆角，四角留白
+35	今晚八点有流量高峰，注意扩容
+36	缓存命中率掉到了 61%
+37	缓存穿透的问题用布隆过滤器解决
+38	模型的准确率从 0.87 提到 0.91
+39	学习率调小一点，别再发散了
+40	训练集里混进了测试集的样本
+41	权限不足，需要管理员批准
+42	管理员已经批准了你的申请
+43	下周一之前把合同寄给法务
+44	合同第七条的违约金比例要改
+45	Kubernetes 集群升级到 1.31
+46	redis 连接池满了，请求都在排队
+47	The deployment succeeded but the health check is flaky
+48	Let's schedule the retrospective for Thursday afternoon
+49	I received the parcel yesterday, thanks
+50	Necessary accommodations have been arranged for the visitors
+51	女儿的绿色书包忘在公司了
+52	旅行的照片传到共享文件夹
+53	这段代码的圈复杂度太高，拆成两个函数
+54	把这个函数拆开，圈起来的部分单独测
+55	西安的线下活动定在十月
+56	先按这个方案走，仙人掌图标后面再换
+57	方案二更省钱，但要多等一周
+58	答案在附件里
+59	登录页面在安卓上会闪一下
+60	登陆火星的新闻稿
+61	支付宝回调验签失败，公钥配错了
+62	微信支付的沙箱环境不稳定
+63	👍 收到，马上处理
+64	今天天气不错
+65	C++ 的模板报错看不懂
+66	100% 复现，步骤写在下面
+67	1000 个并发连接
+68	café 的菜单要更新
+69	请把会议纪要发到群里
+70	纪要已发，请查收
+71	压测结果：QPS 1200，p99 210ms
+72	先写测试，再写实现
+73	实现方式有三种，测试写了两种
+74	上海的同事说地铁停运了
+75	苹果审核被拒了，理由是缺少演示账号
+76	演示账号的密码过期了
+77	曾经的曾用名要保留
+78	他得了第一名，得好好庆祝
+79	这个按钮的点击区域太小
+80	骑行路线从江边绕过去
+81	行情接口每分钟只能调六十次
+82	夜里两点的定时任务没有触发
+83	触发器要在提交之后再跑
+84	灰
+85	设计稿在 Figma，链接：figma.com/file/Xk29ab
+86	把 README 翻译成英文
+87	retry_count 超过 max_retries 就放弃
+88	maxRetries 的默认值是 5
+89	请帮忙看下这个异常：NullPointerException at OrderService.java:88
+90	薪资核算表.xlsx
+91	2026年第四季度复盘.pdf
+92	IMG_20261203_工地现场.jpg
+93	结账改版-原型图-v3.fig
+94	invoice-2026-11.pdf
+95	录屏 2026-12-01 下午3.45.mov
+96	会议录音_产品周会.m4a
+97	imbo_desktop_crash.log
+98	产品需求文档（终稿）.docx
+99	组织架构调整说明
