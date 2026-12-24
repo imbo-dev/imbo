@@ -57,7 +57,27 @@ pub fn slow(server: &str, waited: Duration) -> Problem {
         ),
     );
     p.title = "The Imbo server is slow to answer".into();
+    p.status = 504;
     p
+}
+
+/// On a problem where nothing got as far as the server.
+const OFFLINE: &str = "offline";
+
+pub fn offline(server: &str, why: &str) -> Problem {
+    let mut p = unreachable(server, why);
+    p.extra.insert(OFFLINE.into(), true.into());
+    p
+}
+
+pub fn is_offline(p: &Problem) -> bool {
+    p.extra.contains_key(OFFLINE)
+}
+
+/// The line broke, or was never there: worth another try in a while. A server
+/// that is too slow isn't.
+pub fn broke(p: &Problem) -> bool {
+    p.status != 504 && (p.is(ErrorCode::ServerUnreachable) || p.is(ErrorCode::Unavailable))
 }
 
 /// On a problem with a request the server may have done all the same.
@@ -198,8 +218,12 @@ async fn request_with(
             Ok(Ok(r)) => r,
             Ok(Err((sent, e))) => {
                 tracing::warn!(%method, path, attempt, why = %e, "server request failed");
-                problem = unreachable(server, &e);
                 out |= sent;
+                problem = if out {
+                    unreachable(server, &e)
+                } else {
+                    offline(server, &e)
+                };
                 if sent && twice == Twice::Again {
                     break;
                 }
@@ -418,8 +442,10 @@ pub async fn upload_file(
         }
     });
     let body = http_body_util::StreamBody::new(Box::pin(chunks));
+    let (stream, hostport) = open(server, CONNECT_TIMEOUT)
+        .await
+        .map_err(|e| offline(server, &e))?;
     let call = async {
-        let (stream, hostport) = open(server, CONNECT_TIMEOUT).await?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| e.to_string())?;
@@ -709,6 +735,19 @@ mod tests {
             assert_eq!(maybe_done(&p), twice != Twice::Nothing, "{p:?}");
         }
         assert_eq!(n.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn without_a_line_it_is_said_in_seconds() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let since = std::time::Instant::now();
+        let send = json!({ "client_msg_id": "a" });
+        let p = request(&at, "POST", "/", None, None, Some(&send)).await;
+        let p = p.err().unwrap();
+        assert!(since.elapsed() < Duration::from_secs(5));
+        assert!(is_offline(&p) && !maybe_done(&p), "{p:?}");
     }
 
     #[tokio::test]

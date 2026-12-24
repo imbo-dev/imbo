@@ -27,7 +27,9 @@ use crate::paths::Credentials;
 const REUSE: Duration = Duration::from_secs(50 * 60);
 /// Downloads leave at least this much free disk.
 const DISK_MARGIN: u64 = 1024 * 1024 * 1024;
-const TRIES: u32 = 3;
+/// A transfer the line broke off starts over after each of these: long enough
+/// for one that is gone for 10 s, as when a phone changes networks.
+const PAUSES: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(9)];
 /// A first look at a file from the user's folders may take this long. On
 /// macOS, opening one in Documents, Desktop, Downloads or on another volume
 /// waits for as long as nobody answers the system's question whether Imbo
@@ -93,6 +95,28 @@ fn waiting(path: &str) -> String {
     }
 }
 
+/// `work`, and again when the line broke. Whoever `waits` hears at once when
+/// there is no line to begin with.
+async fn again<T, F>(waits: bool, work: impl Fn() -> F) -> Result<T, Problem>
+where
+    F: Future<Output = Result<T, Problem>>,
+{
+    let mut pauses = PAUSES.iter();
+    let mut first = true;
+    loop {
+        let r = work().await;
+        let Some(p) = r.as_ref().err().filter(|p| net::broke(p)) else {
+            return r;
+        };
+        if waits && std::mem::take(&mut first) && net::is_offline(p) {
+            return r;
+        }
+        let Some(pause) = pauses.next() else { return r };
+        warn!(why = %p.detail, retry_in = pause.as_secs(), "the line broke");
+        tokio::time::sleep(*pause).await;
+    }
+}
+
 async fn hash(path: &Path) -> Result<(u64, String), Problem> {
     let p = path.to_path_buf();
     tokio::task::spawn_blocking(move || sha256_file(&p))
@@ -152,7 +176,11 @@ async fn try_upload(d: &D, path: &str) -> Result<FileView, Problem> {
                 format!("{path} grew past 100 MB."),
             ));
         }
-        match net::upload_file(&creds.server, &creds.token, file, &name, size, &sha).await {
+        let (server, token) = (&creds.server, &creds.token);
+        let up = again(true, || {
+            net::upload_file(server, token, file, &name, size, &sha)
+        });
+        match up.await {
             Ok(r) => {
                 let up: UploadResponse = serde_json::from_value(r.body).map_err(|_| {
                     Problem::new(
@@ -274,41 +302,33 @@ async fn fetch_one(d: &D, f: &FileView, path: &Path) -> Result<(), String> {
     }
     let creds = d.creds().ok_or("failed: not signed in")?;
     let part = path.with_file_name(format!(".{}.part", f.id));
-    let mut last = String::new();
-    for attempt in 1..=TRIES {
-        let got = if crate::adapters::fault("download") {
-            Err(Problem::new(ErrorCode::ServerUnreachable, "fault injected"))
-        } else {
-            net::download_file(&creds.server, &creds.token, f.id, &part).await
-        };
-        match got {
-            Ok((size, sha)) if size == f.size && sha == f.sha256 => {
-                std::fs::rename(&part, path).map_err(|e| format!("failed: {e}"))?;
-                info!(file = %f.id, size, path = %path.display(), "attachment downloaded");
-                return Ok(());
-            }
-            Ok(_) => last = "content didn't match".into(),
-            Err(p) if p.is(ErrorCode::FileExpired) => {
-                let _ = std::fs::remove_file(&part);
-                return Err("expired".into());
-            }
-            Err(p) if p.is(ErrorCode::NotFound) => {
-                let _ = std::fs::remove_file(&part);
-                return Err("not-found".into());
-            }
-            Err(p) if p.is(ErrorCode::Unauthorized) => {
-                let _ = std::fs::remove_file(&part);
-                revoked(d);
-                return Err("failed: this computer is not signed in".into());
-            }
-            Err(p) => last = p.detail,
+    let (creds, to) = (&creds, &part);
+    let got = again(false, || async move {
+        if crate::adapters::fault("download") {
+            return Err(Problem::new(ErrorCode::ServerUnreachable, "fault injected"));
         }
-        let _ = std::fs::remove_file(&part);
-        if attempt < TRIES {
-            tokio::time::sleep(Duration::from_secs(attempt as u64 * 2)).await;
+        let (size, sha) = net::download_file(&creds.server, &creds.token, f.id, to).await?;
+        if size != f.size || sha != f.sha256 {
+            return Err(Problem::new(ErrorCode::Unavailable, "content didn't match"));
         }
-    }
-    Err(format!("failed: {last}"))
+        Ok(())
+    });
+    let Err(p) = got.await else {
+        std::fs::rename(&part, path).map_err(|e| format!("failed: {e}"))?;
+        info!(file = %f.id, size = f.size, path = %path.display(), "attachment downloaded");
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&part);
+    Err(if p.is(ErrorCode::FileExpired) {
+        "expired".into()
+    } else if p.is(ErrorCode::NotFound) {
+        "not-found".into()
+    } else if p.is(ErrorCode::Unauthorized) {
+        revoked(d);
+        "failed: this computer is not signed in".into()
+    } else {
+        format!("failed: {}", p.detail)
+    })
 }
 
 /// API-LOCAL-009 from the socket: look the message up, then download.
@@ -347,7 +367,11 @@ async fn look_up(
 
 async fn get<T: serde::de::DeserializeOwned>(d: &D, path: &str) -> Result<T, Problem> {
     let creds = signed_in(d)?;
-    match net::request(&creds.server, "GET", path, Some(&creds.token), None, None).await {
+    let (server, token) = (&creds.server, Some(creds.token.as_str()));
+    let asked = again(true, || {
+        net::request(server, "GET", path, token, None, None)
+    });
+    match asked.await {
         Ok(r) => serde_json::from_value(r.body).map_err(|_| {
             Problem::new(
                 ErrorCode::Unavailable,
@@ -356,5 +380,38 @@ async fn get<T: serde::de::DeserializeOwned>(d: &D, path: &str) -> Result<T, Pro
         }),
         Err(p) if p.is(ErrorCode::Unauthorized) => Err(revoked(d)),
         Err(p) => Err(p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_what_the_line_broke_off_starts_over() {
+        let tries = async |waits: bool, no: &[&Problem]| {
+            let (since, n) = (Instant::now(), Cell::new(0));
+            let r = again(waits, || {
+                let r = no.get(n.get()).map_or(Ok(()), |p| Err((*p).clone()));
+                n.set(n.get() + 1);
+                std::future::ready(r)
+            });
+            let ok = r.await.is_ok();
+            (ok, n.get(), since.elapsed().as_secs())
+        };
+        let broke = &net::unreachable("s", "reset");
+        let offline = &net::offline("s", "connection refused");
+        // Gone for 10 s, it is there again for the last.
+        assert_eq!(tries(true, &[broke, offline]).await, (true, 3, 12));
+        assert_eq!(tries(true, &[broke; 9]).await, (false, 3, 12));
+        assert_eq!(tries(true, &[offline; 9]).await, (false, 1, 0));
+        assert_eq!(tries(false, &[offline, offline]).await, (true, 3, 12));
+        let slow = &net::slow("s", Duration::from_secs(30));
+        let full = &Problem::new(ErrorCode::FileTooLarge, "");
+        for no in [slow, full] {
+            assert_eq!(tries(true, &[no; 9]).await, (false, 1, 0));
+        }
     }
 }
