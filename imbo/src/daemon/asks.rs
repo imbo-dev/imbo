@@ -107,6 +107,8 @@ enum Said {
     },
     /// The session asks the next thing already.
     Past,
+    /// The server made no card of it.
+    NoCard,
 }
 
 enum End {
@@ -120,7 +122,8 @@ enum End {
     Left,
     /// Back to the tool's own prompt, or the session closed.
     Nobody,
-    SignedOut,
+    /// Nor does the server know of it.
+    NoCard,
 }
 
 impl Asks {
@@ -172,16 +175,25 @@ pub fn answered(d: &D, id: Uuid, allow: bool, always: bool) {
     asks.tell(&id, Said::Answer { allow, always });
 }
 
+/// `ServerFrame::AskLeft`: from now on it waits at the computer only.
+pub fn left(d: &D, id: Uuid) {
+    let gone = d.asks.lock().unwrap().open.remove(&id);
+    if let Some(o) = gone {
+        let _ = o.tx.send(Said::NoCard);
+    }
+}
+
 /// The yes that reached the tool was for its whole folder.
 fn stop_asking(home: &Home, open: Option<Open>) {
     let Some(folder) = open.and_then(|o| o.folder) else {
         return;
     };
-    info!(folder = %folder.display(), "sessions here no longer ask first");
-    if let Err(e) = change_free(home, |all| {
+    let shown = folder.display().to_string();
+    match change_free(home, |all| {
         all.insert(folder);
     }) {
-        warn!("{e:#}");
+        Ok(()) => info!(folder = %shown, "sessions here no longer ask first"),
+        Err(e) => warn!("{e:#}"),
     }
 }
 
@@ -257,7 +269,7 @@ pub async fn serve(
             reply(&mut w, None).await;
             ended(None)
         }
-        End::SignedOut => {
+        End::NoCard => {
             reply(&mut w, None).await;
             return;
         }
@@ -482,7 +494,7 @@ async fn follow(d: D, mut ask: adapters::Ask) {
     let (allow, always) = tokio::select! {
         said = rx.recv() => match said {
             Some(Said::Answer { allow, always }) => (allow, always),
-            Some(Said::Past) | None => return,
+            Some(Said::Past | Said::NoCard) | None => return,
         },
         end = &mut ask.over => {
             d.asks.lock().unwrap().open.remove(&id);
@@ -541,7 +553,7 @@ async fn wait(
             said = rx.recv() => return match said {
                 Some(Said::Answer { allow, always }) => End::Answer { allow, always },
                 Some(Said::Past) => End::Terminal,
-                None => End::SignedOut,
+                Some(Said::NoCard) | None => End::NoCard,
             },
             _ = lines.next_line() => return End::Left,
             _ = look.tick() => looks += 1,

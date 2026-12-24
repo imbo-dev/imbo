@@ -10,7 +10,7 @@ The daemon and `imbo hook ask` are the real ones; Claude Code is played by a
 process that sleeps, its session file and its transcript. Each case starts
 its own server and seed the way parity-tests.py does and writes its lines to
 docs/test-runs/<run>-asks-<case>.txt; exits 1 when any step failed. About
-two and a half minutes in all.
+four minutes in all. `limits` needs psql.
 """
 
 import importlib.util
@@ -62,6 +62,23 @@ def daemon(person="nobody-here", meanwhile=lambda: None):
     meanwhile()
     subprocess.run(["sh", P.ENV, "daemon", "alice"], env={**os.environ, "IMBO_FAULT_INJECT": person})
     until(lambda: os.path.exists(f"{HOME}/daemon.sock"))
+
+
+def sql(q):
+    port = open(f"{L}/server/pg/pgdata/postmaster.pid").read().splitlines()[3].strip()
+    subprocess.run(["psql", "-qX", "-v", "ON_ERROR_STOP=1", f"postgres://postgres@127.0.0.1:{port}/postgres", "-c", q], check=True)
+
+
+class Full:
+    """No room on this computer for the free folders: a folder is where the
+    file they are written to first would go. As root too, which a read-only
+    one doesn't stop."""
+
+    def __enter__(self):
+        os.mkdir(f"{HOME}/free-folders.tmp")
+
+    def __exit__(self, *_):
+        os.rmdir(f"{HOME}/free-folders.tmp")
 
 
 TALK = """
@@ -518,6 +535,97 @@ def case_ring():
     subprocess.run(["sh", P.ENV, "server"], check=True)
     time.sleep(17)
     ok("服务器重启后不再响第二次", len(rung("Waiting for your OK")) == 1, "")
+
+
+def case_limits():
+    """What is too big or too much for a card, what this computer can't keep,
+    and cards a week old."""
+    up()
+    app, here = P.app_token("alice@imbo.test"), mine()
+    x = Session()
+    pay = os.path.realpath(x.folder)
+    free = lambda: local(op="status")["body"]["free_folders"]  # noqa: E731
+    left = lambda why: sum(why in l for l in open(P.LOG, errors="replace"))  # noqa: E731
+
+    def at():
+        a = next(a for a in P.call("GET", "/v1/agents", bearer=app)[1]["agents"] if a["session_id"] == x.id)
+        return a.get("state"), a.get("stuck_on")
+
+    def there(command, n, what):
+        """No card: its hook lets go at once, the phone shows it waits at the
+        computer, and a yes there is enough."""
+        h = x.ask(command=command)
+        ok(f"{what}：不出卡片，钩子马上放手，终端里照常问", said(h, 3) is None and h.poll() == 0 and len(asks(app)) == n and not any(map(is_open, asks(app))),
+           f"{len(asks(app))} 张卡片，钩子 {h.poll()}")
+        until(lambda: at() == ("stuck", "other"), 10)
+        ok(f"{what}：手机上看得到它停在电脑上等", at() == ("stuck", "other"), at())
+        x.state("busy")
+        until(lambda: at()[0] == "busy", 10)
+        ok(f"{what}：在终端里同意，又写着在忙", at() == ("busy", None) and len(asks(app)) == n, at())
+        h = x.ask(command=command, shown=False, helper="a1")
+        ok(f"{what}，是小助手问的：也马上放手，不用等人回到电脑前", said(h, 3) is None and h.poll() == 0 and len(asks(app)) == n, h.poll())
+
+    h = x.ask(command="echo " + "\u200b" * 5000)
+    c = card(app)
+    ok("写成 60 KB 的命令，照样整条都在卡片上", c and c["content"]["command"] == "echo " + "⟨U+200B⟩" * 5000 and not c["partial"], c and len(json.dumps(c["content"], ensure_ascii=False).encode()))
+    answer(app, c["id"], True)
+    said(h)
+    x.state("busy")
+    there("echo " + "\u200b" * 6000, 1, "写成 72 KB 的命令")
+    ok("服务端日志里各有一条，写着多大", left("ask left at the computer") == 2, left("ask left at the computer"))
+
+    with Full():
+        h = x.ask(command="make a")
+        s, r = answer(here, card(app)["id"], True, always=True)
+        ok("选了以后都不用问，本机写不下：这一次照样放行", s == 200 and said(h) == {"behavior": "allow"}, f"{s} {P.typ(r)}")
+        x.state("busy")
+        log = [l for l in open(f"{HOME}/daemon.log", errors="replace") if "couldn't be saved on this computer" in l]
+        ok("没有假装记住：不用问的文件夹还是空的，后台程序的日志里有一条", free() == [] and len(log) == 1, f"{free()} {log}")
+        h = x.ask(command="make b")
+        c = card(app)
+        ok("下一条命令还是问", c and c["content"]["command"] == "make b" and said(h, 2) == "waits", c and c["content"])
+    answer(here, c["id"], True, always=True)
+    ok("写得下了再选一次，就记住了", said(h) == {"behavior": "allow"} and until(lambda: free() == [pay]), free())
+    x.state("busy")
+    with Full():
+        r = desktop(op="ask_again", folder=pay)
+        ok("改回每次都问，本机写不下：桌面端收到没存上，这个文件夹照旧不用问", not r["ok"] and P.typ(r["problem"]) == "/errors/unavailable"
+           and "couldn't be saved on this computer" in r["problem"]["detail"] and free() == [pay] and said(x.ask(command="make c")) == {"behavior": "allow"}, r)
+        x.state("busy")
+    assert desktop(op="ask_again", folder=pay)["ok"]
+
+    old, new = asks(app)[1], asks(app)[0]
+    for c, days in ((old, 8), (new, 6)):
+        sql(f"UPDATE asks SET asked_at = asked_at - make_interval(days => {days}) WHERE id = '{c['id']}'")
+    # What the server does every hour, it does first as it starts.
+    subprocess.run(["sh", P.ENV, "server"], check=True, capture_output=True)
+    until(lambda: old["id"] not in [a["id"] for a in asks(app)])
+    r = [(s, P.typ(b)) for s, b in (answer(app, c["id"], False) for c in (old, new))]
+    ok("满 7 天的卡片删掉了，6 天的还在", old["id"] not in [a["id"] for a in asks(app)] and new["id"] in [a["id"] for a in asks(app)]
+       and r == [(404, "/errors/not-found"), (409, "/errors/request-closed")], r)
+
+    # 120 helpers at once, each on a line of its own to the daemon.
+    until(lambda: local(op="status")["body"]["connected"], 15)
+    n, began, lines = len(asks(app)), time.time(), []
+    for i in range(120):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(f"{HOME}/daemon.sock")
+        s.sendall(json.dumps({"op": "ask", "ask_id": str(uuid.uuid4()), "tool": "claude-code", "session_id": x.id, "name": "Bash",
+                              "input": {"command": f"curl {i}"}, "helper": True}).encode() + b"\n")
+        lines.append(s)
+    opened = lambda: sum(map(is_open, asks(app)))  # noqa: E731
+    until(lambda: opened() == 120, 20)
+    ok("一分钟里交 120 张，张张都在", opened() == 120, f"{opened()} 张，{time.time() - began:.1f} 秒")
+    for s in lines:
+        s.close()
+    until(lambda: not opened(), 20)
+    n = len(asks(app))
+    there("make d", n, "一分钟里的第 121 张")
+    ok("服务端日志里各有一条", left("too many asks; left at the computer") == 2, left("too many asks; left at the computer"))
+    time.sleep(max(0, 61 - (time.time() - began)))
+    h = x.ask(command="make e")
+    c = card(app)
+    ok("过了这一分钟，又照常出卡片", c and c["content"]["command"] == "make e" and said(h, 1) == "waits", c and c["content"])
 
 
 def main():

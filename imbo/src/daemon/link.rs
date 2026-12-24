@@ -321,6 +321,10 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(ask = %ask_id, allow, always, "ask answer");
             super::asks::answered(d, ask_id, allow, always);
         }
+        ServerFrame::AskLeft { ask_id } => {
+            info!(ask = %ask_id, "ask left here");
+            super::asks::left(d, ask_id);
+        }
         ServerFrame::Draft {
             draft_id,
             conversation,

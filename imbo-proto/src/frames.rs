@@ -350,6 +350,10 @@ pub enum ServerFrame {
         #[serde(default)]
         always: bool,
     },
+    /// This `ask` got no card: it is up to the tool's own prompt.
+    AskLeft {
+        ask_id: Uuid,
+    },
     /// Draft what came of this topic with the tool and the sign-in of this
     /// session, which hears nothing of it.
     Draft {

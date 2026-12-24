@@ -160,6 +160,8 @@ pub async fn asked(
     let (about, content) = (what.about.as_str(), what.content.to_string());
     if !ASKS.contains(&about) || content.len() > MAX_CONTENT_BYTES {
         warn!(ask = %id, about, bytes = content.len(), "ask left at the computer");
+        st.hub
+            .send(c.device_id, ServerFrame::AskLeft { ask_id: id });
         return Ok(());
     }
     let minute = Duration::from_secs(60);
@@ -169,6 +171,8 @@ pub async fn asked(
         .is_err()
     {
         warn!(ask = %id, "too many asks; left at the computer");
+        st.hub
+            .send(c.device_id, ServerFrame::AskLeft { ask_id: id });
         return Ok(());
     }
     // One the computer lost sight of for a moment, as when its daemon
