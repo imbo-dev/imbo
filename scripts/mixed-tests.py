@@ -140,7 +140,7 @@ def main():
     # This server.
     ok("这一版的服务端，0.2.36 的电脑连得上，会话列得出来", until(lambda: any(a["title"] == "carol-s" and a["online"] for a in P.call("GET", "/v1/agents", bearer=P.app_token("carol@imbo.test"))[1]["agents"])), log(clog, ".")[-2:])
     x = A.Session()
-    h = x.ask(command="echo " + "\u200b" * 6000)
+    h = x.ask("Edit", file_path=f"{x.folder}/{'长' * 24000}.txt", old_string="a", new_string="b")
     out = A.said(h)
     ok("alice 的电脑交了一张太大的卡片：服务端说没收，电脑放手", out is None and log(slog, "ask left at the computer") and log(alog, "ask left here"), (out, log(alog, "ask")[-2:]))
     x.state("busy")

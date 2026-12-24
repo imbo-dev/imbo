@@ -551,10 +551,10 @@ def case_limits():
         a = next(a for a in P.call("GET", "/v1/agents", bearer=app)[1]["agents"] if a["session_id"] == x.id)
         return a.get("state"), a.get("stuck_on")
 
-    def there(command, n, what):
+    def there(n, what, **given):
         """No card: its hook lets go at once, the phone shows it waits at the
         computer, and a yes there is enough."""
-        h = x.ask(command=command)
+        h = x.ask(**given)
         ok(f"{what}：不出卡片，钩子马上放手，终端里照常问", said(h, 3) is None and h.poll() == 0 and len(asks(app)) == n and not any(map(is_open, asks(app))),
            f"{len(asks(app))} 张卡片，钩子 {h.poll()}")
         until(lambda: at() == ("stuck", "other"), 10)
@@ -562,16 +562,20 @@ def case_limits():
         x.state("busy")
         until(lambda: at()[0] == "busy", 10)
         ok(f"{what}：在终端里同意，又写着在忙", at() == ("busy", None) and len(asks(app)) == n, at())
-        h = x.ask(command=command, shown=False, helper="a1")
+        h = x.ask(shown=False, helper="a1", **given)
         ok(f"{what}，是小助手问的：也马上放手，不用等人回到电脑前", said(h, 3) is None and h.poll() == 0 and len(asks(app)) == n, h.poll())
 
     h = x.ask(command="echo " + "\u200b" * 5000)
     c = card(app)
-    ok("写成 60 KB 的命令，照样整条都在卡片上", c and c["content"]["command"] == "echo " + "⟨U+200B⟩" * 5000 and not c["partial"], c and len(json.dumps(c["content"], ensure_ascii=False).encode()))
-    answer(app, c["id"], True)
-    said(h)
+    # Each is written out in 12 bytes, and a card shows 32,000 of them.
+    ok("命令里 5000 个看不见的字符，写出来有 60 KB：卡片上是前 32 KB，写着后面还有 2334 个字符", c and c["partial"] and c["content"]["command"] == "echo " + "⟨U+200B⟩" * 2666
+       and c["content"]["more"] == 2334, c and (len(c["content"]["command"].encode()), c["content"].get("more"), c["partial"]))
+    r = answer(app, c["id"], True)
+    ok("没显示全的，手机上点不了允许，点得了拒绝", (r[0], P.typ(r[1])) == (400, "/errors/invalid-request") and answer(app, c["id"], False)[0] == 200 and said(h)["behavior"] == "deny", f"{r[0]} {P.typ(r[1])}")
     x.state("busy")
-    there("echo " + "\u200b" * 6000, 1, "写成 72 KB 的命令")
+    # Only the paths of what is changed are never cut: six hundred files at
+    # once come to this much, here one with as long a name.
+    there(1, "文件名加起来 70 KB 的卡片", name="Edit", file_path=f"{pay}/{'长' * 24000}.txt", old_string="a", new_string="b")
     ok("服务端日志里各有一条，写着多大", left("ask left at the computer") == 2, left("ask left at the computer"))
 
     with Full():
@@ -620,7 +624,7 @@ def case_limits():
         s.close()
     until(lambda: not opened(), 20)
     n = len(asks(app))
-    there("make d", n, "一分钟里的第 121 张")
+    there(n, "一分钟里的第 121 张", command="make d")
     ok("服务端日志里各有一条", left("too many asks; left at the computer") == 2, left("too many asks; left at the computer"))
     time.sleep(max(0, 61 - (time.time() - began)))
     h = x.ask(command="make e")
