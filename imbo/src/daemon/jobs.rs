@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::sessions::Sessions;
 use super::{D, socket, spawn};
 use crate::adapters::{self, Adapter, Doing, Folder};
 use crate::fit;
@@ -132,6 +133,9 @@ pub struct Jobs {
     since: Instant,
     /// Sessions being opened; `true` once the job was stopped meanwhile.
     opening: HashMap<Uuid, bool>,
+    /// Sessions the tool is opening and hasn't named: one it had ready is
+    /// there before it says so.
+    unnamed: HashMap<Uuid, spawn::Opens>,
     /// Jobs that got no session, and why, until the server says it knows.
     refused: HashMap<Uuid, (String, String)>,
     held: HashMap<Uuid, Held>,
@@ -154,6 +158,7 @@ impl Jobs {
             home: home.clone(),
             since: Instant::now(),
             opening: HashMap::new(),
+            unnamed: HashMap::new(),
             refused: HashMap::new(),
             held,
         }
@@ -168,9 +173,17 @@ impl Jobs {
 
     /// Sessions opened for a job that they don't have yet, or never got: the
     /// server doesn't hear of them, or the owner's contacts would see them.
-    pub fn not_begun(&self) -> Vec<super::Key> {
+    pub fn not_begun(&self, sessions: &Sessions) -> Vec<super::Key> {
         let new = self.held.values().filter(|h| !h.begun);
-        new.map(|h| (h.tool.clone(), h.session.clone())).collect()
+        let named = new.map(|h| (h.tool.clone(), h.session.clone()));
+        let unnamed = self.unnamed.values().flat_map(|o| o.may_be(sessions));
+        named.chain(unnamed).collect()
+    }
+
+    /// Whether this is the session of a job that has begun.
+    pub fn has_begun(&self, (tool, session): &super::Key) -> bool {
+        let mut held = self.held.values();
+        held.any(|h| h.begun && h.tool == *tool && h.session == *session)
     }
 
     /// Whether the job goes on here.
@@ -311,8 +324,13 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     if on_a_plan(a, &folder) {
         return Err(no(format!("{} {ON_A_PLAN}", a.name())));
     }
-    let q = a.launch_quiet(&folder).await.map_err(no)?;
-    {
+    let opens = spawn::Opens::new(d, a.id(), &folder.path);
+    d.jobs.lock().unwrap().unnamed.insert(o.job_id, opens);
+    let launched = a.launch_quiet(&folder).await;
+    let q = {
+        let mut jobs = d.jobs.lock().unwrap();
+        jobs.unnamed.remove(&o.job_id);
+        let q = launched.map_err(no)?;
         let held = Held {
             tool: place.tool,
             folder: folder.clone(),
@@ -327,10 +345,10 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
             begun: false,
             seen: Seen::default(),
         };
-        let mut jobs = d.jobs.lock().unwrap();
         jobs.held.insert(o.job_id, held);
         jobs.change(o.job_id, |_| ());
-    }
+        q
+    };
     let session = spawn::online(d, a, &q.session_id)
         .await
         .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds.".into()))?;

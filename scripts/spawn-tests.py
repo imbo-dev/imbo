@@ -74,6 +74,9 @@ elif args[0] in ("--session", "--session-id"):
         time.sleep(600)
     if os.path.exists("broken"):
         sys.exit(1)
+    if os.path.exists("slow"):  # the first to come
+        os.remove("slow")
+        time.sleep(4)
     id, me = args[1], os.getpid()
     file, path = f"{sessions}/{me}.json", f"{home}/{me}.sock"
     os.makedirs(sessions, exist_ok=True)
@@ -404,6 +407,17 @@ def case_open():
     s, v = opens(app, "看看这个", folder="~/code/blog", files=[f.get("file", f)["id"]])
     r = done(app, v["id"])
     ok("第一句话能带文件", r["state"] == "started" and [x["name"] for x in said(app, v["id"])[0]["files"]] == ["a.bin"], r)
+
+    slow = f"{H}/code/shop/slow"
+    open(slow, "w").close()
+    one = opens(app, "先开的", folder="~/code/shop")[1]["id"]
+    until(lambda: not os.path.exists(slow))
+    two = opens(app, "后开的", folder="~/code/shop")[1]["id"]
+    r2 = done(app, two)
+    early = spawn(app, one)["state"]
+    r1 = done(app, one)
+    ok("同一个文件夹里同时开两个：后开的先好，两句话各进各的", early == "starting" and [how(r1), how(r2)] == [("started", None)] * 2
+       and [[m["body"] for m in said(app, i)] for i in (one, two)] == [["先开的"], ["后开的"]], (early, r1, r2))
 
 
 def case_fails():

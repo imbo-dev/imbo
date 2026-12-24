@@ -211,10 +211,12 @@ impl Daemon {
     /// What `list` makes of the sessions, given those the server doesn't
     /// hear of yet.
     fn told<T>(&self, list: impl FnOnce(&mut Sessions, &[Key]) -> T) -> T {
-        let mut hidden = self.jobs.lock().unwrap().not_begun();
+        let jobs = self.jobs.lock().unwrap();
         let spawns = self.spawns.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
+        let mut hidden = jobs.not_begun(&sessions);
         hidden.extend(spawns.unknown(&sessions));
+        hidden.retain(|k| !jobs.has_begun(k));
         list(&mut sessions, &hidden)
     }
 

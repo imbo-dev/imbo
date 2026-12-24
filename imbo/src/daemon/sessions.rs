@@ -113,11 +113,13 @@ impl Sessions {
     }
 
     /// Sessions of `tool` that came up in `folder` and aren't in `before`:
-    /// one of them is being opened for a try.
+    /// one of them is being opened for a try. Those opened for another are
+    /// known.
     pub fn new_in(&self, tool: &str, folder: &Path, before: &HashSet<String>) -> Vec<Key> {
         let new = self.map.values().filter(|e| {
             e.tool == tool
                 && !before.contains(&e.session_id)
+                && e.spawn.is_none()
                 && e.folder.as_deref().is_none_or(|f| f == folder)
         });
         new.map(|e| (e.tool.clone(), e.session_id.clone()))
@@ -455,6 +457,18 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!((gone[0].session_id.as_str(), gone[0].online), ("b", false));
         assert!(s.get(&key("b")).is_none());
+    }
+
+    #[test]
+    fn of_two_opened_at_once_the_one_that_is_known_is_reported() {
+        let (mut s, before) = (Sessions::default(), HashSet::new());
+        s.apply("codex", vec![found("a", ""), found("b", "")]);
+        let there = Path::new("/work");
+        assert_eq!(s.new_in("codex", there, &before).len(), 2);
+        s.opened_for(&("codex".into(), "a".into()), Uuid::nil());
+        let hidden = s.new_in("codex", there, &before);
+        assert_eq!(hidden, [("codex".to_string(), "b".to_string())]);
+        assert_eq!(s.changes(&hidden)[0].session_id, "a");
     }
 
     #[test]

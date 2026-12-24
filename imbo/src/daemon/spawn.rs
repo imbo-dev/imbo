@@ -60,11 +60,25 @@ struct Going {
 
 /// A session that is being opened, until it is known which one it is: the
 /// server hears of it only then.
-struct Opens {
+pub(super) struct Opens {
     tool: &'static str,
     folder: PathBuf,
     /// Those of the tool from before.
     before: HashSet<String>,
+}
+
+impl Opens {
+    pub fn new(d: &D, tool: &'static str, folder: &Path) -> Self {
+        Self {
+            tool,
+            folder: folder.into(),
+            before: d.sessions.lock().unwrap().ids_of(tool),
+        }
+    }
+
+    pub fn may_be(&self, sessions: &Sessions) -> Vec<Key> {
+        sessions.new_in(self.tool, &self.folder, &self.before)
+    }
 }
 
 /// Why it failed: one of [`imbo_proto::api::SPAWN_FAILS`], and more about it.
@@ -102,9 +116,7 @@ impl Spawns {
     /// Sessions being opened that nobody can say yet for whom.
     pub fn unknown(&self, sessions: &Sessions) -> Vec<Key> {
         let opens = self.going.values().filter_map(|g| g.opens.as_ref());
-        opens
-            .flat_map(|o| sessions.new_in(o.tool, &o.folder, &o.before))
-            .collect()
+        opens.flat_map(|o| o.may_be(sessions)).collect()
     }
 
     fn take_here(&mut self, client_msg_id: &str) -> bool {
@@ -368,13 +380,9 @@ async fn opened(
     path: &Path,
 ) -> Result<(String, String), Fail> {
     let folder = a.trust(path).await?;
-    let before = d.sessions.lock().unwrap().ids_of(a.id());
+    let opens = Opens::new(d, a.id(), path);
     if let Some(g) = d.spawns.lock().unwrap().going.get_mut(&o.spawn_id) {
-        g.opens = Some(Opens {
-            tool: a.id(),
-            folder: path.into(),
-            before,
-        });
+        g.opens = Some(opens);
     }
     if hc::find().is_none() {
         let q = a.launch_quiet(&folder).await?;
