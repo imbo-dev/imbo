@@ -199,7 +199,7 @@ class Computer:
         return os.listdir(self.at("tmp"))
 
     def remove(self):
-        if os.path.exists(self.at(".imbo")) and os.path.exists(self.imbo):
+        if os.path.exists(self.env.get("IMBO_HOME") or self.at(".imbo")) and os.path.exists(self.imbo):
             self.do("uninstall", "--yes")
 
 
