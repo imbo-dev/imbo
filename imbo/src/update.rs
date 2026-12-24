@@ -84,8 +84,9 @@ fn why(out: &Output) -> anyhow::Error {
     anyhow::anyhow!("{}", said.trim().trim_start_matches("curl: "))
 }
 
-/// Download `url` to `to`. One that broke off goes on from there, and is given
-/// up when the tries after all of `gaps` bring no more of it.
+/// Download `url` to `to`. One that broke off goes on from there, or starts
+/// over where the server can't, and is given up when the tries after all of
+/// `gaps` bring no more of it.
 fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
     let have = || std::fs::metadata(to).map_or(0, |m| m.len());
     let (mut most, mut left) = (0, gaps.iter());
@@ -96,9 +97,10 @@ fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
         }
         if have() > most {
             (most, left) = (have(), gaps.iter());
-        } else if matches!(out.status.code(), Some(22 | 33 | 36)) {
+        } else if have() > 0 && matches!(out.status.code(), Some(22 | 33 | 36)) {
             // The server can't go on from there.
-            let _ = std::fs::remove_file(to);
+            std::fs::remove_file(to).with_context(|| format!("start over {}", to.display()))?;
+            continue;
         }
         let Some(gap) = left.next() else {
             return Err(why(&out)).with_context(|| format!("download {url}"));
@@ -432,6 +434,15 @@ mod tests {
         let (r, asked) = got("over", site);
         assert!(r.unwrap_err().contains("checksums.txt"));
         assert_eq!(asked[..3], [0, 100_000, 0]);
+    }
+
+    #[test]
+    fn finding_out_it_must_start_over_is_not_a_try() {
+        let site = site(100_000, false, |_, _| vec![7; 200_000]);
+        let (r, asked) = got("tries", site);
+        assert!(r.is_err());
+        assert_eq!(asked.iter().filter(|n| **n == 0).count(), 4);
+        assert_eq!(asked.last(), Some(&0));
     }
 
     #[test]

@@ -65,9 +65,9 @@ fetch() { # <url> <file> <curl options>…
     [ ! -f "$file" ] || have=$(($(wc -c < "$file")))
     if [ $have -gt $most ]; then
       most=$have tried=0
-    else
+    elif [ $have -gt 0 ]; then
       # The server can't go on from there.
-      case $code in 22 | 33 | 36) rm -f "$file" ;; esac
+      case $code in 22 | 33 | 36) rm -f "$file" && continue ;; esac
     fi
     case $tried in 0) wait=2 ;; 1) wait=5 ;; 2) wait=10 ;; *) return 1 ;; esac
     tried=$((tried + 1))
