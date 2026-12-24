@@ -143,7 +143,7 @@ pub async fn list(
     });
     rows.truncate(200);
     let last_ids: Vec<i64> = rows.iter().filter_map(|r| r.last_id).collect();
-    let mut last = views::messages(&st, &last_ids, c.account_id, false).await?;
+    let mut last = views::messages(&st, &last_ids, c.account_id, c.old_client()).await?;
     let peers: Vec<i32> = rows.iter().filter_map(|r| r.peer_id).collect();
     let mut avatars = safety::avatars(&st.db, &st.cfg, &peers).await?;
     let conversations = rows
@@ -321,7 +321,7 @@ async fn shown(st: &St, c: &Caller, page: &[(i64, bool)]) -> ApiResult<Vec<Messa
             .collect()
     };
     let said = ids(false);
-    let mut messages = views::messages(st, &said, c.account_id, c.channels).await?;
+    let mut messages = views::messages(st, &said, c.account_id, c.client()).await?;
     with_waiting(&st.db, &mut messages, c.account_id).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     let mut likes = views::likes(&st.db, &said, c.account_id).await?;
@@ -729,7 +729,7 @@ pub async fn search(
     .await?;
     let has_more = ids.len() as i64 > FOUND;
     ids.truncate(FOUND as usize);
-    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
+    let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
     messages.reverse();
     Ok(Json(MessagesPage { messages, has_more }))
 }
@@ -761,7 +761,7 @@ pub async fn agent_messages(
     };
     let (ids, has_more) = page(&st, of, &q).await?;
     let ids: Vec<i64> = ids.into_iter().map(|(id, _)| id).collect();
-    let mut messages = views::messages(&st, &ids, c.account_id, c.channels).await?;
+    let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
     super::messages::with_states(&st.db, &mut messages, agent).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
     if c.channels {

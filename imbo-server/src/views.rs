@@ -13,7 +13,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::avatar;
-use crate::forwards::{self, FORWARDED, Part};
+use crate::forwards::{self, Part};
 use crate::state::St;
 
 /// A session's picture as the apps name it.
@@ -138,16 +138,27 @@ pub async fn for_a_session(
     Ok(())
 }
 
+/// What messages are written for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    /// It knows channels, and cards.
+    Now,
+    /// The web page or the App from before 2.0: a person reads it.
+    OldApp,
+    /// A computer from before 2.0: its sessions read it too.
+    OldComputer,
+}
+
 /// Message views by id, in id order. `viewer` decides which side of a direct
-/// conversation is the "peer". `channels` is whether they are for a client
-/// that knows channels; the others see a group's main channel as the group,
-/// and never get here with a message of another channel.
+/// conversation is the "peer". Clients from before 2.0 see a group's main
+/// channel as the group, and never get here with a message of another channel.
 pub async fn messages(
     st: &St,
     ids: &[i64],
     viewer: i32,
-    channels: bool,
+    client: Client,
 ) -> Result<Vec<MessageView>, sqlx::Error> {
+    let channels = client == Client::Now;
     let db = &st.db;
     if ids.is_empty() {
         return Ok(vec![]);
@@ -252,7 +263,7 @@ pub async fn messages(
         .map(|(id, name, body, file, forwarded)| {
             let forward = (forwarded > 0).then_some(forwarded as u32);
             // Clients from before 2.0 have only the words to go by.
-            let file = file.or_else(|| (forward.is_some() && !channels).then(|| FORWARDED.into()));
+            let file = file.or_else(|| (forward.is_some() && !channels).then(|| forwards::name(client).into()));
             (id, (name, preview(&body, file), forward))
         })
         .collect()
@@ -316,7 +327,7 @@ pub async fn messages(
             let mut files = files.remove(&r.id).unwrap_or_default();
             let mut forward = r.forward_id.and_then(|id| cards.get(&id)).cloned();
             if !channels && let Some(card) = forward.take() {
-                body = forwards::as_text(&body, &card);
+                body = forwards::as_text(&body, &card, client);
                 // No more than one message brings, or its sessions wait for
                 // them all.
                 let mut left = MAX_MESSAGE_FILE_BYTES;

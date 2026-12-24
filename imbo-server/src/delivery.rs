@@ -250,7 +250,12 @@ pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
         return Ok(());
     }
     let pushed: Vec<i64> = attempts.iter().map(|(id, _)| *id).collect();
-    let mut views = views::messages(st, &pushed, account_id, channels).await?;
+    let client = if channels {
+        views::Client::Now
+    } else {
+        views::Client::OldComputer
+    };
+    let mut views = views::messages(st, &pushed, account_id, client).await?;
     views::with_siblings(&st.db, &mut views, account_id, agent).await?;
     views::for_a_session(st, &mut views, account_id, device).await?;
     let mut failed = vec![];
