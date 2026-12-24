@@ -106,7 +106,11 @@ pub fn loose(home: &Home) -> BTreeSet<PathBuf> {
 pub fn make(d: &D) -> std::io::Result<PathBuf> {
     let all = home().join("Imbo");
     std::fs::create_dir_all(&all)?;
-    let name = chrono::Local::now().format("%Y-%m-%d-%H%M").to_string();
+    let now = chrono::Utc::now();
+    let name = now
+        .with_timezone(&crate::mcp::local_offset(now))
+        .format("%Y-%m-%d-%H%M")
+        .to_string();
     let mut n = 1;
     let path = loop {
         let path = all.join(match n {

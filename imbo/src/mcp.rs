@@ -473,7 +473,11 @@ fn problem_text(p: &Problem) -> String {
             s.push_str(&format!("\n- {} ({}{})", c.to, c.label, state));
         }
     }
-    if let Some(r) = p.retry_after_s {
+    // The limits on sending already say it.
+    if let Some(r) = p
+        .retry_after_s
+        .filter(|_| !p.detail.contains("Try again in"))
+    {
         s.push_str(&format!("\nTry again in {r} seconds."));
     }
     s

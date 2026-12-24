@@ -545,6 +545,16 @@ def tc012(c):
     c.ok(4, "那台的长连接以 4401 断开,不再连", said and "connected to" not in after, said)
     code, said = b.run(IMBO, "whoami")
     c.ok(5, "那台上 whoami", code != 0 and "imbo login" in said, f"退出码 {code};{said}")
+    b.put()
+    n = len(codes("cat@imbo.test"))
+    t = Terminal([b.imbo, "setup"], b.env, b.home)
+    asked = t.see("This computer was signed out.") and t.see("Email")
+    t.type("cat@imbo.test\r")
+    t.see("Code from the email")
+    t.type(f"{code_for('cat@imbo.test', n)}\r")
+    code = t.end()
+    who = b.run(b.imbo, "whoami")[1]
+    c.ok(6, "那台上重跑 imbo setup:说已经退出,重新登录", asked and code == 0 and "skipping sign-in" not in t.said and who.startswith("cat "), f"退出码 {code};{line(t.said, 'This computer was signed out')};{line(t.said, 'Welcome back')};{who}")
 
 
 def tc048(c):
