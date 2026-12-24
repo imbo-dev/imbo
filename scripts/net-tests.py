@@ -614,7 +614,7 @@ def part_asks():
                 if said is None and bool(c.get("spawn")) == (what != "opening from the phone off"):
                     said = time.time() - t
                 time.sleep(0.1)
-            ok(f"{what} on a slow line: the computer stays online", not off, f"away {off / 10:.0f}s")
+            ok(f"{what} on a slow line: the computer stays online", not off, f"away {off / 10:.1f}s")
             ok(f"{what} on a slow line: known at once", said is not None and said < 2, said)
     finally:
         for p in A.KIDS:
