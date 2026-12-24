@@ -498,6 +498,11 @@ pub enum ToolConnected {
         /// again.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reopen: bool,
+        /// The programs that ask whether to allow Imbo the first time a
+        /// session opens in them, like `VS Code`: the person picks what
+        /// allows it for good.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_in: Vec<String>,
     },
     /// Not connected before there is an answer to this.
     Asks {

@@ -760,6 +760,12 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// The programs that ask whether to allow Imbo the first time a session
+    /// opens in them, where the person has to say it is for good.
+    fn allow_in(&self) -> Vec<String> {
+        vec![]
+    }
+
     /// How its processes are told from others, whatever its version: the
     /// names of its commands and programs and those they give themselves,
     /// or, starting with `/`, a part of the path only its programs have.

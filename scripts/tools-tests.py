@@ -223,10 +223,11 @@ def case_asks():
     r = connect("copilot-cli", False)
     ok("说不改：跳过，照旧没动", r == {"state": "skipped"} and files() == n and not told(app), r)
     r = connect("copilot-cli", True)
-    ok("说改：接上，他原来的设置还在", r == {"state": "connected"} and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
+    done = {"state": "connected", "allow_in": ["Copilot CLI"]}
+    ok("说改：接上，他原来的设置还在，说第一次要在 Copilot 里允许", r == done and read(".copilot/settings.json") == {"theme": "dark", "experimental": True}, r)
     kept = f"{HOME}/state/before/copilot-cli{H}/.copilot/settings.json"
     ok("改之前的那份留着，只有本人读得到", json.load(open(kept)) == {"theme": "dark"} and os.stat(kept).st_mode & 0o777 == 0o600, oct(os.stat(kept).st_mode))
-    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == {"state": "connected"} and json.load(open(kept)) == {"theme": "dark"})
+    ok("再接一次就不问了，也没有东西要改", connect("copilot-cli") == done and json.load(open(kept)) == {"theme": "dark"})
 
     config = lambda: open(f"{H}/.kimi-code/config.toml").read()
     r = connect("kimi-code")
@@ -238,6 +239,25 @@ def case_asks():
     r = connect("kimi-code", True)
     ok("说改：改了那一行", r == {"state": "connected"} and more["line"] in config(), r)
     ok("改过以后不再问", connect("kimi-code") == {"state": "connected"})
+
+    # The Copilot in VS Code, for people who don't have the command.
+    code = f"{H}/Applications/Visual Studio Code.app/Contents/Resources/app"
+    ours = f"{H}/.copilot/extensions/imbo/extension.mjs"
+    def vs_code(version):
+        os.makedirs(f"{code}/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64", exist_ok=True)
+        json.dump({"version": version}, open(f"{code}/package.json", "w"))
+    vs_code("1.151.1")
+    ok("命令行和 VS Code 都有：两处都要允许", connect("copilot-cli") == {"state": "connected", "allow_in": ["Copilot CLI", "VS Code"]} and not found()["copilot-cli"].get("app_only"))
+    ok("断开，设置改回原样", cut("copilot-cli") == {"connected": False} and read(".copilot/settings.json") == {"theme": "dark"} and not os.path.exists(ours))
+    os.remove(f"{H}/bin/copilot")
+    vs_code("1.147.0")
+    r = found()["copilot-cli"]
+    ok("只有 VS Code，太旧：写要哪一版，接不上", "1.147.0 is too old" in r["unsupported"] and connect("copilot-cli")["state"] == "unsupported", r)
+    vs_code("1.151.1")
+    r = found()["copilot-cli"]
+    ok("够新就能接，不用改设置", r.get("app_only") and not r.get("unsupported") and [c["path"] for c in r["changes"]] == ["~/.copilot/extensions/imbo"], r)
+    r = connect("copilot-cli")
+    ok("不问实验模式，直接接上", r == {"state": "connected", "allow_in": ["VS Code"]} and os.path.exists(ours) and read(".copilot/settings.json") == {"theme": "dark"}, r)
 
 
 def case_fails():

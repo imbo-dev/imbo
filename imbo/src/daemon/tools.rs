@@ -323,6 +323,7 @@ fn connect_one(
         warning,
         more: ask.filter(|_| more.is_none()).as_ref().map(told),
         reopen: false,
+        allow_in: a.allow_in(),
     }
 }
 
