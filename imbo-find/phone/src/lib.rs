@@ -16,12 +16,15 @@
 //! | `{"do":"find","q":…,"most":50,"me":…,"kinds":[…],"chats":[…],"from":[…],"not":[…],"direct":[…],"since":…,"until":…}` | `{"rows":[[id,kind],…]}`, more than `most` |
 //! | `{"do":"mark","q":…,"most":50,"me":…,"rows":[[id,chat,at,kind,text],…]}` | `{"rows":[[id,kind,[[from,to],…],rank],…]}`, best first |
 //! | `{"do":"names","q":…,"names":[…]}` | `{"rows":[[place,[[from,to],…]],…]}`, best first |
+//! | `{"do":"light","q":…,"text":…,"pieces":[…]}` | `{"rows":[[[from,to],…],…]}`, a row for each piece |
 //!
 //! `at` is in seconds, `kind` and `from` are whatever numbers the app gives them. `not` are left
 //! out, except in the chats named in `direct`. `me` is who is asking: a chat they say more in counts
 //! as newer, as on the server. Rows can be added in any order, and one given twice counts once. To
 //! show what the server found among what is here, give both to one `mark`. A name with a slip in it
-//! is given only when there is no other. Whatever goes wrong comes back as `{"error":…}`.
+//! is given only when there is no other. `pieces` are what `text` is drawn in, such as a message's
+//! paragraphs without their marks: no rows when it isn't found in `text`. Whatever goes wrong comes
+//! back as `{"error":…}`.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
@@ -52,6 +55,11 @@ enum Ask {
     Names {
         q: String,
         names: Vec<String>,
+    },
+    Light {
+        q: String,
+        text: String,
+        pieces: Vec<String>,
     },
 }
 
@@ -192,6 +200,17 @@ impl Finder {
                     .collect();
                 json!({ "rows": rows })
             }
+            Ask::Light { q, text, pieces } => {
+                let found = Query::new(&q).and_then(|q| q.judge(&text).map(|m| (q, m)));
+                let Some((q, mark)) = found else {
+                    return nothing();
+                };
+                let rows: Vec<_> = pieces
+                    .iter()
+                    .map(|p| imbo_find::utf16(p, &q.light(&mark, p)))
+                    .collect();
+                json!({ "rows": rows })
+            }
         }
     }
 }
@@ -287,6 +306,11 @@ mod tests {
             call(f, names),
             json!({ "rows": [[2, [[0, 2]]], [1, [[0, 2]]]] })
         );
+        let light = json!({ "do": "light", "q": "huidu", "text": "👍 **灰度**开到 30%\n\n先别动",
+            "pieces": ["👍 灰度开到 30%", "先别动"] });
+        assert_eq!(call(f, light), json!({ "rows": [[[3, 5]], []] }));
+        let none = json!({ "do": "light", "q": "全量", "text": "灰度", "pieces": ["灰度"] });
+        assert_eq!(call(f, none), json!({ "rows": [] }));
         assert!(call(f, json!({ "do": "sing" }))["error"].is_string());
         // SAFETY: closed once.
         unsafe { imbo_find_close(f) };
