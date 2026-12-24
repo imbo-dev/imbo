@@ -49,8 +49,7 @@ impl Adapter for Omp {
     /// shell commands. A subagent's session counts as the main session of
     /// its process.
     fn session(&self, _meta: &[&Map<String, Value>]) -> Option<String> {
-        let id = env("PI_SESSION_ID")?;
-        let pid = process_of(&id, env("OMP_BASH_SESSION").as_deref())?;
+        let (id, pid) = here()?;
         Some(remembered(self.id(), pid).unwrap_or(id))
     }
 
@@ -71,14 +70,14 @@ impl Adapter for Omp {
         &[
             "PI_SESSION_ID",
             "OMP_BASH_SESSION",
+            "IMBO_OMP_SESSION",
             "IMBO_OMP_SOCKET",
             "IMBO_OMP_TOKEN",
         ]
     }
 
     fn announce(&self) -> Option<Registration> {
-        let id = env("PI_SESSION_ID")?;
-        let pid = process_of(&id, env("OMP_BASH_SESSION").as_deref())?;
+        let (id, pid) = here()?;
         remember(self.id(), pid, &id);
         Some(Registration {
             session_id: id,
@@ -204,6 +203,17 @@ impl Adapter for Omp {
     fn disconnect(&self, _home: &Home, _bin: Option<&Path>) {
         let _ = std::fs::remove_file(extension_file());
     }
+}
+
+/// The session this process belongs to, and its Oh My Pi process. The
+/// extension tells its MCP server in a variable of its own: with omp's, omp
+/// takes the server for something a command left running, and has the model
+/// deal with it.
+fn here() -> Option<(String, u32)> {
+    let id = env("PI_SESSION_ID")?;
+    let at = env("IMBO_OMP_SESSION").or_else(|| env("OMP_BASH_SESSION"));
+    let pid = process_of(&id, at.as_deref())?;
+    Some((id, pid))
 }
 
 /// The Oh My Pi process a shell command with session `id` runs in: it sets

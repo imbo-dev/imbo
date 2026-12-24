@@ -145,7 +145,7 @@ export default function (pi: any) {
 		imbo = new ImboTools(IMBO, {
 			...ENV,
 			PI_SESSION_ID: id,
-			OMP_BASH_SESSION: `${id}@${process.pid}`,
+			IMBO_OMP_SESSION: `${id}@${process.pid}`,
 			IMBO_OMP_SOCKET: inbox?.socket ?? "",
 			IMBO_OMP_TOKEN: inbox?.token ?? "",
 		});
