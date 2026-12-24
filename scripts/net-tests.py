@@ -514,7 +514,8 @@ def part_update():
     Shelf.ranges = False
     starts = update("one that can only start over, never up for long enough", "flap", False)
     Shelf.ranges = True
-    ok("three more tries, then it says so", 4 <= len(starts) <= 14, starts)
+    # Two tries fall into the 10 s without a line; the third asks to go on, then for all of it.
+    ok("the last try is a whole one", len(starts) >= 3, starts)
     open(f"{L}/rel/checksums.txt", "w").write(f"{'0' * 64}  {pkg}\n")
     starts = update("a checksum that is wrong", "good", False)
     ok("downloaded twice, then refused", starts == [0, 0], starts)

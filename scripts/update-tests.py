@@ -62,7 +62,8 @@ def release():
 
 def page(files, pkg, stalls=False, cut=False, speed=None):
     """Serves the package, at `speed` if given; half of it and then nothing
-    when it `stalls`, half of it and hangs up when it is `cut`."""
+    when it `stalls`, half of it and hangs up when it is `cut`. It
+    always gives it from the start; when it was asked for that."""
     asked = []
 
     class Page(http.server.BaseHTTPRequestHandler):
@@ -76,7 +77,8 @@ def page(files, pkg, stalls=False, cut=False, speed=None):
             self.end_headers()
             if self.path != f"/{pkg}":
                 return self.wfile.write(body)
-            asked.append(time.time())
+            if "Range" not in self.headers:  # or curl finds out it can't go on from there
+                asked.append(time.time())
             try:
                 if stalls or cut:
                     self.wfile.write(body[:len(body) // 2])
