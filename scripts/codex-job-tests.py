@@ -120,6 +120,7 @@ def up(**env):
 model = "fake"
 model_provider = "fake"
 approval_policy = "never"
+check_for_update_on_startup = false
 [model_providers.fake]
 name = "fake"
 base_url = "http://127.0.0.1:{MODEL.server_port}/v1"
