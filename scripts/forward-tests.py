@@ -5,15 +5,17 @@
 # ///
 """Forwarding chat (FLOW-FORWARD), against the local server: what the card
 holds and who may see it, files, one inside another, what a session and a
-client from before 2.0 are given, and someone in one deleting their account,
-while it is being read or reported as well.
+client from before 2.0 are given, one request sent twice at once, a closed
+session opened for one, and someone in one deleting their account, while it is
+being made, read or reported as well.
 
     . crates/scripts/local-env.sh
     crates/scripts/forward-tests.py <RUN-ID> [case ...]
 
-One server and seed for all cases, as in channel-tests.py. Writes its lines
-to docs/test-runs/<run>-forwards.txt; exits 1 when any step failed. About
-half a minute.
+One server and seed for all cases, as in channel-tests.py. `lapsed` restarts
+the server and comes last. Writes its lines to
+docs/test-runs/<run>-forwards.txt; exits 1 when any step failed. About a
+minute.
 """
 
 import hashlib
@@ -27,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,8 +37,8 @@ spec = importlib.util.spec_from_file_location("channel", os.path.join(HERE, "cha
 C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)
 P, L, M, A, S, APP = C.P, C.L, C.M, C.A, C.S, C.APP
-ok, ask, do, code, cid, said, sql, group, channel, page, temp, topic = (
-    C.ok, C.ask, C.do, C.code, C.cid, C.said, C.sql, C.group, C.channel, C.page, C.temp, C.topic)
+ok, ask, do, code, cid, said, sql, group, channel, page, temp, topic, until = (
+    C.ok, C.ask, C.do, C.code, C.cid, C.said, C.sql, C.group, C.channel, C.page, C.temp, C.topic, C.until)
 
 
 def place(x):
@@ -94,6 +97,15 @@ def inbox(session, **args):
 
 def cards():
     return sql("SELECT count(*) FROM forwards")[0][0]
+
+
+def know(a, b):
+    sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all') ON CONFLICT DO NOTHING", A[a], A[b], A[b], A[a])
+
+
+def told(who, after):
+    """Whose words their devices are asked to drop."""
+    return [x["account"] for x in do("GET", f"/v1/messages?after={after}", who)["deleted_accounts"]]
 
 
 # ---- cases
@@ -455,6 +467,148 @@ def reported():
     ok("one whose deletion came first can't be reported any more", code(got[0]) == (404, "account-not-found"), got)
 
 
+def twice():
+    """The same request twice at the same moment."""
+    g, main = group("tw", "bob")
+    ms = [said("bob", main, "one"), said("alice", main, "two")]
+    since, wrong, slow, both = os.path.getsize(P.LOG), [], 0, 0
+    made = lambda: sql("SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'forwards_id_seq'")[0][0]
+    for n in range(40):
+        C.rested()
+        was = made()
+        req = {"messages": ms, "body": f"{n}", "to": [place(str(A["eve"])), place(main)]}
+        r, took = C.together(*(lambda: ask("POST", "/v1/forwards", "alice", req) for _ in range(2)), spread=0)
+        slow = max(slow, took)
+        # Sent again, a group's place doesn't say how many of it are inactive.
+        a, b = ([{k: v for k, v in x.items() if k != "inactive_members"} for x in b.get("results", [])] for _, b in r)
+        kept = [x for x, in sql("SELECT id FROM messages WHERE from_account = %s AND client_msg_id = ANY(%s) ORDER BY id", A["alice"], [x["client_msg_id"] for x in req["to"]])]
+        unheld = sql("SELECT f.id FROM forwards f WHERE NOT EXISTS (SELECT 1 FROM messages WHERE forward_id = f.id) AND NOT EXISTS (SELECT 1 FROM forward_items WHERE inner_id = f.id)")
+        both += made() == was + 2
+        if [x[0] for x in r] != [200] * 2 or a != b or sorted(x.get("message_id", 0) for x in a) != kept or len(kept) != 2 or unheld:
+            wrong.append((n, r, kept, unheld))
+    ok("forty times: each place has it once, both are told the same, no card is left that nobody holds", not wrong, wrong[:3])
+    ok("some made a card each, each answered within 2 seconds, no deadlock", both and slow < 2 and not C.deadlocks(since), [both, slow, C.deadlocks(since)[:2]])
+
+
+def racing():
+    """Someone deletes their account just as what they said is forwarded."""
+    who = [f"rue{n}" for n in range(42)]
+    C.people(*who)
+    g, main = group("ra", "carol", *who)
+    since, wrong, slow, tally = os.path.getsize(P.LOG), [], 0, {"forwarded": 0, "refused": 0}
+    for z in who[1:41]:
+        C.rested()
+        f, _ = upload(z, "his.txt", b"his")
+        his, hers = said(z, main, f"{z} says", files=[f]), said("carol", main, "hers")
+        n = cards()
+        r, took = C.together(lambda: forward("alice", [his, hers], str(A["eve"])), lambda: ask("DELETE", "/v1/account", z, {"confirm": "DELETE"}), spread=0.015)
+        slow = max(slow, took)
+        (s, b), away = r
+        left = sql("SELECT count(*) FROM forward_items WHERE from_account = %s AND body IS NOT NULL", A[z])[0][0], download("alice", f)[0]
+        if s == 200:
+            tally["forwarded"] += 1
+            i = whole("eve", b["results"][0]["message_id"])["items"]
+            right = cards() == n + 1 and (i[0].get("gone"), i[0]["body"], i[0].get("files", [])) == (True, "", []) and (i[1]["name"], i[1]["body"]) == ("carol", "hers")
+        else:
+            tally["refused"] += 1
+            i, right = b, code((s, b)) == (404, "not-found") and cards() == n
+        if away[0] != 204 or not right or left != (0, 404):
+            wrong.append((z, s, i, away, left))
+    ok("forty times: not forwarded at all, or without their words and files and with hers", not wrong, wrong[:3])
+    ok("both came up, each answered within 2 seconds, no deadlock", all(tally.values()) and slow < 2 and not C.deadlocks(since), [tally, slow, C.deadlocks(since)[:2]])
+
+    # The card is made, the message with it isn't yet, and their account goes:
+    # after the message, or before it.
+    z, y, got = who[0], who[41], {}
+    his, n0 = said(z, main, "his words"), said("alice", str(A["eve"]), "before")
+    [[direct]] = sql("SELECT conversation_id FROM messages WHERE id = %s", n0)
+    waits = lambda q, *a: until(lambda: sql(f"SELECT 1 FROM pg_locks WHERE NOT granted AND {q}", *a)) or ok("cut short", False, q)
+    both = lambda z, his: [threading.Thread(target=lambda: got.update(sent=forward("alice", [his], str(A["eve"])))), threading.Thread(target=lambda: got.update(gone=ask("DELETE", "/v1/account", z, {"confirm": "DELETE"})))]
+    first = lambda: got["sent"][1]["results"][0]["message_id"]
+    forwards, deletes = both(z, his)
+    with C.database() as c, C.database() as c2:
+        c.execute("SELECT pg_advisory_xact_lock(%s)", [-direct])
+        c2.execute("LOCK TABLE alerts")
+        forwards.start()
+        waits("locktype = 'advisory'")
+        deletes.start()
+        waits("(relation = 'alerts'::regclass OR locktype = 'transactionid')")
+        c.rollback()
+        forwards.join()
+        m = first()
+        read = whole("eve", m)["items"][0]["body"]
+    deletes.join()
+    i = whole("eve", m)["items"][0]
+    ok("whoever got it while the account was going hears that their words are to be dropped", got["gone"][0] == 204 and i.get("gone") and told("eve", n0) == [A[z]], {"read before": read, "read after": i["body"], "told": told("eve", n0), "account": A[z]})
+
+    his = said(y, main, "more words")
+    forwards, deletes = both(y, his)
+    with C.database() as c, C.database() as c2:
+        c.execute("SELECT 1 FROM accounts WHERE id = %s FOR NO KEY UPDATE", [A["alice"]])
+        c2.execute("LOCK TABLE alerts")
+        forwards.start()
+        waits("locktype = 'transactionid'")
+        deletes.start()
+        waits("relation = 'alerts'::regclass")
+        c.rollback()
+        forwards.join(1)
+        read = not forwards.is_alive() and whole("eve", first())["items"][0]["body"]
+    deletes.join()
+    forwards.join()
+    i = whole("eve", first())["items"][0]
+    ok("made before the account went and sent after: their words don't go out with it", not read and got["gone"][0] == 204 and i.get("gone") and not i["body"], {"read before": read, "read after": i, "told": told("eve", n0), "account": A[y]})
+
+
+def waking():
+    """To a closed session: the rules of a message sent to it (FLOW-WAKE)."""
+    C.people("wes")
+    subprocess.run([os.environ["S"], "dev", "seed", "--homes", f"{L}/mac", "--names", "wes"], check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
+    pc = C.load("job").Computer("mac/wes", api=2)
+    know("alice", "wes")
+    g, main = group("wk", "wes")
+    c = channel(g, "c")
+    open_ = {t: str(uuid.uuid4()) for t in ("w1", "w2")}
+
+    pc.sessions = {i: t for t, i in open_.items()}
+
+    def online(*titles):
+        pc.send({"type": "presence", "sessions": [{**s, "online": s["title"] in titles} for s in pc.presence()]})
+        assert until(lambda: {t for t, in sql("SELECT title FROM agents WHERE account_id = %s AND online", A["wes"])} == set(titles)), titles
+    online("w1", "w2")
+    for t, i in sql("SELECT title, id FROM agents WHERE account_id = %s AND tool = 'claude-code'", A["wes"]):
+        S[t] = (str(i), "mac/wes", open_[t])
+    do("PUT", f"/v1/conversations/{c}/sessions/{S['w2'][0]}", "wes")
+    online()
+    ms = [said("alice", main, "one"), said("wes", main, "two")]
+    is_ = lambda t: next(a for a in do("GET", "/v1/agents", "wes")["agents"] if a["id"] == S[t][0])
+    waiting = lambda t: [m for m, in sql("SELECT message_id FROM deliveries WHERE agent_id = %s AND state = 'pending' ORDER BY 1", S[t][0])]
+
+    req = {"messages": ms, "body": "看下", "to": [place("w1")]}
+    first = ask("POST", "/v1/forwards", "wes", req)
+    m1 = first[1]["results"][0].get("message_id")
+    f = pc.got("wake")
+    ok("forwarded to one of mine that is closed: it waits there, and its computer is asked to open it", first[0] == 200 and waiting("w1") == [m1] and f == {"type": "wake", "agent_id": S["w1"][0], "tool": "claude-code", "session_id": S["w1"][2]}
+       and is_("w1")["wake"]["state"] == "waking", [first, f, is_("w1").get("wake")])
+    more = [sent("wes", ms, "w1")[0], sent("wes", ms[:1], "w1")[0]]
+    ok("two more while it opens: they wait too, it isn't asked again", waiting("w1") == [m1, *more] and not pc.got("wake", wait=0.5), waiting("w1"))
+    pc.send({"type": "woken", "agent_id": S["w1"][0], "error": "Its folder /x is gone."})
+    failed = until(lambda: (w := is_("w1").get("wake", {})).get("state") == "failed" and w)
+    r = ask("POST", "/v1/forwards", "wes", req)
+    ok("it couldn't be opened, and the first request comes again: the same message, nothing is opened", failed and r[0] == 200 and r[1]["results"][0]["message_id"] == m1 and len(waiting("w1")) == 3 and not pc.got("wake", wait=0.5), [failed, r])
+    more += sent("wes", ms, "w1")
+    ok("another one: it is asked again", (pc.got("wake") or {}).get("agent_id") == S["w1"][0])
+    online("w1")
+    d = [pc.got("deliver") for _ in range(4)]
+    ok("open: all of them come, in order, with what they forward", [x and x["message"]["id"] for x in d] == [m1, *more] and [x["message"]["forward"]["count"] for x in d if x] == [2, 2, 1, 2] and "wake" not in is_("w1"), d)
+    online()
+
+    short = is_("w2")["short_id"]
+    theirs, there = sent("alice", ms, f"{A['wes']}/{short}")[0], sent("wes", ms, c)[0]
+    s, b, _ = P.call("POST", "/v1/forwards", {"messages": ms, "to": [place("w2")]}, bearer=pc.token)
+    own = (b.get("results") or [{}])[0].get("message_id")
+    ok("from a contact, in a channel it hears, or by me from a terminal: it waits, nothing is opened", s == 200 and waiting("w2") == [theirs, there, own] and not pc.got("wake", wait=0.5) and "wake" not in is_("w2"), [s, b, waiting("w2"), theirs, there])
+
+
 def gone():
     """Someone in it deletes their account."""
     g, main = group("go", "bob", "carol", "hal")
@@ -478,12 +632,34 @@ def gone():
     ok("deeper too", whole("gus", deep, "1")["items"][0].get("gone") and download("gus", f)[0] == 404)
     r = ask("GET", f"/v1/messages/{n}/forward?at=1", "bob")
     ok("what they forwarded is no longer reached through others", whole("bob", n)["items"][0].get("gone") and "forward" not in whole("bob", n)["items"][0] and r[0] == 404, r)
-    told = lambda who, after: [x["account"] for x in do("GET", f"/v1/messages?after={after}", who)["deleted_accounts"]]
     ok("whoever holds a card with their words hears of it", told("gus", n0) == [A["hal"]] and told("bob", n0) == [A["hal"]] and told("eve", n0) == [], [told(w, n0) for w in ("gus", "bob", "eve")])
     ok("the card of a message that went with them is gone", cards() == left - 1, [left, cards()])
 
 
-CASES = [card, sources, rights, places, files, inside, session, before, around, between, reported, gone]
+def lapsed():
+    """An account whose trial is over. Restarts the server."""
+    C.people("lou", "lyn")
+    know("lou", "alice"), know("lyn", "alice")
+    g, main = group("la", "bob", "lou", "lyn")
+    ms = [said("alice", main, "one"), said("lou", main, "two")]
+    req = {"messages": ms, "to": [place(main), place(str(A["alice"]))]}
+    before = ask("POST", "/v1/forwards", "lou", req)
+    C.billing()
+    C.lapses("lou"), C.lapses("lyn")
+    count = lambda: (sql("SELECT count(*) FROM messages")[0][0], cards())
+    n = count()
+    r = forward("lou", ms, main, str(A["alice"]))
+    ok("theirs: nothing is forwarded anywhere", code(r) == (402, "subscription-required") and count() == n, [r, n, count()])
+    again = ask("POST", "/v1/forwards", "lou", req)
+    ids = lambda r: [x.get("message_id") for x in r[1].get("results", [])]
+    ok("one sent before, asked again: what came of it then", before[0] == again[0] == 200 and None not in ids(before) and ids(again) == ids(before) and count() == n, [before, again])
+    s, b = forward("alice", ms, str(A["lyn"]), str(A["bob"]), main)
+    r = b["results"]
+    ok("to theirs: that place says so, the others get it", s == 200 and (P.typ(r[0]["error"]), r[0]["error"]["status"]) == ("/errors/recipient-inactive", 403) and all("message_id" in x for x in r[1:]) and count() == (n[0] + 2, n[1] + 1), [r, n, count()])
+    ok("what is in it says no less of them", [(i["name"], i["body"]) for i in whole("bob", r[1]["message_id"])["items"]] == [("alice", "one"), ("lou", "two")], r)
+
+
+CASES = [card, sources, rights, places, files, inside, session, before, around, between, reported, twice, racing, waking, gone, lapsed]
 
 if __name__ == "__main__":
     C.CASES, C.NAME = CASES, "forwards"

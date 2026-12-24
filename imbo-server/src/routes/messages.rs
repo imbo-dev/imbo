@@ -837,6 +837,11 @@ pub async fn write(
     if banned {
         return Err(revoked("This account was banned."));
     }
+    if let Some(card) = draft.forward {
+        // Someone in the card deleting their account either finds this
+        // message, and tells who can read it, or is waited for.
+        forwards::hold(tx, card).await?;
+    }
     let to = match target {
         Target::Direct { peer, agent } => to_session(tx, c, peer, agent).await?,
         Target::Room(room) => to_room(tx, st, c, room, draft).await?,

@@ -133,6 +133,21 @@ pub async fn copy(
     Ok(card)
 }
 
+/// Share locks on everyone with words in a card, or in one inside it.
+pub async fn hold(tx: &mut PgConnection, card: i64) -> Result<(), sqlx::Error> {
+    let authors: Vec<i32> = sqlx::query_scalar(
+        "WITH RECURSIVE cards (id) AS (
+           SELECT $1 UNION SELECT i.inner_id FROM forward_items i JOIN cards ON i.forward_id = cards.id
+           WHERE i.inner_id IS NOT NULL
+         )
+         SELECT DISTINCT i.from_account FROM forward_items i JOIN cards ON i.forward_id = cards.id",
+    )
+    .bind(card)
+    .fetch_all(&mut *tx)
+    .await?;
+    lock_accounts(tx, &authors).await
+}
+
 /// Cards no message carries any more, nor another card; `only` that one, or
 /// all from more than an hour ago.
 pub async fn sweep(db: impl sqlx::PgExecutor<'_>, only: Option<i64>) -> Result<u64, sqlx::Error> {

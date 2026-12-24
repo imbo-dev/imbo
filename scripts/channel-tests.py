@@ -12,8 +12,8 @@ clients from before see and hear nothing of it.
 
 One server and seed for all cases, started the way parity-tests.py does;
 every case makes its own groups. Writes its lines to
-docs/test-runs/<run>-channels.txt; exits 1 when any step failed. About a
-minute.
+docs/test-runs/<run>-channels.txt; exits 1 when any step failed. A little
+over a minute.
 """
 
 import concurrent.futures
@@ -22,9 +22,11 @@ import http.client
 import importlib.util
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -84,6 +86,13 @@ def do(*a, **k):
     return b
 
 
+def until(f, seconds=8):
+    end = time.time() + seconds
+    while not (v := f()) and time.time() < end:
+        time.sleep(0.1)
+    return v
+
+
 def cid():
     return uuid.uuid4().hex
 
@@ -111,9 +120,22 @@ def sql(q, *args):
         return cur.fetchall() if cur.description else None
 
 
-def group(name, *members, admins=()):
-    """A group of alice's with these people in it."""
-    g = do("POST", "/v1/groups", "alice", {"name": name})["group"]
+def signed_in(*names):
+    """On a phone of theirs, new to the 600 requests a minute each has."""
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        APP.update(zip(names, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), names)))
+
+
+def people(*names):
+    """New accounts, signed in."""
+    P.extra(",".join(names))
+    A.update(sql("SELECT name, id FROM accounts WHERE name = ANY(%s)", list(names)))
+    signed_in(*names)
+
+
+def group(name, *members, admins=(), who="alice"):
+    """A group of `who`'s with these people in it."""
+    g = do("POST", "/v1/groups", who, {"name": name})["group"]
     for m in members:
         sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, %s)", g["id"], A[m], "admin" if m in admins else "member")
     return g["id"], g["main"]
@@ -166,6 +188,47 @@ def topic(who, message, title="T", body="first", **more):
 
 def temp(who, title="H", body="first", **more):
     return ask("POST", "/v1/temps", who, {"title": title, "body": body, "client_msg_id": cid(), **more})
+
+
+def together(*jobs, spread=0.02):
+    """All of these within `spread` seconds: what each gave, and how long the
+    slowest took."""
+    gate = threading.Barrier(len(jobs))
+
+    def run(job):
+        gate.wait()
+        time.sleep(random.uniform(0, spread))
+        began = time.time()
+        return job(), time.time() - began
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        done = list(pool.map(run, jobs))
+    return [r for r, _ in done], max(t for _, t in done)
+
+
+def rested():
+    """As if nobody had said anything for two minutes."""
+    sql("UPDATE messages SET created_at = created_at - interval '2 minutes' WHERE created_at > now() - interval '2 minutes'")
+
+
+def billing():
+    """Restarts the server with payments on: a trial can end from now on."""
+    pem = subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], capture_output=True, text=True).stdout
+    pub = subprocess.run(["openssl", "pkey", "-pubout"], input=pem, capture_output=True, text=True).stdout
+    os.environ.update(IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_WAFFO_PRIVATE_KEY=pem, IMBO_WAFFO_WEBHOOK_PUBLIC_KEY=pub, IMBO_WAFFO_ENV="test", IMBO_WAFFO_MERCHANT_ID="MER_x",
+                      IMBO_WAFFO_STORE_ID="STO_x", IMBO_WAFFO_PRODUCT_MONTHLY="PROD_m", IMBO_WAFFO_PRODUCT_YEARLY="PROD_y", IMBO_BILLING_START="2026-09-01")
+    subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "server"], check=True, capture_output=True)
+
+
+def lapses(who):
+    """Their trial is over, and they haven't paid."""
+    subprocess.run([os.environ["S"], "dev", "age-account", str(A[who]), "--days", "400"], check=True, capture_output=True, env={**os.environ, "IMBO_DATA_DIR": f"{L}/server"})
+
+
+def deadlocks(since):
+    """What the server logged of them after `since` bytes."""
+    with open(P.LOG, errors="replace") as f:
+        f.seek(since)
+        return [line[:300] for line in f if "deadlock" in line]
 
 
 # ---- cases
@@ -921,6 +984,123 @@ def old_clients():
     ok("both hear of the main channel", "conversations" in a and any(x["area"] == "messages" and x["conversation"] == main for x in b), [a, b])
 
 
+def leaving():
+    """Someone leaves while others say things there: each message was either
+    before it, and what waited for them is taken back, or after it."""
+    signed_in("alice", "bob", "carol")
+    g, main = group("lv", "bob", "carol")
+    c = channel(g, "c")
+    listens = lambda s: [do("PUT", f"/v1/conversations/{x}/sessions/{S[s][0]}", S[s][1]) for x in (main, c)]
+    listens("a1"), listens("c1")
+    # Closed, so nothing for it is handed over before it leaves.
+    P.imbo("bob", "dev", "fake-session", S["b1"][2], "--title", "b1", "--remove")
+    since, wrong, slow, tally = os.path.getsize(P.LOG), [], 0, {"before": 0, "after": 0, "his before": 0, "his after": 0}
+    for n in range(40):
+        if n:
+            sql("INSERT INTO group_members (group_id, account_id, role) VALUES (%s, %s, 'member')", g, A["bob"])
+        listens("b1")
+        rested()
+        r, took = together(*(lambda i=i: say(("alice", "carol")[i % 2], (main, c)[i // 2 % 2], f"@bob {n}.{i}") for i in range(8)),
+                           lambda: say("bob", c, f"bye {n}"), lambda: ask("DELETE", f"/v1/groups/{g}/members/me", "bob"))
+        slow = max(slow, took)
+        [[left]] = sql("SELECT max(id) FROM channel_events WHERE conversation_id = %s AND kind = 'left'", main)
+        if [x[0] for x in r[:8]] + [r[9][0]] != [201] * 8 + [204]:
+            wrong.append((n, [code(x) for x in r]))
+            continue
+        for i, x in enumerate(b["message_id"] for _, b in r[:8]):
+            was = {t: (state, why) for t, state, why in sql(
+                "SELECT a.title, d.state, d.cancel_reason FROM deliveries d JOIN agents a ON a.id = d.agent_id WHERE d.message_id = %s", x)}
+            tally["before" if x < left else "after"] += 1
+            his = {t: was.pop(t) for t in ("b1", "terminal") if t in was}
+            to = ("b1", "terminal") if i // 2 % 2 == 0 else ("b1",)  # named in the main channel: his inbox too
+            if his != (dict.fromkeys(to, ("canceled", "left_group")) if x < left else {}) or set(was) != {"a1", "c1"}:
+                wrong.append((n, x, left, his, was))
+        his = r[8]
+        tally["his before" if his[0] == 201 else "his after"] += 1
+        if (his[0] != 201 or his[1]["message_id"] > left) and code(his) not in ((403, "not-member"), (404, "recipient-not-found")):
+            wrong.append((n, his, left))
+    ok("forty times: what was said before it is taken back from them, what came after never went to them, everyone else has each once", not wrong, wrong[:5])
+    ok("both came up, and their own last word was either said before or refused", all(tally.values()) and sum(tally.values()) == 360, tally)
+    ok("each answered within 2 seconds, no deadlock", slow < 2 and not deadlocks(since), [slow, deadlocks(since)[:2]])
+    session("bob", "00b001", "b1")
+
+
+def revoking():
+    """A link is revoked while people come in with it."""
+    who = ["kim", "kip", "kay", "ken", "kat"]
+    people(*who)
+    g, main = group("rv")
+    since, wrong, slow, tally = os.path.getsize(P.LOG), [], 0, {"in": 0, "too late": 0}
+    for n in range(40):
+        sql("DELETE FROM group_members WHERE group_id = %s AND account_id <> %s", g, A["alice"])
+        # Not asked for: an account can make 20 an hour.
+        [[k]] = sql("INSERT INTO group_links (group_id, code, created_by) VALUES (%s, %s, %s) RETURNING id", g, f"revoking{n:08}", A["alice"])
+        [[mark]] = sql("SELECT coalesce(max(id), 0) FROM channel_events WHERE conversation_id = %s", main)
+        join = lambda w: ask("POST", f"/v1/links/revoking{n:08}/join", w, {})
+        r, took = together(*(lambda w=w: (w, join(w)) for w in (*who, who[0])), lambda: ask("DELETE", f"/v1/groups/{g}/links/{k}", "alice"))
+        slow = max(slow, took)
+        came = {w for w, x in r[:-1] if x[0] == 200}
+        late = [x for _, x in r[:-1] if x[0] != 200]
+        members = {w for w, in sql("SELECT a.name FROM group_members m JOIN accounts a ON a.id = m.account_id WHERE m.group_id = %s AND a.name <> 'alice'", g)}
+        [[used]] = sql("SELECT count(*) FROM group_link_uses WHERE link_id = %s", k)
+        [[lines]] = sql("SELECT count(*) FROM channel_events WHERE conversation_id = %s AND kind = 'joined' AND id > %s", main, mark)
+        closed = lambda x: code(x) == (410, "link-closed") and x[1]["reason"] == "revoked"
+        tally["in"] += len(came)
+        tally["too late"] += len(late)
+        if r[-1][0] != 204 or members != came or used != len(came) or lines != len(came) or not all(map(closed, late)) or not all(closed(join(w)) for w in who[:2]):
+            wrong.append((n, r[-1], sorted(came), sorted(members), used, lines, [code(x) for x in late]))
+    ok("forty times: whoever was told they are in is, once, whoever was told it is closed isn't, and after it nobody gets in", not wrong, wrong[:5])
+    ok("both came up", all(tally.values()), tally)
+    ok("each answered within 2 seconds, no deadlock", slow < 2 and not deadlocks(since), [slow, deadlocks(since)[:2]])
+
+
+def ending():
+    """A group is dissolved, or someone in it deletes their account, while
+    fourteen things are being said in it."""
+    rounds = 12
+    ways = ("dissolved", "a member's account", "the owner's account", "dissolved, and a member's account")
+    gone = [[f"zed{w}x{n}" for n in range(rounds)] for w in range(len(ways))]
+    people(*(x for w in gone for x in w))
+    signed_in("alice", "bob", "carol", "eve")
+    for w, way in enumerate(ways):
+        since, wrong, slow, tally = os.path.getsize(P.LOG), [], 0, {"said": 0, "refused": 0}
+        for n in range(rounds):
+            z = gone[w][n]
+            owner = z if w == 2 else "alice"
+            g, main = group(f"end {w}.{n}", *(x for x in ("alice", "bob", "carol", "eve", z) if x != owner), who=owner)
+            c = channel(g, "c", who=owner)
+            t = topic("bob", said("bob", c, "root"), accounts=[A[x] for x in ("alice", "carol", z)])[1]["conversation"]["id"]
+            for s in ("a1", "b1", "c1", "e1"):
+                for x in (main, c):
+                    do("PUT", f"/v1/conversations/{x}/sessions/{S[s][0]}", S[s][1])
+            [[mark]] = sql("SELECT max(id) FROM messages")
+            rested()
+            by = [(z, "alice", z, "bob", z, "carol", z, "eve")[i % 8] for i in range(14)]
+            says = [lambda i=i: (time.sleep(random.uniform(0, 0.03)), say(by[i], (main, c, t if by[i] != "eve" else c)[i % 3], f"@bob @{z} {i}"))[1] for i in range(14)]
+            dissolves = lambda: ask("DELETE", f"/v1/groups/{g}", "alice")
+            deletes = lambda: ask("DELETE", "/v1/account", z, {"confirm": "DELETE"})
+            ends = [[dissolves], [deletes], [deletes], [dissolves, deletes]][w]
+            r, took = together(*says, *ends, spread=0.04)
+            slow = max(slow, took)
+            there = [x for x, in sql("SELECT id FROM messages m WHERE id > %s AND event IS NULL AND conversation_id IN (%s, %s, %s) ORDER BY id", mark, main, c, t)]
+            kept = sorted(x[1]["message_id"] for x, y in zip(r, by) if x[0] == 201 and not (y == z and w))
+            refused = {(y == z, code(x)) for x, y in zip(r, by) if x[0] != 201}
+            may = {(True, (404, "recipient-not-found"))}  # theirs: out of the group just before the account is gone
+            may |= {(False, (404, "recipient-not-found"))} if w != 1 else set()
+            may |= {(True, (401, "unauthorized"))} if w else set()
+            waits = sql("SELECT d.message_id, d.state FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN conversations v ON v.id = m.conversation_id "
+                        "WHERE v.in_group = %s AND (d.state IN ('pending', 'pushed') AND %s OR d.account_id = %s AND %s)", g, w != 1, A[z], w > 0)
+            told = sql("SELECT a.account_id, count(*) FROM messages m JOIN agents a ON a.id = m.to_agent_id WHERE m.id > %s AND m.event->>'kind' = 'dissolved' "
+                       "AND (m.event->'group'->>'id')::integer = %s AND a.account_id <> %s GROUP BY 1", mark, g, A[z] if w else 0)
+            hear = [] if w == 1 else sorted((A[x], 1) for x in ("alice", "bob", "carol", "eve", *([] if w else [z])) if x != owner)
+            for x in r[:14]:
+                tally["said" if x[0] == 201 else "refused"] += 1
+            if [x[0] for x in r[14:]] != [204] * len(ends) or there != kept or not refused <= may or waits or sorted(told) != hear:
+                wrong.append((n, r[14:], len(there), len(kept), [x for x in refused if x not in may], waits[:3], sorted(told), hear))
+        ok(f"{way}, {rounds} times: what was accepted is there, nothing waits for anyone who can't read it, each hears of it once", not wrong, wrong[:3])
+        ok(f"{way}: some said before, some refused after, each answered within 2 seconds, no deadlock", all(tally.values()) and slow < 2 and not deadlocks(since), [tally, slow, deadlocks(since)[:2]])
+
+
 class Conn2(E.Conn):
     """The live connection of a client that knows channels."""
 
@@ -1013,7 +1193,7 @@ def deletions():
     ok("someone gone themselves isn't told any more", sql("SELECT count(*) FROM account_deletions WHERE account_id IN (%s, %s)", A["dave"], A["gus"])[0][0] == 0)
 
 
-CASES = [channels, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, endings, deletions]
+CASES = [channels, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, endings, deletions]
 
 
 def main():
@@ -1031,9 +1211,7 @@ def main():
         sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all')", A["alice"], A[w], A[w], A["alice"])
         subprocess.run(["mv", f"{L}/extra/{w}", f"{L}/{w}"], check=True)
         subprocess.run(["sh", os.path.join(HERE, "local-env.sh"), "daemon", w], check=True)
-    people = ["alice", "bob", "carol", "dave", "eve", "fay", "gus", "hal"]
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        APP.update(zip(people, pool.map(lambda w: P.app_token(f"{w}@imbo.test"), people)))
+    signed_in("alice", "bob", "carol", "dave", "eve", "fay", "gus", "hal")
     for w in ("alice", "bob", "carol", "eve"):
         for i in (1, 2):
             session(w, f"00{w[0]}00{i}", f"{w[0]}{i}")
