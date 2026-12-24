@@ -10,7 +10,7 @@ use imbo_proto::api::{
     ChannelsResponse, ChatResponse, ClosedResponse, GroupRef, Mention, OpenedResponse, Section,
     SectionResponse, TopicsResponse,
 };
-use imbo_proto::text::strip_control;
+use imbo_proto::text::{strip_control, turns_text};
 use imbo_proto::{
     API_CHANNELS, ErrorCode, MAX_ABOUT_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_TITLE_CHARS,
 };
@@ -36,13 +36,21 @@ const MAX_SECTIONS: i64 = 30;
 /// People, and sessions, brought in by one request.
 const MAX_PULL: usize = 50;
 
-/// `raw` as a name of 1 to `max` characters on one line.
+/// `raw` as a name of 1 to `max` characters on one line. A name someone
+/// types is read by everyone in the group, so one that turns itself around
+/// is refused rather than cleaned (ADR-ASK-003).
 fn name_of(raw: &str, max: usize, what: &str) -> ApiResult<String> {
     let name = strip_control(raw, false).trim().to_string();
     if name.is_empty() || name.chars().count() > max {
         return Err(err(
             ErrorCode::InvalidRequest,
             format!("The {what} must be 1 to {max} characters."),
+        ));
+    }
+    if name.chars().any(turns_text) {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            format!("The {what} cannot contain characters that change the direction of text."),
         ));
     }
     Ok(name)
@@ -54,6 +62,13 @@ fn about_of(raw: &str) -> ApiResult<Option<String>> {
         return Err(err(
             ErrorCode::InvalidRequest,
             format!("What a channel is about can be at most {MAX_ABOUT_CHARS} characters."),
+        ));
+    }
+    if about.chars().any(turns_text) {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "What a channel is about cannot contain characters that change the direction of text."
+                .to_string(),
         ));
     }
     Ok(Some(about).filter(|a| !a.is_empty()))

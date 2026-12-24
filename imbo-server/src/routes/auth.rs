@@ -16,7 +16,7 @@ use imbo_proto::api::{
     DeviceInfo, DeviceToken, EmailChangeRequest, VerifyRequest, VerifyResponse, WebLoginRequest,
     WebLoginResponse,
 };
-use imbo_proto::text::{strip_control, valid_email, validate_name};
+use imbo_proto::text::{strip_unseen, valid_email, validate_name};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, Postgres, Transaction};
@@ -440,8 +440,7 @@ async fn add_device(
     account_id: i32,
     info: &DeviceInfo,
 ) -> ApiResult<DeviceToken> {
-    let short =
-        |s: &str, max| -> String { strip_control(s.trim(), false).chars().take(max).collect() };
+    let short = |s: &str, max| -> String { strip_unseen(s.trim()).chars().take(max).collect() };
     let name = short(&info.name, 64);
     let device = DeviceToken {
         id: Uuid::now_v7(),

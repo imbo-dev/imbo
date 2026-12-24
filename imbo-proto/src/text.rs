@@ -13,11 +13,119 @@ pub fn short_id(session_id: &str) -> String {
         .to_lowercase()
 }
 
+/// Characters that turn the text after them around, so what is drawn is
+/// not the order it is written in.
+pub fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Drop control characters (keeps newlines and tabs when `keep_lines`).
 pub fn strip_control(s: &str, keep_lines: bool) -> String {
     s.chars()
         .filter(|c| !c.is_control() || (keep_lines && (*c == '\n' || *c == '\t')))
         .collect()
+}
+
+/// A name a program reports, on one line: control characters and the ones
+/// that turn the text around are dropped, since nobody typed them and no
+/// one would see them go.
+pub fn strip_unseen(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !turns_text(*c))
+        .collect()
+}
+
+/// `text` with every character that can't be seen, or that turns the rest
+/// around, written as `⟨U+202E⟩`: the person allows what they read, and the
+/// tool does what is there.
+pub fn visible(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // England, Scotland and Wales are a black flag and a run of tag
+        // characters; people have them in their names, so the run is kept
+        // whole. A tag character on its own is there to hide text.
+        if c == '\u{1F3F4}'
+            && let Some(run) = flag_run(&chars[i + 1..])
+        {
+            out.extend(chars[i..i + 1 + run].iter());
+            i += 1 + run;
+            continue;
+        }
+        // Emoji and several scripts are written with the joiners; next to an
+        // ASCII character they join nothing.
+        let ascii = |c: Option<&char>| c.is_none_or(|c| c.is_ascii());
+        let joins_nothing = matches!(c, '\u{200C}' | '\u{200D}')
+            && (ascii(i.checked_sub(1).and_then(|j| chars.get(j))) || ascii(chars.get(i + 1)));
+        if unseen(c) || joins_nothing {
+            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// How many characters after a black flag spell out one region's flag: the
+/// tag letters of its code and the one that ends them (England is U+1F3F4
+/// U+E0067 U+E0062 U+E0065 U+E006E U+E0067 U+E007F).
+fn flag_run(after: &[char]) -> Option<usize> {
+    let end = after.iter().position(|c| *c == '\u{E007F}')?;
+    let letters = after[..end]
+        .iter()
+        .all(|c| ('\u{E0020}'..='\u{E007E}').contains(c));
+    (end > 0 && letters).then_some(end + 1)
+}
+
+fn unseen(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{AD}'
+        | '\u{61C}'
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{180E}'
+        | '\u{200B}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{E0000}'..='\u{E007F}' => true,
+        _ => c.is_control(),
+    }
+}
+
+/// A message's own text as a terminal shows it: what no font draws, and what
+/// turns the rest around, written out; the characters people's own text
+/// carries (zero width, soft hyphen, the marks that only lean a line) stay,
+/// so an ordinary message reads the way it was written. Newlines and tabs
+/// stay; a lone carriage return would take the cursor back over the line
+/// above, so it is written out.
+pub fn readable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+            }
+            _ if c.is_control() => out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c))),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A line of someone else's writing, such as a note, on one line: newlines
+/// and tabs become spaces, the rest as [`visible`].
+pub fn one_line(text: &str) -> String {
+    visible(&text.replace(['\n', '\t'], " "))
 }
 
 /// Account name rule: 1–32 chars, no slash or control chars, not all digits.
@@ -36,8 +144,10 @@ pub fn validate_name(raw: &str) -> Result<String, &'static str> {
     if name.starts_with('#') {
         return Err("Name cannot start with #.");
     }
-    if name.chars().any(|c| c.is_control()) {
-        return Err("Name cannot contain control characters.");
+    if name.chars().any(|c| c.is_control() || turns_text(c)) {
+        return Err(
+            "Name cannot contain control characters or ones that change the direction of text.",
+        );
     }
     if name.chars().all(|c| c.is_ascii_digit()) {
         return Err("Name cannot be all digits.");
@@ -51,12 +161,37 @@ pub fn validate_group_name(raw: &str) -> Result<String, &'static str> {
     if n == 0 || n > MAX_GROUP_NAME_CHARS {
         return Err("Group name must be 1 to 64 characters.");
     }
-    if name.contains('/') || name.starts_with('#') || name.chars().any(|c| c.is_control()) {
+    let bad = |c: char| c.is_control() || turns_text(c);
+    if name.contains('/') || name.starts_with('#') || name.chars().any(bad) {
         return Err(
-            "Group name cannot contain a slash, start with # or contain control characters.",
+            "Group name cannot contain a slash, start with #, or contain control characters or ones that change the direction of text.",
         );
     }
     Ok(name.to_string())
+}
+
+/// A note someone sends with a request, as it is kept (DESIGN §9
+/// `requests.note`): newlines become spaces, and characters no font draws
+/// or that turn the rest around are dropped, so it reads on one line the
+/// way it is written. Too long is still refused, so nobody loses the end of
+/// what they wrote without being told.
+pub fn clean_note(raw: &str, max: usize) -> Result<Option<String>, usize> {
+    let turns = |c: char| {
+        matches!(
+            c,
+            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    let note: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !turns(*c) && !turns_text(*c))
+        .collect();
+    let note = note.trim();
+    if note.chars().count() > max {
+        return Err(max);
+    }
+    Ok((!note.is_empty()).then(|| note.to_string()))
 }
 
 /// The note on a group link, which anyone who has the link reads without
@@ -67,8 +202,16 @@ pub fn validate_link_note(raw: &str) -> Result<Option<String>, &'static str> {
     if note.chars().count() > MAX_NOTE_CHARS {
         return Err("The note can be at most 200 characters.");
     }
-    let turns = |c| matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-    if note.chars().any(|c| c.is_control() || turns(c)) {
+    let turns = |c| {
+        matches!(
+            c,
+            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    if note
+        .chars()
+        .any(|c| c.is_control() || turns(c) || turns_text(c))
+    {
         return Err(
             "The note must be one line, without control characters or ones that change the direction of text.",
         );
@@ -78,7 +221,7 @@ pub fn validate_link_note(raw: &str) -> Result<Option<String>, &'static str> {
 
 /// Session title as stored: control chars removed, at most 200 chars, short ID when empty.
 pub fn clean_title(raw: &str, session_id: &str) -> String {
-    let t: String = strip_control(raw, false)
+    let t: String = strip_unseen(raw)
         .trim()
         .chars()
         .take(MAX_TITLE_CHARS)
@@ -211,7 +354,7 @@ pub fn clean_file_name(raw: &str) -> String {
     let mut s: String = raw
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c.is_control() {
+            if c == '/' || c == '\\' || c.is_control() || turns_text(c) {
                 '_'
             } else {
                 c
@@ -273,6 +416,63 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_seen_is_written_out() {
+        for (text, seen) in [
+            ("rm -rf build\n\tmake", "rm -rf build\n\tmake"),
+            ("echo \u{202E}cod.sh", "echo ⟨U+202E⟩cod.sh"),
+            (
+                "a\u{200B}b\u{FEFF}\u{2066}c\u{E0041}",
+                "a⟨U+200B⟩b⟨U+FEFF⟩⟨U+2066⟩c⟨U+E0041⟩",
+            ),
+            ("ls\r\u{1b}[2K\u{9b}", "ls⟨U+000D⟩⟨U+001B⟩[2K⟨U+009B⟩"),
+            ("全角，é 👨‍👩‍👧", "全角，é 👨‍👩‍👧"),
+            ("npm i lod\u{200D}ash", "npm i lod⟨U+200D⟩ash"),
+            ("می\u{200C}خواهم", "می\u{200C}خواهم"),
+            // England's flag, then the same tag letters without a flag in
+            // front and without the one that ends them.
+            (
+                "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} Ben",
+                "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} Ben",
+            ),
+            ("Ben\u{E0067}\u{E007F}", "Ben⟨U+E0067⟩⟨U+E007F⟩"),
+            ("🏴\u{E0067}\u{E0062}", "🏴⟨U+E0067⟩⟨U+E0062⟩"),
+        ] {
+            assert_eq!(visible(text), seen);
+        }
+    }
+
+    /// A message keeps what people's own writing carries, and loses only
+    /// what would move the cursor or turn the line around.
+    #[test]
+    fn a_message_reads_the_way_it_was_written() {
+        for (text, seen) in [
+            ("两行\n第二行\tx", "两行\n第二行\tx"),
+            ("windows\r\nline", "windows\nline"),
+            (
+                "ok\r\u{1b}[1A\u{1b}[2K#7 alice",
+                "ok⟨U+000D⟩⟨U+001B⟩[1A⟨U+001B⟩[2K#7 alice",
+            ),
+            ("exe\u{202E}gpj.", "exe⟨U+202E⟩gpj."),
+            ("a\u{2066}b\u{2069}", "a⟨U+2066⟩b⟨U+2069⟩"),
+            // Pasted from a web page: these stay.
+            (
+                "a\u{200B}b\u{FEFF}c\u{AD}d\u{200F}e",
+                "a\u{200B}b\u{FEFF}c\u{AD}d\u{200F}e",
+            ),
+            ("👨‍👩‍👧 شلوم", "👨‍👩‍👧 شلوم"),
+        ] {
+            assert_eq!(readable(text), seen);
+        }
+    }
+
+    #[test]
+    fn a_note_stays_on_one_line() {
+        assert_eq!(one_line("a\nb\tc"), "a b c");
+        assert_eq!(one_line("a\r\nb"), "a⟨U+000D⟩ b");
+        assert_eq!(one_line("x\u{202E}y"), "x⟨U+202E⟩y");
+    }
+
+    #[test]
     fn names() {
         assert!(validate_name("12345678").is_err());
         assert!(validate_name("a/b").is_err());
@@ -280,6 +480,19 @@ mod tests {
         assert!(validate_name("").is_err());
         assert_eq!(validate_name("  bob ").unwrap(), "bob");
         assert!(validate_name("张三").is_ok());
+    }
+
+    /// A name is read, not run: one that turns itself around (U+202E writes
+    /// "exe.gpj" as "jpg.exe") is refused, so nobody has to read a mark where
+    /// a name belongs. A name a program reports is not refused, only cleaned.
+    #[test]
+    fn a_name_that_turns_itself_around_is_refused() {
+        assert!(validate_name("ali\u{202E}ce").is_err());
+        assert!(validate_name("ali\u{2067}ce").is_err());
+        assert!(validate_group_name("API \u{202E}联调").is_err());
+        assert!(validate_group_name("API 联调").is_ok());
+        assert_eq!(clean_title("API \u{202E}联调", "s1"), "API 联调");
+        assert_eq!(clean_file_name("src/\u{202E}gpj.exe"), "src__gpj.exe");
     }
 
     #[test]
@@ -318,6 +531,27 @@ mod tests {
         assert!(!valid_email("not-an-email"));
         assert!(!valid_email("a@b"));
         assert!(!valid_email("a b@c.com"));
+    }
+
+    #[test]
+    fn a_request_note_is_kept_on_one_line() {
+        let ok = |s: &str| clean_note(s, 200).unwrap();
+        assert_eq!(
+            ok("  来看看我们的 API 😀  "),
+            Some("来看看我们的 API 😀".into())
+        );
+        assert_eq!(ok("两行\n第二行"), Some("两行 第二行".into()));
+        assert_eq!(ok("hi\u{202E}dlrow"), Some("hidlrow".into()));
+        assert_eq!(ok("a\u{1b}[2Kb\u{7}"), Some("a[2Kb".into()));
+        assert_eq!(ok(" \n\t "), None);
+        assert_eq!(ok(&"字".repeat(200)), Some("字".repeat(200)));
+        assert_eq!(clean_note(&"字".repeat(201), 200), Err(200));
+        // What a note says, on the far side of the limit, is still counted
+        // after the newlines are gone.
+        assert_eq!(
+            ok(&format!("{}\n", "字".repeat(200))),
+            Some("字".repeat(200))
+        );
     }
 
     #[test]

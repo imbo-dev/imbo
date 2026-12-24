@@ -6,6 +6,7 @@ use imbo_proto::api::{
     AcceptResponse, AgentsResponse, ContactItem, ContactsResponse, DevicesResponse, RequestItem,
     RequestsResponse, SHARE_ALL, SHARE_CHOSEN, SHARE_NONE, ShareBody, ShareResponse,
 };
+use imbo_proto::text::{one_line, visible};
 use serde_json::json;
 
 use super::{Reported, api, api_as, pad, tool_name};
@@ -86,7 +87,7 @@ async fn list() -> anyhow::Result<()> {
         return Ok(());
     }
     for c in &r.contacts {
-        println!("{}  {}", ui::heading(&c.name), ui::dim(c.id));
+        println!("{}  {}", ui::name(&c.name), ui::dim(c.id));
         if c.sessions.is_empty() {
             println!("  {}", ui::dim("no sessions"));
         }
@@ -101,8 +102,11 @@ async fn list() -> anyhow::Result<()> {
             println!(
                 "  {} {}  {}  {}",
                 ui::dot(s.online),
-                ui::s(ui::text(), pad(&format!("{}/{}", c.name, s.short_id), 18)),
-                pad(&s.title, 24),
+                ui::s(
+                    ui::text(),
+                    pad(&visible(&format!("{}/{}", c.name, s.short_id)), 18)
+                ),
+                pad(&visible(&s.title), 24),
                 ui::dim(format!("{}{when}", tool_name(&s.tool)))
             );
         }
@@ -131,13 +135,13 @@ async fn add(who: String, note: Option<String>) -> anyhow::Result<()> {
     if let Some(c) = v.get("contact") {
         ui::ok_line(&format!(
             "{} had already asked to add you. You're contacts now.",
-            ui::heading(c["name"].as_str().unwrap_or("They"))
+            ui::name(c["name"].as_str().unwrap_or("They"))
         ));
     } else {
         let to = &v["request"]["to"];
         ui::ok_line(&format!(
             "Request sent to {} {}",
-            ui::heading(to["name"].as_str().unwrap_or("them")),
+            ui::name(to["name"].as_str().unwrap_or("them")),
             ui::dim(format!("({})", to["id"]))
         ));
         eprintln!(
@@ -156,13 +160,13 @@ pub fn request_line(r: &RequestItem, outgoing: bool) -> String {
     };
     // A request to join goes to a group, not to one person (API-009).
     if let (Some(g), "join") = (&r.group, r.kind.as_str()) {
-        let group = format!("{} {}", ui::heading(&g.name), ui::dim(format!("#{}", g.id)));
+        let group = format!("{} {}", ui::name(&g.name), ui::dim(format!("#{}", g.id)));
         let what = if outgoing {
             format!("asked to join {group}")
         } else {
             format!(
                 "{} {}  wants to join {group}",
-                ui::heading(&r.from.name),
+                ui::name(&r.from.name),
                 ui::dim(format!("({})", r.from.id))
             )
         };
@@ -180,12 +184,12 @@ pub fn request_line(r: &RequestItem, outgoing: bool) -> String {
     let what = match (&r.group, outgoing) {
         (Some(g), false) => format!(
             "invited you to {} {}",
-            ui::heading(&g.name),
+            ui::name(&g.name),
             ui::dim(format!("#{}", g.id))
         ),
         (Some(g), true) => format!(
             "invited to {} {}",
-            ui::heading(&g.name),
+            ui::name(&g.name),
             ui::dim(format!("#{}", g.id))
         ),
         (None, false) => "wants to add you".into(),
@@ -194,7 +198,7 @@ pub fn request_line(r: &RequestItem, outgoing: bool) -> String {
     format!(
         "{}  {} {}  {}  {}{}",
         ui::s(ui::text(), format!("#{}", r.id)),
-        ui::heading(&who.name),
+        ui::name(&who.name),
         ui::dim(format!("({})", who.id)),
         what,
         ui::dim(ui::ago(r.created_at)),
@@ -223,7 +227,8 @@ async fn requests(out: bool, all: bool) -> anyhow::Result<()> {
     for q in &r.requests {
         println!("{}", request_line(q, out));
         if let Some(n) = &q.note {
-            println!("      {}", ui::s(ui::text(), format!("“{n}”")));
+            let note = format!("“{}”", one_line(n));
+            super::indented_in("      ", &note, Some(ui::text()));
         }
         if !out && q.status == "pending" {
             let hint = if q.kind == "group" {
@@ -263,9 +268,9 @@ async fn accept(id: i64, sessions: Option<Vec<String>>) -> anyhow::Result<()> {
         .await?;
         ui::ok_line(&format!(
             "{} {} is in {} now",
-            ui::heading(&q.from.name),
+            ui::name(&q.from.name),
             ui::dim(format!("({})", q.from.id)),
-            ui::heading(q.group.as_ref().map_or("the group", |g| g.name.as_str()))
+            ui::name(q.group.as_ref().map_or("the group", |g| g.name.as_str()))
         ));
         return Ok(());
     }
@@ -278,7 +283,7 @@ async fn accept(id: i64, sessions: Option<Vec<String>>) -> anyhow::Result<()> {
     match a.contact {
         Some(c) => ui::ok_line(&format!(
             "{} {} is a contact now",
-            ui::heading(&c.name),
+            ui::name(&c.name),
             ui::dim(format!("({})", c.id))
         )),
         None => ui::ok_line(&format!("Accepted request #{id}")),
@@ -307,7 +312,7 @@ async fn remove(account_id: i32, yes: bool) -> anyhow::Result<()> {
     api("DELETE", &format!("/v1/contacts/{account_id}"), None).await?;
     ui::ok_line(&format!(
         "Removed {}",
-        ui::heading(name.unwrap_or_else(|| account_id.to_string()))
+        ui::name(&name.unwrap_or_else(|| account_id.to_string()))
     ));
     Ok(())
 }
@@ -449,17 +454,17 @@ fn mine(devices: &DevicesResponse, agents: &AgentsResponse) {
 
 fn show_share(name: &str, v: &ShareResponse) {
     match v.share.as_str() {
-        SHARE_ALL => println!("{} sees all your sessions.", ui::heading(name)),
+        SHARE_ALL => println!("{} sees all your sessions.", ui::name(name)),
         SHARE_NONE => println!(
             "{} sees none of your sessions and can only write to your inbox.",
-            ui::heading(name)
+            ui::name(name)
         ),
         _ if v.devices.is_empty() && v.sessions.is_empty() => println!(
             "{} sees only the sessions you choose, and none are chosen yet.",
-            ui::heading(name)
+            ui::name(name)
         ),
         _ => {
-            println!("{} sees only these:", ui::heading(name));
+            println!("{} sees only these:", ui::name(name));
             for d in &v.devices {
                 println!(
                     "  {}  {}",

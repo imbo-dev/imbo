@@ -102,7 +102,7 @@ fn number(a: &FolderAsk) -> String {
 fn list(asks: &[FolderAsk]) {
     for a in asks {
         let tool = adapters::get(&a.tool).map_or(a.tool.as_str(), |t| t.name());
-        println!("  {}  {tool} in {}", number(a), ui::heading(&a.path));
+        println!("  {}  {tool} in {}", number(a), ui::name(&a.path));
         let first = a.first.lines().next().unwrap_or_default();
         println!("    {}", ui::dim(first));
     }
@@ -144,7 +144,7 @@ async fn show(home: &Home) -> anyhow::Result<()> {
         let folders = adapters::get(&t.tool).map_or(vec![], |a| a.folders());
         println!(
             "  {}  {} folders used before",
-            ui::heading(&t.name),
+            ui::name(&t.name),
             folders.len()
         );
         for f in folders.iter().take(5) {

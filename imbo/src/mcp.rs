@@ -11,6 +11,7 @@ use imbo_proto::api::{
     MySessionsResponse, PullResponse, RequestsResponse, SendResponse,
 };
 use imbo_proto::local::{FetchResponse, ForwardPart, LocalFile, LocalRequest};
+use imbo_proto::text::visible;
 use imbo_proto::{ErrorCode, INJECT_TRUNCATE_CHARS, MAX_BODY_CHARS, Problem};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
@@ -692,8 +693,8 @@ impl Imbo {
         let content = JobContent {
             result: a.get("result").cloned(),
             note: arg_str(a, "note"),
-            question: arg_str(a, "question"),
-            command: arg_str(a, "command"),
+            question: arg_str(a, "question").as_deref().map(visible),
+            command: arg_str(a, "command").as_deref().map(visible),
             reason: arg_str(a, "reason"),
             ..Default::default()
         };
