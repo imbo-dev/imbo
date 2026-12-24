@@ -17,7 +17,7 @@ use imbo_proto::api::{
     Account, AppLoginResponse, DeviceInfo, QrAnswerRequest, QrDevice, QrFor, QrRequest, QrResponse,
     QrScanRequest, QrScanResponse, QrState, QrWaitRequest, QrWaitResponse,
 };
-use imbo_proto::text::strip_control;
+use imbo_proto::text::strip_unseen;
 use tokio::sync::Notify;
 use tracing::info;
 use uuid::Uuid;
@@ -144,7 +144,7 @@ fn shown(d: &DeviceInfo) -> QrDevice {
 
 /// Printable and short, as they go on the other side's screen.
 fn clean(d: DeviceInfo) -> DeviceInfo {
-    let short = |s: &str| -> String { strip_control(s.trim(), false).chars().take(64).collect() };
+    let short = |s: &str| -> String { strip_unseen(s.trim()).chars().take(64).collect() };
     let name = short(&d.name);
     DeviceInfo {
         name: if name.is_empty() {
