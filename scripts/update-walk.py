@@ -105,7 +105,7 @@ wire_api = "responses"
 [projects."{self.work}"]
 trust_level = "trusted"
 """)
-        self.sessions, self.sent = {}, []
+        self.sessions, self.sent, self.words = {}, [], []
         self.looked, self.rows, self.lock = 0.0, [], threading.Lock()
 
     def var(self, name):
@@ -182,6 +182,7 @@ trust_level = "trusted"
         while sum(t > time.time() - 61 for t in self.sent) >= 13:
             time.sleep(1)
         self.sent.append(time.time())
+        self.words.append(word)
         code, said = self.pete.do("send", f"olga/{self.sessions[name][-6:]}", f"请回复 {word}")
         assert code == 0, said
 
@@ -320,7 +321,7 @@ def again(w, c):
     c.ok(2, "再更新一次，一条命令，只重接还接着的", code == 0 and f"Updated imbo {NEXT} → {AFTER}" in said and "Background daemon restarted" in said and "Claude Code reconnected" in said and "opencode reconnected" in said
          and "claude-work" not in said and "Codex" not in said, said)
     c.ok(3, "后台是新的，还是那个账号、那台电脑", *T.same(pc, "olga", w.ids["olga"], was, AFTER))
-    c.ok(4, "没断开的窗口 8 秒内回到在线，收得到、回得出去；断开的没有回来", back and gone < 8 and not (bad := w.talk(["A3"], "TWO")) and not w.online("B3"), [gone, w.pete.do("contact", "list")[1]])
+    c.ok(4, "没断开的窗口 8 秒内回到在线，收得到、回得出去；断开的没有回来", back and gone < 8 and not (bad := w.talk(["A3"], "TWO")) and not w.online("B3") and not w.online("C3"), [gone, w.pete.do("contact", "list")[1]])
     c.ok(5, "断开的文件夹和 Codex 的设置里都没有 Imbo", not w.on("B") and "imbo" not in pc.read(".codex/config.toml") and w.on("A"), (open(f"{w.dirs['B']}/settings.json").read(), pc.read(".codex/config.toml")))
     code, said = pc.do("update", IMBO_DOWNLOAD_BASE=base)
     c.ok(6, "已经是最新的", code == 0 and said.endswith(f"imbo {AFTER} is the latest version") and not w.left(), said)
@@ -339,8 +340,8 @@ def back(w, c):
     code, said = pc.do("setup")
     c.ok(2, "旧版 setup 不用再登录，工具都接上", code == 0 and "Signed in as olga" in said and all(f"{t} connected" in said for t in ("Claude Code", "Codex", "opencode")), said)
     c.ok(3, "后台是旧版，还是那个账号、那台电脑", *T.same(pc, "olga", w.ids["olga"], was, T.WAS))
-    box = pc.do("inbox", "--all")[1]
-    c.ok(4, "以前的消息都还在", pc.do("inbox", "--all")[0] == 0, box)
+    code, box = pc.do("inbox", "--all")
+    c.ok(4, "以前的消息都还在，各一条", code == 0 and w.words and all(box.split().count(x) == 1 for x in w.words), box)
     c.ok(5, "插件是旧版的", w.plugin("A") == w.was, (w.was, w.plugin("A")))
     opened = [w.open(n) for n in ("A5", "C5")]
     c.ok(6, "新开的窗口在线，收得到、回得出去，窗口里没有报错", all(opened) and w.all_on(("A5", "C5")) and not (bad := w.talk(("A5", "C5"), "OFF")) and "error" not in w.screen("A5").lower(), [w.screen(n)[-900:] for n in ("A5", "C5")])
