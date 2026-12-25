@@ -530,7 +530,9 @@ fn there(ask_id: Uuid, end: Option<Over>) -> ClientFrame {
 /// Whether a folder that no longer asks lets this pass. Files elsewhere are
 /// still asked about.
 fn covered(about: &str, c: &AskContent) -> bool {
-    FREE.contains(&about) && !c.files.iter().any(|f| f.path.starts_with(['/', '~']))
+    // Windows writes `C:/…` too.
+    let elsewhere = |p: &str| p.starts_with(['/', '~']) || Path::new(p).is_absolute();
+    FREE.contains(&about) && !c.files.iter().any(|f| elsewhere(&f.path))
 }
 
 async fn wait(
@@ -605,6 +607,14 @@ mod tests {
         assert!(covered("edit", &edit(&["src/main.rs"])));
         assert!(!covered("edit", &edit(&["src/main.rs", "~/.zshrc"])));
         assert!(!covered("edit", &edit(&["/etc/hosts"])));
+        #[cfg(windows)]
+        for path in [
+            "C:/Windows/win.ini",
+            r"C:\Windows\win.ini",
+            "//pc/share/a.txt",
+        ] {
+            assert!(!covered("edit", &edit(&[path])), "{path}");
+        }
         assert!(covered("command", &AskContent::default()));
         assert!(!covered("other", &AskContent::default()));
     }

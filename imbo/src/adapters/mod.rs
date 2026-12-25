@@ -1051,7 +1051,7 @@ fn written(path: &Path, folder: Option<&Path>) -> String {
         });
     let inside = real.as_ref().zip(folder);
     visible(&match inside.and_then(|(r, f)| r.strip_prefix(f).ok()) {
-        Some(inside) => inside.display().to_string(),
+        Some(inside) => crate::paths::slashed(inside),
         None => crate::paths::tilde(&real.unwrap_or(path)),
     })
 }
@@ -1776,6 +1776,30 @@ mod tests {
                     Some(inside) => assert_eq!(shown, inside),
                     None => assert!(shown.starts_with(['/', '~']), "{shown}"),
                 }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_short_only_when_it_stays_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("imbo-written-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(r"w\src")).unwrap();
+        let dir = crate::paths::canonical(dir).unwrap();
+        for (path, inside) in [
+            (r"src\new\a.rs", Some("src/new/a.rs")),
+            ("SRC/a.rs", Some("src/a.rs")),
+            (r"src\..\b.rs", Some("b.rs")),
+            (r"..\c.rs", None),
+            (r"new\..\..\c.rs", None),
+            (r"\c.rs", None),
+            (r"C:\Windows\win.ini", None),
+        ] {
+            let shown = super::written(Path::new(path), Some(&dir.join("w")));
+            match inside {
+                Some(inside) => assert_eq!(shown, inside),
+                None => assert!(shown.starts_with("~/") || &shown[1..3] == ":/", "{shown}"),
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
