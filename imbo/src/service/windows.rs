@@ -112,13 +112,16 @@ fn background() -> PathBuf {
 }
 
 /// The time limit, the battery and the low priority are what a task has when
-/// it doesn't say.
+/// it doesn't say. The descriptor has to be there: without it, a task made in
+/// an administrator's terminal is one only administrators can delete, and
+/// `uninstall` as oneself leaves it behind.
 fn task(home: &Home) -> std::io::Result<String> {
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Keeps Imbo running in the background.</Description>
+    <SecurityDescriptor>D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me})</SecurityDescriptor>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
