@@ -1386,7 +1386,7 @@ def listed(g, who):
 
 
 def seen():
-    """A channel only some of the group can see (RULE-CHANNEL-SEEN-001):
+    """A channel only some of the group can see (RULE-SEEN-001):
     to everyone else there is no such channel anywhere."""
     # A case before this one deleted dave's account and may have signed
     # carol out of her App.
