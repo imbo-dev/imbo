@@ -1418,6 +1418,11 @@ pub struct ChannelsResponse {
     pub topics: Vec<Chat>,
     /// Every session that gets some channel's messages.
     pub sessions: Vec<ChatSession>,
+    /// Always true. A server from before 2.1 says nothing here: it passes
+    /// over `viewers` in a request and answers as if all were well, so a
+    /// client that doesn't read this must not offer to limit a channel.
+    #[serde(default)]
+    pub takes_viewers: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

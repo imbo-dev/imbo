@@ -1404,6 +1404,9 @@ def seen():
        c not in listed(g, "ned") and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["sections"]] == []
        and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "alice")["sections"]] == [s],
        do("GET", f"/v1/groups/{g}/channels", "ned"))
+    ok("whoever asks is told that this server takes `viewers`",
+       [do("GET", f"/v1/groups/{g}/channels", w).get("takes_viewers") for w in ("alice", "ned")] == [True] * 2,
+       do("GET", f"/v1/groups/{g}/channels", "ned"))
     ok("who can see it is told to those who can",
        chat("carol", c).get("viewers") == [A["carol"]] and chat("alice", c).get("viewers") == [A["carol"]]
        and chat("alice", main).get("viewers") is None, [chat("carol", c).get("viewers"), chat("alice", main).get("viewers")])

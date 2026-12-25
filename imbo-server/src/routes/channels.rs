@@ -188,6 +188,7 @@ pub async fn list(
         channels,
         topics,
         sessions: rooms::group_sessions(&st, g.id, c.account_id).await?,
+        takes_viewers: true,
     }))
 }
 
