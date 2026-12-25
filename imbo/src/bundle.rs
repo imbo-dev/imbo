@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use crate::adapters::{self, Install};
 use crate::paths::{Home, exe, user_home, write_private};
 use crate::service::{self, within};
-use crate::update::{PROGRAM, is_trial, newer, replace, version_of};
+use crate::update::{PROGRAM, is_trial, newer, renew, version_of};
 
 /// How often the daemon looks whether its App is still there.
 const LOOK: Duration = Duration::from_secs(300);
@@ -30,7 +30,7 @@ const SHELL: Duration = Duration::from_secs(15);
 struct Brought {
     /// Where the App is; `None` until it runs from a place it stays in.
     app: Option<PathBuf>,
-    /// Its bundle identifier, to find it again after a move.
+    /// Its bundle identifier, to find it again after a move; empty on Windows.
     id: String,
 }
 
@@ -47,11 +47,29 @@ impl Brought {
     }
 }
 
+/// The App's own program, in one folder with this one.
+#[cfg(windows)]
+const APP: &str = "imbo-desktop.exe";
+
+/// The folder both programs are in.
+#[cfg(windows)]
+fn app_of(program: &Path) -> Option<&Path> {
+    program.parent().filter(|app| is_there(app))
+}
+
 /// `…/Imbo.app` for a program at `…/Imbo.app/Contents/MacOS/imbo`.
+#[cfg(unix)]
 fn app_of(program: &Path) -> Option<&Path> {
     let macos = program.parent().filter(|p| p.ends_with("Contents/MacOS"))?;
     let app = macos.parent()?.parent()?;
     app.extension().is_some_and(|e| e == "app").then_some(app)
+}
+
+fn is_there(app: &Path) -> bool {
+    #[cfg(windows)]
+    return app.join(APP).is_file();
+    #[cfg(unix)]
+    app.join("Contents").is_dir()
 }
 
 /// The App this program runs in.
@@ -162,7 +180,7 @@ fn settle(home: &Home, places: &[PathBuf]) -> anyhow::Result<(PathBuf, Option<St
         }
         // A link stays; what it points to is replaced.
         let target = place.canonicalize().unwrap_or_else(|_| place.clone());
-        match replace(&exe(), &target) {
+        match renew(&exe(), &target) {
             Ok(()) => return Ok((place.clone(), had)),
             Err(e) => failed = Some(e),
         }
@@ -183,6 +201,9 @@ fn lock(home: &Home) -> anyhow::Result<std::fs::File> {
 }
 
 fn id_of(app: &Path) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
     let mut cmd = Command::new("plutil");
     cmd.args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist"));
@@ -280,7 +301,8 @@ pub fn login_env() -> Option<Vec<(String, String)>> {
 fn plain_env() -> Vec<(String, String)> {
     let own = user_home().join(".local/bin").display().to_string();
     let path = std::env::var("PATH").unwrap_or_default();
-    vec![("PATH".into(), format!("{own}:{path}"))]
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    vec![("PATH".into(), format!("{own}{sep}{path}"))]
 }
 
 /// Stops this daemon once the App that brought it was deleted: gone twice in
@@ -309,7 +331,7 @@ fn is_gone(home: &Home) -> bool {
     let Some(app) = &brought.app else {
         return false;
     };
-    if app.join("Contents").is_dir() {
+    if is_there(app) {
         return false;
     }
     match moved_to(&brought.id) {
@@ -333,11 +355,7 @@ fn moved_to(id: &str) -> Option<PathBuf> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(PathBuf::from)
-        .find(|p| {
-            stays(p)
-                && !p.iter().any(|x| x == ".Trash" || x == ".Trashes")
-                && p.join("Contents").is_dir()
-        })
+        .find(|p| stays(p) && !p.iter().any(|x| x == ".Trash" || x == ".Trashes") && is_there(p))
 }
 
 /// The sign-in, the program and the list of tools stay, so opening the App
@@ -364,6 +382,7 @@ fn leave(home: &Home) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn knows_the_app_it_is_in() {
         let of = |p| app_of(Path::new(p)).map(|a| a.display().to_string());

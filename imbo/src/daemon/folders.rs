@@ -36,6 +36,8 @@ const BUNDLES: [&str; 8] = [
     "xcodeproj",
     "xcworkspace",
 ];
+/// Where programs keep their files in the home folder.
+const OWN: &str = if cfg!(windows) { "AppData" } else { "Library" };
 /// A search doesn't look for a project among what tools put here.
 const MADE: [&str; 9] = [
     "node_modules",
@@ -271,8 +273,18 @@ impl See {
 fn listed(path: &Path) -> bool {
     path.strip_prefix(home()).is_ok_and(|rest| {
         let hidden = |c: Component| c.as_os_str().as_encoded_bytes().starts_with(b".");
-        !rest.starts_with("Library") && !rest.components().any(hidden)
+        !rest.starts_with(OWN) && !rest.components().any(hidden)
     })
+}
+
+/// Windows marks what it doesn't show, such as the links it keeps in the
+/// home folder for old programs.
+#[cfg(windows)]
+fn out_of_sight(e: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    e.metadata()
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
 }
 
 /// The folders in `at` that people know of, by name.
@@ -284,7 +296,11 @@ fn inside(at: &Path) -> std::io::Result<Vec<PathBuf>> {
         let bundle = Path::new(&name)
             .extension()
             .is_some_and(|x| BUNDLES.iter().any(|b| x == *b));
-        if name.starts_with('.') || bundle || (at == home && name == "Library") {
+        if name.starts_with('.') || bundle || (at == home && name == OWN) {
+            continue;
+        }
+        #[cfg(windows)]
+        if out_of_sight(&e) {
             continue;
         }
         let path = match e.file_type() {

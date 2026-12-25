@@ -273,9 +273,20 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
 /// What is being put in place of a program is next to it under this name.
 const STAGED: &str = ".imbo-update-";
 
+/// Put the program `new` in place of `target`, and what it comes with.
+pub fn renew(new: &Path, target: &Path) -> anyhow::Result<()> {
+    // First: the old one runs the new program too, but not the other way.
+    #[cfg(windows)]
+    {
+        let name = crate::service::BACKGROUND;
+        replace(&new.with_file_name(name), &target.with_file_name(name))?;
+    }
+    replace(new, target)
+}
+
 /// Put `new` in place of `target`: copied next to it, then renamed over it.
 /// Only its content: a copy would take along macOS's mark of a download.
-pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
+fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     let staged = target.with_file_name(format!("{STAGED}{}", std::process::id()));
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -354,13 +365,7 @@ pub async fn update() -> anyhow::Result<()> {
     );
     let res = download(&base, &tmp).and_then(|bin| {
         let v = version_of(&bin)?;
-        // First: the old one runs the new program too, but not the other way.
-        #[cfg(windows)]
-        {
-            let name = crate::service::BACKGROUND;
-            replace(&tmp.join(name), &target.with_file_name(name))?;
-        }
-        replace(&bin, &target)?;
+        renew(&bin, &target)?;
         Ok(v)
     });
     let _ = std::fs::remove_dir_all(&tmp);
