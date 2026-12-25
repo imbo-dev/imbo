@@ -9,7 +9,7 @@ import os
 import sys
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
-# 任务书点名要量的那几项，顺序照它写的来；「某个频道的消息」两个版本读的是同一批历史。
+# 要量的几项，按这个顺序列；「某个频道的消息」两个版本读的是同一批历史。
 NAME = {
     "open:me": "开 App：拿自己的信息",
     "open:conversations": "开 App：会话列表",
@@ -74,7 +74,7 @@ def cost(names):
 
 
 def main():
-    for tag, a, b in (("一倍量：现在的线上", "old-1x", "new-1x"), ("十倍量", "old-10x", "new-10x")):
+    for tag, a, b in (("一倍量", "old-1x", "new-1x"), ("十倍量", "old-10x", "new-10x")):
         compare(tag, load(a), load(b))
     print("\n### 一拥而上：所有电脑同时连\n")
     if load("fix-burst"):

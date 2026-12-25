@@ -152,5 +152,6 @@ class Bot(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    server = HTTPServer(("127.0.0.1", PORT), Bot)
     print(f"Issues of {REPO} on http://127.0.0.1:{PORT}/github", flush=True)
-    HTTPServer(("127.0.0.1", PORT), Bot).serve_forever()
+    server.serve_forever()

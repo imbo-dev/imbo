@@ -12,6 +12,7 @@ two ports after it. Prints PASS or FAIL for every step; exits 1 when any
 failed. One to six minutes each; `down` lasts DOWN_MIN minutes (3).
 """
 
+import contextlib
 import glob
 import hashlib
 import http.server
@@ -21,6 +22,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -223,7 +225,11 @@ def part_take():
     TC = "NET-002"
     begin()
     s, sid, a, app = session(2)
-    s.srv.close()  # nothing gets into the session: it has to come for it
+    # Nothing gets into the session: it has to come for it. Closed while a
+    # thread waits on it, a socket takes one more connection on Linux.
+    with contextlib.suppress(OSError):
+        s.srv.shutdown(socket.SHUT_RDWR)
+    s.srv.close()
     t = Tool(sid)
 
     def left(what, body, then=lambda: None):
@@ -593,7 +599,9 @@ def part_asks():
             elif m == "deaf":
                 time.sleep(16)
             t = time.time()
-            s, r = S.opens(app, f"{m} hi", folder=f"{S.H}/code/shop")
+            # Cut 0.5 seconds ago for 10, `flap` lets the computer back on its
+            # try 15.5 seconds after the cut.
+            s, r = S.opens(app, f"{m} hi", S.computer(app, 25)["id"], folder=f"{S.H}/code/shop")
             v = S.done(app, r["id"], 120) if s < 300 else r
             took = time.time() - t
             ok(f"{m}: a session opened from the phone: {how[0]}", s < 300 and S.how(v) == how and took < most, f"{took:.1f}s {s} {S.how(v) if s < 300 else r}")

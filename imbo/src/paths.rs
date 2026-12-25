@@ -217,9 +217,9 @@ impl Home {
         self.save_tools(&all.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
-    /// Folders to look for commands in besides PATH, one a line: those of
-    /// tools installed after the service was set up with the PATH of then.
-    pub fn more_path(&self) -> PathBuf {
+    /// The folders the person's own terminal finds commands in, one a line in
+    /// its order, as a login shell last told them.
+    pub fn login_path(&self) -> PathBuf {
         self.state().join("path")
     }
 
@@ -327,12 +327,14 @@ pub fn hostname() -> String {
     "computer".into()
 }
 
-/// Where to look for commands: PATH, then the folders in `Home::more_path`.
+/// Where to look for commands: the folders in `Home::login_path`, then PATH.
+/// The service has the PATH it was set up with, where the copy of a tool the
+/// person has replaced since can come before the new one.
 pub fn path() -> OsString {
     let own = std::env::var_os("PATH").unwrap_or_default();
-    let more = std::fs::read_to_string(Home::resolve().more_path()).unwrap_or_default();
-    let more = more.lines().map(PathBuf::from);
-    std::env::join_paths(std::env::split_paths(&own).chain(more)).unwrap_or(own)
+    let login = std::fs::read_to_string(Home::resolve().login_path()).unwrap_or_default();
+    let login = login.lines().map(PathBuf::from);
+    std::env::join_paths(login.chain(std::env::split_paths(&own))).unwrap_or(own)
 }
 
 /// The path `tilde` wrote as `p`.

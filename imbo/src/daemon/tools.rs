@@ -2,7 +2,6 @@
 //! one at a time.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -361,27 +360,32 @@ fn shown((path, what): Change) -> ToolChange {
     }
 }
 
-/// Keep the folders the person's own terminal finds commands in and this
-/// process doesn't: a tool installed after Imbo often comes with one. What
-/// that terminal has of the variables tools go by.
+/// Keep the folders the person's own terminal finds commands in, in its
+/// order: a tool installed after Imbo often comes with one, before that of
+/// the copy it replaces. What that terminal has of the variables tools go by.
 fn learn_folders(home: &Home) -> Vec<(String, String)> {
     let env = crate::bundle::login_env().unwrap_or_default();
     let Some((_, login)) = env.iter().find(|(k, _)| k == "PATH") else {
         return env;
     };
     let known = crate::paths::path();
-    let mut known: Vec<PathBuf> = std::env::split_paths(&known).collect();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(home.more_path());
-    let Ok(mut file) = file else { return env };
-    for dir in std::env::split_paths(login) {
-        if dir.is_absolute() && dir.is_dir() && !known.contains(&dir) {
-            info!(folder = %dir.display(), "looking for tools here too");
-            let _ = writeln!(file, "{}", dir.display());
-            known.push(dir);
+    let known: Vec<PathBuf> = std::env::split_paths(&known).collect();
+    let kept = std::fs::read_to_string(home.login_path()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = vec![];
+    // Those it no longer names go last.
+    for dir in std::env::split_paths(login).chain(kept.lines().map(PathBuf::from)) {
+        if dir.is_absolute() && dir.is_dir() && !dirs.contains(&dir) {
+            if !known.contains(&dir) {
+                info!(folder = %dir.display(), "looking for tools here too");
+            }
+            dirs.push(dir);
         }
+    }
+    let text: String = dirs.iter().map(|d| format!("{}\n", d.display())).collect();
+    if text != kept
+        && let Err(e) = crate::paths::write_private(&home.login_path(), text.as_bytes())
+    {
+        warn!(error = %e, "can't note the folders of the login shell");
     }
     env
 }
