@@ -576,9 +576,17 @@ fn message_text(m: &MessageView, files: &[LocalFile], chat: Option<String>) -> S
     s
 }
 
+/// The local UTC offset at `t`.
+#[cfg(windows)]
+pub fn local_offset(t: chrono::DateTime<chrono::Utc>) -> chrono::FixedOffset {
+    use chrono::Offset;
+    t.with_timezone(&chrono::Local).offset().fix()
+}
+
 /// The local UTC offset at `t`, from the C library. chrono's `Local` links
 /// CoreFoundation on macOS, which adds about 4 MB of resident memory to every
 /// `imbo mcp` process (DESIGN §15 memory budget).
+#[cfg(unix)]
 pub fn local_offset(t: chrono::DateTime<chrono::Utc>) -> chrono::FixedOffset {
     let secs = t.timestamp() as libc::time_t;
     // SAFETY: localtime_r only writes into the tm we pass.

@@ -499,7 +499,7 @@ pub(super) fn place(now: impl AsRef<Path>, path: &str) -> PathBuf {
     // Only what is already there has a real path of its own.
     let real = whole.ancestors().find_map(|a| {
         let rest = whole.strip_prefix(a).ok()?;
-        Some(std::fs::canonicalize(a).ok()?.join(rest))
+        Some(crate::paths::canonical(a).ok()?.join(rest))
     });
     real.map_or(whole, |r| r.components().collect())
 }

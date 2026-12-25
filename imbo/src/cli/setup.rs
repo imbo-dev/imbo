@@ -347,7 +347,7 @@ pub async fn start() -> anyhow::Result<()> {
     let home = Home::resolve();
     // Not through `Local`, which wouldn't start one before a sign-in, and
     // would start the installed one, perhaps older, after it.
-    let running = match tokio::net::UnixStream::connect(home.socket()).await {
+    let running = match imbo_proto::socket::connect(home.socket()).await {
         Ok(_) => daemon_status().await,
         Err(_) => None,
     };
@@ -360,7 +360,7 @@ pub async fn start() -> anyhow::Result<()> {
     service::install(&home)?;
     let since = Instant::now();
     while since.elapsed() < STARTS {
-        if tokio::net::UnixStream::connect(home.socket()).await.is_ok() {
+        if imbo_proto::socket::connect(home.socket()).await.is_ok() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -427,14 +427,18 @@ pub async fn uninstall(a: UninstallArgs) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(home.socket());
     let _ = std::fs::remove_file(home.tools_path());
     ui::ok_line("Background daemon stopped and removed");
-    let bin = exe();
+    let (bin, dir) = (exe(), home.dir.display());
+    let delete = if cfg!(windows) {
+        format!(
+            "Remove-Item -Recurse -Force \"{}\", \"{dir}\"",
+            bin.with_file_name("imbo*.exe").display()
+        )
+    } else {
+        format!("rm {} && rm -rf {dir}", bin.display())
+    };
     eprintln!(
         "  {}",
-        ui::dim(format!(
-            "To delete the program too: rm {} && rm -rf {}",
-            bin.display(),
-            home.dir.display()
-        ))
+        ui::dim(format!("To delete the program too: {delete}"))
     );
     Ok(())
 }
@@ -581,6 +585,12 @@ fn path_line() -> Option<String> {
         std::env::split_paths(&path).any(|p| p.canonicalize().ok() == dir.canonicalize().ok());
     if found || crate::bundle::app().is_some() {
         return None;
+    }
+    if cfg!(windows) {
+        let dir = dir.display();
+        return Some(format!(
+            "[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';{dir}', 'User')"
+        ));
     }
     let shell = std::env::var("SHELL").unwrap_or_default();
     let export = format!("export PATH=\"{}:$PATH\"", dir.display());

@@ -2,7 +2,8 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -18,6 +19,7 @@ pub struct Home {
 }
 
 /// The login user's home from the passwd database, independent of `$HOME`.
+#[cfg(unix)]
 fn passwd_home() -> Option<PathBuf> {
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
@@ -31,11 +33,74 @@ fn passwd_home() -> Option<PathBuf> {
     }
 }
 
+/// The same from the account, independent of `%USERPROFILE%`.
+#[cfg(windows)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: Windows writes at most `len` units, and sets it to how many
+    // with the zero at the end.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        if GetUserProfileDirectoryW(token.as_raw_handle(), buf.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+    }
+    let end = buf.iter().position(|u| *u == 0)?;
+    Some(String::from_utf16(&buf[..end]).ok()?.into())
+}
+
+/// Not `$HOME` on Windows: Git Bash sets it, to a place of its own at times.
+const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
 pub fn user_home() -> PathBuf {
-    std::env::var_os("HOME")
+    std::env::var_os(HOME_VAR)
         .map(PathBuf::from)
         .or_else(passwd_home)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// The real path of `path`, with every link on the way followed.
+pub fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(plain)
+}
+
+#[cfg(unix)]
+fn plain(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Without the `\\?\` Windows puts before a real path, which people don't
+/// write and many programs don't take.
+#[cfg(windows)]
+pub fn plain(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}").into(),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        None => path,
+    }
+}
+
+/// `path` with `/` between its parts, as the App and other computers have it.
+pub fn slashed(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 /// This program, for writing into other tools' configs.
@@ -48,13 +113,13 @@ pub fn exe() -> PathBuf {
 pub fn tilde(p: &Path) -> String {
     let home = user_home();
     let rest = p.strip_prefix(&home).ok().or_else(|| {
-        let home = std::fs::canonicalize(&home).ok()?;
+        let home = canonical(&home).ok()?;
         p.strip_prefix(home).ok()
     });
     match rest {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => p.display().to_string(),
+        Some(rest) => format!("~/{}", slashed(rest)),
+        None => slashed(p),
     }
 }
 
@@ -227,7 +292,10 @@ impl Home {
         for d in [self.dir.clone(), self.logs(), self.state()] {
             std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
         }
+        #[cfg(unix)]
         std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)).ok();
+        #[cfg(windows)]
+        only_mine(&self.dir).with_context(|| format!("protect {}", self.dir.display()))?;
         Ok(())
     }
 
@@ -259,20 +327,55 @@ impl Home {
     }
 }
 
+/// Lets only this person, and what administers the computer, into `dir` and
+/// everything in it, wherever it is.
+#[cfg(windows)]
+fn only_mine(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use imbo_proto::socket::{Descriptor, own_sid};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+    };
+    let me = own_sid()?;
+    let allowed = Descriptor::new(&format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"
+    ))?;
+    let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    // SAFETY: `dir` ends in a zero, and both outlive the call.
+    match unsafe { SetFileSecurityW(dir.as_ptr(), what, allowed.0) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Makes a folder only this person may look into. On Windows it is as open
+/// as the one it is in, which is this person's too.
+pub fn private_dir() -> std::fs::DirBuilder {
+    #[cfg_attr(windows, expect(unused_mut))]
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    dir.mode(0o700);
+    dir
+}
+
 /// The temporary file is made anew, so a link left in its place is
 /// replaced, not followed.
 pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create_new(true);
+        #[cfg(unix)]
+        new.mode(0o600);
+        let mut f = new
             .open(&tmp)
             .with_context(|| format!("write {}", tmp.display()))?;
         f.write_all(data)?;
     }
+    #[cfg(unix)]
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -313,6 +416,23 @@ pub fn platform() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
+#[cfg(windows)]
+pub fn hostname() -> String {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: Windows writes at most `len` units and sets it to how many.
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return "computer".into();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+#[cfg(unix)]
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
@@ -341,19 +461,47 @@ pub fn path() -> OsString {
 pub fn untilde(p: &str) -> PathBuf {
     match p.strip_prefix('~') {
         Some("") => user_home(),
-        Some(rest) if rest.starts_with('/') => user_home().join(&rest[1..]),
+        Some(rest) if rest.starts_with(std::path::is_separator) => user_home().join(&rest[1..]),
         _ => p.into(),
     }
 }
 
 /// Find an executable on [`path`].
 pub fn which(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&path())
-        .map(|d| d.join(name))
+    std::env::split_paths(&path()).find_map(|d| program(d.join(name)))
+}
+
+/// The program at `path`, which has an ending of its own on Windows. An npm
+/// package has a script for each shell there; `.cmd` runs from anywhere.
+pub fn program(path: PathBuf) -> Option<PathBuf> {
+    let endings: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd"]
+    } else {
+        &[""]
+    };
+    let name = path.file_name()?.to_os_string();
+    endings
+        .iter()
+        .map(|end| {
+            let mut name = name.clone();
+            name.push(end);
+            path.with_file_name(name)
+        })
         .find(|p| runs(p))
 }
 
 /// Whether `path` is a program.
+#[cfg(windows)]
+pub fn runs(path: &Path) -> bool {
+    let ending = path.extension().unwrap_or_default();
+    path.is_file()
+        && ["exe", "cmd", "bat", "com"]
+            .iter()
+            .any(|e| ending.eq_ignore_ascii_case(e))
+}
+
+/// Whether `path` is a program.
+#[cfg(unix)]
 pub fn runs(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -400,6 +548,7 @@ mod tests {
         std::fs::remove_dir_all(user).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_the_temporary_file_is_not_followed() {
         let dir = std::env::temp_dir().join(format!("imbo-private-{}", std::process::id()));

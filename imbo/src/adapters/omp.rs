@@ -249,7 +249,7 @@ fn agent_dir(env: impl Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
 /// session is in. A yes is for this one call.
 fn asked(name: &str, input: &Value) -> Option<(&'static str, AskContent)> {
     let args = &input["arguments"];
-    let cwd = &std::fs::canonicalize(input["cwd"].as_str()?).ok()?;
+    let cwd = &crate::paths::canonical(input["cwd"].as_str()?).ok()?;
     let files = match name {
         "write" => wrote(args, cwd),
         "edit" => edited(args, input["prompt"].as_str()?, cwd),
@@ -479,7 +479,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(dir.join("src/b.txt"), "x\n").unwrap();
-        std::fs::canonicalize(dir).unwrap()
+        crate::paths::canonical(dir).unwrap()
     }
 
     #[test]

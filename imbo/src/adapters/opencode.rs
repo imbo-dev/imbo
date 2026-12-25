@@ -3,7 +3,6 @@
 //! turn, an idle one starts a turn (ADR-017).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -113,7 +112,7 @@ impl Adapter for Opencode {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -725,7 +724,7 @@ fn tabs_in(db: &Path) -> Vec<String> {
 /// The App lets no other program into its database, so this reads a copy.
 fn copied_tabs(db: &Path, wal: &Path) -> Option<Vec<String>> {
     let dir = std::env::temp_dir().join(format!("imbo-tabs-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    crate::paths::private_dir().create(&dir).ok()?;
     let copy = dir.join("db");
     let tabs = || {
         std::fs::copy(db, &copy).ok()?;

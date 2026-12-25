@@ -3,7 +3,6 @@
 //! puts itself where the command line lives, and that one runs. A daemon the
 //! App brought stops once the App is gone.
 
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -16,12 +15,13 @@ use tracing::{info, warn};
 use crate::adapters::{self, Install};
 use crate::paths::{Home, exe, user_home, write_private};
 use crate::service::{self, within};
-use crate::update::{is_trial, newer, replace, version_of};
+use crate::update::{PROGRAM, is_trial, newer, replace, version_of};
 
 /// How often the daemon looks whether its App is still there.
 const LOOK: Duration = Duration::from_secs(300);
 /// How long a login shell may take to say what it has in its environment:
 /// one that loads a version manager can need more than five seconds.
+#[cfg(unix)]
 const SHELL: Duration = Duration::from_secs(15);
 
 /// Kept when the App brought the program: a computer that had the command
@@ -74,7 +74,7 @@ fn usual(home: &Home) -> PathBuf {
         None if home.is_primary() => user_home().join(".local/bin"),
         None => home.dir.join("bin"),
     }
-    .join("imbo")
+    .join(PROGRAM)
 }
 
 /// `imbo start`, run by the App with its own copy: the program at the usual
@@ -177,11 +177,8 @@ fn keeps_off(primary: bool, mine: &str, theirs: &str) -> bool {
 
 /// Two windows, or an App that opens as someone signs in, take turns.
 fn lock(home: &Home) -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
     let f = std::fs::File::create(home.state().join("start.lock"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("lock start.lock");
-    }
+    f.lock().context("lock start.lock")?;
     Ok(f)
 }
 
@@ -195,9 +192,65 @@ fn id_of(app: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Those of `all` the daemon keeps; `None` without a PATH.
+fn kept(all: impl Iterator<Item = (String, String)>) -> Option<Vec<(String, String)>> {
+    let keep: Vec<&str> = adapters::all()
+        .iter()
+        .flat_map(|a| a.env_pass().iter().copied())
+        .chain(["PATH"])
+        .collect();
+    let env: Vec<_> = all
+        .filter(|(k, v)| keep.contains(&&**k) && !v.is_empty())
+        .collect();
+    env.iter().any(|(k, _)| k == "PATH").then_some(env)
+}
+
+/// PATH, and where the tools keep their files, as a terminal opened now would
+/// have them.
+#[cfg(windows)]
+pub fn login_env() -> Option<Vec<(String, String)>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut text = String::new();
+    // SAFETY: Windows gives a list of texts that each end in a zero, with
+    // another zero after the last; it is given back once read.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        ) == 0
+        {
+            return None;
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut block = std::ptr::null_mut();
+        if CreateEnvironmentBlock(&mut block, token.as_raw_handle(), 0) == 0 {
+            return None;
+        }
+        let all = block.cast::<u16>().cast_const();
+        let len = (0..)
+            .take_while(|n| *all.add(*n) != 0 || *all.add(n + 1) != 0)
+            .count();
+        text += &String::from_utf16_lossy(std::slice::from_raw_parts(all, len));
+        DestroyEnvironmentBlock(block);
+    }
+    let all = text.split('\0').filter_map(|v| v.split_once('='));
+    // It is called `Path` there.
+    kept(all.map(|(k, v)| (k.to_uppercase(), v.into())))
+}
+
 /// PATH, and where the tools keep their files, as the person's own terminal
 /// has them; `None` when it didn't say.
+#[cfg(unix)]
 pub fn login_env() -> Option<Vec<(String, String)>> {
+    use std::os::unix::process::CommandExt;
     const FROM: &str = "__imbo__";
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = Command::new(shell);
@@ -215,19 +268,11 @@ pub fn login_env() -> Option<Vec<(String, String)>> {
         .inspect_err(|e| warn!(error = %e, "the login shell didn't say where the tools are"))
         .ok()?;
     let out = String::from_utf8_lossy(&out.stdout);
-    let keep: Vec<&str> = adapters::all()
-        .iter()
-        .flat_map(|a| a.env_pass().iter().copied())
-        .chain(["PATH"])
-        .collect();
-    let env: Vec<(String, String)> = out
+    let said = out
         .lines()
         .skip_while(|l| *l != FROM)
-        .filter_map(|l| l.split_once('='))
-        .filter(|(k, v)| keep.contains(k) && !v.is_empty())
-        .map(|(k, v)| (k.into(), v.into()))
-        .collect();
-    env.iter().any(|(k, _)| k == "PATH").then_some(env)
+        .filter_map(|l| l.split_once('='));
+    kept(said.map(|(k, v)| (k.into(), v.into())))
 }
 
 /// What the service starts with when the login shell didn't say: the daemon

@@ -55,6 +55,7 @@ pub(super) async fn serve() -> Result<Service, String> {
     // Away from the daemon's terminal, if it has one: the shell would stop
     // to get hold of it.
     // SAFETY: setsid is safe to call between fork and exec.
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();

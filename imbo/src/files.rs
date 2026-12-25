@@ -2,7 +2,6 @@
 //! where received files go (`~/.imbo/files/<message_id>/`).
 
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use imbo_proto::api::{FileView, ForwardItem, MessageView};
@@ -11,7 +10,7 @@ use imbo_proto::{ErrorCode, MAX_FILES, MAX_MESSAGE_FILE_BYTES, Problem};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::PastedImage;
-use crate::paths::Home;
+use crate::paths::{Home, private_dir};
 
 /// Size and SHA-256 (lowercase hex) of a file.
 pub fn sha256_file(path: &Path) -> std::io::Result<(u64, String)> {
@@ -45,6 +44,21 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// Free bytes on the disk holding `path`.
+#[cfg(windows)]
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: `path` ends in a zero; only `free` is written.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, none, none) };
+    (ok != 0).then_some(free)
+}
+
+/// Free bytes on the disk holding `path`.
+#[cfg(unix)]
 #[allow(clippy::unnecessary_cast)] // field widths differ between macOS and Linux
 pub fn disk_free_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
@@ -67,7 +81,7 @@ pub fn message_dir(home: &Home, message_id: i64) -> PathBuf {
 pub fn local_names(files: &[FileView]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for f in files {
-        let name = clean_file_name(&f.name);
+        let name = on_this_system(clean_file_name(&f.name));
         let mut candidate = name.clone();
         let mut n = 2;
         while out.iter().any(|o| o.eq_ignore_ascii_case(&candidate)) {
@@ -80,6 +94,34 @@ pub fn local_names(files: &[FileView]) -> Vec<String> {
         out.push(candidate);
     }
     out
+}
+
+#[cfg(unix)]
+fn on_this_system(name: String) -> String {
+    name
+}
+
+/// Windows has no files by some names, keeps some for its devices, and drops
+/// a dot or space at the end.
+#[cfg(windows)]
+fn on_this_system(name: String) -> String {
+    let mut name = name.replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let kept = name.trim_end_matches(['.', ' ']).len();
+    name.truncate(kept);
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let numbered = |d: &str| {
+        let n = upper.strip_prefix(d).map(|n| n.chars().collect::<Vec<_>>());
+        matches!(n.as_deref(), Some(['1'..='9' | '¹' | '²' | '³']))
+    };
+    if stem.is_empty()
+        || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*upper)
+        || numbered("COM")
+        || numbered("LPT")
+    {
+        name.insert(0, '_');
+    }
+    name
 }
 
 /// Where each attachment of message `message_id` goes on this computer.
@@ -213,9 +255,8 @@ pub fn staged(home: &Home, path: &str) -> Result<String, Problem> {
     }
     let dir = outbox(home).join(uuid::Uuid::now_v7().to_string());
     let copy = dir.join(Path::new(path).file_name().unwrap_or_default());
-    std::fs::DirBuilder::new()
+    private_dir()
         .recursive(true)
-        .mode(0o700)
         .create(&dir)
         .and_then(|_| std::fs::copy(path, &copy))
         .map_err(|e| {
@@ -259,10 +300,7 @@ pub fn save_pasted(n: u32, img: &PastedImage) -> Result<String, Problem> {
     let dir = std::env::temp_dir().join("imbo-pasted").join(&hash[..16]);
     let path = dir.join(format!("pasted-image-{n}.{}", img.ext()));
     let write = || -> std::io::Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        private_dir().recursive(true).create(&dir)?;
         if !path.is_file() {
             std::fs::write(&path, &img.bytes)?;
         }

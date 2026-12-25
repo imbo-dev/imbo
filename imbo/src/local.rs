@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use imbo_proto::api::{MessageView, PullResponse};
 use imbo_proto::local::{AskReply, LocalRequest, LocalResponse, WaitReply};
+use imbo_proto::socket::{self, Stream};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 use crate::adapters::Unsure;
@@ -31,7 +31,7 @@ static SAID: Once = Once::new();
 pub struct Taken {
     pub messages: Vec<MessageView>,
     pub unread: Option<u32>,
-    by: UnixStream,
+    by: Stream,
 }
 
 impl Taken {
@@ -97,10 +97,10 @@ impl Local {
         }
     }
 
-    async fn connect(&self) -> Option<UnixStream> {
+    async fn connect(&self) -> Option<Stream> {
         tokio::time::timeout(
             Duration::from_millis(500),
-            UnixStream::connect(self.home.socket()),
+            socket::connect(self.home.socket()),
         )
         .await
         .ok()?
@@ -108,7 +108,7 @@ impl Local {
     }
 
     /// Connect, starting the daemon first if needed (waits up to `wait`).
-    pub async fn connect_or_start(&self, wait: Duration) -> Result<UnixStream, Problem> {
+    pub async fn connect_or_start(&self, wait: Duration) -> Result<Stream, Problem> {
         if let Some(s) = self.connect().await {
             return Ok(s);
         }
@@ -176,7 +176,7 @@ impl Local {
         req: &LocalRequest,
         wait: Duration,
         reply_within: Duration,
-    ) -> Result<(LocalResponse, UnixStream), Problem> {
+    ) -> Result<(LocalResponse, Stream), Problem> {
         let mut stream = self.connect_or_start(wait).await?;
         let mut line = serde_json::to_vec(req).unwrap_or_default();
         line.push(b'\n');
@@ -359,7 +359,7 @@ impl Local {
         })
     }
 
-    async fn within(&self, req: &LocalRequest) -> Result<(LocalResponse, UnixStream), Problem> {
+    async fn within(&self, req: &LocalRequest) -> Result<(LocalResponse, Stream), Problem> {
         let until = *self.until.lock().unwrap();
         let left = until.map_or(REPLY, |t| t.saturating_duration_since(Instant::now()));
         let ask = self.exchange_on(req, Duration::from_millis(1500), left.min(REPLY));
@@ -443,7 +443,6 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use tokio::net::UnixListener;
 
     use super::*;
 
@@ -452,9 +451,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("imbo-late-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let home = Home { dir };
-        let _ = std::fs::remove_file(home.socket());
         // Its server never answers.
-        let _daemon = UnixListener::bind(home.socket()).unwrap();
+        let _daemon = socket::bind(&home.socket()).unwrap();
         let mut local = Local::until(Instant::now() + Duration::from_secs(20));
         local.home = home;
         let since = Instant::now();

@@ -139,6 +139,8 @@ enum Cmd {
 }
 
 fn main() {
+    #[cfg(windows)]
+    service::keep_stdio();
     let cli = Cli::parse();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let code = match cli.cmd {
@@ -149,16 +151,43 @@ fn main() {
         }
         Cmd::Fit => fit::child(),
         Cmd::Mcp => run_current(mcp::run()),
-        Cmd::Hook { args } => run_current(cli::hook::hook(args)),
+        Cmd::Hook { mut args } => {
+            // Where no shell runs the hook to set it.
+            let home = args.last().and_then(|a| a.strip_prefix("IMBO_HOME="));
+            if let Some(home) = home.map(str::to_string) {
+                // SAFETY: nothing else runs yet.
+                unsafe { std::env::set_var("IMBO_HOME", home) };
+                args.pop();
+            }
+            run_current(cli::hook::hook(args))
+        }
         cmd => {
             // Output piped into `head` or `grep -q`: end quietly when the reader
             // goes away instead of panicking on the next print (TC-048).
-            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            #[cfg(unix)]
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL)
+            };
+            #[cfg(windows)]
+            end_with_the_reader();
             ui::init();
             run_current(cli::dispatch(cmd))
         }
     };
     std::process::exit(code);
+}
+
+/// Printing for nobody is a panic, which has no name but its text.
+#[cfg(windows)]
+fn end_with_the_reader() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let said = p.payload_as_str().unwrap_or_default();
+        if said.starts_with("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        usual(p);
+    }));
 }
 
 fn finish(r: anyhow::Result<()>) -> i32 {

@@ -7,7 +7,9 @@
 //! name that outlives both saving and `codewhale resume`.
 
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -364,13 +366,22 @@ fn open_sessions() -> Vec<(String, u32, PathBuf)> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if let Ok(s) = UnixStream::connect(&socket)
-            && let Some(pid) = peer_pid(&s)
-        {
+        if let Some(pid) = holder(&socket) {
             out.push((lasting_id(&name), pid, socket));
         }
     }
     out
+}
+
+#[cfg(unix)]
+fn holder(socket: &Path) -> Option<u32> {
+    peer_pid(&UnixStream::connect(socket).ok()?)
+}
+
+/// How a session is reached on Windows isn't known yet.
+#[cfg(windows)]
+fn holder(_socket: &Path) -> Option<u32> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -413,7 +424,7 @@ fn peer_pid(s: &UnixStream) -> Option<u32> {
 async fn call(socket: &Path, req: &Value) -> Result<Value, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let exchange = async {
-        let mut s = tokio::net::UnixStream::connect(socket)
+        let mut s = imbo_proto::socket::connect(socket)
             .await
             .map_err(|e| format!("connect {}: {e}", socket.display()))?;
         let mut line = serde_json::to_vec(req).unwrap_or_default();

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use imbo_proto::api::{InboxResponse, MessageId, MessageView};
 use imbo_proto::local::{ListenerStatus, WaitReply};
+use imbo_proto::socket::{OwnedReadHalf, OwnedWriteHalf};
 use imbo_proto::{ErrorCode, Problem};
 use tokio::io::{AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 

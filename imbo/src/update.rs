@@ -13,6 +13,8 @@ use crate::paths::{Home, exe, tilde};
 use crate::ui;
 
 const DEFAULT_BASE: &str = "https://github.com/imbo-dev/imbo/releases/latest/download";
+/// The program's file.
+pub const PROGRAM: &str = if cfg!(windows) { "imbo.exe" } else { "imbo" };
 /// `imbo update` tries a failed download again after each of these, like
 /// install.sh: connections to GitHub sometimes drop mid-way, or for a while.
 const GAPS: [Duration; 3] = [
@@ -183,6 +185,7 @@ fn platform() -> anyhow::Result<String> {
     let os = match std::env::consts::OS {
         "macos" => "macos",
         "linux" => "linux",
+        "windows" => "windows",
         o => bail!("unsupported system {o}"),
     };
     let arch = match std::env::consts::ARCH {
@@ -226,7 +229,12 @@ fn package(base: &str, pkg: &str, into: &Path, gaps: &[Duration]) -> anyhow::Res
 fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
     let pkg = format!("imbo-{}.tar.gz", platform()?);
     let at = package(base, &pkg, into, &GAPS)?;
-    let out = Command::new("tar")
+    // Windows' own, for Git for Windows has one that takes `C:` for a computer.
+    let tar = match std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+        Some(windows) => PathBuf::from(windows).join(r"System32\tar.exe"),
+        None => "tar".into(),
+    };
+    let out = Command::new(tar)
         .arg("-xzf")
         .arg(&at)
         .arg("-C")
@@ -241,7 +249,7 @@ fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
             why.lines().next().unwrap_or("tar failed")
         );
     }
-    let bin = into.join("imbo");
+    let bin = into.join(PROGRAM);
     if !bin.is_file() {
         bail!("the package has no imbo program");
     }
@@ -268,7 +276,6 @@ const STAGED: &str = ".imbo-update-";
 /// Put `new` in place of `target`: copied next to it, then renamed over it.
 /// Only its content: a copy would take along macOS's mark of a download.
 pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let staged = target.with_file_name(format!("{STAGED}{}", std::process::id()));
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -276,8 +283,12 @@ pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     std::fs::read(new)
         .and_then(|program| std::fs::write(&staged, program))
         .and_then(|()| {
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-            std::fs::rename(&staged, target)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            }
+            swap(&staged, target)
         })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&staged);
@@ -285,16 +296,40 @@ pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", tilde(target)))
 }
 
-/// A folder for the new program, next to `target`: whether that can be
-/// replaced shows before downloading, and the one for temporary files may be
-/// full or let nothing run. What an update that broke off left is cleared away.
-fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
-    let dir = target.parent().unwrap_or(Path::new("/"));
+#[cfg(unix)]
+fn swap(new: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(new, target)
+}
+
+/// A program that runs can't be replaced on Windows, but it can be renamed.
+#[cfg(windows)]
+fn swap(new: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.exists() {
+        return std::fs::rename(new, target);
+    }
+    let old = format!("{STAGED}{}.old", uuid::Uuid::now_v7().simple());
+    let old = target.with_file_name(old);
+    std::fs::rename(target, &old)?;
+    std::fs::rename(new, target).inspect_err(|_| {
+        let _ = std::fs::rename(&old, target);
+    })
+}
+
+/// Clear away what updates left in `dir`. Programs that still run stay.
+pub fn clear(dir: &Path) {
     let there = std::fs::read_dir(dir).into_iter().flatten().flatten();
     for old in there.filter(|f| f.file_name().to_string_lossy().starts_with(STAGED)) {
         let _ = std::fs::remove_file(old.path());
         let _ = std::fs::remove_dir_all(old.path());
     }
+}
+
+/// A folder for the new program, next to `target`: whether that can be
+/// replaced shows before downloading, and the one for temporary files may be
+/// full or let nothing run. What an update that broke off left is cleared away.
+fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    clear(dir);
     let new = target.with_file_name(format!("{STAGED}{}.new", std::process::id()));
     std::fs::create_dir(&new).with_context(|| format!("write in {}", tilde(dir)))?;
     Ok(new)
@@ -319,6 +354,12 @@ pub async fn update() -> anyhow::Result<()> {
     );
     let res = download(&base, &tmp).and_then(|bin| {
         let v = version_of(&bin)?;
+        // First: the old one runs the new program too, but not the other way.
+        #[cfg(windows)]
+        {
+            let name = crate::service::BACKGROUND;
+            replace(&tmp.join(name), &target.with_file_name(name))?;
+        }
         replace(&bin, &target)?;
         Ok(v)
     });
@@ -331,9 +372,24 @@ pub async fn update() -> anyhow::Result<()> {
     ));
     // The new program restarts the daemon and reconnects the tools (ADR-026).
     // Started by the path the user ran, so the configs keep pointing there.
-    use std::os::unix::process::CommandExt;
-    let err = Command::new(&me).args(["setup", "--refresh"]).exec();
+    let err = become_it(Command::new(&me).args(["setup", "--refresh"]));
     bail!("Couldn't restart Imbo with the new program ({err}); run `imbo setup`")
+}
+
+/// Go on as `cmd`; returns only when that failed.
+#[cfg(unix)]
+pub fn become_it(cmd: &mut Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(cmd)
+}
+
+/// Go on as `cmd`, as far as Windows has that: this process waits for it and
+/// ends as it does. Returns only when it didn't start.
+#[cfg(windows)]
+pub fn become_it(cmd: &mut Command) -> std::io::Error {
+    match cmd.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => e,
+    }
 }
 
 fn failed(e: &anyhow::Error) -> anyhow::Error {

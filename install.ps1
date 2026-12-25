@@ -1,0 +1,116 @@
+# Imbo installer for Windows 10 and 11: irm https://imbo.dev/install.ps1 | iex
+# Downloads the Imbo programs for this computer, checks them, puts them in
+# %USERPROFILE%\.local\bin, adds that to your PATH and runs `imbo setup`.
+# Arguments go to setup:
+#   & ([scriptblock]::Create((irm https://imbo.dev/install.ps1))) --server https://imbo.example.com
+# Only plain ASCII here: Windows PowerShell takes a download for Latin-1.
+$setup = $args
+& {
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $false
+  $base = if ($env:IMBO_DOWNLOAD_BASE) { $env:IMBO_DOWNLOAD_BASE } else { 'https://github.com/imbo-dev/imbo/releases/latest/download' }
+  $bin = if ($env:IMBO_BIN_DIR) { $env:IMBO_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
+  # Windows' own: others by these names may come first in PATH.
+  $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+
+  function Ok($text) { Write-Host ([char]0x2713) -ForegroundColor Green -NoNewline; Write-Host " $text" }
+  function Dim($text) { Write-Host $text -ForegroundColor DarkGray }
+
+  # A download that breaks off goes on from there, and is given up when 3 more
+  # tries, 2 to 10 seconds apart, bring nothing new: connections to GitHub
+  # sometimes drop mid-way, or for a while.
+  function Fetch($url, $file) {
+    # curl doesn't go by the proxy set in Windows itself.
+    $proxy = [Net.WebRequest]::GetSystemWebProxy().GetProxy($url)
+    $via = if ($proxy -and $proxy.AbsoluteUri -ne ([Uri]$url).AbsoluteUri) { '-x', $proxy.AbsoluteUri }
+    $tried = 0; $most = 0
+    while ($true) {
+      & $curl -fL '-#' @via -C - -o $file $url
+      $code = $LASTEXITCODE
+      if ($code -eq 0) { return }
+      if ($code -eq 23) { throw "the disk is full: couldn't write $file" }
+      $have = if (Test-Path -LiteralPath $file) { (Get-Item -LiteralPath $file).Length } else { 0 }
+      if ($have -gt $most) { $most = $have; $tried = 0 }
+      elseif ($have -gt 0 -and $code -in 22, 33, 36) {
+        # The server can't go on from there.
+        Remove-Item -LiteralPath $file
+        continue
+      }
+      if ($tried -eq 3) { throw "download failed: $url" }
+      Start-Sleep -Seconds (2, 5, 10)[$tried]
+      $tried++
+    }
+  }
+
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) "imbo-install.$([guid]::NewGuid().ToString('N'))"
+  try {
+    Write-Host 'imbo ' -NoNewline; Dim 'installer'
+    # What the computer is, not what this PowerShell was built for.
+    $chip = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+    $arch = switch ($chip) { 'AMD64' { 'x86_64' } 'ARM64' { 'aarch64' } default { throw "Imbo doesn't run on this computer ($chip)" } }
+    if (-not ((Test-Path $curl) -and (Test-Path $tar))) { throw 'Imbo needs Windows 10 version 1809 or newer' }
+    Ok "platform windows-$arch"
+
+    $pkg = "imbo-windows-$arch.tar.gz"
+    $null = New-Item -ItemType Directory $tmp
+    Dim "downloading $base/$pkg"
+    foreach ($round in 1, 2) {
+      Fetch "$base/$pkg" "$tmp\$pkg"
+      Fetch "$base/checksums.txt" "$tmp\checksums.txt"
+      $line = Get-Content "$tmp\checksums.txt" | Where-Object { $_.EndsWith(" $pkg") } | Select-Object -First 1
+      if (-not $line) { throw "checksum mismatch: $pkg is not listed in checksums.txt" }
+      $want = $line.Split(' ')[0]
+      $got = (Get-FileHash "$tmp\$pkg" -Algorithm SHA256).Hash
+      if ($want -eq $got) { break }
+      if ($round -eq 2) { throw "checksum mismatch for $pkg (expected $want, got $got); nothing was installed" }
+      # Once more, all of it: a newer version may have come out between two
+      # parts of the download.
+      Remove-Item "$tmp\$pkg", "$tmp\checksums.txt"
+    }
+    Ok 'checksum ok'
+
+    & $tar -xzf "$tmp\$pkg" -C $tmp
+    if ($LASTEXITCODE -ne 0) { throw 'the package could not be unpacked' }
+    $null = New-Item -ItemType Directory -Force $bin
+    foreach ($program in 'imbo-background.exe', 'imbo.exe') {
+      $target = Join-Path $bin $program
+      # A program that runs can't be replaced, but it can be renamed. Imbo
+      # clears these away.
+      if (Test-Path -LiteralPath $target) {
+        Rename-Item -LiteralPath $target ".imbo-update-$([guid]::NewGuid().ToString('N')).old"
+      }
+      Move-Item -LiteralPath "$tmp\$program" $target
+    }
+    $imbo = Join-Path $bin 'imbo.exe'
+    # Smart App Control and some antivirus programs let no program run that
+    # they don't know.
+    try { $version = & $imbo --version } catch { throw "Windows didn't let $imbo run: $_" }
+    Ok "installed $imbo ($version)"
+
+    # Read and written as it is: other entries may name variables.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $known = $path.Split(';') | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
+    if ($known -notcontains $bin.TrimEnd('\')) {
+      $key.SetValue('Path', (@($path.TrimEnd(';'), $bin) -ne '' -join ';'), 'ExpandString')
+      # Tells open programs that the environment changed.
+      [Environment]::SetEnvironmentVariable('IMBO_INSTALL', $null, 'User')
+      Ok "added $bin to your PATH; terminals that are open now don't have it yet"
+    }
+    $key.Close()
+    if ($env:Path.Split(';') -notcontains $bin) { $env:Path += ";$bin" }
+  } catch {
+    Write-Host ([char]0x2717) -ForegroundColor Red -NoNewline; Write-Host " $_"
+    return
+  } finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+
+  Write-Host ''
+  if ([Console]::IsInputRedirected) {
+    Write-Host 'Next: run `imbo setup` in a terminal to sign in and connect your AI coding tools.'
+  } else {
+    & $imbo setup @setup
+  }
+}

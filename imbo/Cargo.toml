@@ -7,8 +7,22 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[[bin]]
+name = "imbo"
+path = "src/main.rs"
+
+# Goes along with `imbo` on Windows, which has nothing else to run a daemon
+# without a window: built with `--features background`.
+[[bin]]
+name = "imbo-background"
+path = "src/background.rs"
+required-features = ["background"]
+
+[features]
+background = []
+
 [dependencies]
-imbo-proto = { workspace = true, features = ["fit"] }
+imbo-proto = { workspace = true, features = ["fit", "socket"] }
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -43,6 +57,11 @@ shlex = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 webpki-roots = "1"
+
+[target.'cfg(windows)'.dependencies]
+# For the offset of local time (`mcp::local_offset`).
+chrono = { workspace = true, features = ["clock"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

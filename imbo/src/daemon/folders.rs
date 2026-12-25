@@ -51,13 +51,13 @@ const MADE: [&str; 9] = [
 
 fn home() -> PathBuf {
     let home = user_home();
-    std::fs::canonicalize(&home).unwrap_or(home)
+    crate::paths::canonical(&home).unwrap_or(home)
 }
 
 /// `path` as people write it, or without `~`.
 pub fn written(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
-        Some(rest) => home().join(rest.trim_start_matches('/')),
+        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
         None => path.into(),
     }
 }
@@ -122,7 +122,7 @@ pub fn make(d: &D) -> std::io::Result<PathBuf> {
             r => break r.map(|()| path)?,
         }
     };
-    let path = std::fs::canonicalize(path)?;
+    let path = crate::paths::canonical(path)?;
     let mut s = d.sessions.lock().unwrap();
     s.loose.insert(path.clone());
     let text: String = s
@@ -179,7 +179,7 @@ struct See {
 impl See {
     fn level(&self, path: &str) -> Result<FoldersResponse, Problem> {
         let missing = || no(ErrorCode::NotFound, "missing", "No such folder there.");
-        let at = std::fs::canonicalize(written(path)).map_err(|_| missing())?;
+        let at = crate::paths::canonical(written(path)).map_err(|_| missing())?;
         // Nothing outside, or that `inside` leaves out, is anyone's business,
         // but for a project there.
         if !listed(&at) && !is_used(&self.used, &at) {
@@ -290,7 +290,7 @@ fn inside(at: &Path) -> std::io::Result<Vec<PathBuf>> {
         let path = match e.file_type() {
             Ok(t) if t.is_dir() => e.path(),
             // A link to one, unless it leads away.
-            Ok(t) if t.is_symlink() => match std::fs::canonicalize(e.path()) {
+            Ok(t) if t.is_symlink() => match crate::paths::canonical(e.path()) {
                 Ok(p) if p.is_dir() && p.starts_with(&home) && !at.starts_with(&p) => p,
                 _ => continue,
             },

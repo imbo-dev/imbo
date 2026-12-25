@@ -69,8 +69,14 @@ static ALL: [&dyn Adapter; 19] = [
     &codex::CODEX,
 ];
 
+/// Those Imbo connects: on Windows the last two, Claude Code and Codex, so
+/// far. A session of the others is still known by its marks there.
 pub fn all() -> &'static [&'static dyn Adapter] {
-    &ALL
+    if cfg!(windows) {
+        &ALL[ALL.len() - 2..]
+    } else {
+        &ALL
+    }
 }
 
 /// The adapter for a tool ID, `None` for tools Imbo doesn't know.
@@ -204,7 +210,11 @@ fn other_agent(
 /// Whether a process started with `args` is `program`, on its own or as a
 /// script.
 fn runs(args: &[String], program: &str) -> bool {
-    let name = |a: &String| a.rsplit('/').next().unwrap_or_default().to_string();
+    let name = |a: &String| {
+        let file = a.rsplit(std::path::is_separator).next().unwrap_or_default();
+        let name = file.strip_suffix(std::env::consts::EXE_SUFFIX);
+        name.unwrap_or(file).to_string()
+    };
     let Some(first) = args.first().map(name) else {
         return false;
     };
@@ -291,7 +301,8 @@ pub fn connect(
     let dir = home.state().join("before").join(a.id());
     for (was, path) in before {
         if std::fs::read(&path).ok().as_ref() != Some(&was)
-            && let Ok(name) = path.strip_prefix("/")
+            && let Some(root) = path.ancestors().last()
+            && let Ok(name) = path.strip_prefix(root)
         {
             let copy = dir.join(name);
             let kept = std::fs::create_dir_all(copy.parent().unwrap_or(&dir))
@@ -894,7 +905,7 @@ fn program_of(pid: u32) -> Option<&'static dyn Adapter> {
     // A script's program is its interpreter; the script comes next.
     let script = args
         .find(|a| !a.starts_with("--"))
-        .filter(|a| a.starts_with('/'));
+        .filter(|a| Path::new(a).is_absolute());
     let mut programs: Vec<PathBuf> = [called, script, crate::procs::name(pid)]
         .into_iter()
         .flatten()
@@ -905,7 +916,7 @@ fn program_of(pid: u32) -> Option<&'static dyn Adapter> {
     let behind: Vec<_> = programs
         .iter()
         .filter(|p| p.is_absolute())
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| crate::paths::canonical(p).ok())
         .collect();
     programs.extend(behind);
     tool_of(&programs)
@@ -914,7 +925,7 @@ fn program_of(pid: u32) -> Option<&'static dyn Adapter> {
 /// The tool that one of `programs`, a name or a path each, belongs to.
 fn tool_of(programs: &[PathBuf]) -> Option<&'static dyn Adapter> {
     let is = |p: &Path, known: &str| match known.strip_prefix('/') {
-        Some(_) => p.to_string_lossy().contains(known),
+        Some(_) => crate::paths::slashed(p).contains(known),
         None => p.file_stem().is_some_and(|s| s == known),
     };
     ALL.iter()
@@ -980,9 +991,9 @@ fn nearest<'a>(folders: &'a [Folder], path: &Path) -> Option<&'a Folder> {
 /// A folder a tool trusts, by its real path, when a new session may open in
 /// it: it still exists, and it isn't the whole home directory or above it.
 pub fn openable(path: impl AsRef<Path>) -> Option<PathBuf> {
-    let p = std::fs::canonicalize(path).ok().filter(|p| p.is_dir())?;
+    let p = crate::paths::canonical(path).ok().filter(|p| p.is_dir())?;
     let home = crate::paths::user_home();
-    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let home = crate::paths::canonical(&home).unwrap_or(home);
     (!home.starts_with(&p)).then_some(p)
 }
 
@@ -1030,7 +1041,7 @@ fn written(path: &Path, folder: Option<&Path>) -> String {
         .and_then(|there| {
             let new = path.strip_prefix(there).ok()?;
             let known = new.components().all(|c| c != Component::ParentDir);
-            let there = std::fs::canonicalize(there).ok().filter(|_| known)?;
+            let there = crate::paths::canonical(there).ok().filter(|_| known)?;
             Some(
                 there
                     .components()
@@ -1369,7 +1380,7 @@ const TAKEN_WITHIN: Duration = Duration::from_secs(25);
 async fn socket_call(path: &str, req: &Value, within: Duration) -> Result<Value, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let exchange = async {
-        let mut s = tokio::net::UnixStream::connect(path)
+        let mut s = imbo_proto::socket::connect(path)
             .await
             .map_err(|e| format!("connect {path}: {e}"))?;
         let mut line = serde_json::to_vec(req).unwrap_or_default();
@@ -1439,7 +1450,7 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 /// Replace a tool's config file in one step.
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
     // A config kept elsewhere through a link stays there.
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = crate::paths::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     let path = real.as_path();
     let dir = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -1700,9 +1711,6 @@ pub fn read_stdin() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufRead;
-    use std::os::unix::process::CommandExt;
-
     use super::*;
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
@@ -1744,11 +1752,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_path_is_short_only_when_it_stays_in_the_folder() {
         let dir = std::env::temp_dir().join(format!("imbo-written-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("w/src")).unwrap();
-        let dir = std::fs::canonicalize(dir).unwrap();
+        let dir = crate::paths::canonical(dir).unwrap();
         let w = dir.join("w");
         std::os::unix::fs::symlink(&dir, w.join("up")).unwrap();
         std::os::unix::fs::symlink(dir.join("none"), w.join("lost")).unwrap();
@@ -1995,7 +2004,9 @@ mod tests {
     }
 
     /// What `run` prints first is the number of a process it started.
+    #[cfg(unix)]
     fn tool_around(mut run: std::process::Command) -> Option<&'static str> {
+        use std::io::BufRead;
         let mut run = run.stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut pid = String::new();
         let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
@@ -2006,8 +2017,10 @@ mod tests {
         found
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tool_counts_whatever_version_and_wherever_it_is() {
+        use std::os::unix::process::CommandExt;
         let titled = |title: &str| {
             let mut run = std::process::Command::new("/bin/sh");
             run.arg0(title).args(["-c", "sleep 5 & echo $!; wait"]);

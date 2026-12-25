@@ -88,7 +88,7 @@ impl Adapter for Copilot {
             session_id: self.session(&[])?,
             messaging_socket: env("IMBO_COPILOT_SOCKET"),
             messaging_token: env("IMBO_COPILOT_TOKEN"),
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -564,7 +564,7 @@ mod tests {
     fn a_card_shows_all_a_yes_would_allow() {
         let dir = std::env::temp_dir().join(format!("imbo-copilot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(dir).unwrap();
+        let dir = crate::paths::canonical(dir).unwrap();
         let shell = |at: &Path| {
             json!({
                 "kind": "shell", "fullCommandText": "rm -rf dist && pnpm build",
@@ -596,7 +596,7 @@ mod tests {
             .iter()
             .map(|f| (f.path.as_str(), f.added, f.removed));
         assert_eq!(about, "edit");
-        let etc = std::fs::canonicalize("/etc").unwrap().join("to.rs");
+        let etc = crate::paths::canonical("/etc").unwrap().join("to.rs");
         assert_eq!(
             files.collect::<Vec<_>>(),
             [

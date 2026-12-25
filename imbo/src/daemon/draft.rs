@@ -4,7 +4,6 @@
 //! owner only, who changes it before anyone else reads it.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -197,8 +196,10 @@ fn prepare(
 }
 
 /// The tool and whatever it started, killed with this.
+#[cfg(unix)]
 struct Group(i32);
 
+#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         // SAFETY: only sends a signal.
@@ -209,10 +210,17 @@ impl Drop for Group {
 async fn run(mut cmd: Command, input: String) -> std::io::Result<Output> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = tokio::process::Command::from(cmd).spawn()?;
+    #[cfg(unix)]
     let _group = child.id().map(|pid| Group(pid as i32));
+    #[cfg(windows)]
+    let _group = child
+        .raw_handle()
+        .map(crate::procs::Group::of)
+        .transpose()?;
     let stdin = child.stdin.take();
     let feed = async move {
         if let Some(mut stdin) = stdin {

@@ -132,7 +132,7 @@ pub async fn disconnect(
         }
         let mut left = vec![];
         for change in a.left(&home) {
-            let file = std::fs::canonicalize(&change.0).unwrap_or_default();
+            let file = crate::paths::canonical(&change.0).unwrap_or_default();
             let row = rows.iter().find(|r| homes::settings_of(h, &r.dir) == file);
             left.extend(row.map(|row| still(change, Some(tilde(&row.dir)))));
         }

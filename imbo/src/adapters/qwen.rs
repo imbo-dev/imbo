@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,10 +19,10 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use imbo_proto::api::MessageView;
 use imbo_proto::local::LocalFile;
+use imbo_proto::socket;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
 use super::pi::version_of;
@@ -512,7 +511,7 @@ async fn send(
     id: &str,
     text: &str,
 ) -> Result<(), String> {
-    let receipts = Receipts::open(id)?;
+    let mut receipts = Receipts::open(id)?;
     let auth = json!({ "msgV": 1, "type": "auth", "token": token });
     let user = json!({
         "msgV": 1,
@@ -526,7 +525,7 @@ async fn send(
         "message": { "role": "user", "content": text },
     });
     let write = async {
-        let mut s = UnixStream::connect(socket).await?;
+        let mut s = socket::connect(socket).await?;
         s.write_all(format!("{auth}\n{user}\n").as_bytes()).await?;
         s.shutdown().await
     };
@@ -548,7 +547,7 @@ async fn send(
 
 /// The socket a window reports to what became of one message.
 struct Receipts {
-    listener: UnixListener,
+    listener: socket::Listener,
     path: PathBuf,
     /// The window shows it with each receipt.
     token: String,
@@ -558,10 +557,8 @@ impl Receipts {
     fn open(id: &str) -> Result<Self, String> {
         let name = format!("imbo-qwen-{}-{id}.sock", std::process::id());
         let path = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_file(&path);
-        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-        let listener = UnixListener::bind(&path).map_err(fail)?;
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).map_err(fail)?;
+        let fail = |e| format!("{}: {e}", path.display());
+        let listener = socket::bind(&path).map_err(fail)?;
         let token = hex::encode(rand::random::<[u8; 32]>());
         Ok(Self {
             listener,
@@ -571,9 +568,9 @@ impl Receipts {
     }
 
     /// The first receipt for message `id`.
-    async fn of(&self, id: &str) -> Value {
+    async fn of(&mut self, id: &str) -> Value {
         loop {
-            let Ok((s, _)) = self.listener.accept().await else {
+            let Ok(s) = self.listener.accept().await else {
                 continue;
             };
             let mut text = String::new();
@@ -739,9 +736,9 @@ mod tests {
         socket: &Path,
         status: &'static str,
     ) -> tokio::task::JoinHandle<Vec<Value>> {
-        let listener = UnixListener::bind(socket).unwrap();
+        let mut listener = socket::bind(socket).unwrap();
         tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let mut s = listener.accept().await.unwrap();
             let mut text = String::new();
             s.read_to_string(&mut text).await.unwrap();
             let got: Vec<Value> = text
@@ -761,7 +758,7 @@ mod tests {
                 answer(&got[1]["replyToken"], status),
             ] {
                 let back = got[1]["from"].as_str().unwrap();
-                let mut s = UnixStream::connect(back).await.unwrap();
+                let mut s = socket::connect(back).await.unwrap();
                 s.write_all(text.as_bytes()).await.unwrap();
             }
             got
@@ -793,7 +790,7 @@ mod tests {
         let socket = dir.0.join("w.sock");
         dir.open(std::process::id(), "a", &socket);
         q.register(registration(&dir, "a", Some("secret")));
-        let listener = UnixListener::bind(&socket).unwrap();
+        let mut listener = socket::bind(&socket).unwrap();
         dir.open(std::process::id(), "b", &socket);
         assert!(q.insert("a", "imbo-7", "hello").await.is_err());
         let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;

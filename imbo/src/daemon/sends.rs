@@ -106,7 +106,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
     use super::super::{D, Daemon, socket};
     use super::*;
@@ -169,7 +168,7 @@ mod tests {
     }
 
     async fn send(d: &D, from: Option<&str>, body: &str) -> Value {
-        let (mine, theirs) = UnixStream::pair().unwrap();
+        let (mine, theirs) = socket::pair().await;
         tokio::spawn(socket::conn(d.clone(), theirs));
         let mut mine = BufReader::new(mine);
         mine.write_all(line(from, body).as_bytes()).await.unwrap();
@@ -209,7 +208,7 @@ mod tests {
     #[tokio::test]
     async fn one_whose_sender_left_is_the_same_when_sent_again() {
         let (d, server) = computer("left", Duration::from_millis(300)).await;
-        let (mut mine, theirs) = UnixStream::pair().unwrap();
+        let (mut mine, theirs) = socket::pair().await;
         let first = tokio::spawn(socket::conn(d.clone(), theirs));
         mine.write_all(line(None, "hi").as_bytes()).await.unwrap();
         let until = async |left: bool| {

@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -286,18 +285,15 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(file)?
-        .write_all(text.as_bytes())
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o700);
+    new.open(file)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     fn key() -> Key {
@@ -387,8 +383,10 @@ mod tests {
         assert_eq!(o.take(ticket, 1), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_runs_imbo_wherever_it_is() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("imbo it's \"我的\" $HOME {}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let imbo = dir.join("im bo");

@@ -1,7 +1,6 @@
 //! `imbo resume <ticket>`, run by the file that opens a terminal window for
 //! a closed session (FLOW-RESUME).
 
-use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use imbo_proto::local::{LocalRequest, ResumeCommand};
@@ -45,11 +44,10 @@ fn become_tool(c: &ResumeCommand) -> String {
         cmd.env_remove(k);
     }
     // Some tools take the folder from PWD, which is still the shell's.
-    let e = cmd
-        .args(args)
+    cmd.args(args)
         .envs(c.set.iter().map(|(k, v)| (k, v)))
         .current_dir(&c.folder)
-        .env("PWD", &c.folder)
-        .exec();
+        .env("PWD", &c.folder);
+    let e = crate::update::become_it(&mut cmd);
     format!("{tool} couldn't be started in {}: {e}", c.folder.display())
 }

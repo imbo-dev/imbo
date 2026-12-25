@@ -110,9 +110,9 @@ fn look(
             continue;
         }
         // A tool may say where the folder it was given really is.
-        let real = std::fs::canonicalize(&dir).ok();
+        let real = crate::paths::canonical(&dir).ok();
         let resolved = i >= typed && real.as_ref() == Some(&dir);
-        if resolved && dirs.iter().any(|d| std::fs::canonicalize(d).ok() == real) {
+        if resolved && dirs.iter().any(|d| crate::paths::canonical(d).ok() == real) {
             continue;
         }
         dirs.push(dir);
@@ -136,8 +136,8 @@ fn look(
 /// The settings file of `dir` by its real path, there or not.
 pub fn settings_of(h: &dyn Homes, dir: &Path) -> PathBuf {
     let file = dir.join(h.settings());
-    std::fs::canonicalize(&file).unwrap_or_else(|_| {
-        std::fs::canonicalize(dir)
+    crate::paths::canonical(&file).unwrap_or_else(|_| {
+        crate::paths::canonical(dir)
             .unwrap_or_else(|_| dir.into())
             .join(h.settings())
     })
@@ -359,7 +359,7 @@ pub fn trouble(settings: &Path) -> Option<String> {
     }
     // Both tools write a new file and put it in the old one's place.
     let dir = settings.parent()?;
-    let real = std::fs::canonicalize(settings).ok();
+    let real = crate::paths::canonical(settings).ok();
     let locked = [
         Some(dir),
         real.as_deref(),
@@ -374,6 +374,13 @@ pub fn trouble(settings: &Path) -> Option<String> {
     None
 }
 
+/// Whether opening it to write works; a folder always counts as writable.
+#[cfg(windows)]
+pub fn can_write(path: &Path) -> bool {
+    path.is_dir() || std::fs::OpenOptions::new().append(true).open(path).is_ok()
+}
+
+#[cfg(unix)]
 pub fn can_write(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -559,7 +566,7 @@ mod tests {
     fn person() -> (Scratch, PathBuf, Theirs) {
         let dir = std::env::temp_dir().join(format!("imbo-homes-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let user = std::fs::canonicalize(&dir).unwrap();
+        let user = crate::paths::canonical(&dir).unwrap();
         let own = user.join(".claude");
         (Scratch(dir), user, Theirs { own, known: vec![] })
     }
@@ -627,6 +634,7 @@ mod tests {
         assert_eq!(sorted, all);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_with_one_settings_file_are_one() {
         use std::os::unix::fs::symlink;
@@ -748,6 +756,7 @@ mod tests {
         assert_eq!(news(&list(true)), [true, true, false, false]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn says_why_a_settings_file_cant_be_changed() {
         use std::os::unix::fs::PermissionsExt;

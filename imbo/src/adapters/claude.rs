@@ -15,10 +15,10 @@ use imbo_proto::api::{
     Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView,
 };
 use imbo_proto::local::{LocalFile, LocalRequest, NoResume, ResumeCommand};
+use imbo_proto::socket;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tracing::{info, warn};
 
 use super::homes::{self, Homes, Row};
@@ -29,6 +29,7 @@ use super::{
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
+use crate::procs::alive;
 use crate::{render, ui};
 
 mod turn;
@@ -447,8 +448,9 @@ impl Adapter for Claude {
                 };
                 return Ok(self.close(&folder, session_id).await?);
             }
-            // SAFETY: only sends a signal.
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if !crate::procs::ask_to_end(pid) {
+                return Err(None);
+            }
             for _ in 0..100 {
                 if !alive(pid) {
                     return Ok(());
@@ -767,7 +769,7 @@ impl Homes for Claude {
 /// The folder with the plugins of `dir`, by its real path: profile switchers
 /// link it to `~/.claude`'s.
 fn plugins_of(dir: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(dir.join("plugins")).ok()
+    crate::paths::canonical(dir.join("plugins")).ok()
 }
 
 /// Those of `dirs` that have plugins of their own, or none yet.
@@ -898,7 +900,7 @@ async fn inject(socket: &str, token: &str, text: &str) -> Result<(), String> {
         return Err("fault injected".into());
     }
     let path = socket.strip_prefix("uds:").unwrap_or(socket);
-    let mut s = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(path))
+    let mut s = tokio::time::timeout(Duration::from_secs(2), socket::connect(path))
         .await
         .map_err(|_| "connect timed out".to_string())?
         .map_err(|e| format!("connect {path}: {e}"))?;
@@ -1066,7 +1068,7 @@ fn imbo_dirs(home: &Home) -> Vec<PathBuf> {
             .filter_map(|f| Some(Path::new(f).parent()?.into())),
     );
     let mut seen = HashSet::new();
-    dirs.retain(|d| std::fs::canonicalize(d).is_ok_and(|real| seen.insert(real)));
+    dirs.retain(|d| crate::paths::canonical(d).is_ok_and(|real| seen.insert(real)));
     dirs
 }
 
@@ -1080,7 +1082,7 @@ fn find_in(dirs: Vec<PathBuf>, session_id: &str) -> Option<(PathBuf, PathBuf)> {
     let mut seen = HashSet::new();
     for dir in dirs {
         let projects = dir.join("projects");
-        let Ok(real) = std::fs::canonicalize(&projects) else {
+        let Ok(real) = crate::paths::canonical(&projects) else {
             continue;
         };
         if !seen.insert(real) {
@@ -1199,6 +1201,7 @@ fn claude_bin() -> Option<PathBuf> {
             home.join(".claude/local/claude"),
         ]
         .into_iter()
+        .map(|p| p.with_file_name(CLAUDE_FILE))
         .find(|p| p.is_file())
         .or_else(|| in_apps(&home))
     })
@@ -1206,12 +1209,20 @@ fn claude_bin() -> Option<PathBuf> {
 
 /// Where Claude's App keeps the Claude Code it downloads, by whether its
 /// person is signed in, and the editors that take the VS Code extension.
-const APPS: [&str; 4] = [
+const APPS: [&str; 6] = [
     "Library/Application Support/Claude",
     "Library/Application Support/Claude-3p",
     ".config/Claude",
     ".config/Claude-3p",
+    "AppData/Roaming/Claude",
+    "AppData/Roaming/Claude-3p",
 ];
+/// The program's file.
+const CLAUDE_FILE: &str = if cfg!(windows) {
+    "claude.exe"
+} else {
+    "claude"
+};
 const EDITORS: [(&str, &str); 4] = [
     (".vscode", "VS Code"),
     (".vscode-insiders", "VS Code"),
@@ -1238,7 +1249,7 @@ fn in_apps(home: &Path) -> Option<PathBuf> {
             let dirs = inside(dir.clone()).map(|(_, d)| d).chain([dir]);
             for d in dirs.filter(|d| d.join(".verified").exists()) {
                 all.push((v.clone(), d.join("claude.app/Contents/MacOS/claude")));
-                all.push((v.clone(), d.join("claude")));
+                all.push((v.clone(), d.join(CLAUDE_FILE)));
             }
         }
     }
@@ -1246,7 +1257,7 @@ fn in_apps(home: &Path) -> Option<PathBuf> {
         for (name, dir) in inside(home.join(editor).join("extensions")) {
             let of = name.strip_prefix("anthropic.claude-code-");
             if let Some(v) = of.and_then(version) {
-                all.push((v, dir.join("resources/native-binary/claude")));
+                all.push((v, dir.join("resources/native-binary").join(CLAUDE_FILE)));
             }
         }
     }
@@ -1406,7 +1417,7 @@ fn trust_in(dir: &Path, path: &Path) -> Result<(), String> {
     const STALE: Duration = Duration::from_secs(10);
     let file = folders_file(dir);
     // Several config directories can share one file through links.
-    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let file = crate::paths::canonical(&file).unwrap_or(file);
     let no = |e: String| format!("Imbo couldn't write to {}: {e}", tilde(&file));
     let lock = PathBuf::from(format!("{}.lock", file.display()));
     let start = std::time::Instant::now();
@@ -1545,14 +1556,6 @@ fn background(dir: &Path, cwd: &Path, args: &[String], label: &str) -> Result<St
     Err(format!("Claude Code couldn't open it: {first}"))
 }
 
-fn alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let r = unsafe { libc::kill(pid as i32, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 /// Image `n` pasted into the session, read from its transcript
 /// `~/.claude/projects/<dir>/<session>.jsonl`. The transcript format is not
 /// in Claude Code's public docs (risk in DESIGN §28).
@@ -1649,13 +1652,9 @@ pub fn write_plugin(home: &Home, root: &Path) -> anyhow::Result<()> {
     std::fs::write(root.join(".mcp.json"), serde_json::to_string_pretty(&mcp)?)?;
     let hooks = json!({
         "hooks": {
-            "UserPromptSubmit": [
-                { "hooks": [ { "type": "command", "command": hook_command(home, "hook prompt"), "timeout": 10 } ] }
-            ],
+            "UserPromptSubmit": [ { "hooks": [ hook_of(home, "prompt", 10) ] } ],
             // As long as its own prompt may stay open.
-            "PermissionRequest": [
-                { "matcher": "*", "hooks": [ { "type": "command", "command": hook_command(home, "hook ask"), "timeout": 86400 } ] }
-            ]
+            "PermissionRequest": [ { "matcher": "*", "hooks": [ hook_of(home, "ask", 86400) ] } ]
         }
     });
     std::fs::write(
@@ -1663,6 +1662,21 @@ pub fn write_plugin(home: &Home, root: &Path) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&hooks)?,
     )?;
     Ok(())
+}
+
+/// The hook for `event` in the plugin.
+fn hook_of(home: &Home, event: &str, timeout: u32) -> Value {
+    if !cfg!(windows) {
+        let command = hook_command(home, &format!("hook {event}"));
+        return json!({ "type": "command", "command": command, "timeout": timeout });
+    }
+    // With `args` no shell is in between. Which one it would be depends on
+    // whether Git is installed, and PowerShell only prints a quoted path.
+    let mut args = vec!["hook".to_string(), event.into()];
+    if !home.is_primary() {
+        args.push(format!("IMBO_HOME={}", home.dir.display()));
+    }
+    json!({ "type": "command", "command": exe(), "args": args, "timeout": timeout })
 }
 
 /// The local marketplace `imbo setup` registers with Claude Code.
@@ -1894,14 +1908,14 @@ fn accept_inbound(home: &Home, settings: &Path) -> Result<(), String> {
 /// Take what connecting put in the settings in `dir` out again.
 fn take_out(home: &Home, dir: &Path) -> Result<(), String> {
     let settings = dir.join(SETTINGS);
-    let Ok(real) = std::fs::canonicalize(&settings) else {
+    let Ok(real) = crate::paths::canonical(&settings) else {
         return Ok(());
     };
     let marker = inbound_marker(home);
     let noted = std::fs::read_to_string(&marker).unwrap_or_default();
     let (ours, rest): (Vec<&str>, Vec<&str>) = noted
         .lines()
-        .partition(|f| std::fs::canonicalize(f).is_ok_and(|f| f == real));
+        .partition(|f| crate::paths::canonical(f).is_ok_and(|f| f == real));
     let market = marketplace_name(home);
     edit_settings(&settings, |text| {
         without_imbo(text, &market, !ours.is_empty())
@@ -1918,7 +1932,7 @@ fn take_out(home: &Home, dir: &Path) -> Result<(), String> {
 }
 
 fn registration(session_id: String) -> Registration {
-    let pid = pid_for(&session_id).unwrap_or_else(|| unsafe { libc::getppid() } as u32);
+    let pid = pid_for(&session_id).unwrap_or_else(crate::procs::my_parent);
     Registration {
         session_id,
         messaging_socket: env("CLAUDE_CODE_MESSAGING_SOCKET"),
@@ -2136,9 +2150,8 @@ mod tests {
     }
 
     fn printed(v: Value) -> std::process::Output {
-        use std::os::unix::process::ExitStatusExt;
         std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
+            status: std::process::ExitStatus::default(),
             stdout: v.to_string().into_bytes(),
             stderr: vec![],
         }
@@ -2197,6 +2210,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_newest_claude_code_of_the_apps_is_found() {
         use std::os::unix::fs::PermissionsExt;
@@ -2322,7 +2336,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("imbo-trust-{}", std::process::id()));
         let app = dir.join("app");
         std::fs::create_dir_all(&app).unwrap();
-        let app = std::fs::canonicalize(app).unwrap();
+        let app = crate::paths::canonical(app).unwrap();
         // None yet.
         trust_in(&dir, &app).unwrap();
         assert_eq!(trusted_in(&dir), std::slice::from_ref(&app));
@@ -2478,8 +2492,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("imbo-covered-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("app/api/v2")).unwrap();
         std::fs::create_dir_all(dir.join("app-2")).unwrap();
-        let at = std::fs::canonicalize(&dir).unwrap();
-        let home = std::fs::canonicalize(user_home()).unwrap();
+        let at = crate::paths::canonical(&dir).unwrap();
+        let home = crate::paths::canonical(user_home()).unwrap();
         // Two config directories: one knows app and the home folder, the
         // other a folder in app.
         let known = |config: &str, paths: &[PathBuf]| -> Vec<Folder> {
@@ -2517,6 +2531,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_closed_session_goes_on_from_the_directory_it_registered_in() {
         let root = std::env::temp_dir().join(format!("imbo-claude-{}", uuid::Uuid::new_v4()));
@@ -2696,6 +2711,7 @@ mod tests {
         assert_eq!(out(&json!({ "enabledPlugins": {} })), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_linked_settings_file_stays_a_link() {
         let at = std::env::temp_dir().join(format!("imbo-takeout-{}", std::process::id()));

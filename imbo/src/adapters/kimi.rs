@@ -61,7 +61,7 @@ impl Adapter for Kimi {
     fn announce_call(&self, session_id: &str) -> Option<Registration> {
         let pid = super::ancestor_session(self.id())
             .map(|(pid, _)| pid)
-            .unwrap_or_else(|| unsafe { libc::getppid() } as u32);
+            .unwrap_or_else(crate::procs::my_parent);
         Some(Registration {
             session_id: session_id.into(),
             messaging_socket: None,
@@ -112,7 +112,7 @@ impl Adapter for Kimi {
     fn hook<'a>(&'a self, event: &'a str, input: &'a Value) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             let session_id = input["session_id"].as_str().filter(|s| !s.is_empty())?;
-            let pid = super::tool_process().unwrap_or_else(|| unsafe { libc::getppid() } as u32);
+            let pid = super::tool_process().unwrap_or_else(crate::procs::my_parent);
             // `/new` reports the old session's end and the new one's start
             // at the same moment, in either order.
             if event == "SessionEnd" {
