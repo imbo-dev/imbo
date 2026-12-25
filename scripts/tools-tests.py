@@ -63,10 +63,10 @@ def begin():
     return P.app_token("alice@imbo.test")
 
 
-def login(sleep=0):
-    """The person's shell, which takes `sleep` seconds to start."""
+def login(sleep=0, path=f"{LATE}:/nowhere"):
+    """The person's shell, which takes `sleep` seconds to start and has `path` before the rest."""
     # Ended with the shell when that is given up.
-    program(f"{H}/login", f'#!/bin/sh\necho hello\n{"exec sleep 60" if sleep > 15 else f"sleep {sleep}"}\nexport PATH="{LATE}:/nowhere:$PATH"\nexec /bin/sh -c "$2"\n')
+    program(f"{H}/login", f'#!/bin/sh\necho hello\n{"exec sleep 60" if sleep > 15 else f"sleep {sleep}"}\nexport PATH="{path}:$PATH"\nexec /bin/sh -c "$2"\n')
 
 
 def restart():
@@ -122,9 +122,10 @@ def case_find():
        and all(x["what"] for y in t.values() for x in y["changes"]) and c["name"] == "Cursor", c)
     ok("版本太旧的说明原因，别的不说", "0.9.1 is too old" in t["pi"].get("unsupported", "") and not any("unsupported" in x for k, x in t.items() if k != "pi"), t["pi"])
     ok("只是看一遍，什么都没改", files() == before)
-    ok("装 Imbo 以后才有的文件夹，从登录 shell 里问来", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""], open(f"{HOME}/state/path").read())
+    kept = open(f"{HOME}/state/path").read().splitlines()
+    ok("装 Imbo 以后才有的文件夹，从登录 shell 里问来，次序照它的", kept[:2] == [LATE, f"{H}/bin"] and "/nowhere" not in kept, kept)
     found()
-    ok("再问一遍不重复记", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""])
+    ok("再问一遍不重复记", open(f"{HOME}/state/path").read().splitlines() == kept and len(set(kept)) == len(kept), kept)
     os.remove(f"{H}/login")
     restart()
     ok("后台重启以后，不问也还找得到", "qwen-code" in found())
@@ -150,7 +151,30 @@ def case_shell():
     took = round(time.time() - t0, 1)
     log = P.ANSI.sub("", open(f"{HOME}/daemon.log").read()[said:])
     ok("一直不答的，等到 15 秒为止，列出上次找到的", set(again) == set(t) and 14 < took < 19, (took, sorted(again)))
-    ok("认得的文件夹没丢，日志里写了", open(f"{HOME}/state/path").read().split("\n") == [LATE, ""] and "login shell didn't say" in log and "15 seconds" in log, log)
+    ok("认得的文件夹没丢，日志里写了", open(f"{HOME}/state/path").read().splitlines()[0] == LATE and "login shell didn't say" in log and "15 seconds" in log, log)
+
+
+def case_twice():
+    """Two copies of a tool on one computer."""
+    begin()
+    program(f"{LATE}/claude", '#!/bin/sh\necho late >> "$HOME/ran"\necho ok\n')
+
+    def ran():
+        open(f"{H}/ran", "w").close()
+        found()
+        r = connect("claude-code")
+        return r["state"], {l for l in open(f"{H}/ran").read().split("\n") if l in ("claude", "late")}
+    r = ran()
+    ok("装好 Imbo 以后，终端里换成了新的一份：接的时候用新的", r == ("connected", {"late"}), r)
+    login(path=f"{H}/bin:{LATE}")
+    r = ran()
+    ok("终端里又把原来那份排到前面：用原来那份", r == ("connected", {"claude"}), r)
+    os.remove(f"{H}/login")
+    restart()
+    open(f"{H}/ran", "w").close()
+    connect("claude-code")
+    r = open(f"{H}/ran").read().split()
+    ok("后台重启、登录 shell 没答：还照上次记下的次序", "claude" in r and "late" not in r, r)
 
 
 def case_connect():
