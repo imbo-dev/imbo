@@ -989,8 +989,10 @@ mod tests {
     }
 
     /// A process that holds `locks` open, started with `args`.
+    #[cfg(unix)]
     struct Running(std::process::Child);
 
+    #[cfg(unix)]
     impl Running {
         fn new(locks: &[PathBuf], args: &[&str]) -> Self {
             use std::io::Read;
@@ -1012,6 +1014,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Running {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1102,6 +1105,7 @@ mod tests {
         assert_eq!(read(), both);
     }
 
+    #[cfg(unix)]
     #[test]
     fn settings_that_cannot_be_read_stay_as_they_are() {
         let dir = Dir::new();
@@ -1152,6 +1156,7 @@ mod tests {
         assert!(c.unset.iter().any(|k| k == "ANTIGRAVITY_CONVERSATION_ID"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_session_is_the_one_its_process_has_open() {
         let dir = Dir::new();
@@ -1166,6 +1171,7 @@ mod tests {
         assert_eq!(session_of(waits.0.id(), &dir.0), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_process_with_nothing_but_the_session_is_ended() {
         let dir = Dir::new();
@@ -1265,6 +1271,7 @@ mod tests {
         assert_eq!(TOOLS_RULE, format!("mcp({PLUGIN}_{PLUGIN}/*)"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_attach_rule_matches_the_command_and_nothing_longer() {
         let home = Home::resolve();

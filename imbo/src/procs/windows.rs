@@ -74,6 +74,9 @@ pub fn my_parent() -> u32 {
 /// 0 when the parent is gone. Windows keeps its number, and may have given it
 /// to a later process since.
 pub fn parent(pid: u32) -> Option<u32> {
+    if !alive(pid) {
+        return None;
+    }
     let of = basic(&look(pid)?)?.InheritedFromUniqueProcessId as u32;
     let is_it = began(of).is_some_and(|b| began(pid).is_some_and(|me| b <= me));
     Some(if is_it { of } else { 0 })

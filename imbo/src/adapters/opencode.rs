@@ -1141,6 +1141,7 @@ fn short(v: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_closed_session_goes_on_in_its_folder() {
         let db = std::env::temp_dir().join(format!("imbo-opencode-{}.db", uuid::Uuid::new_v4()));

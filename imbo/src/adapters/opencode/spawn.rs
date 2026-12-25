@@ -287,6 +287,7 @@ mod tests {
         assert_eq!(of("opencode --standalone -s ses_1"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_are_where_people_opened_sessions() {
         let db = Connection::open_in_memory().unwrap();

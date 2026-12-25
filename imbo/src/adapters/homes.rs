@@ -11,7 +11,7 @@ use imbo_proto::local::ToolHome;
 use serde_json::Value;
 
 use super::{Adapter, Change, Connected};
-use crate::paths::{Home, tilde, user_home};
+use crate::paths::{HOME_VAR, Home, tilde, user_home};
 
 /// How a tool keeps its settings in a folder.
 pub trait Homes: Send + Sync {
@@ -77,7 +77,7 @@ pub fn find(h: &dyn Homes, login: &[(String, String)]) -> Vec<Row> {
     // process is takes much longer to tell.
     let named = |pid: u32| {
         let dir = crate::procs::env(pid, h.var())?;
-        let theirs = crate::procs::env(pid, "HOME").map(PathBuf::from);
+        let theirs = crate::procs::env(pid, HOME_VAR).map(PathBuf::from);
         (theirs.as_ref() == Some(&user)).then(|| dir.into())
     };
     let running = crate::procs::pids().into_iter().filter_map(named).collect();
@@ -228,7 +228,7 @@ fn set_to(var: &str, text: &str, user: &Path) -> Vec<PathBuf> {
             Some(in_home) => format!("{user}{in_home}"),
             None => v,
         };
-        (v.starts_with('/') && !v.contains('$')).then(|| v.into())
+        (Path::new(&v).is_absolute() && !v.contains('$')).then(|| v.into())
     };
     text.match_indices(var)
         .filter_map(|(at, _)| value(&text[at + var.len()..]))
@@ -240,7 +240,7 @@ fn of_process(h: &dyn Homes, pid: u32) -> PathBuf {
     let set = |k| crate::procs::env(pid, k).filter(|v| !v.is_empty());
     set(h.var()).map_or_else(
         || {
-            set("HOME")
+            set(HOME_VAR)
                 .map_or_else(user_home, PathBuf::from)
                 .join(h.name())
         },
@@ -677,9 +677,13 @@ mod tests {
 
     #[test]
     fn a_startup_file_names_folders() {
+        let drive = if cfg!(windows) { "C:" } else { "" };
         let of = |text: &str| {
-            let all = set_to("CLAUDE_CONFIG_DIR", text, Path::new("/h/me")).into_iter();
-            all.map(|p| p.display().to_string()).collect::<Vec<_>>()
+            let text = text.replace("=/", &format!("={drive}/"));
+            let me = format!("{drive}/h/me");
+            let all = set_to("CLAUDE_CONFIG_DIR", &text, Path::new(&me)).into_iter();
+            all.map(|p| p.display().to_string().replace(drive, ""))
+                .collect::<Vec<_>>()
         };
         assert_eq!(of("alias w='CLAUDE_CONFIG_DIR=~/.w claude'"), ["/h/me/.w"]);
         assert_eq!(
@@ -805,7 +809,7 @@ mod tests {
         cut(&home, claude, std::slice::from_ref(&a), true);
         cut(&home, claude, &[b.clone(), a.clone()], true);
         cut(&home, cursor, &[], true);
-        let line = |d: &Path| format!("claude-code {}/settings.json\n", d.display());
+        let line = |d: &Path| format!("claude-code {}\n", d.join("settings.json").display());
         assert_eq!(read(), format!("{}{}cursor -\n", line(&b), line(&a)));
         cut(&home, claude, &[b], false);
         cut(&home, cursor, &[], false);

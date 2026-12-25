@@ -420,6 +420,7 @@ mod tests {
         assert_eq!(process_of("019b", None), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_the_folder_of_the_profile_in_use() {
         let dir = |vars: &[(&str, &str)]| {

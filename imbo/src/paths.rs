@@ -60,7 +60,7 @@ fn passwd_home() -> Option<PathBuf> {
 }
 
 /// Not `$HOME` on Windows: Git Bash sets it, to a place of its own at times.
-const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+pub const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
 pub fn user_home() -> PathBuf {
     std::env::var_os(HOME_VAR)

@@ -2344,8 +2344,8 @@ mod tests {
         let file = dir.join(".claude.json");
         let lock = dir.join(".claude.json.lock");
         let text = format!(
-            r#"{{"b":1.5,"a":[2],"projects":{{"{}":{{"lastCost":3,"hasTrustDialogAccepted":false}}}}}}"#,
-            app.display()
+            r#"{{"b":1.5,"a":[2],"projects":{{{}:{{"lastCost":3,"hasTrustDialogAccepted":false}}}}}}"#,
+            json!(app)
         );
         std::fs::write(&file, &text).unwrap();
         // Someone else writes to it a moment longer.

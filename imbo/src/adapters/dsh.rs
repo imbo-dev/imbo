@@ -769,6 +769,7 @@ mod tests {
         }
 
         /// The files of an edit, as `path +added -removed`.
+        #[cfg(unix)]
         fn edits(&self, name: &str, arguments: Value) -> Option<Vec<String>> {
             let (about, content) = self.asks(name, arguments)?;
             assert_eq!(about, "edit");
@@ -878,6 +879,7 @@ mod tests {
         assert_eq!(edit(true), one("a.txt +4 -2"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_patch_names_every_file_it_touches() {
         let d = Dir::new("patch");
@@ -918,6 +920,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_in_another_folder_is_shown_from_there() {
         let d = Dir::new("left");

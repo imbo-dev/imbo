@@ -667,16 +667,17 @@ mod tests {
 
     #[test]
     fn an_edit_lists_its_files_and_lines() {
+        let at = |p: &str| format!("{}{p}", if cfg!(windows) { "C:" } else { "" });
         let item = json!({ "changes": [
-            { "path": "/w/pay/a.rs", "kind": { "type": "add" }, "diff": "一\n二\n" },
-            { "path": "/w/pay/b.rs", "kind": { "type": "update", "move_path": null },
+            { "path": at("/w/pay/a.rs"), "kind": { "type": "add" }, "diff": "一\n二\n" },
+            { "path": at("/w/pay/b.rs"), "kind": { "type": "update", "move_path": null },
               "diff": "@@ -1,2 +1,3 @@\n 前\n-旧\n+新\n+--多\n" },
-            { "path": "/w/pay/c.rs", "kind": { "type": "delete" }, "diff": "x\n" },
-            { "path": "/w/pay/d.rs", "kind": { "type": "update", "move_path": "/w/other/d.rs" },
+            { "path": at("/w/pay/c.rs"), "kind": { "type": "delete" }, "diff": "x\n" },
+            { "path": at("/w/pay/d.rs"), "kind": { "type": "update", "move_path": at("/w/other/d.rs") },
               "diff": "@@ -1 +1 @@\n-1\n+2\n" },
         ] });
         let files = |p: Value| {
-            let (about, c) = edit_asked(&p, Some(&item), Path::new("/w/pay"))?;
+            let (about, c) = edit_asked(&p, Some(&item), Path::new(&at("/w/pay")))?;
             assert_eq!(about, "edit");
             let each = c.files.into_iter().map(|f| (f.path, f.added, f.removed));
             Some(each.collect::<Vec<_>>())
@@ -690,11 +691,11 @@ mod tests {
                 ("b.rs", 2, 1),
                 ("c.rs", 0, 1),
                 ("d.rs", 0, 0),
-                ("/w/other/d.rs", 1, 1),
+                (&*at("/w/other/d.rs"), 1, 1),
             ]
         );
-        assert_eq!(files(json!({ "grantRoot": "/w/pay" })), None);
-        assert!(edit_asked(&json!({}), None, Path::new("/w/pay")).is_none());
+        assert_eq!(files(json!({ "grantRoot": at("/w/pay") })), None);
+        assert!(edit_asked(&json!({}), None, Path::new(&at("/w/pay"))).is_none());
     }
 
     #[test]

@@ -452,7 +452,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let home = Home { dir };
         // Its server never answers.
-        let _daemon = socket::bind(&home.socket()).unwrap();
+        let mut daemon = socket::bind(&home.socket()).unwrap();
+        tokio::spawn(async move {
+            let mut callers = vec![];
+            while let Ok(s) = daemon.accept().await {
+                callers.push(s);
+            }
+        });
         let mut local = Local::until(Instant::now() + Duration::from_secs(20));
         local.home = home;
         let since = Instant::now();

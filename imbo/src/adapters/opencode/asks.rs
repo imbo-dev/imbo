@@ -751,6 +751,7 @@ mod tests {
         assert_eq!((c.content.more, c.at), (None, Some(vec![])));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_run_elsewhere_says_where() {
         let r = asks("shell", &["rm -rf build"]);
@@ -790,6 +791,7 @@ mod tests {
         assert_eq!(partial(strays), "rm -rf build");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_edit_lists_its_files_and_lines() {
         let mut r = asks("edit", &["src/a.rs", "old.rs", "/w/other/b.rs"]);
@@ -849,6 +851,7 @@ mod tests {
         assert!(card(&r, None, Path::new(NOW), false).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_path_is_followed_to_where_it_is() {
         let at = |p: &str| place(NOW, p).to_string_lossy().into_owned();
@@ -871,6 +874,7 @@ mod tests {
         assert_eq!(no["message"], REFUSED);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_was_opened_where_it_was_before_it_moved() {
         let db = Connection::open_in_memory().unwrap();

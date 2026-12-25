@@ -524,7 +524,12 @@ mod tests {
         let to = Path::new("/imbo-nowhere/p");
         let e = fetch(&format!("{url}/p"), to, &[Duration::ZERO; 3]).unwrap_err();
         let e = format!("{e:#}");
-        assert!(e.starts_with("write /imbo-nowhere/p: No such file"), "{e}");
+        // Windows says why in the person's language.
+        let why = if cfg!(windows) { "" } else { "No such file" };
+        assert!(
+            e.starts_with(&format!("write /imbo-nowhere/p: {why}")),
+            "{e}"
+        );
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 

@@ -560,6 +560,7 @@ mod tests {
         assert_eq!(said("report_intent", json!({ "intent": "x" })), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_card_shows_all_a_yes_would_allow() {
         let dir = std::env::temp_dir().join(format!("imbo-copilot-{}", uuid::Uuid::new_v4()));

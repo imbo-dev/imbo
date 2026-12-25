@@ -114,7 +114,7 @@ fn on_this_system(name: String) -> String {
         let n = upper.strip_prefix(d).map(|n| n.chars().collect::<Vec<_>>());
         matches!(n.as_deref(), Some(['1'..='9' | '¹' | '²' | '³']))
     };
-    if stem.is_empty()
+    if name.is_empty()
         || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*upper)
         || numbered("COM")
         || numbered("LPT")
@@ -416,16 +416,22 @@ mod tests {
 
     #[test]
     fn relative_and_missing_paths() {
+        let dir = std::env::temp_dir();
+        let gone = dir.join("imbo-nonexistent");
         assert!(
             check_file("notes.txt")
                 .unwrap_err()
                 .is(ErrorCode::InvalidRequest)
         );
         assert!(
-            check_file("/nonexistent/imbo-test")
+            check_file(&gone.to_string_lossy())
                 .unwrap_err()
                 .is(ErrorCode::FileUnreadable)
         );
-        assert!(check_file("/").unwrap_err().is(ErrorCode::FileUnreadable));
+        assert!(
+            check_file(&dir.to_string_lossy())
+                .unwrap_err()
+                .is(ErrorCode::FileUnreadable)
+        );
     }
 }

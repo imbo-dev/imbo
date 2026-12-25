@@ -356,7 +356,8 @@ mod tests {
         o.wake(&k).unwrap();
         o.woken(&k);
 
-        let mut ended = Command::new("true").spawn().unwrap();
+        let program = if cfg!(windows) { "whoami" } else { "true" };
+        let mut ended = Command::new(program).spawn().unwrap();
         o.window(&k, ticket).unwrap();
         o.take(ticket, ended.id());
         ended.wait().unwrap();
