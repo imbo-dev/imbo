@@ -123,6 +123,9 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
+On Windows, Imbo connects Claude Code and Codex so far. Sessions in the other
+tools still show up with their marks.
+
 If you keep a config folder per account for Claude Code or Codex, every one can
 connect: run `imbo setup --all-folders`, or pick them in the Mac app under
 Settings → Computers. Plain `imbo setup` connects only the folder your terminal
@@ -174,13 +177,18 @@ can start 50 jobs a day on imbo.dev.
 | --- | --- | --- |
 | Mac app | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple silicon, macOS 12 or later |
 | Command line | `curl -fsSL https://imbo.dev/install \| sh` | macOS and Linux, arm64 and x86_64 |
+| Command line, Windows preview | `irm https://imbo.dev/install.ps1 \| iex` in PowerShell | Windows, arm64 and x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
 | Android | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 or later |
 | Web | [app.imbo.dev](https://app.imbo.dev) | Any browser |
 
 Sign in everywhere with the same email. The Mac app brings the command line
-with it, so a Mac with the app needs nothing else. There's nothing for Windows
-yet.
+with it, so a Mac with the app needs nothing else.
+
+On Windows, Imbo is a preview: the command line, for Claude Code and Codex. We
+tried it in a Windows 11 virtual machine on an Arm chip. Not tried yet: Windows
+10, computers with an Intel or AMD chip, and WSL 2. If something breaks on yours,
+write to [support@imbo.dev](mailto:support@imbo.dev).
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="QR code for the Imbo TestFlight link"></a>
@@ -194,11 +202,12 @@ The install command puts `imbo` in `~/.local/bin` and runs `imbo setup`, which
 
 1. signs you in with a code sent to your email,
 2. starts a small background daemon (launchd on macOS, a systemd user service on
-   Linux), and
+   Linux, a scheduled task on Windows), and
 3. connects the tools you tick. It lists the settings it changes, and lets
    Imbo's own tools run without asking each time.
 
-Run `imbo setup` again whenever you want to connect another tool.
+Run `imbo setup` again whenever you want to connect another tool. On Windows the
+install command also adds `~/.local/bin` to your PATH.
 
 On a Linux server, run `sudo loginctl enable-linger $USER` once, and Imbo stays
 online after you log out of the server. Without it, Imbo goes offline about 10
@@ -311,7 +320,8 @@ new version once a day, and commands you run in a terminal then end with a
 one-line hint. The Mac app updates itself, and the command line along with it.
 Versions before 0.2.11 don't have `imbo update`: run the install command again.
 On Linux, updating from 0.2.36 or earlier stops halfway and asks for
-`imbo setup`: run it once.
+`imbo setup`: run it once. On Windows, the download follows the proxy set in
+Windows.
 
 ## Uninstall
 
@@ -320,7 +330,9 @@ imbo uninstall
 ```
 
 It disconnects every tool, stops the daemon and signs this computer out, then
-prints the command that deletes the program and `~/.imbo`. If you use the Mac app,
+prints the command that deletes the program and `~/.imbo`. On Windows, close your
+open sessions before running it: Windows won't delete a program that is running,
+and a session has `imbo.exe` running as its MCP server. If you use the Mac app,
 clear its messages first, in Settings → Account: what other accounts left on
 this Mac is under Messages, and yours go when you sign out with "Also delete the
 messages on this device" ticked. Your account stays; delete it in the app or on
@@ -381,6 +393,12 @@ Point computers at it as you install, or later with
 
 ```sh
 curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
+```
+
+On Windows:
+
+```powershell
+$env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev/install.ps1 | iex
 ```
 
 It stands alone: people on your server can't message people on imbo.dev. The

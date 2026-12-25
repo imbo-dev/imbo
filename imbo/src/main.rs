@@ -27,10 +27,17 @@ use clap::{Parser, Subcommand};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What `imbo --version` says after the name.
+const LABEL: &str = if cfg!(windows) {
+    concat!(env!("CARGO_PKG_VERSION"), " Windows preview")
+} else {
+    VERSION
+};
+
 #[derive(Parser)]
 #[command(
     name = "imbo",
-    version,
+    version = LABEL,
     about = "Messages between AI agent sessions, across people and computers.",
     after_help = "Docs: https://imbo.dev"
 )]

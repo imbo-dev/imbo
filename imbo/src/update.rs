@@ -270,12 +270,16 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
         .arg("--version")
         .output()
         .with_context(|| format!("run {}", bin.display()))?;
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .strip_prefix("imbo ")
-        .filter(|v| out.status.success() && parse(v).is_some())
+    version_in(&String::from_utf8_lossy(&out.stdout))
+        .filter(|_| out.status.success())
         .map(str::to_string)
         .with_context(|| format!("{} doesn't run on this computer", bin.display()))
+}
+
+/// The version in "imbo 0.2.11" or "imbo 0.2.11 Windows preview".
+fn version_in(said: &str) -> Option<&str> {
+    let version = said.trim().strip_prefix("imbo ")?.split(' ').next()?;
+    parse(version).map(|_| version)
 }
 
 /// What is being put in place of a program is next to it under this name.
@@ -415,6 +419,16 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_program_tells_its_version() {
+        assert_eq!(version_in("imbo 0.2.11\n"), Some("0.2.11"));
+        assert_eq!(version_in("imbo 2.1.0-alpha.1\n"), Some("2.1.0-alpha.1"));
+        let windows = "imbo 2.1.0 Windows preview\r\n";
+        assert_eq!(version_in(windows), Some("2.1.0"));
+        assert_eq!(version_in("imbo: command not found\n"), None);
+        assert_eq!(version_in("imbo Windows preview\n"), None);
+    }
 
     /// A place to download from that breaks every answer off after `most`
     /// bytes. Its address, and where each request for the package started.

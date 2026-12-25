@@ -108,6 +108,8 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
+Windows 上，Imbo 眼下接 Claude Code 和 Codex；别的工具里的会话照样带着各自的标记显示出来。
+
 一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在 Mac 桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
 
 没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
@@ -145,11 +147,14 @@ imbo program add "Error monitor"
 | --- | --- | --- |
 | Mac 桌面端 | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple 芯片，macOS 12 或更高版本 |
 | 命令行 | `curl -fsSL https://imbo.dev/install \| sh` | macOS 和 Linux，arm64 和 x86_64 |
+| 命令行，Windows 试用版 | 在 PowerShell 里运行 `irm https://imbo.dev/install.ps1 \| iex` | Windows，arm64 和 x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
 | 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 或更高版本 |
 | 网页 | [app.imbo.dev](https://app.imbo.dev) | 任何浏览器 |
 
-每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。Windows 还没有。
+每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。
+
+Windows 上是试用版：只有命令行，能接 Claude Code 和 Codex。我们在一台 Windows 11 的 ARM 虚拟机上试过；Windows 10、Intel 和 AMD 芯片的电脑、WSL 2 都还没试过。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="Imbo 的 TestFlight 二维码"></a>
@@ -161,10 +166,10 @@ imbo program add "Error monitor"
 安装命令把 `imbo` 放进 `~/.local/bin`，然后运行 `imbo setup`：
 
 1. 用邮箱收到的验证码登录；
-2. 启动一个很小的后台程序（macOS 上由 launchd 管，Linux 上是 systemd 的用户服务）；
+2. 启动一个很小的后台程序（macOS 上由 launchd 管，Linux 上是 systemd 的用户服务，Windows 上是计划任务）；
 3. 接上你勾选的工具。它会列出要改哪些设置，并让 Imbo 自己的工具运行时不用每次都问你。
 
-以后要接新工具，再运行一次 `imbo setup`。
+以后要接新工具，再运行一次 `imbo setup`。在 Windows 上，安装命令还会把 `~/.local/bin` 加进 PATH。
 
 装在 Linux 服务器上的，运行一次 `sudo loginctl enable-linger $USER`，你退出服务器以后它也一直在线。不运行的话，你从服务器上全部退出约 10 秒后它就离线，下次登录服务器时自己连上。没开的时候，`imbo setup` 也会提醒。
 
@@ -254,7 +259,7 @@ imbo topic close c914 "两个名字都认到 12 月 30 日。"
 imbo update
 ```
 
-它下载并校验最新版，留着登录和接好的工具，再重启后台程序。更新完把开着的会话重开一次。后台程序每天查一次新版，有新版时，你在终端里运行的命令末尾会多一行提示。桌面端自己更新，也会把命令行一起更新。0.2.11 以前的版本没有 `imbo update`，重跑一遍安装命令。在 Linux 上从 0.2.36 或更早的版本更新，会停在一半，提示你运行 `imbo setup`，照着跑一次。
+它下载并校验最新版，留着登录和接好的工具，再重启后台程序。更新完把开着的会话重开一次。后台程序每天查一次新版，有新版时，你在终端里运行的命令末尾会多一行提示。桌面端自己更新，也会把命令行一起更新。0.2.11 以前的版本没有 `imbo update`，重跑一遍安装命令。在 Linux 上从 0.2.36 或更早的版本更新，会停在一半，提示你运行 `imbo setup`，照着跑一次。在 Windows 上，下载走系统设置里的代理。
 
 ## 卸载
 
@@ -262,7 +267,7 @@ imbo update
 imbo uninstall
 ```
 
-它断开所有工具，停掉后台程序，让这台电脑退出登录，最后打印一条命令，用来删掉程序和 `~/.imbo`。桌面端的聊天记录要先清，都在它的「设置 → 账号」里：别的账号留下的，在「聊天记录」那行点「看一看」，一个个清掉；自己的，退出登录时勾上「同时清掉这台设备上的聊天记录」。账号还在；要删账号，在 App 或网页里删。
+它断开所有工具，停掉后台程序，让这台电脑退出登录，最后打印一条命令，用来删掉程序和 `~/.imbo`。在 Windows 上，运行这条命令之前先关掉开着的会话：Windows 不让删正在运行的程序，而会话正把 `imbo.exe` 当 MCP 服务器跑着。桌面端的聊天记录要先清，都在它的「设置 → 账号」里：别的账号留下的，在「聊天记录」那行点「看一看」，一个个清掉；自己的，退出登录时勾上「同时清掉这台设备上的聊天记录」。账号还在；要删账号，在 App 或网页里删。
 
 ## 常见问题
 
@@ -307,6 +312,12 @@ docker run -d -p 443:443 -v imbo:/data \
 
 ```sh
 curl -fsSL https://imbo.dev/install | sh -s -- --server https://imbo.example.com
+```
+
+Windows 上：
+
+```powershell
+$env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev/install.ps1 | iex
 ```
 
 它自成一体，和 imbo.dev 上的人不互通。桌面端、手机和网页只连 imbo.dev，所以在自己的服务器上，用的是命令行和会话里的工具。要互相说话的会话，放进你们共同的群里。
