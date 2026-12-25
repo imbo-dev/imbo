@@ -23,6 +23,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: sh -n install.sh
+      # The same check for PowerShell; Windows PowerShell reads a download as Latin-1.
+      - run: |
+          if LC_ALL=C grep -n '[^ -~]' install.ps1; then exit 1; fi
+          pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; [void][scriptblock]::Create((Get-Content -Raw install.ps1))'
 
   client:
     strategy:
@@ -32,13 +36,39 @@ jobs:
           - { os: macos-15, target: x86_64-apple-darwin, platform: macos-x86_64 }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64 }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-aarch64 }
+          - { os: ubuntu-24.04-arm, target: x86_64-pc-windows-gnullvm, platform: windows-x86_64, features: background, programs: imbo.exe imbo-background.exe }
+          - { os: ubuntu-24.04-arm, target: aarch64-pc-windows-gnullvm, platform: windows-aarch64, features: background, programs: imbo.exe imbo-background.exe }
+    env:
+      PROGRAMS: ${{ matrix.programs || 'imbo' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked -p imbo --target ${{ matrix.target }}
+      # Links the C library into the programs: they need no DLL that Windows doesn't have.
+      - name: llvm-mingw
+        if: contains(matrix.target, 'windows')
+        env:
+          TARGET: ${{ matrix.target }}
+          MINGW: llvm-mingw-20261215-ucrt-ubuntu-22.04-aarch64
+          SHA256: 8285046ceb5fb848bcdb8db2bdaef075725453b128ab339f8d4498140dd62eb5
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$MINGW.tar.xz"
+          echo "$SHA256  mingw.tar.xz" | sha256sum -c
+          tar -xJf mingw.tar.xz
+          echo "$RUNNER_TEMP/$MINGW/bin" >> "$GITHUB_PATH"
+          name=$(echo "$TARGET" | tr - _) tool=${TARGET%%-*}-w64-mingw32
+          big=$(echo "$name" | tr a-z A-Z)
+          {
+            echo "CARGO_TARGET_${big}_LINKER=$tool-clang"
+            echo "CARGO_TARGET_${big}_RUSTFLAGS=-C target-feature=+crt-static"
+            echo "CC_$name=$tool-clang"
+            echo "CXX_$name=$tool-clang++"
+            echo "AR_$name=llvm-ar"
+          } >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p imbo --features "${{ matrix.features }}" --target ${{ matrix.target }}
       - name: sign
         if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
@@ -54,8 +84,8 @@ jobs:
       - name: package
         run: |
           mkdir -p out stage
-          cp target/${{ matrix.target }}/release/imbo stage/imbo
-          tar -czf out/imbo-${{ matrix.platform }}.tar.gz -C stage imbo
+          for f in $PROGRAMS; do cp target/${{ matrix.target }}/release/$f stage/; done
+          tar -czf out/imbo-${{ matrix.platform }}.tar.gz -C stage $PROGRAMS
       - uses: actions/upload-artifact@v5
         with:
           name: client-${{ matrix.platform }}
@@ -93,7 +123,7 @@ jobs:
           merge-multiple: true
       - name: checksums
         run: |
-          cp install.sh art/install.sh
+          cp install.sh install.ps1 art/
           echo "${GITHUB_REF_NAME#v}" > art/version
           cd art && sha256sum imbo-*.tar.gz > checksums.txt && cat checksums.txt
       # The newest release has the Android app with android.json (mobile/scripts/android.sh puts them there) and the desktop
