@@ -10,13 +10,19 @@ repository.workspace = true
 # Checking a job's result against its JSON Schema, for the program that runs
 # on the computer; the server never looks at either.
 fit = ["dep:jsonschema"]
+# Reaching the daemon, for the programs on its computer.
+socket = ["dep:tokio", "dep:windows-sys"]
 
 [dependencies]
 chrono.workspace = true
 jsonschema = { version = "0.67", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, optional = true }
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
 
 [lints]
 workspace = true
