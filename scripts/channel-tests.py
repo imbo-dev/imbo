@@ -1394,7 +1394,7 @@ def seen():
     signed_in("carol")
     g, main = group("sn", "bob", "carol", "ned", admins=("bob",))
     s = do("POST", f"/v1/groups/{g}/sections", "alice", {"name": "quiet"})["section"]["id"]
-    # carol was picked and listens with a session of hers; dave is an
+    # carol was picked and listens with a session of hers; ned is an
     # ordinary member who wasn't.
     c = channel(g, "deal", "c1", viewers=[A["carol"]], section=s)
     m = said("alice", c, "the terms are these")
@@ -1466,7 +1466,7 @@ def seen():
     time.sleep(2.5)
     rang = [x for x in open(P.LOG, errors="replace").read()[was:].splitlines() if f"message_id={n} " in x and "push_logged" in x]
     ok("a notification of it goes only to those who can see it",
-       any(f"account_id={A['carol']} " in x for x in rang) and not any(f"account_id={A['dave']} " in x for x in rang), rang)
+       any(f"account_id={A['carol']} " in x for x in rang) and not any(f"account_id={A['ned']} " in x for x in rang), rang)
     was = os.path.getsize(P.LOG)
     sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all') ON CONFLICT DO NOTHING",
         A["alice"], A["ned"], A["ned"], A["alice"])
