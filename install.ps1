@@ -87,8 +87,16 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
     }
     $imbo = Join-Path $bin 'imbo.exe'
     # Smart App Control and some antivirus programs let no program run that
-    # they don't know.
-    try { $version = & $imbo --version } catch { throw "Windows didn't let $imbo run: $_" }
+    # they don't know. Smart App Control says 4551, or one of the others when it
+    # asked how well known the program is.
+    try { $version = & $imbo --version } catch {
+      $why = $_.Exception
+      while ($why -and $why -isnot [ComponentModel.Win32Exception]) { $why = $why.InnerException }
+      if ($why -and $why.NativeErrorCode -in 4551, 4556, 4557, 4558, 4559, 4580, 4581) {
+        throw "Smart App Control in Windows blocked imbo.exe. Downloading it again won't help."
+      }
+      throw "Windows didn't let $imbo run: $_"
+    }
     Ok "installed $imbo ($version)"
 
     # Read and written as it is: other entries may name variables.

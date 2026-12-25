@@ -184,7 +184,7 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
     stop_running(home);
     let Err(why) = made else {
         let _ = run("reg.exe", &["delete", RUN, "/v", &name, "/f"]);
-        start_daemon(home);
+        start(home)?;
         return Ok("Task Scheduler");
     };
     let _ = std::fs::remove_file(&file);
@@ -265,19 +265,24 @@ pub(super) fn spawn_apart(cmd: &mut Command) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// Start the daemon as it was set up, or else as a detached process. Errors
-/// are ignored; the caller retries the socket.
+/// Errors are ignored; the caller retries the socket.
 pub fn start_daemon(home: &Home) {
+    let _ = start(home);
+}
+
+/// Start the daemon as it was set up, or else as a detached process, which
+/// tells why it can't be started. The task doesn't.
+fn start(home: &Home) -> anyhow::Result<()> {
     if installed(home) && run("schtasks.exe", &["/Run", "/TN", &name(home)]).is_ok() {
         let since = std::time::Instant::now();
         while since.elapsed() < COMES_UP {
             if running(home).is_some() {
-                return;
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let _ = spawn_detached(home);
+    spawn_detached(home)
 }
 
 pub fn ends_at_logout() -> bool {

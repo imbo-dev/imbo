@@ -1,7 +1,7 @@
 //! Keeping `imbo daemon` running: a launchd agent on macOS, a systemd user
 //! service on Linux, or a detached process when neither is available.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
@@ -359,8 +359,21 @@ pub fn detach(home: &Home, mut cmd: Command) -> anyhow::Result<()> {
     for k in adapters::all().iter().flat_map(|a| a.env_session()) {
         cmd.env_remove(k);
     }
-    spawn_apart(&mut cmd)?;
-    Ok(())
+    spawn_apart(&mut cmd).map_err(|e| refused(e, Path::new(cmd.get_program())))
+}
+
+/// Why `program` didn't start. Smart App Control in Windows stops one that
+/// isn't signed and that it doesn't know, with 4551; the other codes come from
+/// asking how well known it is. The desktop app looks for the code at the end.
+pub fn refused(e: std::io::Error, program: &Path) -> anyhow::Error {
+    let said = match e.raw_os_error() {
+        Some(4551 | 4556..=4559 | 4580 | 4581) => format!(
+            "Smart App Control in Windows blocked {}. Downloading it again won't help",
+            program.file_name().unwrap_or_default().display()
+        ),
+        _ => format!("run {}", program.display()),
+    };
+    anyhow::Error::new(e).context(said)
 }
 
 /// In a session of its own.
@@ -397,4 +410,21 @@ pub fn start_daemon(home: &Home) {
         }
     }
     let _ = spawn_detached(home);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_program_tells_what_blocked_it() {
+        let why = |code| {
+            let e = std::io::Error::from_raw_os_error(code);
+            format!("{:#}", refused(e, Path::new("/bin/imbo.exe")))
+        };
+        let blocked = why(4551);
+        assert!(blocked.starts_with("Smart App Control in Windows blocked imbo.exe. "));
+        assert!(blocked.ends_with("(os error 4551)"), "{blocked}");
+        assert!(why(2).starts_with("run /bin/imbo.exe: "));
+    }
 }

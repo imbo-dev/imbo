@@ -18,7 +18,7 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 
 `imbo --version` 打印的是 `imbo <版本号> Windows preview`，一眼就看得出手里是哪一种。
 
-Windows 11 开着「智能应用控制」的话装不了：Windows 会拦下 `imbo.exe`，说「应用程序控制策略已阻止此文件」，没有放行的键。开没开，看 Windows 安全中心 › 应用和浏览器控制 › 智能应用控制设置。
+Windows 11 开着「智能应用控制」的话装不了：Windows 会拦下 `imbo.exe`，没有放行的键，安装命令停在 `Smart App Control in Windows blocked imbo.exe`。开没开，看 Windows 安全中心 › 应用和浏览器控制 › 智能应用控制设置。
 
 ## 能做什么
 

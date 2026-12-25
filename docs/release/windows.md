@@ -25,9 +25,9 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 glance which build you have.
 
 If Smart App Control is on in Windows 11, Imbo won't install: Windows blocks
-`imbo.exe`, saying "An Application Control policy has blocked this file", and has
-no button to let it through. To see whether it's on, open Windows Security › App
-& browser control › Smart App Control settings.
+`imbo.exe`, with no button to let it through, and the command stops at `Smart App
+Control in Windows blocked imbo.exe`. To see whether it's on, open Windows
+Security › App & browser control › Smart App Control settings.
 
 ## What works
 

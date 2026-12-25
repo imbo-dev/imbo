@@ -269,7 +269,7 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
     let out = Command::new(bin)
         .arg("--version")
         .output()
-        .with_context(|| format!("run {}", bin.display()))?;
+        .map_err(|e| crate::service::refused(e, bin))?;
     version_in(&String::from_utf8_lossy(&out.stdout))
         .filter(|_| out.status.success())
         .map(str::to_string)
