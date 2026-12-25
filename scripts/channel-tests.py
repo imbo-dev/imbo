@@ -169,6 +169,33 @@ def chat(who, c):
     return do("GET", f"/v1/conversations/{c}", who)["conversation"]
 
 
+def upload(who, name, raw):
+    """POST /v1/files from their App: (status, body)."""
+    import hashlib
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=40)
+    c.putrequest("POST", "/v1/files")
+    for k, v in {"content-type": "application/octet-stream", "content-length": str(len(raw)), "imbo-file-name": name,
+                 "imbo-file-sha256": hashlib.sha256(raw).hexdigest(), "imbo-api": "2",
+                 "authorization": f"Bearer {APP[who]}"}.items():
+        c.putheader(k, v)
+    c.endheaders()
+    c.send(raw)
+    r = c.getresponse()
+    out = r.status, json.loads(r.read() or b"{}")
+    c.close()
+    return out
+
+
+def fetch(who, file):
+    """GET /v1/files/<file>: (status, bytes)."""
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    c.request("GET", f"/v1/files/{file}", headers={"authorization": f"Bearer {APP[who]}", "imbo-api": "2"})
+    r = c.getresponse()
+    out = r.status, r.read()
+    c.close()
+    return out
+
+
 def page(who, c, q="", **k):
     return do("GET", f"/v1/conversations/{c}/messages{q}", who, **k)["messages"]
 
@@ -1354,7 +1381,242 @@ def passages():
     ok("what was left of those gone before is cleared, nothing else", kept(d, b) == [None, "the red folder"] and sql("SELECT count(*) FROM messages")[0][0] == n and shown(b)["text"] == "the red folder", kept(d, b))
 
 
-CASES = [channels, group_order, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions, passages]
+def listed(g, who):
+    return [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", who)["channels"]]
+
+
+def seen():
+    """A channel only some of the group can see (RULE-CHANNEL-SEEN-001):
+    to everyone else there is no such channel anywhere."""
+    # A case before this one deleted dave's account and may have signed
+    # carol out of her App.
+    people("ned")
+    signed_in("carol")
+    g, main = group("sn", "bob", "carol", "ned", admins=("bob",))
+    s = do("POST", f"/v1/groups/{g}/sections", "alice", {"name": "quiet"})["section"]["id"]
+    # carol was picked and listens with a session of hers; dave is an
+    # ordinary member who wasn't.
+    c = channel(g, "deal", "c1", viewers=[A["carol"]], section=s)
+    m = said("alice", c, "the terms are these")
+    ok("those picked have it, the owner and the admin by their role",
+       all(c in listed(g, w) for w in ("alice", "bob", "carol")), [listed(g, w) for w in ("alice", "bob", "carol")])
+    ok("nobody else does, nor the section it is alone in",
+       c not in listed(g, "ned") and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["sections"]] == []
+       and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "alice")["sections"]] == [s],
+       do("GET", f"/v1/groups/{g}/channels", "ned"))
+    ok("who can see it is told to those who can",
+       chat("carol", c).get("viewers") == [A["carol"]] and chat("alice", c).get("viewers") == [A["carol"]]
+       and chat("alice", main).get("viewers") is None, [chat("carol", c).get("viewers"), chat("alice", main).get("viewers")])
+    gone = [code(ask("GET", f"/v1/conversations/{c}", "ned")),
+            code(ask("GET", f"/v1/conversations/{c}/messages", "ned")),
+            code(ask("GET", f"/v1/messages/{m}", "ned")),
+            code(ask("POST", f"/v1/conversations/{c}/read", "ned", {"up_to": m})),
+            code(ask("POST", f"/v1/conversations/{c}/prefs", "ned", {"pinned": True})),
+            code(ask("PUT", f"/v1/messages/{m}/like", "ned")),
+            code(ask("GET", f"/v1/conversations/{c}/search?q=terms", "ned"))]
+    ok("to them it is no conversation at all", gone == [(404, "not-found")] * 7, gone)
+    ok("saying anything there says there is no such channel, though they are in the group",
+       code(say("ned", c, "hello")) == (404, "recipient-not-found"), say("ned", c, "hello"))
+    def looking(who):
+        for _ in range(5):
+            found = [x["id"] for x in do("GET", "/v1/search?q=terms", who)["messages"]["messages"]]
+            if found:
+                return found
+            time.sleep(1)
+        return []
+    mine = looking("carol")
+    ok("a search of everything finds it for them and not for us",
+       m in mine and do("GET", "/v1/search?q=terms", "ned")["messages"]["messages"] == [],
+       [mine, do("GET", "/v1/search?q=terms", "ned")["messages"]["messages"]])
+    ok("asking what is new leaves it out for them",
+       m in ids(do("GET", f"/v1/messages?after={m - 1}", "carol")["messages"])
+       and m not in ids(do("GET", f"/v1/messages?after={m - 1}", "ned")["messages"]),
+       do("GET", f"/v1/messages?after={m - 1}", "ned")["messages"])
+    ok("a session listening in it is not among the group's sessions for them",
+       S["c1"][0] in [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "carol")["sessions"]]
+       and S["c1"][0] not in [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["sessions"]],
+       do("GET", f"/v1/groups/{g}/channels", "ned")["sessions"])
+    link = do("POST", f"/v1/groups/{g}/links", "alice")["link"]["code"]
+    ok("nor counted on the page the link opens",
+       until(lambda: sql("SELECT online FROM agents WHERE id = %s", S["c1"][0])[0][0], 15)
+       and do("GET", f"/v1/links/{link}", "eve")["sessions_online"] == 0, do("GET", f"/v1/links/{link}", "eve"))
+    # A topic of it is as hidden as the channel.
+    t = topic("carol", m, "the clause", "about it")[1]["conversation"]["id"]
+    ok("a topic in it is hidden with it",
+       t in [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "carol")["topics"]]
+       and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["topics"]] == []
+       and code(ask("GET", f"/v1/conversations/{t}", "ned")) == (404, "not-found")
+       and sql("SELECT limited FROM conversations WHERE id = %s", t)[0][0],
+       [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["topics"]])
+    ok("and only those who can see it come into that topic",
+       code(ask("POST", f"/v1/conversations/{t}/pull", "carol", {"accounts": [A["ned"]]})) == (409, "not-in-group")
+       and ask("POST", f"/v1/conversations/{t}/pull", "carol", {"accounts": [A["bob"]]})[0] == 200,
+       ask("POST", f"/v1/conversations/{t}/pull", "carol", {"accounts": [A["ned"]]}))
+    # Notifications: both ask for every message, only one can get them.
+    for w in ("carol", "ned"):
+        do("PUT", "/v1/app/push", w, {"push_token": f"ExponentPushToken[sn-{w}]"})
+        sql("INSERT INTO conversation_prefs (account_id, conversation_id, notify, muted) VALUES (%s, %s, 'all', false) "
+            "ON CONFLICT (account_id, conversation_id) DO UPDATE SET notify = 'all', muted = false", A[w], c)
+    was = os.path.getsize(P.LOG)
+    n = said("alice", c, "ring for it")
+    time.sleep(2.5)
+    rang = [x for x in open(P.LOG, errors="replace").read()[was:].splitlines() if f"message_id={n} " in x and "push_logged" in x]
+    ok("a notification of it goes only to those who can see it",
+       any(f"account_id={A['carol']} " in x for x in rang) and not any(f"account_id={A['dave']} " in x for x in rang), rang)
+    was = os.path.getsize(P.LOG)
+    sql("INSERT INTO contacts (account_id, peer_id, share) VALUES (%s, %s, 'all'), (%s, %s, 'all') ON CONFLICT DO NOTHING",
+        A["alice"], A["ned"], A["ned"], A["alice"])
+    direct = said("alice", str(A["ned"]), "a word with you")
+    time.sleep(2.5)
+    badge = [x for x in open(P.LOG, errors="replace").read()[was:].splitlines() if f"message_id={direct} " in x and "push_logged" in x]
+    ok("and what it has unread is not on their App's icon",
+       any('"badge":1' in x for x in badge), badge)
+    # A file sent there, fetched by its bytes.
+    raw = b"the signed copy"
+    f = upload("alice", "deal.pdf", raw)[1]["file"]["id"]
+    said("alice", c, "", files=[f])
+    ok("a file sent there is theirs to fetch and not anyone else's",
+       fetch("carol", f)[:2] == (200, raw) and fetch("ned", f)[0] == 404 and fetch("bob", f)[0] == 200,
+       [fetch("carol", f)[0], fetch("ned", f)[0], fetch("bob", f)[0]])
+    # What may be set, and by whom.
+    bad = [code(ask("PATCH", f"/v1/channels/{main}", "alice", {"viewers": [A["carol"]]})),
+           code(ask("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["eve"]]})),
+           code(ask("PATCH", f"/v1/channels/{c}", "carol", {"viewers": [A["carol"], A["ned"]]})),
+           code(ask("PATCH", f"/v1/channels/{c}", "carol", {"viewers": None}, actor="c1"))]
+    ok("the main channel is for everyone, only members can be picked, and only those who manage it pick",
+       bad == [(409, "main-channel"), (409, "not-in-group"), (403, "not-owner"), (403, "forbidden")], bad)
+    ok("nobody outside is in the list", ask("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["eve"]]})[1]["accounts"] == [A["eve"]],
+       ask("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["eve"]]})[1])
+    # Nobody picked at all: the owner and the admins, and no one else.
+    none = channel(g, "between us", viewers=[])
+    ok("a list of nobody leaves it to the owner and the admins",
+       none in listed(g, "alice") and none in listed(g, "bob") and none not in listed(g, "carol")
+       and chat("alice", none)["viewers"] == [], [listed(g, "bob"), listed(g, "carol")])
+    for w in ("carol", "ned"):
+        do("DELETE", "/v1/app/push", w)
+
+
+def seen_changes():
+    """Being given a channel, losing it again, and the channel changing from
+    one a few people see to one the whole group does."""
+    people("oma", "pip")
+    signed_in("bob", "carol")
+    g, main = group("sg", "bob", "carol", "oma", admins=("bob",))
+    c = channel(g, "deal", "c1", viewers=[A["carol"]])
+    old = said("alice", c, "said before anyone else could see it")
+    mark = sql("SELECT max(id) FROM messages")[0][0]
+    # ---- someone is given it
+    do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["carol"], A["oma"]]})
+    news = do("GET", f"/v1/messages?after={mark}", "oma")
+    ok("whoever is given it reads what was said before, and it counts as nothing missed",
+       ids(page("oma", c)) == [old] and chat("oma", c)["unread"] == 0 and chat("oma", c)["marked_unread"],
+       [ids(page("oma", c)), chat("oma", c)["unread"], chat("oma", c)["marked_unread"]])
+    ok("their devices are told to fetch it from the start",
+       [(v["conversation"], v["visible"]) for v in news["visibility"]] == [(c, True)]
+       and news["visibility"][0]["before"] > old, news["visibility"])
+    ok("and the channel says they came in",
+       [(x["event"]["kind"], x["event"].get("seen"), [a["account"] for a in x["event"]["accounts"]])
+        for x in page("carol", c, "?limit=100") if x.get("event") and x["event"].get("seen")]
+       == [("pulled", "added", [A["oma"]])], [x.get("event") for x in page("carol", c, "?limit=100")])
+    # ---- and loses it again
+    mark = sql("SELECT max(id) FROM messages")[0][0]
+    held = said("alice", c, "while a session is listening")
+    do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["oma"]]})
+    ok("her session stops listening and what hadn't reached it is taken back",
+       sql("SELECT count(*) FROM conversation_sessions WHERE conversation_id = %s", c)[0][0] == 0
+       and sql("SELECT state, cancel_reason FROM deliveries WHERE message_id = %s", held) == [("canceled", "channel_unseen")],
+       sql("SELECT state, cancel_reason FROM deliveries WHERE message_id = %s", held))
+    shut = [code(ask("GET", f"/v1/conversations/{c}", "carol")),
+            code(say("carol", c, "still here?")),
+            code(say("carol", c, "from the session", actor="c1"))]
+    ok("to her it is gone, her session with her",
+       shut == [(404, "not-found")] + [(404, "recipient-not-found")] * 2, shut)
+    hers = do("GET", f"/v1/messages?after={mark}", "carol")
+    ok("her devices are told to drop what they keep of it",
+       [(v["conversation"], v["visible"]) for v in hers["visibility"]] == [(c, False)]
+       and not [x for x in hers["messages"] if x["conversation"]["id"] == c], hers["visibility"])
+    ok("the rest of the channel is told she can't see it, and she isn't",
+       [(x["event"]["kind"], x["event"].get("seen"), [a["account"] for a in x["event"]["accounts"]])
+        for x in page("oma", c, "?limit=100") if x.get("event") and x["event"].get("seen")][-1]
+       == ("unseen", "dropped", [A["carol"]]), [x.get("event") for x in page("oma", c, "?limit=100")])
+    ok("what her session got there is no longer in its inbox",
+       not [i for i in do("GET", "/v1/inbox?all=true", "carol", actor="c1")["items"] if i["message"]["conversation"]["id"] == c],
+       do("GET", "/v1/inbox?all=true", "carol", actor="c1")["items"][:2])
+    # ---- the whole group again
+    mark = sql("SELECT max(id) FROM messages")[0][0]
+    do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": None})
+    back = do("GET", f"/v1/messages?after={mark}", "carol")
+    ok("given to the whole group, everyone reads what was said before it was",
+       ids(page("carol", c)) == [old, held] and chat("carol", c)["unread"] == 0
+       and c in listed(g, "carol") and chat("carol", c).get("viewers") is None,
+       [ids(page("carol", c)), chat("carol", c)["unread"]])
+    ok("and their devices fetch it from the start",
+       [(v["conversation"], v["visible"]) for v in back["visibility"]] == [(c, True)], back["visibility"])
+    ok("the channel says so once, naming those who can see it now",
+       [(x["event"]["kind"], x["event"].get("seen"), sorted(a["account"] for a in x["event"]["accounts"]))
+        for x in page("oma", c, "?limit=100") if x.get("event") and x["event"].get("seen")][-1]
+       == ("pulled", "shared", sorted([A["carol"]])), [x.get("event") for x in page("oma", c, "?limit=100")])
+    # ---- and back to a few
+    do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["carol"]]})
+    ok("set to a few again, it says that too and dave loses it",
+       [(x["event"]["kind"], x["event"].get("seen"), [a["account"] for a in x["event"]["accounts"]])
+        for x in page("carol", c, "?limit=100") if x.get("event") and x["event"].get("seen")][-1]
+       == ("unseen", "limited", [A["oma"]]) and c not in listed(g, "oma"),
+       [x.get("event") for x in page("carol", c, "?limit=100")][-1:])
+    # ---- the role that gave sight of it goes
+    ok("an admin sees it without being picked", c in listed(g, "bob"))
+    mark = sql("SELECT max(id) FROM messages")[0][0]
+    do("DELETE", f"/v1/groups/{g}/admins/{A['bob']}", "alice")
+    his = do("GET", f"/v1/messages?after={mark}", "bob")
+    ok("no longer an admin, he goes by the list like everyone else",
+       c not in listed(g, "bob") and code(ask("GET", f"/v1/conversations/{c}", "bob")) == (404, "not-found")
+       and [(v["conversation"], v["visible"]) for v in his["visibility"]] == [(c, False)],
+       [listed(g, "bob"), his["visibility"]])
+    mark = sql("SELECT max(id) FROM messages")[0][0]
+    do("PUT", f"/v1/groups/{g}/admins/{A['bob']}", "alice")
+    ok("made an admin again, he has it back and fetches it from the start",
+       c in listed(g, "bob")
+       and [(v["conversation"], v["visible"]) for v in do("GET", f"/v1/messages?after={mark}", "bob")["visibility"]] == [(c, True)],
+       do("GET", f"/v1/messages?after={mark}", "bob")["visibility"])
+    # ---- handing the group on
+    do("PUT", f"/v1/groups/{g}/owner", "alice", {"account_id": A["carol"]})
+    ok("the owner who hands it on keeps the channels their role gave them",
+       sorted(x[0] for x in sql("SELECT account_id FROM channel_viewers WHERE conversation_id = %s", c))
+       == sorted([A["alice"], A["carol"]]) and c in listed(g, "alice"),
+       sql("SELECT account_id FROM channel_viewers WHERE conversation_id = %s", c))
+    # ---- coming into the group and going out of it
+    sql("INSERT INTO group_members (group_id, account_id) VALUES (%s, %s)", g, A["pip"])
+    ok("whoever joins sees only the channels the whole group does",
+       listed(g, "pip") == [main], listed(g, "pip"))
+    do("DELETE", f"/v1/groups/{g}/members/{A['alice']}", "carol")
+    ok("and leaving takes them out of every list",
+       sql("SELECT count(*) FROM channel_viewers WHERE conversation_id = %s AND account_id = %s", c, A["alice"])[0][0] == 0)
+
+
+def seen_at_once():
+    """A message on its way while whoever it is for loses sight of the
+    channel: the two cross under the group's lock (DESIGN §16)."""
+    signed_in("bob", "carol")
+    g, main = group("so", "bob", "carol")
+    c = channel(g, "deal", "b1", "c1", viewers=[A["bob"], A["carol"]])
+    said("alice", c, "first")
+    for i in range(6):
+        was = sql("SELECT max(id) FROM messages")[0][0]
+        (sent, set_to), _ = together(lambda: say("alice", c, f"crossing {i}"),
+                                     lambda: ask("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["bob"]]}))
+        ok(f"#{i} both went through", sent[0] == 201 and set_to[0] == 200, [sent[0], set_to[0]])
+        m = sent[1]["message_id"]
+        got = sql("SELECT a.title, d.state FROM deliveries d JOIN agents a ON a.id = d.agent_id WHERE d.message_id = %s", m)
+        ok(f"#{i} it reached her session only as something taken back",
+           all(state == "canceled" for title, state in got if title == "c1"), got)
+        ok(f"#{i} and she can't read it", code(ask("GET", f"/v1/messages/{m}", "carol")) == (404, "not-found")
+           and sql("SELECT count(*) FROM conversation_sessions WHERE conversation_id = %s", c)[0][0] == 1,
+           [ask("GET", f"/v1/messages/{m}", "carol")[0], m > was])
+        do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["bob"], A["carol"]]})
+        do("PUT", f"/v1/conversations/{c}/sessions/{S['c1'][0]}", "carol")
+
+
+CASES = [channels, group_order, listening, unread, rings, topics, at_once, resends, session_view, tools, temps, mentions, unseen, links, pictures, projects, news, reading, old_clients, leaving, revoking, ending, unreadable, endings, deletions, passages, seen, seen_changes, seen_at_once]
 
 
 def main():

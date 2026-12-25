@@ -325,7 +325,8 @@ async fn readable(st: &St, raw: &str, account: i32) -> ApiResult<Readable> {
          SELECT f.name, f.size, f.sha256, f.state, f.cover_width IS NOT NULL FROM files f
          WHERE f.id = $1 AND (f.account_id = $2 OR EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-           WHERE (m.id = f.message_id OR m.forward_id IN (SELECT id FROM cards)) AND (
+           WHERE (m.id = f.message_id OR m.forward_id IN (SELECT id FROM cards))
+             AND (NOT cv.limited OR imbo_reads(cv, $2)) AND (
              m.from_account = $2 OR imbo_reads(cv, $2)
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2))))",
     )

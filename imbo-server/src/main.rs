@@ -30,6 +30,7 @@ mod quiet;
 mod rooms;
 mod routes;
 mod safety;
+mod seen;
 mod share;
 mod spawn;
 mod state;

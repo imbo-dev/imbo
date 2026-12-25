@@ -11,7 +11,7 @@ use imbo_proto::ErrorCode;
 use imbo_proto::api::{
     ChatResponse, ChatsResponse, ConversationItem, ConversationLikes, ConversationPrefs,
     ConversationsResponse, DeletedAccount, FileView, LastMessage, MessageLikes, MessageView,
-    MessagesPage, NewMessages, Profile, ReadResponse,
+    MessagesPage, NewMessages, Profile, ReadResponse, SeenChange,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -220,7 +220,13 @@ enum Of {
         events: bool,
     },
     /// Sent by or delivered to a session; `channels`: in any conversation.
-    Session { id: Uuid, channels: bool },
+    /// `viewer` owns it: a limited channel they lost sight of is gone from
+    /// here too (RULE-CHANNEL-SEEN-005).
+    Session {
+        id: Uuid,
+        channels: bool,
+        viewer: i32,
+    },
 }
 
 /// Ids of one page, oldest first, each with whether it is something that
@@ -266,9 +272,14 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
                 .fetch_all(&st.db)
                 .await?
         }
-        Of::Session { id, channels } => {
-            const SEEN: &str = "($5 OR EXISTS (SELECT 1 FROM conversations c
-                                WHERE c.id = m.conversation_id AND c.kind IN ('direct', 'group')))";
+        Of::Session {
+            id,
+            channels,
+            viewer,
+        } => {
+            const SEEN: &str = "EXISTS (SELECT 1 FROM conversations c
+                                WHERE c.id = m.conversation_id AND ($5 OR c.kind IN ('direct', 'group'))
+                                  AND (NOT c.limited OR imbo_reads(c, $6)))";
             let sql = format!(
                 "SELECT id, false FROM (
                    (SELECT m.id FROM messages m
@@ -286,6 +297,7 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
                 .bind(after)
                 .bind(limit + 1)
                 .bind(channels)
+                .bind(viewer)
                 .fetch_all(&st.db)
                 .await?
         }
@@ -421,7 +433,8 @@ pub async fn new_messages(
             sqlx::query_as(
                 "WITH mine AS MATERIALIZED (
                    SELECT id, kind, last_id FROM conversations
-                   WHERE ($4 OR kind = 'group') AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
+                   WHERE ($4 OR kind = 'group') AND (NOT limited OR imbo_reads(conversations, $1))
+                     AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
                    UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_lo = $1
                    UNION ALL SELECT id, kind, last_id FROM conversations WHERE account_hi = $1 AND account_lo <> $1
                    UNION ALL SELECT c.id, c.kind, c.last_id FROM channel_people p JOIN conversations c ON c.id = p.conversation_id
@@ -476,7 +489,8 @@ pub async fn new_messages(
                 "SELECT greatest(
                    (SELECT id FROM messages WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
                    (SELECT id FROM channel_events WHERE created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
-                   (SELECT id FROM account_deletions WHERE account_id = $1 AND created_at < {SETTLED} ORDER BY id DESC LIMIT 1), 0)"
+                   (SELECT id FROM account_deletions WHERE account_id = $1 AND created_at < {SETTLED} ORDER BY id DESC LIMIT 1),
+                   (SELECT id FROM channel_visibility WHERE account_id = $1 AND created_at < {SETTLED} ORDER BY id DESC LIMIT 1), 0)"
             );
             sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(c.account_id)
@@ -493,6 +507,19 @@ pub async fn new_messages(
     .bind(q.after)
     .fetch_all(&st.db)
     .await?;
+    // A channel given or taken away stands for its topics too, which the
+    // client keeps as conversations of their own.
+    let seen: Vec<(i64, i64, bool)> = sqlx::query_as(
+        "SELECT w.id, v.id, v.visible FROM channel_visibility v
+         CROSS JOIN LATERAL (
+           SELECT v.conversation_id AS id
+           UNION ALL SELECT c.id FROM conversations c WHERE c.channel_id = v.conversation_id) w
+         WHERE v.account_id = $1 AND v.id > $2 ORDER BY v.id, w.id",
+    )
+    .bind(c.account_id)
+    .bind(q.after)
+    .fetch_all(&st.db)
+    .await?;
     let deleted = deleted.into_iter();
     Ok(Json(NewMessages {
         messages,
@@ -500,6 +527,14 @@ pub async fn new_messages(
         more,
         deleted_accounts: deleted
             .map(|(account, before)| DeletedAccount { account, before })
+            .collect(),
+        visibility: seen
+            .into_iter()
+            .map(|(conversation, before, visible)| SeenChange {
+                conversation,
+                before,
+                visible,
+            })
             .collect(),
     }))
 }
@@ -512,7 +547,8 @@ async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult
     let mut found: Vec<(i64, bool)> = sqlx::query_as(
         "WITH mine AS MATERIALIZED (
            SELECT id, kind FROM conversations
-           WHERE ($4 OR kind = 'group') AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
+           WHERE ($4 OR kind = 'group') AND (NOT limited OR imbo_reads(conversations, $1))
+             AND in_group IN (SELECT group_id FROM group_members WHERE account_id = $1)
            UNION ALL SELECT id, kind FROM conversations WHERE account_lo = $1
            UNION ALL SELECT id, kind FROM conversations WHERE account_hi = $1 AND account_lo <> $1
            UNION ALL SELECT c.id, c.kind FROM channel_people p JOIN conversations c ON c.id = p.conversation_id
@@ -559,6 +595,7 @@ async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult
         next: found.last().map_or(before, |(id, _)| *id),
         more,
         deleted_accounts: vec![],
+        visibility: vec![],
     })
 }
 
@@ -770,6 +807,7 @@ pub async fn agent_messages(
         return Err(not_found());
     }
     let of = Of::Session {
+        viewer: c.account_id,
         id: agent,
         channels: c.channels,
     };

@@ -92,7 +92,8 @@ pub async fn copy(
         .with("limit", MAX_FORWARD_CHARS));
     }
     let card: i64 = sqlx::query_scalar(
-        "INSERT INTO forwards (account_id, kind, group_name, channel_name, title, opened_by, people, sessions)
+        "INSERT INTO forwards (account_id, kind, group_name, channel_name, title, opened_by, people, sessions,
+                               conversation_id)
          SELECT $1,
                 CASE WHEN c.kind = 'group' THEN 'channel'
                      WHEN c.kind = 'direct' AND c.account_lo = c.account_hi THEN 'session'
@@ -106,7 +107,8 @@ pub async fn copy(
                   SELECT coalesce(a.custom_title, a.title) FROM messages m
                   JOIN agents a ON a.id IN (m.from_agent_id, m.to_agent_id) AND a.tool <> 'terminal'
                   WHERE m.id = ANY($3) GROUP BY a.id ORDER BY min(m.id), a.id)
-                ELSE '{}' END
+                ELSE '{}' END,
+                c.id
          FROM conversations c LEFT JOIN chat_groups g ON g.id = c.in_group
          LEFT JOIN conversations p ON p.id = c.channel_id
          WHERE c.id = $2 RETURNING id",
@@ -274,14 +276,25 @@ pub async fn cards(
         Part::Shown => (SHOWN, SHOWN_CHARS),
         Part::All(chars) => (i16::MAX, chars as i32),
     };
+    // What a limited channel is called is not for someone who can't see it
+    // (RULE-CHANNEL-SEEN-004): the card says which group it is from and no
+    // more. Cards from before 0045 know no conversation and stay as they
+    // were.
     let rows: Vec<CardRow> = sqlx::query_as(
-        "SELECT f.id, f.kind, f.group_name, f.channel_name, f.title, f.sessions,
+        "SELECT f.id, f.kind, f.group_name, f.sessions,
+                CASE WHEN h.hidden THEN NULL ELSE f.channel_name END AS channel_name,
+                CASE WHEN h.hidden THEN NULL ELSE f.title END AS title,
                 array(SELECT a.name FROM unnest(f.people) WITH ORDINALITY AS p (id, n)
                       JOIN accounts a ON a.id = p.id ORDER BY p.n) AS people,
                 (SELECT count(*) FROM forward_items i WHERE i.forward_id = f.id) AS count
-         FROM forwards f WHERE f.id = ANY($1)",
+         FROM forwards f
+         CROSS JOIN LATERAL (
+           SELECT EXISTS (SELECT 1 FROM conversations cv
+                          WHERE cv.id = f.conversation_id AND cv.limited AND NOT imbo_reads(cv, $2)) AS hidden) h
+         WHERE f.id = ANY($1)",
     )
     .bind(ids)
+    .bind(viewer)
     .fetch_all(&mut *db)
     .await?;
     // Before the items: those of someone who goes in between are left out of

@@ -152,6 +152,9 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
            UNION ALL
            SELECT gm.account_id FROM group_members gm
            WHERE cv.kind IN ('group', 'channel') AND gm.group_id = cv.in_group
+             AND (NOT cv.limited OR gm.role IN ('owner', 'admin')
+                  OR EXISTS (SELECT 1 FROM channel_viewers v
+                             WHERE v.conversation_id = cv.id AND v.account_id = gm.account_id))
            UNION ALL
            SELECT p.account_id FROM channel_people p
            WHERE cv.kind IN ('topic', 'temp') AND p.conversation_id = cv.id) r
@@ -282,7 +285,8 @@ async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
                LEFT JOIN conversations up ON up.id = g.channel_id
                LEFT JOIN group_prefs gp ON gp.group_id = gm.group_id AND gp.account_id = $1
                WHERE gm.account_id = $1 AND g.archived_at IS NULL AND g.closed_at IS NULL
-                 AND up.archived_at IS NULL AND NOT coalesce(gp.muted, false))
+                 AND up.archived_at IS NULL AND NOT coalesce(gp.muted, false)
+                 AND (NOT g.limited OR imbo_reads(g, $1)))
              AND (c.last_id > coalesce(cp.read_up_to, 0) OR c.kind IN ('direct', 'group'))
          ), waiting AS ({WAITING}), wants AS (
            SELECT m.from_agent_id AS id FROM deliveries d JOIN messages m ON m.id = d.message_id

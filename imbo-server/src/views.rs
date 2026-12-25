@@ -548,6 +548,7 @@ struct EventRow {
     by_avatar: Option<i16>,
     accounts: Vec<i32>,
     agents: Vec<Uuid>,
+    seen: Option<String>,
     conversation_id: i64,
     conversation_kind: String,
     group_id: Option<i32>,
@@ -567,6 +568,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
         "SELECT e.id, e.kind, e.created_at, e.by_account, a.name AS by_name, e.by_agent,
                 ag.short_id AS by_short_id, coalesce(ag.custom_title, ag.title) AS by_title, ag.tool AS by_tool,
                 ag.avatar AS by_avatar, e.accounts, e.agents,
+                e.seen,
                 c.id AS conversation_id, c.kind AS conversation_kind, c.in_group AS group_id, g.name AS group_name,
                 c.name AS room_name, c.channel_id, c.title AS room_title
          FROM channel_events e JOIN conversations c ON c.id = e.conversation_id
@@ -685,6 +687,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                         })
                         .collect(),
                     group: None,
+                    seen: r.seen,
                 }),
             }
         })

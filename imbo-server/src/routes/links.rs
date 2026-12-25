@@ -227,7 +227,8 @@ pub async fn preview(
                 (SELECT count(DISTINCT s.agent_id)
                  FROM conversation_sessions s JOIN conversations c ON c.id = s.conversation_id
                  JOIN agents o ON o.id = s.agent_id
-                 WHERE c.in_group = g.id AND c.kind IN ('group', 'channel') AND o.online) AS sessions_online,
+                 WHERE c.in_group = g.id AND c.kind IN ('group', 'channel') AND NOT c.limited
+                   AND o.online) AS sessions_online,
                 a.id AS by_id, a.name AS by_name, a.avatar_id AS by_avatar, l.expires_at,
                 l.revoked_at IS NOT NULL OR g.dissolved_at IS NOT NULL AS revoked,
                 CASE WHEN a.banned_at IS NULL THEN l.note END AS note

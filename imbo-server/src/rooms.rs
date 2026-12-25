@@ -35,6 +35,9 @@ pub struct Room {
     pub title: Option<String>,
     /// It, or the channel its topic hangs in.
     pub archived: bool,
+    /// Only the people picked see it, the owner and the admins apart; a
+    /// topic carries what its channel has (migration 0045).
+    pub limited: bool,
     pub closed: bool,
     pub opened_by: Option<i32>,
     /// The group's main channel, whose number is the group's lock.
@@ -101,7 +104,7 @@ impl Room {
 
 /// A room `$2` reads now.
 const FIND: &str = "SELECT c.id, c.kind, c.in_group AS group_id, g.name AS group_name, c.name, c.channel_id, c.title,
-       c.archived_at IS NOT NULL OR up.archived_at IS NOT NULL AS archived,
+       c.archived_at IS NOT NULL OR up.archived_at IS NOT NULL AS archived, c.limited,
        c.closed_at IS NOT NULL AS closed, c.opened_by, main.id AS main_id
 FROM conversations c
 LEFT JOIN chat_groups g ON g.id = c.in_group
@@ -202,6 +205,35 @@ pub async fn happened(
     .await
 }
 
+/// The same about who can see a channel: `pulled` gives sight of it, so
+/// that a client of 2.0 fetches it from the start, `unseen` takes it away
+/// (migration 0045). Whoever lost it is told nothing: they no longer read
+/// the channel this is in.
+pub async fn happened_seen(
+    tx: &mut PgConnection,
+    conversation: i64,
+    c: &Caller,
+    accounts: &[i32],
+    how: &str,
+) -> Result<i64, sqlx::Error> {
+    let kind = match how {
+        "added" | "shared" => "pulled",
+        _ => "unseen",
+    };
+    sqlx::query_scalar(
+        "INSERT INTO channel_events (conversation_id, kind, by_account, by_agent, accounts, seen)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    )
+    .bind(conversation)
+    .bind(kind)
+    .bind(c.account_id)
+    .bind(c.actor.as_ref().map(|a| a.id))
+    .bind(accounts)
+    .bind(how)
+    .fetch_one(tx)
+    .await
+}
+
 /// The same in a group's main channel: who joined, left or was removed.
 pub async fn happened_in_group(
     tx: &mut PgConnection,
@@ -245,6 +277,7 @@ struct ChatRow {
     about: Option<String>,
     section_id: Option<i64>,
     archived: bool,
+    limited: bool,
     channel_id: Option<i64>,
     title: Option<String>,
     root_id: Option<i64>,
@@ -350,7 +383,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
             "c.pinned DESC, last_id DESC NULLS LAST",
         ),
         Which::Group(_) => (
-            "WHERE c.in_group = $3 AND c.closed_at IS NULL
+            "WHERE c.in_group = $3 AND c.closed_at IS NULL AND (NOT c.limited OR imbo_reads(c, $1))
                AND (c.channel_id IS NULL
                     OR EXISTS (SELECT 1 FROM conversations up WHERE up.id = c.channel_id AND up.archived_at IS NULL))",
             "c.kind = 'topic', c.archived_at IS NOT NULL,
@@ -360,6 +393,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
         ),
         Which::Closed { .. } => (
             "WHERE c.in_group = $3 AND c.kind = 'topic' AND c.closed_at IS NOT NULL
+               AND (NOT c.limited OR imbo_reads(c, $1))
                AND ($4::bigint IS NULL OR c.channel_id = $4) AND ($5::bigint IS NULL OR c.id < $5)
              ORDER BY c.id DESC LIMIT $6",
             "c.id DESC",
@@ -380,7 +414,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
     let sql = format!(
         "WITH c AS MATERIALIZED ({PICK} {pick}), waiting AS ({WAITING})
          SELECT c.id, c.kind, c.created_at, c.in_group, c.name, c.about, c.section_id,
-                c.archived_at IS NOT NULL AS archived, c.channel_id, c.title, c.root_id,
+                c.archived_at IS NOT NULL AS archived, c.limited, c.channel_id, c.title, c.root_id,
                 c.closed_at, c.closed_by, closer.name AS closed_name, c.closing_id, closing.body AS closing_body,
                 peer.id AS peer_id, peer.name AS peer_name,
                 c.read_up_to, c.pinned, c.marked_unread, c.level,
@@ -451,6 +485,7 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
         .collect();
     let mut people = people_of(st, &full).await?;
     let mut sessions = sessions_of(st, &full).await?;
+    let mut viewers = viewers_of(st, &rows).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -504,6 +539,7 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
                 joined: topic.then_some(r.joined),
                 quiet_at: temp
                     .then(|| last.as_ref().map_or(r.created_at, |m| m.created_at) + QUIET),
+                viewers: r.limited.then(|| viewers.remove(&r.id).unwrap_or_default()),
                 people: people.remove(&r.id).filter(|_| !channel),
                 sessions: full
                     .contains(&r.id)
@@ -524,12 +560,39 @@ pub async fn chat(st: &St, c: &Caller, id: i64) -> ApiResult<Chat> {
         .next()
         .ok_or_else(|| missing(id))?;
     if c.actor.is_some() {
+        chat.viewers = None;
         chat.last = None;
         if let Some(closed) = &mut chat.closed {
             closed.body = None;
         }
     }
     Ok(chat)
+}
+
+/// Who was given each limited channel among these, first given first. The
+/// owner and the admins are not in it; they see every channel by their role
+/// (RULE-CHANNEL-SEEN-001).
+async fn viewers_of(st: &St, rows: &[ChatRow]) -> Result<HashMap<i64, Vec<i32>>, sqlx::Error> {
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.limited && r.kind == "channel")
+        .map(|r| r.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pairs: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT conversation_id, account_id FROM channel_viewers WHERE conversation_id = ANY($1)
+         ORDER BY conversation_id, added_at, account_id",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out: HashMap<i64, Vec<i32>> = ids.iter().map(|id| (*id, vec![])).collect();
+    for (conversation, account) in pairs {
+        out.entry(conversation).or_default().push(account);
+    }
+    Ok(out)
 }
 
 /// Who is in each topic and huddle, first in first.
@@ -591,16 +654,19 @@ async fn sessions_of(st: &St, ids: &[i64]) -> Result<HashMap<i64, Vec<ChatSessio
     Ok(out)
 }
 
-/// Every session that gets some channel's messages in the group.
-pub async fn group_sessions(st: &St, group: i32) -> Result<Vec<ChatSession>, sqlx::Error> {
+/// Every session that gets the messages of a channel in the group that
+/// `me` can see.
+pub async fn group_sessions(st: &St, group: i32, me: i32) -> Result<Vec<ChatSession>, sqlx::Error> {
     let sql = format!(
         "SELECT {SESSION} FROM agents a
          WHERE a.id IN (SELECT s.agent_id FROM conversation_sessions s JOIN conversations c ON c.id = s.conversation_id
-                        WHERE c.in_group = $1 AND c.kind IN ('group', 'channel'))
+                        WHERE c.in_group = $1 AND c.kind IN ('group', 'channel')
+                          AND (NOT c.limited OR imbo_reads(c, $2)))
          ORDER BY 3, a.id"
     );
     let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(group)
+        .bind(me)
         .fetch_all(&st.db)
         .await?;
     Ok(rows.into_iter().map(session).collect())
@@ -625,6 +691,7 @@ pub async fn summaries(
     let sql = format!(
         "WITH c AS MATERIALIZED (
            SELECT * FROM ({PICK} WHERE c.in_group = ANY ($3) AND c.archived_at IS NULL AND c.closed_at IS NULL
+                          AND (NOT c.limited OR imbo_reads(c, $1))
                           AND (c.last_id > coalesce(cp.read_up_to, 0) OR c.kind = 'group')) c
            WHERE c.kind <> 'topic' OR EXISTS (
              SELECT 1 FROM conversations up WHERE up.id = c.channel_id AND up.archived_at IS NULL)

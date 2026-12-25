@@ -865,7 +865,7 @@ pub struct TopicCard {
 
 /// Something that happened in a conversation. `kind` is `migrated`,
 /// `joined`, `left`, `removed`, `created`, `archived`, `restored`, `pulled`,
-/// `reopened` or `moved`, or `dissolved` in a direct one.
+/// `unseen`, `reopened` or `moved`, or `dissolved` in a direct one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatEvent {
     pub kind: String,
@@ -880,6 +880,12 @@ pub struct ChatEvent {
     /// owner's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<GroupRef>,
+    /// What changed about who can see this channel: `accounts` were `added`
+    /// to the list or `dropped` from it, or it was given to a few people
+    /// (`limited`) or to the whole group again (`shared`). With it, `pulled`
+    /// and `unseen` are about sight of the channel, not about a topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 /// A message's read mark: `read` of the `total` places it went to have
@@ -1354,6 +1360,10 @@ pub struct Chat {
     pub people: Option<Vec<Profile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<ChatSession>>,
+    /// A channel only these see, the group's owner and admins apart; missing
+    /// when the whole group sees it, and for a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewers: Option<Vec<AccountId>>,
 }
 
 /// How a topic ended.
@@ -1444,6 +1454,22 @@ pub struct NewMessages {
     /// Every account deleted after the message asked from, on every page.
     #[serde(default)]
     pub deleted_accounts: Vec<DeletedAccount>,
+    /// Every channel sight of which was given or taken away since, in the
+    /// order it happened, on every page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visibility: Vec<SeenChange>,
+}
+
+/// A channel, or a topic of one, this account was given or lost sight of:
+/// what the client keeps of it from before `before` is no longer to be
+/// trusted and goes. With `visible` it can see it now, so what was said
+/// before is to be fetched again from the start; without, it cannot, and
+/// nothing takes the place of what went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeenChange {
+    pub conversation: i64,
+    pub before: MessageId,
+    pub visible: bool,
 }
 
 /// An account that is gone with all it said: its messages numbered below

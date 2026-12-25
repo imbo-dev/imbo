@@ -22,7 +22,7 @@ use super::Body;
 use crate::auth::{Caller, revoked};
 use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::state::St;
-use crate::{avatar, delivery, notify, push, rooms, safety, views};
+use crate::{avatar, delivery, notify, push, rooms, safety, seen, views};
 
 pub(super) async fn owned_sessions(st: &St, c: &Caller, ids: &[Uuid]) -> ApiResult<Vec<Uuid>> {
     let mut want = ids.to_vec();
@@ -208,6 +208,7 @@ pub(super) fn ended(group: GroupRef, by: Option<i32>, who: Option<i32>) -> ChatE
         accounts: who.map(person).into_iter().collect(),
         sessions: vec![],
         group: Some(group),
+        seen: None,
     }
 }
 
@@ -849,6 +850,10 @@ pub async fn transfer(
                 ),
             ));
         }
+        // RULE-CHANNEL-SEEN-008: as an ordinary member they would lose
+        // sight of every limited channel, so they stay in each list.
+        let limited = seen::limited_of(&mut tx, g.id).await?;
+        seen::keep(&mut tx, &limited, g.id, c.account_id, c.account_id).await?;
     }
     tx.commit().await?;
     let group = view(&st, &c, g).await?;
@@ -1202,6 +1207,11 @@ async fn admin(
         }
         _ => {}
     }
+    // RULE-CHANNEL-SEEN-008: an admin sees every channel by their role;
+    // afterwards they go by each list, as everyone else does. Read before
+    // the role changes, acted on after it, so that who is told goes by what
+    // is true then.
+    let changing = seen::not_given(&mut tx, g.id, target).await?;
     sqlx::query(
         "UPDATE group_members SET role = $4 WHERE group_id = $1 AND account_id = $2 AND role = $3",
     )
@@ -1211,7 +1221,19 @@ async fn admin(
     .bind(to)
     .execute(&mut *tx)
     .await?;
+    let mut canceled = vec![];
+    for id in changing {
+        let room = rooms::find(&mut *tx, id, c.account_id)
+            .await?
+            .ok_or_else(|| rooms::missing(id))?;
+        if on {
+            seen::give(&mut tx, &room, c, &[target], "added").await?;
+        } else {
+            canceled.extend(seen::take_sight(&mut tx, &room, c, &[target], "dropped").await?);
+        }
+    }
     tx.commit().await?;
+    delivery::notify_canceled(st, canceled).await;
     let group = view(st, c, g).await?;
     Ok(Json(GroupResponse { group }))
 }

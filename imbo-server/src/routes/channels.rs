@@ -27,6 +27,7 @@ use super::messages::{
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::rooms::{self, Room, Which};
+use crate::seen::{self, Want};
 use crate::state::St;
 use crate::{delivery, safety};
 
@@ -162,10 +163,17 @@ pub async fn list(
 ) -> ApiResult<Json<ChannelsResponse>> {
     c.require_person()?;
     let g = require_member(&st, &c, &raw).await?;
+    // A section whose channels this member can see none of isn't there for
+    // them; an empty one is, as it is for everyone.
     let sections: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, name FROM channel_sections WHERE group_id = $1 ORDER BY place, id",
+        "SELECT s.id, s.name FROM channel_sections s
+         WHERE s.group_id = $1 AND (
+           NOT EXISTS (SELECT 1 FROM conversations c WHERE c.section_id = s.id)
+           OR EXISTS (SELECT 1 FROM conversations c WHERE c.section_id = s.id AND imbo_reads(c, $2)))
+         ORDER BY s.place, s.id",
     )
     .bind(g.id)
+    .bind(c.account_id)
     .fetch_all(&st.db)
     .await?;
     let (topics, channels) = rooms::chats(&st, c.account_id, Which::Group(g.id))
@@ -179,7 +187,7 @@ pub async fn list(
             .collect(),
         channels,
         topics,
-        sessions: rooms::group_sessions(&st, g.id).await?,
+        sessions: rooms::group_sessions(&st, g.id, c.account_id).await?,
     }))
 }
 
@@ -226,6 +234,9 @@ pub struct NewChannel {
     section: Option<i64>,
     /// Which of my sessions get its messages from the start.
     sessions: Option<Vec<Uuid>>,
+    /// Only these people see it, besides the owner and the admins; without
+    /// it the whole group does.
+    viewers: Option<Vec<i32>>,
 }
 
 pub async fn create(
@@ -246,8 +257,8 @@ pub async fn create(
     check_current(&mut tx, &sessions).await?;
     let place = next_place(&mut tx, g.id).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO conversations (kind, in_group, name, about, section_id, place, opened_by)
-         VALUES ('channel', $1, $2, $3, $4, $5, $6) RETURNING id",
+        "INSERT INTO conversations (kind, in_group, name, about, section_id, place, opened_by, limited)
+         VALUES ('channel', $1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(g.id)
     .bind(&name)
@@ -255,8 +266,14 @@ pub async fn create(
     .bind(req.section)
     .bind(place)
     .bind(c.account_id)
+    .bind(req.viewers.is_some())
     .fetch_one(&mut *tx)
     .await?;
+    // Nobody is told they lost sight of a channel that wasn't there before,
+    // and `created` tells those who have it that it starts here.
+    if let Some(who) = &req.viewers {
+        seen::start(&mut tx, id, &g, &c, who).await?;
+    }
     listen(&mut tx, id, g.id, c.account_id, &sessions).await?;
     rooms::happened(&mut tx, id, "created", &c, &[], &[]).await?;
     tx.commit().await?;
@@ -285,7 +302,11 @@ async fn listen(
 }
 
 /// `null` is an answer of its own, apart from the field not being there.
-fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+fn given<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     Option::deserialize(d).map(Some)
 }
 
@@ -296,6 +317,10 @@ pub struct ChannelIn {
     #[serde(default, deserialize_with = "given")]
     section: Option<Option<i64>>,
     archived: Option<bool>,
+    /// Who can see it: `null` the whole group, a list only those people,
+    /// besides the owner and the admins. Not given, nothing changes.
+    #[serde(default, deserialize_with = "given")]
+    viewers: Option<Option<Vec<i32>>>,
 }
 
 pub async fn update(
@@ -347,7 +372,13 @@ pub async fn update(
         let what = if archived { "archived" } else { "restored" };
         rooms::happened(&mut tx, id, what, &c, &[], &[]).await?;
     }
+    let canceled = match req.viewers {
+        Some(Some(who)) => seen::set(&mut tx, &room, &g, &c, Want::These(who)).await?,
+        Some(None) => seen::set(&mut tx, &room, &g, &c, Want::Everyone).await?,
+        None => vec![],
+    };
     tx.commit().await?;
+    delivery::notify_canceled(&st, canceled).await;
     chat(&st, &c, id).await
 }
 
@@ -766,8 +797,8 @@ async fn pull_in(
            OR imbo_session_visible(a.account_id, $2, a.id, a.device_id)
            OR EXISTS (SELECT 1 FROM conversation_sessions s
                       JOIN conversations cv ON cv.id = s.conversation_id AND cv.kind IN ('group', 'channel')
-                      JOIN group_members gm ON gm.group_id = cv.in_group AND gm.account_id = $2
-                      WHERE s.agent_id = a.id AND ($3::integer IS NULL OR cv.in_group = $3)))
+                      WHERE s.agent_id = a.id AND imbo_reads(cv, $2)
+                        AND ($3::integer IS NULL OR cv.in_group = $3)))
          ORDER BY array_position($1, a.id)",
     )
     .bind(sessions)
@@ -789,9 +820,11 @@ async fn pull_in(
             people.push(a);
         }
     }
+    // Into a topic come those who read it, which in a limited channel is
+    // fewer than the group.
     let names: Vec<(i32, String, bool)> = sqlx::query_as(
         "SELECT a.id, a.name, CASE WHEN $3::integer IS NOT NULL
-             THEN EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = $3 AND m.account_id = a.id)
+             THEN EXISTS (SELECT 1 FROM conversations cv WHERE cv.id = $4 AND imbo_reads(cv, a.id))
              ELSE EXISTS (SELECT 1 FROM contacts k WHERE k.account_id = $2 AND k.peer_id = a.id)
                OR EXISTS (SELECT 1 FROM group_members m JOIN group_members n ON n.group_id = m.group_id
                           WHERE m.account_id = $2 AND n.account_id = a.id) END
@@ -800,12 +833,21 @@ async fn pull_in(
     .bind(&people)
     .bind(me)
     .bind(room.group_id)
+    .bind(room.id)
     .fetch_all(&mut *tx)
     .await?;
     let known: Vec<i32> = names.iter().filter(|n| n.2).map(|n| n.0).collect();
     let strangers: Vec<i32> = people.into_iter().filter(|p| !known.contains(p)).collect();
     if !strangers.is_empty() {
         return Err(match room.group() {
+            Some(g) if room.limited => err(
+                ErrorCode::NotInGroup,
+                format!(
+                    "Only people who can see this channel of {} (#{}) can be brought into its topics.",
+                    g.name, g.id
+                ),
+            )
+            .with("accounts", &strangers),
             Some(g) => err(
                 ErrorCode::NotInGroup,
                 format!(
@@ -1253,6 +1295,9 @@ pub struct ToChannel {
     name: String,
     about: Option<String>,
     section: Option<i64>,
+    /// As in a new channel: only these people see it, besides the owner and
+    /// the admins.
+    viewers: Option<Vec<i32>>,
 }
 
 /// Turns a huddle into a channel of a group everyone in it is in, under the
@@ -1300,22 +1345,9 @@ pub async fn to_channel(
         return Err(err(ErrorCode::NotInGroup, detail).with("accounts", outside));
     }
     let place = next_place(&mut tx, g.id).await?;
-    // Whoever wasn't in it has nothing to catch up on.
-    sqlx::query(
-        "INSERT INTO conversation_prefs (account_id, conversation_id, read_up_to)
-         SELECT m.account_id, c.id, coalesce(c.last_id, 0) FROM group_members m, conversations c
-         WHERE m.group_id = $2 AND c.id = $1 AND NOT EXISTS (
-           SELECT 1 FROM channel_people p WHERE p.conversation_id = c.id AND p.account_id = m.account_id)
-         ON CONFLICT (account_id, conversation_id) DO UPDATE
-           SET read_up_to = greatest(conversation_prefs.read_up_to, EXCLUDED.read_up_to)",
-    )
-    .bind(id)
-    .bind(g.id)
-    .execute(&mut *tx)
-    .await?;
     sqlx::query(
         "UPDATE conversations SET kind = 'channel', in_group = $2, name = $3, about = $4, section_id = $5,
-           place = $6, title = NULL WHERE id = $1",
+           place = $6, title = NULL, limited = $7 WHERE id = $1",
     )
     .bind(id)
     .bind(g.id)
@@ -1323,6 +1355,24 @@ pub async fn to_channel(
     .bind(&about)
     .bind(req.section)
     .bind(place)
+    .bind(req.viewers.is_some())
+    .execute(&mut *tx)
+    .await?;
+    if let Some(who) = &req.viewers {
+        seen::start(&mut tx, id, &g, &c, who).await?;
+    }
+    // Whoever wasn't in it has nothing to catch up on; one who can't see it
+    // gets no read mark at all.
+    sqlx::query(
+        "INSERT INTO conversation_prefs (account_id, conversation_id, read_up_to)
+         SELECT m.account_id, c.id, coalesce(c.last_id, 0) FROM group_members m, conversations c
+         WHERE m.group_id = $2 AND c.id = $1 AND imbo_reads(c, m.account_id) AND NOT EXISTS (
+           SELECT 1 FROM channel_people p WHERE p.conversation_id = c.id AND p.account_id = m.account_id)
+         ON CONFLICT (account_id, conversation_id) DO UPDATE
+           SET read_up_to = greatest(conversation_prefs.read_up_to, EXCLUDED.read_up_to)",
+    )
+    .bind(id)
+    .bind(g.id)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM channel_people WHERE conversation_id = $1")

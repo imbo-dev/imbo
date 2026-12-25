@@ -1120,8 +1120,26 @@ async fn to_room(
                 .bind(g.id)
                 .fetch_one(&mut *tx)
                 .await?;
-        return Err(if dissolved {
-            err(ErrorCode::RecipientNotFound, format!("No group #{}.", g.id))
+        if dissolved {
+            return Err(err(
+                ErrorCode::RecipientNotFound,
+                format!("No group #{}.", g.id),
+            ));
+        }
+        // Still in the group: a channel of it they were not given, which
+        // is no channel at all to them (RULE-CHANNEL-SEEN-004).
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND account_id = $2)",
+        )
+        .bind(g.id)
+        .bind(me)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Err(if member {
+            err(
+                ErrorCode::RecipientNotFound,
+                format!("No channel or topic c{}.", room.id),
+            )
         } else {
             err(
                 ErrorCode::NotMember,
@@ -1649,6 +1667,7 @@ pub async fn list_inbox(
          WHERE d.account_id = $1 AND ($2::uuid IS NULL OR d.agent_id = $2)
            AND (d.state IN ('pending', 'pushed') OR ($3 AND d.state = 'delivered'))
            AND ($4 OR cv.kind IN ('direct', 'group'))
+           AND (NOT cv.limited OR imbo_reads(cv, $1))
          ORDER BY d.message_id DESC LIMIT 100",
     )
     .bind(c.account_id)
@@ -1785,7 +1804,8 @@ pub async fn check_visible(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     let visible: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM messages m JOIN conversations cv ON cv.id = m.conversation_id
-           WHERE m.id = $1 AND ($3 OR cv.kind IN ('direct', 'group')) AND (
+           WHERE m.id = $1 AND ($3 OR cv.kind IN ('direct', 'group'))
+             AND (NOT cv.limited OR imbo_reads(cv, $2)) AND (
              m.from_account = $2 OR imbo_reads(cv, $2)
              OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.account_id = $2)))",
     )
