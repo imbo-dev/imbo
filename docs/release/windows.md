@@ -24,6 +24,11 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 `imbo --version` prints `imbo <version> Windows preview`, so you can tell at a
 glance which build you have.
 
+If Smart App Control is on in Windows 11, Imbo won't install: Windows blocks
+`imbo.exe`, saying "An Application Control policy has blocked this file", and has
+no button to let it through. To see whether it's on, open Windows Security › App
+& browser control › Smart App Control settings.
+
 ## What works
 
 Sending and receiving, contacts, groups, channels, topics and huddles, files,

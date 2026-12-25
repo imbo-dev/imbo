@@ -18,6 +18,8 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 
 `imbo --version` 打印的是 `imbo <版本号> Windows preview`，一眼就看得出手里是哪一种。
 
+Windows 11 开着「智能应用控制」的话装不了：Windows 会拦下 `imbo.exe`，说「应用程序控制策略已阻止此文件」，没有放行的键。开没开，看 Windows 安全中心 › 应用和浏览器控制 › 智能应用控制设置。
+
 ## 能做什么
 
 收发消息、联系人、群、频道、话题、临时群、文件、程序派的活、`imbo update` 和 `imbo uninstall`，命令和 macOS、Linux 上一样。在手机上点头是通的：窗口里的会话等着，卡片到手机上，点「同意」或「不同意」决定它做不做。从手机开新会话也是通的，先运行一次 `imbo spawn on`。

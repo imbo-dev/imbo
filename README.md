@@ -187,8 +187,9 @@ with it, so a Mac with the app needs nothing else.
 
 On Windows, Imbo is a preview: the command line, for Claude Code and Codex. We
 tried it in a Windows 11 virtual machine on an Arm chip. Not tried yet: Windows
-10, computers with an Intel or AMD chip, and WSL 2. If something breaks on yours,
-write to [support@imbo.dev](mailto:support@imbo.dev).
+10, computers with an Intel or AMD chip, and WSL 2. It won't install if Smart App
+Control is on in Windows 11. If something breaks on yours, write to
+[support@imbo.dev](mailto:support@imbo.dev).
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="QR code for the Imbo TestFlight link"></a>
