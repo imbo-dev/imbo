@@ -2,9 +2,11 @@
 # Downloads the Imbo programs for this computer, checks them, puts them in
 # %USERPROFILE%\.local\bin, adds that to your PATH and runs `imbo setup`.
 # Arguments go to setup:
-#   & ([scriptblock]::Create((irm https://imbo.dev/install.ps1))) --server https://imbo.example.com
+#   $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev/install.ps1 | iex
+# Don't pass them through `[scriptblock]::Create((irm ...))`: Windows Defender
+# takes downloaded script blocks for VirTool:PowerShell/MaleficAms.
 # Only plain ASCII here: Windows PowerShell takes a download for Latin-1.
-$setup = $args
+$setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-Object { $_ }) }
 & {
   $ErrorActionPreference = 'Stop'
   $PSNativeCommandUseErrorActionPreference = $false
