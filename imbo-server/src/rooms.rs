@@ -539,7 +539,9 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
                 joined: topic.then_some(r.joined),
                 quiet_at: temp
                     .then(|| last.as_ref().map_or(r.created_at, |m| m.created_at) + QUIET),
-                viewers: r.limited.then(|| viewers.remove(&r.id).unwrap_or_default()),
+                // A topic's sight follows its channel, so only the channel
+                // carries the list.
+                viewers: (r.limited && channel).then(|| viewers.remove(&r.id).unwrap_or_default()),
                 people: people.remove(&r.id).filter(|_| !channel),
                 sessions: full
                     .contains(&r.id)

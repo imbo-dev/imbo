@@ -239,6 +239,13 @@ pub async fn take_sight(
     .bind(who)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "DELETE FROM topic_drafts WHERE conversation_id = ANY ($1) AND account_id = ANY ($2)",
+    )
+    .bind(&rooms)
+    .bind(who)
+    .execute(&mut *tx)
+    .await?;
     let canceled: Canceled = sqlx::query_as(
         "UPDATE deliveries d SET state = 'canceled', canceled_at = now(), cancel_reason = 'channel_unseen'
          FROM messages m

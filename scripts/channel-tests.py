@@ -1446,7 +1446,8 @@ def seen():
        t in [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "carol")["topics"]]
        and [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["topics"]] == []
        and code(ask("GET", f"/v1/conversations/{t}", "ned")) == (404, "not-found")
-       and sql("SELECT limited FROM conversations WHERE id = %s", t)[0][0],
+       and sql("SELECT limited FROM conversations WHERE id = %s", t)[0][0]
+       and "viewers" not in chat("carol", t),
        [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "ned")["topics"]])
     ok("and only those who can see it come into that topic",
        code(ask("POST", f"/v1/conversations/{t}/pull", "carol", {"accounts": [A["ned"]]})) == (409, "not-in-group")
@@ -1521,11 +1522,18 @@ def seen_changes():
     # ---- and loses it again
     mark = sql("SELECT max(id) FROM messages")[0][0]
     held = said("alice", c, "while a session is listening")
+    for w in ("carol", "oma"):
+        sql("INSERT INTO topic_drafts (id, conversation_id, account_id, agent_id, device_id, client_msg_id) "
+            "SELECT gen_random_uuid(), %s, %s, %s, d.id, %s FROM devices d WHERE d.account_id = %s LIMIT 1",
+            c, A[w], S["c1"][0], f"draft-{w}", A[w])
     do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [A["oma"]]})
     ok("her session stops listening and what hadn't reached it is taken back",
        sql("SELECT count(*) FROM conversation_sessions WHERE conversation_id = %s", c)[0][0] == 0
        and sql("SELECT state, cancel_reason FROM deliveries WHERE message_id = %s", held) == [("canceled", "channel_unseen")],
        sql("SELECT state, cancel_reason FROM deliveries WHERE message_id = %s", held))
+    ok("a draft of hers there goes, and nobody else's does",
+       sql("SELECT account_id FROM topic_drafts WHERE conversation_id = %s", c) == [(A["oma"],)],
+       sql("SELECT account_id FROM topic_drafts WHERE conversation_id = %s", c))
     shut = [code(ask("GET", f"/v1/conversations/{c}", "carol")),
             code(say("carol", c, "still here?")),
             code(say("carol", c, "from the session", actor="c1"))]
