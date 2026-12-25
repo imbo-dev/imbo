@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::paths::{Home, exe, tilde};
 use crate::ui;
 
+#[cfg(windows)]
+mod proxy;
+
 const DEFAULT_BASE: &str = "https://github.com/imbo-dev/imbo/releases/latest/download";
 /// The program's file.
 pub const PROGRAM: &str = if cfg!(windows) { "imbo.exe" } else { "imbo" };
@@ -71,12 +74,17 @@ pub fn is_trial(v: &str) -> bool {
     v.contains('-')
 }
 
-fn curl(args: &[&str]) -> anyhow::Result<Output> {
+fn curl(args: &[&str], url: &str) -> anyhow::Result<Output> {
+    let mut curl = Command::new("curl");
     // Given up only when it stalls: the package takes minutes on a slow line.
-    Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "30"])
-        .args(["--speed-limit", "1000", "--speed-time", "30"])
-        .args(args)
+    curl.args(["-fsSL", "--connect-timeout", "30"]);
+    curl.args(["--speed-limit", "1000", "--speed-time", "30"]);
+    #[cfg(windows)]
+    if let Some(proxy) = proxy::to(url) {
+        curl.args(["-x", &proxy]);
+    }
+    curl.args(args)
+        .arg(url)
         .stdin(Stdio::null())
         .output()
         .context("run curl")
@@ -94,7 +102,7 @@ fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
     let have = || std::fs::metadata(to).map_or(0, |m| m.len());
     let (mut most, mut left) = (0, gaps.iter());
     loop {
-        let out = curl(&["-C", "-", "-o", &to.to_string_lossy(), url])?;
+        let out = curl(&["-C", "-", "-o", &to.to_string_lossy()], url)?;
         if out.status.success() {
             return Ok(());
         }
@@ -133,7 +141,7 @@ fn latest(gaps: &[Duration]) -> anyhow::Result<String> {
     let url = format!("{}/version", base());
     let mut left = gaps.iter();
     let out = loop {
-        let out = curl(&[&url])?;
+        let out = curl(&[], &url)?;
         if out.status.success() {
             break out;
         }
