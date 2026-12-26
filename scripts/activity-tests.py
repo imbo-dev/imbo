@@ -257,6 +257,42 @@ def case_away():
        [(at(a), a.get("state_at")) for a in d])
 
 
+def case_clock():
+    """The computer's clock is off: since when is by the server's."""
+    A.up()
+    app = P.app_token("bob@imbo.test")
+    J = load("job")
+    os.kill(int(open(f"{P.L}/bob/daemon.pid").read()), 15)
+    # What the clock is off by, whether the computer says what it shows, and
+    # how long ago the session really stopped or, below 0, how long until.
+    day = 86400
+    rows = {"right": (0, True, 20), "slow-0.9": (-0.9, True, 20), "slow-600": (-600, True, 20), "fast-600": (600, True, 20),
+            "slow-days": (-3 * day, True, 20), "fast-days": (3 * day, True, 20), "slow-ahead": (-600, True, -60),
+            "old-slow": (-600, False, 20), "old-fast": (600, False, 20)}
+    pc = J.Computer("bob", api=2)
+    pc.sessions = {k: k for k in rows}
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    A.until(lambda: all(agent(app, k).get("online") for k in rows))
+    sent = {}
+    for k, (off, says, back) in rows.items():
+        sent[k] = time.time()
+        pc.send({"type": "activity", "sessions": [{"tool": "claude-code", "session_id": k, "state": "stuck", "state_at": now(back - off), "stuck_on": "other"}],
+                 **({"now": now(-off)} if says else {})})
+    A.until(lambda: all(agent(app, k).get("state") for k in rows))
+    # How long before it was told of the server has it that each stopped.
+    got = {k: round(sent[k] - datetime.datetime.fromisoformat(agent(app, k)["state_at"]).timestamp(), 2) for k in rows}
+
+    def right(**want):
+        return all(abs(got[k.replace("_", "-")] - v) < 0.4 for k, v in want.items())
+    ok("钟准的，停住的时间照它写的", right(right=20), got)
+    ok("慢 0.9 秒的，挪准了", abs(got["slow-0.9"] - 20) < 0.4, got)
+    ok("慢 10 分钟、快 10 分钟的，挪准了", right(slow_600=20, fast_600=20), got)
+    ok("差三天的也挪得准", right(slow_days=20, fast_days=20), got)
+    ok("挪完不晚于现在", right(slow_ahead=0), got)
+    ok("老后台不说几点，照旧：慢的照它写的，快的算现在", right(old_slow=620, old_fast=0), got)
+    pc.leave()
+
+
 def case_codex():
     app = C.up()
     t = C.Terminal()

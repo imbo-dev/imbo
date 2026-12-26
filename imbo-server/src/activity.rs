@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use imbo_proto::api::{Activity, BUSY, MAX_STEP_CHARS, STUCK, STUCK_ON};
 use imbo_proto::frames::ActivityItem;
 use uuid::Uuid;
@@ -12,6 +12,10 @@ use uuid::Uuid;
 use crate::auth::Caller;
 use crate::jobs::session_waits;
 use crate::state::St;
+
+/// A clock this close to ours is taken as right: that much can be the way
+/// here, and what is told again after a break stays the same.
+const CLOSE: TimeDelta = TimeDelta::milliseconds(500);
 
 /// By session, with the computer that said so.
 #[derive(Default)]
@@ -53,7 +57,14 @@ fn is_stuck(a: &Activity) -> bool {
     a.state.as_deref() == Some(STUCK)
 }
 
-pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::Result<()> {
+/// `clock` is what the computer's showed as it sent this.
+pub async fn told(
+    st: &St,
+    caller: &Caller,
+    items: Vec<ActivityItem>,
+    clock: Option<DateTime<Utc>>,
+) -> sqlx::Result<()> {
+    let now = Utc::now();
     let tools: Vec<&str> = items.iter().map(|i| i.tool.as_str()).collect();
     let sessions: Vec<&str> = items.iter().map(|i| i.session_id.as_str()).collect();
     let known: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -75,7 +86,7 @@ pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::R
         let Some((agent, ..)) = known.iter().find(is) else {
             continue;
         };
-        let a = clean(i.activity);
+        let a = clean(i.activity, clock, now);
         let mut map = st.activities.0.lock().unwrap();
         let was = map.insert(*agent, (caller.device_id, a.clone()));
         drop(map);
@@ -88,12 +99,16 @@ pub async fn told(st: &St, caller: &Caller, items: Vec<ActivityItem>) -> sqlx::R
 }
 
 /// Only what a client can show; what the step says is passed on as it is.
-fn clean(a: Activity) -> Activity {
+/// Clients hold `state_at` against the server's times, so it is by our clock.
+fn clean(a: Activity, clock: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Activity {
+    let behind = clock.map(|c| now - c).filter(|d| d.abs() >= CLOSE);
     let state = a.state.filter(|s| [BUSY, STUCK].contains(&s.as_str()));
     let short = |s: &str, max| s.chars().count() <= max;
     Activity {
-        // A computer's clock may be ahead.
-        state_at: a.state_at.map(|at| at.min(Utc::now())),
+        state_at: a.state_at.map(|at| {
+            let ours = at.checked_add_signed(behind.unwrap_or_default());
+            ours.map_or(now, |at| at.min(now))
+        }),
         doing: a.doing.filter(|d| {
             state.as_deref() == Some(BUSY)
                 && short(&d.about, 32)
@@ -119,12 +134,13 @@ mod tests {
             text: Some(text.into()),
         };
         let a = |state: Option<&str>, on: Option<&str>, text: &str| {
-            clean(Activity {
+            let told = Activity {
                 state: state.map(String::from),
-                state_at: Some(Utc::now() + chrono::TimeDelta::hours(1)),
+                state_at: Some(Utc::now() + TimeDelta::hours(1)),
                 doing: Some(step(text)),
                 stuck_on: on.map(String::from),
-            })
+            };
+            clean(told, None, Utc::now())
         };
         let busy = a(Some("busy"), Some("login"), "a.rs");
         assert_eq!((busy.doing, busy.stuck_on), (Some(step("a.rs")), None));
@@ -143,5 +159,37 @@ mod tests {
             let idle = a(none, Some("login"), "a.rs");
             assert_eq!((idle.state, idle.doing, idle.stuck_on), (None, None, None));
         }
+    }
+
+    #[test]
+    fn since_when_is_by_our_clock() {
+        let now = Utc::now();
+        let ms = TimeDelta::milliseconds;
+        // It stopped `ago` before now, on a computer whose clock is `off`.
+        let kept = |off: TimeDelta, ago: TimeDelta, says: bool| {
+            let told = Activity {
+                state_at: Some(now + off - ago),
+                ..Default::default()
+            };
+            let kept = clean(told, says.then_some(now + off), now);
+            now - kept.state_at.unwrap()
+        };
+        let ago = TimeDelta::seconds(20);
+        let day = TimeDelta::days(1);
+        for off in [ms(-900), ms(-600_000), ms(600_000), day * -400, day * 400] {
+            assert_eq!(kept(off, ago, true), ago, "{off}");
+        }
+        // Too close to tell from the way here.
+        assert_eq!(kept(ms(-300), ago, true), ago + ms(300));
+        assert_eq!(kept(ms(-600_000), -ago, true), TimeDelta::zero());
+        // It doesn't say.
+        assert_eq!(kept(ms(-600_000), ago, false), ago + ms(600_000));
+        assert_eq!(kept(ms(600_000), ago, false), TimeDelta::zero());
+        let far = Activity {
+            state_at: Some(DateTime::<Utc>::MAX_UTC),
+            ..Default::default()
+        };
+        let clock = Some(now - day);
+        assert_eq!(clean(far, clock, now).state_at, Some(now));
     }
 }

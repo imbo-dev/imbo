@@ -285,7 +285,9 @@ async fn handle(
                 crate::wake::just_missed(st, caller.device_id).await?;
             }
         }
-        ClientFrame::Activity { sessions } => activity::told(st, caller, sessions).await?,
+        ClientFrame::Activity { sessions, now } => {
+            activity::told(st, caller, sessions, now).await?
+        }
         ClientFrame::Ack {
             message_id,
             agent_id,

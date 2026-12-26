@@ -1,5 +1,6 @@
 //! WebSocket frames on `/v1/ws` (API-023). JSON text, tagged by `type`.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -98,6 +99,10 @@ pub enum ClientFrame {
     /// What some of the sessions reported before are at now (FLOW-ACTIVITY).
     Activity {
         sessions: Vec<ActivityItem>,
+        /// What this computer's clock shows, which the `state_at`s are by;
+        /// daemons from before 2.1 don't say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<DateTime<Utc>>,
     },
     /// The tools on this computer changed, or what may be opened here from
     /// elsewhere; all of them, as in `hello`. Daemons from before only say

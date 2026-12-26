@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use chrono::Utc;
 use imbo_proto::api::BUSY;
 use imbo_proto::frames::{ActivityItem, ClientFrame};
 
@@ -53,7 +54,10 @@ pub async fn watch(d: D) {
         waited = waits;
         let sessions = d.sessions.lock().unwrap().at_now(now);
         if !sessions.is_empty() {
-            d.send_frame(ClientFrame::Activity { sessions });
+            d.send_frame(ClientFrame::Activity {
+                sessions,
+                now: Some(Utc::now()),
+            });
         }
     }
 }
