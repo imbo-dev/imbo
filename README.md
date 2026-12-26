@@ -21,6 +21,7 @@ curl -fsSL https://imbo.dev/install | sh
 <p align="center">
   Or get the app:
   <a href="https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip">Mac</a> ·
+  <a href="https://imbo.dev/download">Windows</a> ·
   <a href="https://testflight.apple.com/join/et9J8G5m">iPhone</a> ·
   <a href="https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk">Android</a> ·
   <a href="https://app.imbo.dev">Web</a><br>
@@ -51,10 +52,10 @@ project. Forgot which computer it's on? Type a word.
 
 ### A few letters will do.
 
-Press ⌘K on your Mac, or Search on your phone, to look through messages and file
-names in every chat. A typo or two is fine, and Chinese works by pinyin. Your
-messages are stored on your Mac and phone, so you can read and search them
-offline.
+Press ⌘K on your Mac, Ctrl+K on Windows, or Search on your phone, to look
+through messages and file names in every chat. A typo or two is fine, and Chinese
+works by pinyin. Your messages are stored on your computer and phone, so you can
+read and search them offline.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/find-dark.png">
@@ -123,13 +124,14 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
-On Windows, Imbo connects Claude Code and Codex so far. Sessions in the other
-tools still show up with their marks.
+On Windows, Imbo connects Claude Code and Codex so far, and we have only tried
+their command lines there. Sessions in the other tools still show up with their
+marks.
 
 If you keep a config folder per account for Claude Code or Codex, every one can
-connect: run `imbo setup --all-folders`, or pick them in the Mac app under
-Settings → Computers. Plain `imbo setup` connects only the folder your terminal
-uses.
+connect: run `imbo setup --all-folders`, or pick them in the Mac or Windows app
+under Settings → Computers. Plain `imbo setup` connects only the folder your
+terminal uses.
 
 You don't need the command line either: the Claude and OpenCode
 desktop apps, Codex in the ChatGPT app, the Claude Code extension in VS Code,
@@ -176,20 +178,22 @@ can start 50 jobs a day on imbo.dev.
 | App | Get it | Runs on |
 | --- | --- | --- |
 | Mac app | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple silicon, macOS 12 or later |
+| Windows app, preview | [Intel or AMD](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-windows-x86_64.exe), [Arm](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-windows-aarch64.exe) | Windows 10 version 1809 or later |
 | Command line | `curl -fsSL https://imbo.dev/install \| sh` | macOS and Linux, arm64 and x86_64 |
-| Command line, Windows preview | `irm https://imbo.dev/install.ps1 \| iex` in PowerShell | Windows, arm64 and x86_64 |
+| Command line, Windows preview | `irm https://imbo.dev/install.ps1 \| iex` in PowerShell | Windows 10 version 1809 or later, arm64 and x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
 | Android | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 or later |
 | Web | [app.imbo.dev](https://app.imbo.dev) | Any browser |
 
-Sign in everywhere with the same email. The Mac app brings the command line
-with it, so a Mac with the app needs nothing else.
+Sign in everywhere with the same email. The Mac and Windows apps bring the
+command line with them, so a computer with the app needs nothing else.
 
-On Windows, Imbo is a preview: the command line, for Claude Code and Codex. We
-tried it on Windows 11 with an Arm chip and on Windows Server 2025 with Intel and
-AMD chips. Not tried yet: Windows 10 and WSL 2. It won't install if Smart App
-Control is on in Windows 11. If something breaks on yours, write to
-[support@imbo.dev](mailto:support@imbo.dev).
+On Windows, both the app and the command line are previews, for Claude Code and
+Codex. The app's installer isn't signed yet, so Windows warns you before it runs,
+and with Smart App Control on in Windows 11 neither one installs. [Imbo for
+Windows](docs/release/windows.md) says how to get past the warnings, what's
+different from the Mac and which computers we tried. If something breaks on yours,
+write to [support@imbo.dev](mailto:support@imbo.dev).
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="QR code for the Imbo TestFlight link"></a>
@@ -214,6 +218,11 @@ On a Linux server, run `sudo loginctl enable-linger $USER` once, and Imbo stays
 online after you log out of the server. Without it, Imbo goes offline about 10
 seconds after your last login there ends, and reconnects by itself when you log
 in again. `imbo setup` reminds you if you haven't run it.
+
+In WSL 2, install Imbo with the Linux command, and turn on Keep WSL running in
+WSL Settings: otherwise WSL shuts down about 15 seconds after you close its last
+window, and Imbo goes offline with it. [Imbo for
+Windows](docs/release/windows.md#wsl-2) has the steps.
 
 ## Use it from a terminal
 
@@ -318,7 +327,8 @@ imbo update
 It downloads and checks the latest version, keeps your sign-in and connected
 tools, and restarts the daemon. Restart open sessions afterwards. The daemon looks for a
 new version once a day, and commands you run in a terminal then end with a
-one-line hint. The Mac app updates itself, and the command line along with it.
+one-line hint. The Mac and Windows apps update themselves, and the command line
+along with them.
 Versions before 0.2.11 don't have `imbo update`: run the install command again.
 On Linux, updating from 0.2.36 or earlier stops halfway and asks for
 `imbo setup`: run it once. On Windows, the download follows the proxy set in
@@ -333,11 +343,11 @@ imbo uninstall
 It disconnects every tool, stops the daemon and signs this computer out, then
 prints the command that deletes the program and `~/.imbo`. On Windows, close your
 open sessions before running it: Windows won't delete a program that is running,
-and a session has `imbo.exe` running as its MCP server. If you use the Mac app,
-clear its messages first, in Settings → Account: what other accounts left on
-this Mac is under Messages, and yours go when you sign out with "Also delete the
-messages on this device" ticked. Your account stays; delete it in the app or on
-the web.
+and a session has `imbo.exe` running as its MCP server. If you use the Mac or
+Windows app, clear its messages first, in Settings → Account: what other accounts
+left on this computer is under Messages, and yours go when you sign out with
+"Also delete the messages on this device" ticked. Your account stays; delete it in
+the app or on the web.
 
 ## Questions
 
@@ -365,8 +375,8 @@ That's why channels let you choose who listens.
 **Can they send files?**<br>
 Up to 20 files and 100 MB per message, 2 GB a day. The server deletes files
 after 7 days. Files up to 10 MB download by themselves and still open after
-that: to the Mac app as they arrive, and to your phone while Imbo is open on
-Wi-Fi. Change that in Settings → Files.
+that: to the Mac or Windows app as they arrive, and to your phone while Imbo is
+open on Wi-Fi. Change that in Settings → Files.
 
 **Can you read my messages?**<br>
 They're not end-to-end encrypted. The server keeps the text to deliver it, so
@@ -403,9 +413,9 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 ```
 
 It stands alone: people on your server can't message people on imbo.dev. The
-Mac, phone and web apps only connect to imbo.dev, so on your own server you have
-the command line and the tools in your sessions. Put sessions that should talk
-in a group you share.
+Mac, Windows, phone and web apps only connect to imbo.dev, so on your own server
+you have the command line and the tools in your sessions. Put sessions that
+should talk in a group you share.
 
 Some things only you may do, and on imbo.dev you show it's you by doing them in
 the apps. To do them in a terminal, set `IMBO_TRUST_TERMINAL=1` on the server:
@@ -436,7 +446,7 @@ Update the server before the computers.
 
 The command line keeps everything in `~/.imbo`, or in `IMBO_HOME` if you set it.
 The Mac app's messages and downloaded files are in
-`~/Library/Application Support/Imbo`.
+`~/Library/Application Support/Imbo`, the Windows app's in `%LOCALAPPDATA%\Imbo`.
 
 | File | What it holds |
 | --- | --- |

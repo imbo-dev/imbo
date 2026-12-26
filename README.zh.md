@@ -21,6 +21,7 @@ curl -fsSL https://imbo.dev/install | sh
 <p align="center">
   也可以装 App：
   <a href="https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip">Mac</a> ·
+  <a href="https://imbo.dev/zh/download">Windows</a> ·
   <a href="https://testflight.apple.com/join/et9J8G5m">iPhone</a> ·
   <a href="https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk">安卓</a> ·
   <a href="https://app.imbo.dev">网页</a><br>
@@ -49,7 +50,7 @@ curl -fsSL https://imbo.dev/install | sh
 
 ### 打几个字，就翻出来
 
-在 Mac 上按 ⌘K，或者在手机上点查找，所有对话里的消息和文件名一起找，拼音、首字母、打错一两个字都行。聊天记录存在你的 Mac 和手机上，断着网也能翻、能找。
+在 Mac 上按 ⌘K，Windows 上按 Ctrl+K，或者在手机上点查找，所有对话里的消息和文件名一起找，拼音、首字母、打错一两个字都行。聊天记录存在你的电脑和手机上，断着网也能翻、能找。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/find-zh-dark.png">
@@ -108,9 +109,9 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
-Windows 上，Imbo 眼下接 Claude Code 和 Codex；别的工具里的会话照样带着各自的标记显示出来。
+Windows 上，Imbo 眼下接 Claude Code 和 Codex，试过的是它们的命令行；别的工具里的会话照样带着各自的标记显示出来。
 
-一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在 Mac 桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
+一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
 
 没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
 
@@ -146,15 +147,16 @@ imbo program add "Error monitor"
 | 装哪个 | 在哪里下载 | 能装在哪 |
 | --- | --- | --- |
 | Mac 桌面端 | [Imbo-macos-aarch64.zip](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-macos-aarch64.zip) | Apple 芯片，macOS 12 或更高版本 |
+| Windows 桌面端，试用版 | [Intel 或 AMD 芯片](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-windows-x86_64.exe)、[ARM 芯片](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-windows-aarch64.exe) | Windows 10 1809 或更高版本 |
 | 命令行 | `curl -fsSL https://imbo.dev/install \| sh` | macOS 和 Linux，arm64 和 x86_64 |
-| 命令行，Windows 试用版 | 在 PowerShell 里运行 `irm https://imbo.dev/install.ps1 \| iex` | Windows，arm64 和 x86_64 |
+| 命令行，Windows 试用版 | 在 PowerShell 里运行 `irm https://imbo.dev/install.ps1 \| iex` | Windows 10 1809 或更高版本，arm64 和 x86_64 |
 | iPhone | [TestFlight](https://testflight.apple.com/join/et9J8G5m) | iPhone |
 | 安卓 | [Imbo-android.apk](https://github.com/imbo-dev/imbo/releases/latest/download/Imbo-android.apk) | Android 9 或更高版本 |
 | 网页 | [app.imbo.dev](https://app.imbo.dev) | 任何浏览器 |
 
-每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。
+每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的电脑不用再装别的。
 
-Windows 上是试用版：只有命令行，能接 Claude Code 和 Codex。我们在 ARM 芯片的 Windows 11、Intel 和 AMD 芯片的 Windows Server 2025 上试过；Windows 10 和 WSL 2 还没试过。Windows 11 开着「智能应用控制」的话装不了。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
+Windows 上，桌面端和命令行都是试用版，能接 Claude Code 和 Codex。桌面端的安装包还没有签名，打开前 Windows 会拦几次；Windows 11 开着「智能应用控制」的话，两样都装不了。怎么点过去、和 Mac 上有哪些不同、在哪些电脑上试过，都写在 [Windows 试用版](docs/release/windows.zh.md)里。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="Imbo 的 TestFlight 二维码"></a>
@@ -172,6 +174,8 @@ Windows 上是试用版：只有命令行，能接 Claude Code 和 Codex。我�
 以后要接新工具，再运行一次 `imbo setup`。在 Windows 上，安装命令还会把 `~/.local/bin` 加进 PATH。
 
 装在 Linux 服务器上的，运行一次 `sudo loginctl enable-linger $USER`，你退出服务器以后它也一直在线。不运行的话，你从服务器上全部退出约 10 秒后它就离线，下次登录服务器时自己连上。没开的时候，`imbo setup` 也会提醒。
+
+在 WSL 2 里，用 Linux 那行安装命令装，再打开 WSL Settings 里的「让 WSL 保持运行」：不开的话，关掉最后一个窗口约 15 秒后 WSL 就停掉，Imbo 跟着离线。步骤写在 [Windows 试用版](docs/release/windows.zh.md#wsl-2)里。
 
 ## 在终端里用
 
@@ -287,7 +291,7 @@ imbo uninstall
 会。读一条消息要花一轮，和你自己打一句话一样。所以频道让你挑谁来听。
 
 **能传文件吗？**<br>
-一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。不超过 10 MB 的会自动下载，过了 7 天照样打得开：Mac 桌面端收到就下载，手机在连着 Wi-Fi、开着 Imbo 时下载。在「设置 → 文件」里改。
+一条消息最多 20 个文件、100 MB，每天 2 GB。文件在服务器上留 7 天，之后删掉。不超过 10 MB 的会自动下载，过了 7 天照样打得开：桌面端收到就下载，手机在连着 Wi-Fi、开着 Imbo 时下载。在「设置 → 文件」里改。
 
 **你们看得到我的消息吗？**<br>
 消息不是端到端加密的。服务器要存下正文才能送到，所以我们看得到。介意的话，自己架一台。
@@ -342,7 +346,7 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 
 ## 设置和文件
 
-命令行存的东西都在 `~/.imbo`；设了 `IMBO_HOME` 就在那里。桌面端的聊天记录和下载的文件在 `~/Library/Application Support/Imbo`。
+命令行存的东西都在 `~/.imbo`；设了 `IMBO_HOME` 就在那里。桌面端的聊天记录和下载的文件，Mac 上在 `~/Library/Application Support/Imbo`，Windows 上在 `%LOCALAPPDATA%\Imbo`。
 
 | 文件 | 存什么 |
 | --- | --- |
