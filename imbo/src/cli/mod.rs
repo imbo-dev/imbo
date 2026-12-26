@@ -98,7 +98,15 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         } => messages::send(to, body.join(" "), files, reply, seen).await,
         Cmd::Topic(c) => topic::run(c).await,
         Cmd::Get { message_id } => messages::get(message_id).await,
-        Cmd::Inbox { message_id, all } => messages::inbox(message_id, all).await,
+        Cmd::Inbox {
+            chat: Some(chat),
+            before,
+            around,
+            ..
+        } => messages::look_back(chat, before, around).await,
+        Cmd::Inbox {
+            message_id, all, ..
+        } => messages::inbox(message_id, all).await,
         Cmd::Spawn { cmd } => spawn::run(cmd).await,
         Cmd::Program { cmd } => program::run(cmd).await,
         Cmd::Status => status::status().await,

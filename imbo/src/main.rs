@@ -10,6 +10,7 @@ mod fit;
 mod hc;
 mod job;
 mod local;
+mod look;
 mod mcp;
 mod names;
 mod net;
@@ -101,6 +102,20 @@ enum Cmd {
         /// Include delivered messages.
         #[arg(long)]
         all: bool,
+        /// Look back at a channel, a topic or a huddle instead: its number, like c912. Nothing is marked as read.
+        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["message_id", "all"])]
+        chat: Option<String>,
+        /// With --chat: the 20 before this message.
+        #[arg(long, value_name = "MESSAGE_ID", requires = "chat")]
+        before: Option<i64>,
+        /// With --chat: this message and what was said right before and after it.
+        #[arg(
+            long,
+            value_name = "MESSAGE_ID",
+            requires = "chat",
+            conflicts_with = "before"
+        )]
+        around: Option<i64>,
     },
     /// Let yourself open new sessions on this computer from the App or the web: on, off, or how it stands.
     Spawn {

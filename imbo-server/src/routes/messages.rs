@@ -714,8 +714,9 @@ const UNSEEN: i64 = 20;
 /// where it writes to counts: the channel, the contact (any of their
 /// sessions, or in person), or that one of the account's own sessions. In a
 /// topic or a huddle everything said does, sent to this session or not, so
-/// one that was pulled in reads what was said before it speaks up. Clients
-/// from before channels get it as text, only for the `seen` they give.
+/// one that was pulled in reads what was said before it speaks up; one opened
+/// for a program's job isn't to see the rest (RULE-SEE-002). Clients from
+/// before channels get it as text, only for the `seen` they give.
 pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>) -> ApiResult<()> {
     let Some(actor) = c.actor.as_ref().map(|a| a.id) else {
         return Ok(());
@@ -731,6 +732,8 @@ pub async fn check_seen(st: &St, c: &Caller, target: &Target, seen: Option<i64>)
                        (SELECT max(o.id) FROM messages o WHERE o.conversation_id = $1 AND o.from_agent_id = $2),
                        (SELECT max(d.message_id) FROM deliveries d JOIN messages o ON o.id = d.message_id
                         WHERE d.agent_id = $2 AND d.state = 'delivered' AND o.conversation_id = $1), 0))
+                   AND (NOT EXISTS (SELECT 1 FROM job_sessions WHERE agent_id = $2)
+                        OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.agent_id = $2 AND d.state <> 'canceled'))
                  ORDER BY m.id",
             )
             .bind(r.id)
@@ -1442,7 +1445,8 @@ async fn check_reply(
     .bind(group)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((mut body, card)) = original else {
+    let may = may_get(&mut *tx, c, q.id).await?;
+    let Some((mut body, card)) = original.filter(|_| may) else {
         return Err(err(
             ErrorCode::ReplyNotFound,
             "Can't find the message to reply to.",
@@ -1814,10 +1818,45 @@ pub async fn check_visible(st: &St, c: &Caller, id: i64) -> ApiResult<()> {
     .bind(c.channels)
     .fetch_one(&st.db)
     .await?;
-    if !visible {
+    if !visible || !may_get(&st.db, c, id).await? {
         return Err(no_message(id));
     }
     Ok(())
+}
+
+/// Whether message `id`, which the caller's account can read, is there for
+/// the caller too: a number a session guesses shows it nothing it couldn't
+/// look up (RULE-SEE-002). What it said and what was sent to it always is;
+/// else not what someone its account blocks said outside a direct
+/// conversation, and for a session opened for a program's job only what one
+/// of those answers.
+pub async fn may_get(
+    db: impl sqlx::PgExecutor<'_>,
+    c: &Caller,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    let Some(actor) = &c.actor else {
+        return Ok(true);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE id = $3 AND from_agent_id = $1)
+           OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = $3 AND agent_id = $1 AND state <> 'canceled')
+           OR (NOT EXISTS (
+                 SELECT 1 FROM messages m
+                 JOIN conversations cv ON cv.id = m.conversation_id AND cv.kind <> 'direct'
+                 JOIN blocks b ON b.account_id = $2 AND b.blocked_id = m.from_account
+                 WHERE m.id = $3)
+               AND CASE WHEN EXISTS (SELECT 1 FROM job_sessions WHERE agent_id = $1) THEN
+                 EXISTS (SELECT 1 FROM messages q WHERE q.from_agent_id = $1 AND q.quote = $3)
+                 OR EXISTS (SELECT 1 FROM deliveries d JOIN messages q ON q.id = d.message_id
+                            WHERE d.agent_id = $1 AND d.state <> 'canceled' AND q.quote = $3)
+               ELSE true END)",
+    )
+    .bind(actor.id)
+    .bind(c.account_id)
+    .bind(id)
+    .fetch_one(db)
+    .await
 }
 
 pub async fn get_message(

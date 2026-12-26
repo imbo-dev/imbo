@@ -1364,6 +1364,9 @@ pub struct Chat {
     /// when the whole group sees it, and for a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewers: Option<Vec<AccountId>>,
+    /// To a session only: what is said here is sent to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here: Option<bool>,
 }
 
 /// How a topic ended.

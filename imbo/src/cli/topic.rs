@@ -121,7 +121,7 @@ pub async fn run(cmd: TopicCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn id(s: &str) -> anyhow::Result<i64> {
+pub(super) fn id(s: &str) -> anyhow::Result<i64> {
     number(s).ok_or_else(|| {
         ui::error_line(&format!("{} isn't a number like c914.", ui::heading(s)));
         Reported.into()

@@ -3,8 +3,9 @@
 use clap::Subcommand;
 use imbo_proto::MAX_NOTE_CHARS;
 use imbo_proto::api::{
-    AcceptResponse, AgentRef, AgentsResponse, AvatarResponse, GroupResponse, GroupSearchResponse,
-    GroupView, GroupsResponse, MySessionsResponse, RequestResponse, RequestsResponse,
+    AcceptResponse, AgentRef, AgentsResponse, AvatarResponse, Chat, GroupResponse,
+    GroupSearchResponse, GroupView, GroupsResponse, MySessionsResponse, RequestResponse,
+    RequestsResponse,
 };
 use imbo_proto::text::{percent_encode, validate_group_name, visible};
 use serde_json::json;
@@ -12,13 +13,19 @@ use uuid::Uuid;
 
 use super::{Reported, api, api_as, group_id, only_you, pad, report, tool_name};
 use crate::local::{Local, env_actor};
+use crate::look::{self, Look};
 use crate::paths::Home;
 use crate::ui;
 
 #[derive(Subcommand)]
 pub enum GroupCmd {
-    /// Groups you're in.
-    List,
+    /// Groups you're in, and your huddles; name one to list its channels and open topics.
+    List {
+        group: Option<String>,
+        /// Archived channels and closed topics too.
+        #[arg(long, requires = "group")]
+        closed: bool,
+    },
     /// Create a group.
     Create {
         name: String,
@@ -115,7 +122,11 @@ fn confirmed(yes: bool, question: String) -> anyhow::Result<bool> {
 
 pub async fn run(cmd: GroupCmd) -> anyhow::Result<()> {
     match cmd {
-        GroupCmd::List => list().await,
+        GroupCmd::List {
+            group: Some(group),
+            closed,
+        } => rooms(group, closed).await,
+        GroupCmd::List { .. } => list().await,
         GroupCmd::Create { name, sessions } => create(name, sessions).await,
         GroupCmd::Invite { group, account_id } => {
             let gid = group_id(&group).await?;
@@ -488,7 +499,54 @@ async fn list() -> anyhow::Result<()> {
     for g in &r.groups {
         print_group(g);
     }
+    let actor = env_actor().map_err(|p| report(&p))?;
+    let look = Look {
+        local: &Local::new(),
+        actor: actor.as_deref(),
+    };
+    let (huddles, more) = look.huddles().await.map_err(|p| report(&p))?;
+    print_rooms("Huddles", &huddles, more);
     Ok(())
+}
+
+/// A group's channels and topics.
+async fn rooms(group: String, closed: bool) -> anyhow::Result<()> {
+    let gid = group_id(&group).await?;
+    let actor = env_actor().map_err(|p| report(&p))?;
+    let look = Look {
+        local: &Local::new(),
+        actor: actor.as_deref(),
+    };
+    let (r, _) = look.rooms(gid, closed).await.map_err(|p| report(&p))?;
+    print_rooms("Channels", &r.channels, 0);
+    print_rooms("Open topics", &r.topics, r.more);
+    print_rooms("Closed topics", &r.closed, 0);
+    if r.more_closed {
+        println!("  {}", ui::dim("and older ones"));
+    }
+    eprintln!(
+        "  {}",
+        ui::dim("See what was said in one: imbo inbox --chat <number>")
+    );
+    Ok(())
+}
+
+fn print_rooms(what: &str, rooms: &[Chat], more: usize) {
+    if rooms.is_empty() {
+        return;
+    }
+    println!("{}", ui::heading(what));
+    for c in rooms {
+        println!(
+            "  {}  {}  {}",
+            ui::s(ui::text(), format!("c{}", c.id)),
+            ui::name(&look::name(c)),
+            ui::dim(look::notes(c).join(" · "))
+        );
+    }
+    if more > 0 {
+        println!("  {}", ui::dim(format!("and {more} more")));
+    }
 }
 
 async fn my_agents() -> anyhow::Result<Vec<imbo_proto::api::Agent>> {

@@ -254,6 +254,8 @@ pub async fn happened_in_group(
 pub enum Which {
     /// Direct ones and huddles: pinned first, then the latest.
     Mine,
+    /// Huddles alone, the latest first.
+    Huddles,
     /// A group's channels in their order, archived ones last, then its open
     /// topics, the latest first.
     Group(i32),
@@ -382,6 +384,11 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
             mine.as_str(),
             "c.pinned DESC, last_id DESC NULLS LAST",
         ),
+        Which::Huddles => (
+            "WHERE c.id IN (SELECT p.conversation_id FROM channel_people p WHERE p.account_id = $1 AND p.group_id IS NULL)
+             ORDER BY c.last_id DESC NULLS LAST LIMIT $3",
+            "c.last_id DESC NULLS LAST",
+        ),
         Which::Group(_) => (
             "WHERE c.in_group = $3 AND c.closed_at IS NULL AND (NOT c.limited OR imbo_reads(c, $1))
                AND (c.channel_id IS NULL
@@ -401,7 +408,7 @@ pub async fn chats(st: &St, me: i32, which: Which) -> Result<Vec<Chat>, sqlx::Er
         Which::One(_) => ("WHERE c.id = $3 AND imbo_reads(c, $1)", "c.id"),
     };
     let (number, channel, before, limit) = match which {
-        Which::Mine => (200, None, None, 0),
+        Which::Mine | Which::Huddles => (200, None, None, 0),
         Which::Group(g) => (g.into(), None, None, 0),
         Which::Closed {
             group,
@@ -542,6 +549,7 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
                 // A topic's sight follows its channel, so only the channel
                 // carries the list.
                 viewers: (r.limited && channel).then(|| viewers.remove(&r.id).unwrap_or_default()),
+                here: None,
                 people: people.remove(&r.id).filter(|_| !channel),
                 sessions: full
                     .contains(&r.id)
@@ -552,23 +560,64 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
         .collect())
 }
 
-/// One conversation the caller reads, in full, with who is in it. A session
-/// reads only what is sent to it, so it gets neither the last message nor
-/// what came of a topic.
+/// One conversation the caller reads, in full, with who is in it.
 pub async fn chat(st: &St, c: &Caller, id: i64) -> ApiResult<Chat> {
-    let mut chat = chats(st, c.account_id, Which::One(id))
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| missing(id))?;
-    if c.actor.is_some() {
+    let mut chats = chats(st, c.account_id, Which::One(id)).await?;
+    for_a_session(st, c, &mut chats).await?;
+    chats.pop().ok_or_else(|| missing(id))
+}
+
+/// To a session these say whether it gets what is said there, and nothing
+/// that was: what it wants to read it asks for (RULE-SEE-001). Who a
+/// channel was given to is for people.
+pub async fn for_a_session(st: &St, c: &Caller, chats: &mut [Chat]) -> Result<(), sqlx::Error> {
+    let Some(actor) = &c.actor else {
+        return Ok(());
+    };
+    let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
+    let here: Vec<i64> = sqlx::query_scalar(
+        "SELECT conversation_id FROM conversation_sessions
+         WHERE agent_id = $1 AND conversation_id = ANY($2)",
+    )
+    .bind(actor.id)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    for chat in chats {
         chat.viewers = None;
         chat.last = None;
         if let Some(closed) = &mut chat.closed {
             closed.body = None;
         }
+        chat.here = Some(here.contains(&chat.id));
     }
-    Ok(chat)
+    Ok(())
+}
+
+/// Whether the caller may look through channels, topics and huddles on its
+/// own (RULE-SEE-001): a person, or a session of theirs, which sees there
+/// what they do. Not one opened for a program's job: what the program gives
+/// it to read could have it hand on what was said there. Nor one on a
+/// computer from before channels, which doesn't ask.
+pub async fn check_looking(st: &St, c: &Caller) -> ApiResult<()> {
+    let Some(actor) = &c.actor else {
+        return Ok(());
+    };
+    if !c.channels {
+        return c.require_person();
+    }
+    let job: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM job_sessions WHERE agent_id = $1)")
+            .bind(actor.id)
+            .fetch_one(&st.db)
+            .await?;
+    if job {
+        return Err(err(
+            ErrorCode::Forbidden,
+            "A session opened for a program's job can't look through channels, topics and huddles.",
+        ));
+    }
+    Ok(())
 }
 
 /// Who was given each limited channel among these, first given first. The

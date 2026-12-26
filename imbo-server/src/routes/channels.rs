@@ -21,8 +21,8 @@ use uuid::Uuid;
 use super::Body;
 use super::groups::{not_manager, owned_sessions, require_member, role_locked};
 use super::messages::{
-    self, Draft, Target, check_seen, draft, existing_result, finish, join_topic, outdated_sessions,
-    used_before, write,
+    self, Draft, Target, check_seen, draft, existing_result, finish, join_topic, may_get,
+    outdated_sessions, used_before, write,
 };
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
@@ -161,7 +161,7 @@ pub async fn list(
     Extension(c): Extension<Caller>,
     Path(raw): Path<String>,
 ) -> ApiResult<Json<ChannelsResponse>> {
-    c.require_person()?;
+    rooms::check_looking(&st, &c).await?;
     let g = require_member(&st, &c, &raw).await?;
     // A section whose channels this member can see none of isn't there for
     // them; an empty one is, as it is for everyone.
@@ -176,10 +176,9 @@ pub async fn list(
     .bind(c.account_id)
     .fetch_all(&st.db)
     .await?;
-    let (topics, channels) = rooms::chats(&st, c.account_id, Which::Group(g.id))
-        .await?
-        .into_iter()
-        .partition(|x| x.kind == "topic");
+    let mut chats = rooms::chats(&st, c.account_id, Which::Group(g.id)).await?;
+    rooms::for_a_session(&st, &c, &mut chats).await?;
+    let (topics, channels) = chats.into_iter().partition(|x| x.kind == "topic");
     Ok(Json(ChannelsResponse {
         sections: sections
             .into_iter()
@@ -207,7 +206,7 @@ pub async fn closed_topics(
     Path(raw): Path<String>,
     Query(q): Query<ClosedQuery>,
 ) -> ApiResult<Json<TopicsResponse>> {
-    c.require_person()?;
+    rooms::check_looking(&st, &c).await?;
     let g = require_member(&st, &c, &raw).await?;
     let limit = q.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) || q.state.is_some_and(|s| s != "closed") {
@@ -225,6 +224,7 @@ pub async fn closed_topics(
     let mut topics = rooms::chats(&st, c.account_id, which).await?;
     let more = topics.len() as i64 > limit;
     topics.truncate(limit as usize);
+    rooms::for_a_session(&st, &c, &mut topics).await?;
     Ok(Json(TopicsResponse { topics, more }))
 }
 
@@ -1025,7 +1025,8 @@ pub async fn open_topic(
     .bind(me)
     .fetch_optional(&st.db)
     .await?;
-    let Some(channel) = channel else {
+    let may = may_get(&st.db, &c, root).await?;
+    let Some(channel) = channel.filter(|_| may) else {
         return Err(err(
             ErrorCode::NotFound,
             format!("No message {root} in a channel of yours."),

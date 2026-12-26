@@ -164,6 +164,9 @@ def main():
     until(lambda: log(alog, "connected sessions=", since), 40)
     since = os.path.getsize(alog)
     ok("服务端换回 0.2.36，这一版的电脑带着派活的会话自己连上", connected(), log(alog, ".")[-2:])
+    run("alice", "group", "create", "旧服务端的群")
+    out = run("alice", "group", "list")
+    ok("这一版的命令行在 0.2.36 的服务端上照常列群", re.search(r"旧服务端的群", out) and "went wrong" not in out.lower() and "error" not in out.lower(), out)
     until(lambda: len(log(clog, "INFO welcome")) == 2, 40)
     olog = f"{L}/server-old.log"
     h = x.ask(command="make")

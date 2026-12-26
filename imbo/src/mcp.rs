@@ -32,6 +32,7 @@ use tokio::time::Instant;
 use crate::adapters::{self, Host, Paste, Registration};
 use crate::files;
 use crate::local::{Heard, Local};
+use crate::look::{self, Look};
 use crate::names;
 use crate::render::{self, Forwarded};
 
@@ -330,12 +331,16 @@ files attaches local files (absolute paths); the other computer downloads them a
         Tool::new(
             "inbox",
             "Read Imbo messages sent to this session that haven't been delivered yet (reading them marks them delivered). \
-With message_id, read that message in full and download its attachments to this computer.",
+With message_id, read that message in full and download its attachments to this computer. \
+With chat, look back at the last 20 messages of a channel, topic or huddle your user can see, whether or not this session listens there; it marks nothing as read.",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "message_id": { "type": "integer", "description": "Message number, the #number in the message" },
-                    "at": { "type": "string", "description": "In a message that forwards chat, where to read on, as the message gives it: \"13\", or \"3.1\" for the chat item 3 forwards" }
+                    "at": { "type": "string", "description": "In a message that forwards chat, where to read on, as the message gives it: \"13\", or \"3.1\" for the chat item 3 forwards" },
+                    "chat": { "type": "string", "description": "Its number, like c912; the groups tool lists them" },
+                    "before": { "type": "integer", "description": "With chat: the 20 before this message number" },
+                    "around": { "type": "integer", "description": "With chat: this message and what was said right before and after it" }
                 }
             })),
         ),
@@ -355,7 +360,7 @@ action=add: ask to add a contact by account ID; you can message each other once 
         ),
         Tool::new(
             "groups",
-            "Groups: action=list lists groups you're in, with the sessions each member gets its messages in; create makes a group (name required; this session gets its messages by default); \
+            "Groups: action=list lists groups you're in, with the sessions each member gets its messages in, and your huddles; with group, that group's channels and open topics instead; create makes a group (name required; this session gets its messages by default); \
 invite invites a contact (group, account_id); sessions picks which of your sessions get the group's messages (group, sessions); leave leaves a group (group); \
 remove takes a member out of a group you own or are an admin of (group, account_id). Making someone else the owner and dissolving a group are done by the person themselves, in Imbo on their phone, in the web app or in the desktop app.",
             schema(json!({
@@ -364,6 +369,7 @@ remove takes a member out of a group you own or are an admin of (group, account_
                     "action": { "type": "string", "enum": ["list", "create", "invite", "sessions", "leave", "remove"] },
                     "group": { "type": "string", "description": "Group name or #group-ID" },
                     "name": { "type": "string", "description": "Group name for action=create" },
+                    "closed": { "type": "boolean", "description": "For action=list with group: archived channels and closed topics too" },
                     "account_id": { "type": "integer", "description": "Account ID of the person to invite or remove, for action=invite or remove" },
                     "sessions": {
                         "type": "array", "items": { "type": "string" },
@@ -945,6 +951,12 @@ impl Imbo {
                     }
                     return Ok((s, unread));
                 }
+                if ["chat", "before", "around"]
+                    .iter()
+                    .any(|k| !a.get(*k).unwrap_or(&Value::Null).is_null())
+                {
+                    return look::read(&self.local, actor, a).await;
+                }
                 let taken = self.local.take(Some(actor.to_string())).await?;
                 if let Some(pulled) = &self.push {
                     pulled.notify_waiters();
@@ -1164,15 +1176,29 @@ impl Imbo {
                         Ok((format!("Removed {who} from group #{gid}."), unread))
                     }
                     _ => {
-                        let (v, unread) = self.call(actor, "GET", "/v1/groups", None).await?;
+                        if let Some(g) = arg_str(a, "group") {
+                            let gid = self.group_id(actor, &g).await?;
+                            return look::rooms(&self.local, actor, gid, a).await;
+                        }
+                        let look = Look {
+                            local: &self.local,
+                            actor: Some(actor),
+                        };
+                        let ((v, unread), (huddles, more)) = tokio::try_join!(
+                            self.call(actor, "GET", "/v1/groups", None),
+                            look.huddles()
+                        )?;
                         let groups = serde_json::from_value::<GroupsResponse>(v)
                             .map_err(|_| bad_reply())?
                             .groups;
-                        if groups.is_empty() {
-                            return Ok(("You aren't in any groups yet.".into(), unread));
-                        }
-                        let lines: Vec<String> = groups.iter().map(group_line).collect();
-                        Ok((format!("Your groups:\n{}", lines.join("\n")), unread))
+                        let mut s = if groups.is_empty() {
+                            "You aren't in any groups yet.".into()
+                        } else {
+                            let lines: Vec<String> = groups.iter().map(group_line).collect();
+                            format!("Your groups:\n{}", lines.join("\n"))
+                        };
+                        s.push_str(&look::huddles(&huddles, more));
+                        Ok((s, unread))
                     }
                 }
             }

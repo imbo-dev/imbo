@@ -67,6 +67,13 @@ pub async fn list(
     Extension(c): Extension<Caller>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Response> {
+    if c.is_agent() && q.with.is_none() {
+        // Its owner's direct ones aren't for it to look through.
+        rooms::check_looking(&st, &c).await?;
+        let mut conversations = rooms::chats(&st, c.account_id, Which::Huddles).await?;
+        rooms::for_a_session(&st, &c, &mut conversations).await?;
+        return Ok(Json(ChatsResponse { conversations }).into_response());
+    }
     c.require_person()?;
     if c.channels {
         let which = match q.with {
@@ -378,15 +385,28 @@ pub async fn messages(
     Path(id): Path<i64>,
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<MessagesPage>> {
-    c.require_person()?;
+    rooms::check_looking(&st, &c).await?;
     let kind = kind_of(&st, id, &c).await?;
+    if c.is_agent() && kind == "direct" {
+        return Err(err(
+            ErrorCode::Forbidden,
+            "A session can look back through channels, topics and huddles, not through private chats.",
+        ));
+    }
     let of = Of::Conversation {
         id,
         hide_blocked_by: (kind != "direct").then_some(c.account_id),
-        events: c.channels,
+        events: c.channels && !c.is_agent(),
     };
     let (ids, has_more) = page(&st, of, &q).await?;
-    let messages = shown(&st, &c, &ids).await?;
+    let messages = if c.is_agent() {
+        let said: Vec<i64> = ids.into_iter().map(|(id, _)| id).collect();
+        let mut said = views::messages(&st, &said, c.account_id, c.client()).await?;
+        views::for_a_session(&st, &mut said, c.account_id, c.device_id).await?;
+        said
+    } else {
+        shown(&st, &c, &ids).await?
+    };
     Ok(Json(MessagesPage { messages, has_more }))
 }
 
