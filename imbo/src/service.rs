@@ -55,6 +55,12 @@ fn systemctl(args: &[&str]) -> Command {
     cmd
 }
 
+/// Whether this is Linux inside Windows, which shuts all of it down when no
+/// window is open, lingering or not.
+pub fn in_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.contains("microsoft"))
+}
+
 /// Whether systemd ends the daemon once the user is logged out everywhere.
 #[cfg(unix)]
 pub fn ends_at_logout() -> bool {

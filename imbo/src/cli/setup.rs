@@ -177,7 +177,14 @@ pub async fn setup(a: SetupArgs) -> anyhow::Result<()> {
             return Err(Reported.into());
         }
     }
-    if how == "systemd" && service::ends_at_logout() {
+    if how == "systemd" && service::in_wsl() {
+        cliclack::log::info(format!(
+            "WSL shuts down about 15 seconds after you close its last window, and Imbo goes offline with it.\n{}",
+            ui::dim(
+                "To keep Imbo online, turn on Keep WSL running: Start menu › WSL Settings › Optional Features"
+            )
+        ))?;
+    } else if how == "systemd" && service::ends_at_logout() {
         cliclack::log::info(format!(
             "Imbo runs while you're logged in to this computer.\n{}",
             ui::dim("To keep it running after you log out: `sudo loginctl enable-linger $USER`")

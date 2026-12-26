@@ -1259,7 +1259,7 @@ install -m 755 "$(find ~/pkg -name claude -type f | head -1)" ~/.local/bin/claud
     t.wait("share the ID", 90)
     code = t.end()
     ok("Linux 的那行安装命令：装上、登录、接上 Claude Code", not missing and code == 0 and all(
-        w in t.said for w in ("platform linux-x86_64", "checksum ok", "Claude Code connected", "share the ID")), f"exit {code}, never asked: {missing}, {t.said}")
+        w in t.said for w in ("platform linux-x86_64", "checksum ok", "Keep WSL running", "Claude Code connected", "share the ID")), f"exit {code}, never asked: {missing}, {t.said}")
     here = lambda: linux("imbo status")[1]
     well = lambda: "Signed in as bob" in (x := here()) and "● Connected to" in x
     said = linux("""systemctl --user show dev.imbo.daemon -p ActiveState -p SubState -p UnitFileState; loginctl show-user dev -p Linger""")[1]
@@ -1295,13 +1295,16 @@ install -m 755 "$(find ~/pkg -name claude -type f | head -1)" ~/.local/bin/claud
     t.type("exit\r")
     t.end()
 
-    # What keeps Imbo online with no window open: lingering, which `imbo setup` tells about, or WSL's own setting.
-    wsl_exe("-d", "Ubuntu", "-u", "root", "--", "loginctl", "enable-linger", "dev")
-    say(f"开了 linger，一个窗口都不开：WSL {closes(100)}")
+    # What `imbo setup` told them to turn on, by itself and with lingering.
     (HOME / ".wslconfig").write_text("[general]\ninstanceIdleTimeout=-1\n")
-    wsl_exe("--shutdown")
-    linux("true")
-    say(f"再加上 instanceIdleTimeout=-1：WSL {closes(100)}")
+    for how in ("只写 instanceIdleTimeout=-1", "再开 linger"):
+        wsl_exe("--shutdown")
+        linux("true")
+        said = closes(100)
+        # The server's word: asking inside would start what had stopped.
+        here = re.findall(r"device (?:dis)?connected", SERVER_LOG.read_text(encoding="utf-8", errors="replace"))
+        say(f"{how}，一个窗口都不开：WSL {said}，后台{'连着' if here[-1] == 'device connected' else '断了'}")
+        wsl_exe("-d", "Ubuntu", "-u", "root", "--", "loginctl", "enable-linger", "dev")
     linux("cp ~/.imbo/logs/daemon.log /mnt/c/w/out/wsl-daemon.log; journalctl --user -n 200 --no-pager > /mnt/c/w/out/wsl-journal.txt")
 
 
