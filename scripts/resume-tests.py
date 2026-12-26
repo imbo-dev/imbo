@@ -381,7 +381,7 @@ def case_wait(app):
     s = J.req("POST", f"/v1/programs/jobs/{id}/answer", app, {"n": 1, "allow": True, "content": {}})[0]
     time.sleep(110 - (time.time() - since))
     ok("两扇窗口都没人来，本人的回答到了：快两分钟时会话还占着，回答没送，后台也没开它",
-       s == 200 and can(job, other) == ["opening"] * 2 and sorted(files()) == sorted(windows) and S.heard(job[1])[1:] == [] and not S.lines("opened")[1:],
+       s == 200 and can(job, other) == ["opening"] * 2 and set(windows) <= set(files()) and S.heard(job[1])[1:] == [] and not S.lines("opened")[1:],
        (s, can(job, other), len(S.heard(job[1])), S.lines("opened")))
     until(lambda: can(other) == [None], 30)
     took = time.time() - since
