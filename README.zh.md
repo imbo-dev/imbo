@@ -123,6 +123,10 @@ Windows 上，Imbo 眼下接 Claude Code 和 Codex，试过的是它们的命令
 | 从手机开新会话 | Claude Code、Codex、opencode 2.1 起、Antigravity CLI 1.6 起（要装 [Herdr Core](https://herdr.dev/core)） |
 | 给程序干活 | Claude Code、Codex |
 
+Claude Code 要 2.1.287 起，Codex 要 0.164.0 起。
+
+用 `-c`、`--no-daemon` 打开的 Codex，要批准时只在终端里问；用 `--enable`、`--disable` 打开、又选了这次不用后台服务的，也一样。想在手机上点头，把设置写进 `~/.codex/config.toml`。
+
 ## 让你的程序派活
 
 你的程序用 HTTPS 发来一件活，你电脑上的 Claude Code 或 Codex 单开一个会话去做，结果按程序要的格式送回。要往外发东西、删东西、花钱或改线上之前，它先在手机上问你。

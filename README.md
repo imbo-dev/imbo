@@ -146,6 +146,13 @@ Messages work with all of them. The rest depends on the tool:
 | New sessions from your phone | Claude Code, Codex, opencode 2.1+, Antigravity CLI 1.6+ (needs [Herdr Core](https://herdr.dev/core)) |
 | Jobs from your programs | Claude Code, Codex |
 
+Imbo needs Claude Code 2.1.287 or later, and Codex 0.164.0 or later.
+
+Codex opened with `-c` or `--no-daemon` asks for approval only in the terminal.
+So does one opened with `--enable` or `--disable` when you choose to run it
+without the background server. To approve from your phone, put the setting in
+`~/.codex/config.toml` instead.
+
 ## Hand it work from your programs
 
 A program of yours sends a job over HTTPS, Claude Code or Codex on your computer
