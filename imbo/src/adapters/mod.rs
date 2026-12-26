@@ -26,8 +26,10 @@ mod sockets;
 mod told;
 pub mod zcode;
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -959,14 +961,22 @@ fn run(cmd: &Path, args: &[&str]) -> Result<String, String> {
 /// to Claude Code a `.claude` there is a project's, so in the home directory
 /// it takes a plugin out of `~/.claude` too when told to in another folder.
 fn run_in(cmd: &Path, args: &[&str], set: impl FnOnce(&mut Command)) -> Result<String, String> {
-    const LIMIT: Duration = Duration::from_secs(60);
+    run_within(cmd, args, Duration::from_secs(60), set)
+}
+
+fn run_within(
+    cmd: &Path,
+    args: &[&str],
+    limit: Duration,
+    set: impl FnOnce(&mut Command),
+) -> Result<String, String> {
     let mut cmd = Command::new(cmd);
     // A script's interpreter can be in the same new folder as the tool.
     cmd.args(args)
         .env("PATH", crate::paths::path())
         .current_dir("/");
     set(&mut cmd);
-    match crate::service::within(cmd, LIMIT) {
+    match crate::service::within(cmd, limit) {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
             let mut e = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1176,6 +1186,39 @@ fn on_path(name: &str) -> Install {
         Some(p) => Install::Found(p),
         None => Install::Missing,
     }
+}
+
+/// The program `bin` of the tool `name`, as `Install`: Imbo works with it
+/// from `min` on. One that doesn't tell its version, or not soon, is taken as
+/// it is. The daemon looks each time it connects, so only one that was too
+/// old is asked again.
+fn new_enough(name: &str, bin: PathBuf, min: [u32; 3]) -> Install {
+    const LIMIT: Duration = Duration::from_secs(5);
+    static PASSED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if PASSED.lock().unwrap().contains(&bin) {
+        return Install::Found(bin);
+    }
+    let said = run_within(&bin, &["--version"], LIMIT, |_| ()).unwrap_or_default();
+    let dotted = |v: [u32; 3]| v.map(|n| n.to_string()).join(".");
+    match version_in(&said) {
+        Some(v) if v < min => Install::Unsupported(format!(
+            "{name} {} is too old; Imbo works with {} or later",
+            dotted(v),
+            dotted(min)
+        )),
+        _ => {
+            PASSED.lock().unwrap().insert(bin.clone());
+            Install::Found(bin)
+        }
+    }
+}
+
+/// The first version in what a tool says of itself.
+fn version_in(said: &str) -> Option<[u32; 3]> {
+    said.split_whitespace().find_map(|word| {
+        let mut parts = word.split(['.', '-', '+']).map(|p| p.parse().ok());
+        Some([parts.next()??, parts.next()??, parts.next()??])
+    })
 }
 
 /// What an App brings along: `on_mac` in one of the two Applications
@@ -1714,6 +1757,14 @@ mod tests {
     use super::*;
 
     const TOML: &str = "provider = \"deepseek\"\n\n[control_socket]\nenabled = false\n\n[tools]\nalways_load = [\n  \"mine\",\n]\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n";
+
+    #[test]
+    fn reads_the_version_a_tool_says() {
+        assert_eq!(version_in("2.1.187 (Claude Code)"), Some([2, 1, 187]));
+        assert_eq!(version_in("codex-cli 0.181.0-alpha.3\n"), Some([0, 181, 0]));
+        assert_eq!(version_in("codex-cli dev"), None);
+        assert_eq!(version_in(""), None);
+    }
 
     /// The card has to reach the account at all, so the tool's own words
     /// about a command are cut without a count.

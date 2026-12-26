@@ -558,6 +558,9 @@ fn reconnect(home: &Home) -> bool {
                     }
                 }
             }
+            Install::Unsupported(why) => {
+                ui::warn_line(&format!("{} skipped  {}", a.listed(), ui::dim(why)))
+            }
             _ => ui::warn_line(&format!("{} is no longer installed, skipped", a.listed())),
         }
     }

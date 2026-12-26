@@ -31,13 +31,15 @@ use super::homes::{self, Homes};
 use super::{
     Adapter, Ask, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch,
     NoDraft, Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window,
-    no_record, open_elsewhere, run_in,
+    new_enough, no_record, open_elsewhere, run_in,
 };
 use crate::paths::{Home, exe, user_home};
 use crate::render;
 #[cfg(windows)]
 use control::Control;
 
+/// The first one Imbo was tried with.
+const MIN_VERSION: [u32; 3] = [0, 164, 0];
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// What someone waits for, a session opened or a job handed over, isn't given
 /// up on before this: on a busy computer Codex's server is that slow to start
@@ -488,7 +490,9 @@ impl Adapter for Codex {
     }
 
     fn find(&self) -> Install {
-        bin().map_or(Install::Missing, Install::Found)
+        bin().map_or(Install::Missing, |b| {
+            new_enough(Adapter::name(self), b, MIN_VERSION)
+        })
     }
 
     fn app(&self) -> Option<&'static str> {
@@ -588,11 +592,14 @@ impl Homes for Codex {
     }
 
     fn disconnect_in(&self, _home: &Home, bin: Option<&Path>, dirs: &[PathBuf]) {
-        let Some(bin) = bin else { return };
+        // One too old to connect can still take Imbo out.
+        let Some(bin) = bin.map(Path::to_path_buf).or_else(self::bin) else {
+            return;
+        };
         let mut seen = BTreeSet::new();
         for dir in dirs {
             if seen.insert(homes::settings_of(self, dir)) {
-                let _ = run_in(bin, &["mcp", "remove", "imbo"], |cmd| {
+                let _ = run_in(&bin, &["mcp", "remove", "imbo"], |cmd| {
                     cmd.env("CODEX_HOME", dir);
                 });
             }

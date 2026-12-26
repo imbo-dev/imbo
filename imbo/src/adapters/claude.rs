@@ -25,7 +25,7 @@ use super::homes::{self, Homes, Row};
 use super::{
     Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
     Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
-    hook_command, in_a_window, no_record, open_elsewhere, other, run_in, server_env,
+    hook_command, in_a_window, new_enough, no_record, open_elsewhere, other, run_in, server_env,
 };
 use crate::local::Local;
 use crate::paths::{Home, exe, tilde, user_home};
@@ -33,6 +33,9 @@ use crate::procs::alive;
 use crate::{render, ui};
 
 mod turn;
+
+/// The first one Imbo was tried with; one from June never took a message.
+const MIN_VERSION: [u32; 3] = [2, 1, 287];
 
 pub static CLAUDE: Claude = Claude {
     sessions: Mutex::new(BTreeMap::new()),
@@ -608,8 +611,9 @@ impl Adapter for Claude {
     }
 
     fn find(&self) -> Install {
-        let bin = crate::paths::which("claude").or_else(|| in_apps(&user_home()));
-        bin.map_or(Install::Missing, Install::Found)
+        program().map_or(Install::Missing, |b| {
+            new_enough(Adapter::name(self), b, MIN_VERSION)
+        })
     }
 
     fn app(&self) -> Option<&'static str> {
@@ -757,10 +761,13 @@ impl Homes for Claude {
                 warn!(dir = %dir.display(), error = %e, "couldn't edit the settings");
             }
         }
-        let Some(bin) = bin else { return };
+        // One too old to connect can still take Imbo out.
+        let Some(bin) = bin.map(Path::to_path_buf).or_else(program) else {
+            return;
+        };
         for dir in each_plugins(dirs) {
             if plugins_of(dir).is_some_and(|p| !used.contains(&p)) {
-                remove_plugin(home, bin, dir);
+                remove_plugin(home, &bin, dir);
             }
         }
     }
@@ -1189,6 +1196,11 @@ fn open_in(dir: &Path, session_id: &str) -> bool {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| read(&e.path()))
         .any(|f| f.session_id.as_deref() == Some(session_id) && f.pid.is_some_and(alive))
+}
+
+/// The one on PATH, else what an App brought along.
+fn program() -> Option<PathBuf> {
+    crate::paths::which("claude").or_else(|| in_apps(&user_home()))
 }
 
 fn claude_bin() -> Option<PathBuf> {
