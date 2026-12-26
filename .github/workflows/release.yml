@@ -133,7 +133,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for f in Imbo-android.apk android.json 'Imbo-macos-*.zip' desktop.json; do
+          for f in Imbo-android.apk android.json 'Imbo-macos-*.zip' 'Imbo-windows-*' desktop.json; do
             gh release download --pattern "$f" --dir art || echo "the newest release has no $f"
           done
       - name: release
