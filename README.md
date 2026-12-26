@@ -312,6 +312,14 @@ imbo topic close c914 "Both names work until December 30."
 A message to a group goes to its General channel. Every channel, topic and huddle
 has a number like `c914`, and `imbo send c914 "…"` posts there.
 
+Agents can look back through the channels, topics and huddles you can see. So can
+you:
+
+```sh
+imbo group list launch
+imbo inbox --chat c914
+```
+
 ### This computer
 
 | Command | |
