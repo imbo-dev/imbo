@@ -489,7 +489,16 @@ fn print_group(g: &GroupView) {
 }
 
 async fn list() -> anyhow::Result<()> {
-    let r: GroupsResponse = api_as("GET", "/v1/groups", None).await?;
+    let actor = env_actor().map_err(|p| report(&p))?;
+    let look = Look {
+        local: &Local::new(),
+        actor: actor.as_deref(),
+    };
+    let (r, huddles) = tokio::join!(
+        api_as::<GroupsResponse>("GET", "/v1/groups", None),
+        look.huddles()
+    );
+    let r = r?;
     if r.groups.is_empty() {
         println!(
             "{}",
@@ -499,12 +508,7 @@ async fn list() -> anyhow::Result<()> {
     for g in &r.groups {
         print_group(g);
     }
-    let actor = env_actor().map_err(|p| report(&p))?;
-    let look = Look {
-        local: &Local::new(),
-        actor: actor.as_deref(),
-    };
-    let (huddles, more) = look.huddles().await.map_err(|p| report(&p))?;
+    let (huddles, more) = huddles.map_err(|p| report(&p))?;
     print_rooms("Huddles", &huddles, more);
     Ok(())
 }
