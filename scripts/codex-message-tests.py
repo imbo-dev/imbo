@@ -197,7 +197,8 @@ def case_alone():
     time.sleep(8)
     ok("之后发的留在服务器，没压进 Codex 的排队表", queued(s) == 0 and not alice.arrived(m), f"排队 {queued(s)} 条")
 
-    r = subprocess.run(["codex", "exec", "--skip-git-repo-check", "CALL"], capture_output=True, text=True, cwd=C.WORK,
+    # The daemon looks for open sessions every 5 seconds; a shorter run is over before that.
+    r = subprocess.run(["codex", "exec", "--skip-git-repo-check", "SLOW CALL"], capture_output=True, text=True, cwd=C.WORK,
                        env={**os.environ, "CODEX_HOME": C.CODEX}, stdin=subprocess.DEVNULL, timeout=60)
     s = re.search(r"session id: (\S+)", r.stdout + r.stderr).group(1)
     t = until(lambda: alice.online(s) is False, 15)

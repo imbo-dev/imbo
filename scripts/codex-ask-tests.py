@@ -139,7 +139,8 @@ def up(model=PLAYED, sign_in=lambda: None):
     for d in (WORK, THERE, ENV["HOME"]):
         os.makedirs(d, exist_ok=True)
     open(f"{CODEX}/shop.py", "w").write(SHOP)
-    open(f"{CODEX}/config.toml", "w").write(f"""{model}approval_policy = "on-request"
+    open(f"{CODEX}/config.toml", "w").write(f"""{model}check_for_update_on_startup = false
+approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 [sandbox_workspace_write]
 exclude_slash_tmp = true

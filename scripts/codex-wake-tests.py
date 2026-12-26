@@ -254,7 +254,7 @@ def case_old():
 
 def case_missed():
     """Sent in the seconds between Codex unloading the session and Imbo seeing it."""
-    C.UNLOAD = 40
+    C.UNLOAD = 42  # Imbo looks every 5 seconds: at a multiple of that it sees it at once
     alice, phone = begin()
     s = phone.open("missed-1")
     C.asleep(s.id, 80)
