@@ -7,10 +7,10 @@ updated, removed, brought by the desktop App.
     python scripts/windows-walk.py <folder> [install talk ...]
 
 .github/workflows/windows-try.yml runs it on GitHub's computers and builds what
-<folder> has: imbo.exe, imbo-background.exe, install.ps1 and imbo-server.exe, a
-server for this only (windows-server.patch). It takes the account it runs in
-for its own, .imbo, .claude, .codex and the proxy set in Windows, so it starts
-nowhere else.
+<folder> has: imbo.exe, imbo-background.exe, the same two as a newer version in
+next, install.ps1 and imbo-server.exe, a server for this only
+(windows-server.patch). It takes the account it runs in for its own, .imbo,
+.claude, .codex and the proxy set in Windows, so it starts nowhere else.
 
 PowerShell is the one Windows comes with. The server and its PostgreSQL ($PGBIN)
 run here too, and so does alice, who writes to this computer; the tools' models
@@ -195,17 +195,6 @@ def lay(folder, src, desktop=False):
         shutil.copy(src / f, folder)
     if desktop:  # Only whether it is there is looked at.
         shutil.copy(r"C:\Windows\System32\whoami.exe", folder / "imbo-desktop.exe")
-
-
-def newer(src, to):
-    """The same programs, calling themselves a newer version. The time in their
-    headers differs too: Windows can tell programs apart by their first page."""
-    to.mkdir()
-    for f in ("imbo.exe", "imbo-background.exe"):
-        body = bytearray((src / f).read_bytes().replace(VERSION.encode(), NEWER.encode()))
-        at = int.from_bytes(body[0x3C:0x40], "little") + 8
-        body[at:at + 4] = secrets.token_bytes(4)
-        (to / f).write_bytes(body)
 
 
 def dist(name, src, version):
@@ -550,14 +539,29 @@ quser 2>&1 | % { "  $_" }
 "Defender watching: $((Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled)"
 Get-CimInstance Win32_VideoController | % { "display: $($_.Name), $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }""")[1])
     code, said = ps(r"""Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace Screen -Name At -ReferencedAssemblies System.Drawing -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);
+'@
+New-Item -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' | New-ItemProperty -Name DisablePrivacyExperience -Value 1 -PropertyType DWord | Out-Null
 $f = New-Object Windows.Forms.Form -Property @{ Text = 'Imbo'; BackColor = 'Orange'; TopMost = $true; StartPosition = 'CenterScreen' }
 $f.Show()
-1..20 | % { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
+$middle = New-Object Drawing.Point ($f.Left + $f.Width / 2), ($f.Top + $f.Height / 2)
+# Windows asks a new account about its privacy, over the whole screen.
+foreach ($try in 1..4) {
+  1..20 | % { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
+  $id = 0
+  [void][Screen.At]::GetWindowThreadProcessId([Screen.At]::WindowFromPoint($middle), [ref]$id)
+  if ($id -eq $PID) { break }
+  $over = Get-Process -Id $id
+  "covered by $($over.ProcessName), $($over.MainWindowTitle)"
+  Stop-Process -Force -Id $id
+}
 $b = [Windows.Forms.SystemInformation]::VirtualScreen
 $p = New-Object Drawing.Bitmap $b.Width, $b.Height
 [Drawing.Graphics]::FromImage($p).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
 $p.Save('C:\w\out\screen.png')
-"screen $($b.Width)x$($b.Height), where the orange window is: $($p.GetPixel($f.Left + $f.Width / 2, $f.Top + $f.Height / 2))"
+"screen $($b.Width)x$($b.Height), where the orange window is: $($p.GetPixel($middle.X, $middle.Y))"
 $f.Close()""")
     say(f"a window of its own, and a picture of the screen: {said}")
     ok("用的是系统自带的 PowerShell 5.1", ps("$PSVersionTable.PSVersion.ToString(2)")[1] == "5.1")
@@ -697,9 +701,9 @@ for ($y = 0; $y -lt $b.GetLength(0); $y++) {
     subprocess.Popen(look, env=ENV, cwd=HOME, startupinfo=hidden, creationflags=subprocess.CREATE_NEW_CONSOLE)
     until(shown.exists, 60)
     got = shown.read_text(encoding="utf-8")
-    # A Chinese character has two cells, and the second reads as nothing.
-    flat = re.sub(r"[\s\0]", "", got)
-    ok("自带的控制台窗口里，中文和符号是好的", f"中文看看{n}" in flat and "合同（终稿）" in flat and "●" in flat, flat)
+    # A Chinese character has two cells, and the second reads as nothing or as the same again.
+    flat = re.sub(r"([^\x00-\x7f])\1+", r"\1", re.sub(r"[\s\0]", "", got))
+    ok("自带的控制台窗口里，中文和符号是好的", f"中文看{n}" in flat and "合同（终稿）" in flat and "●" in flat, flat)
     colours = re.search(r"colours: (.*)", got)[1]
     ok("上了色，没有裸露的转义码", "," in colours and "[0m" not in got, colours)
     said = ps(r"Get-Item $env:USERPROFILE\.local\bin\imbo.exe -Stream * | % Stream")[1]
@@ -775,8 +779,11 @@ trust_level = "trusted"
     t = Term("cd C:\\w\\work; codex")
     came = t.wait("for shortcuts", 60)
     t.type("回复 ok")
-    t.type("\r")
-    line = until(lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""), 60, 1)
+
+    def sent():
+        t.type("\r")  # while Codex is still starting, one isn't taken
+        return until(lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""), 10, 1)
+    line = until(sent, 60)
     ok("开一个窗口，alice 看得见它在线", came and line, line or t.said)
     n, short = number(), re.search(r"bob/(\w{6})", line or "")
     code, said = alice("send", f"bob/{short[1] if short else '?'}", f"收到请回复 PONG-{n}")
@@ -1101,14 +1108,26 @@ def proxies():
         set_proxy()
 
 
+def image_hash(file):
+    """What Windows knows a program without a signature by."""
+    body = file.read_bytes()
+    at = int.from_bytes(body[0x3C:0x40], "little") + 24
+    # But for its checksum and the place of its signature.
+    return hashlib.sha256(body[:at + 64] + body[at + 68:at + 144] + body[at + 152:]).hexdigest().upper()
+
+
 @walk
 def blocked():
     """Programs that a rule of Windows keeps from running: what is said then.
     Smart App Control is turned on from the recovery screen only; this is a rule
     of the same kind, about the two newer programs."""
+    rules = Path(r"C:\Windows\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml").read_text(encoding="utf-8-sig")
+    for i, f in enumerate(sorted(NEXT.glob("*.exe"))):
+        rules = rules.replace("<FileRules>", f'<FileRules><Deny ID="ID_DENY_D_{i}" FriendlyName="{f.name}" Hash="{image_hash(f)}" />')
+        rules = re.sub(r'(<FileRuleRef RuleID="ID_ALLOW_A_2"\s*/>)', rf'\1<FileRuleRef RuleID="ID_DENY_D_{i}" />', rules)
+    (W / "deny.xml").write_text(rules, encoding="utf-8")
     set_rule = ps(r"""$ErrorActionPreference = 'Stop'
-$rules = Get-ChildItem C:\w\programs\next\*.exe | % { New-CIPolicyRule -DriverFilePath $_.FullName -Level Hash -Deny }
-Merge-CIPolicy -PolicyPaths "$env:windir\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml" -Rules $rules -OutputFilePath C:\w\deny.xml | Out-Null
+Set-PSDebug -Trace 1  # which line it stays at, when one takes too long
 Set-CIPolicyIdInfo -FilePath C:\w\deny.xml -PolicyName 'Imbo walk' -ResetPolicyID
 Set-RuleOption -FilePath C:\w\deny.xml -Option 3 -Delete  # audit only
 Set-RuleOption -FilePath C:\w\deny.xml -Option 11  # PowerShell stays as it is
@@ -1147,10 +1166,8 @@ CiTool.exe --update-policy "C:\w\$id.cip" -json""", 180)
 shutil.rmtree(W, ignore_errors=True)
 OUT.mkdir(parents=True)
 VERSION = run([NEW / "imbo.exe", "--version"])[1].split()[1]
-NEWER = "9.9." + "9" * (len(VERSION) - 4)
-PROGRAMS = W / "programs"
-lay(PROGRAMS / "new", NEW)
-newer(NEW, NEXT := PROGRAMS / "next")
+NEXT = NEW / "next"
+NEWER = run([NEXT / "imbo.exe", "--version"])[1].split()[1]
 DIST, NEXT_DIST = dist("release", NEW, VERSION), dist("release-next", NEXT, NEWER)
 serve(Model, MODEL_PORT)
 everyone()

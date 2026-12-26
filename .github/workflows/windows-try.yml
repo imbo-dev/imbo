@@ -53,6 +53,13 @@ jobs:
           mkdir -p out/tests
           cargo build --release --locked -p imbo --features background --target "$TARGET"
           cp "target/$TARGET/release/imbo.exe" "target/$TARGET/release/imbo-background.exe" install.ps1 scripts/windows-walk.py out/
+      - name: the same, as a newer version
+        run: |
+          mkdir out/next
+          sed -i 's/^version = .*/version = "9.9.9"/' Cargo.toml
+          cargo build --release -p imbo --features background --target "$TARGET"
+          cp "target/$TARGET/release/imbo.exe" "target/$TARGET/release/imbo-background.exe" out/next/
+          git checkout Cargo.toml Cargo.lock
       - name: the unit tests
         run: |
           cargo test --locked -p imbo -p imbo-proto --lib --bin imbo --target "$TARGET" --no-run --message-format json \

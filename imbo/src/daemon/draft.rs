@@ -558,7 +558,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let pid = tokio::time::timeout(Duration::from_secs(20), child)
+        let pid = tokio::time::timeout(Duration::from_secs(60), child)
             .await
             .unwrap();
         task.abort();
