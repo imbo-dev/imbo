@@ -59,6 +59,8 @@ Windows yet.
 ## Not tried yet
 
 Windows 10; computers with an Intel or AMD chip (the x86_64 build has only run
-on an Arm computer, through the emulation Windows comes with); WSL 2.
+on an Arm computer, through the emulation Windows comes with); WSL 2; the
+message Imbo prints when Smart App Control blocks it (the blocking itself we have
+seen, the message we haven't).
 
 Write to support@imbo.dev when something breaks on yours.

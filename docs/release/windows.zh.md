@@ -34,6 +34,6 @@ Windows 11 开着「智能应用控制」的话装不了：Windows 会拦下 `im
 
 ## 还没试过的
 
-Windows 10；Intel 和 AMD 芯片的电脑（x86_64 那份只在 ARM 电脑上靠 Windows 自带的模拟跑过）；WSL 2。
+Windows 10；Intel 和 AMD 芯片的电脑（x86_64 那份只在 ARM 电脑上靠 Windows 自带的模拟跑过）；WSL 2；智能应用控制拦下 Imbo 时打印的那句原因（会拦是试过的，打印出来的样子没有）。
 
 在你的电脑上出了毛病，写信到 support@imbo.dev。
