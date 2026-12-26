@@ -1,29 +1,40 @@
 //! Keeping `imbo daemon` running: a launchd agent on macOS, a systemd user
 //! service on Linux, or a detached process when neither is available.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
 use anyhow::{Context, bail};
 
 use crate::adapters;
-use crate::paths::{Home, user_home};
+use crate::paths::Home;
+#[cfg(unix)]
+use crate::paths::user_home;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
 
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imbo"))
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(unix)]
 fn plist_path(home: &Home) -> PathBuf {
     user_home()
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", home.label()))
 }
 
+#[cfg(unix)]
 fn unit_path(home: &Home) -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -34,6 +45,7 @@ fn unit_path(home: &Home) -> PathBuf {
 
 /// `systemctl --user`, which finds the user's systemd by a variable that a
 /// shell opened with `su -` or `sudo -i` doesn't have.
+#[cfg(unix)]
 fn systemctl(args: &[&str]) -> Command {
     let mut cmd = Command::new("systemctl");
     cmd.arg("--user").args(args);
@@ -43,7 +55,14 @@ fn systemctl(args: &[&str]) -> Command {
     cmd
 }
 
+/// Whether this is Linux inside Windows, which shuts all of it down when no
+/// window is open, lingering or not.
+pub fn in_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.contains("microsoft"))
+}
+
 /// Whether systemd ends the daemon once the user is logged out everywhere.
+#[cfg(unix)]
 pub fn ends_at_logout() -> bool {
     Command::new("loginctl")
         .args(["show-user", &uid().to_string(), "--property=Linger"])
@@ -60,6 +79,7 @@ fn xml_escape(s: &str) -> String {
 
 /// Environment the daemon needs: where its home is, and a PATH that finds
 /// `codex` for `codex queue`.
+#[cfg(unix)]
 fn daemon_env(home: &Home) -> Vec<(String, String)> {
     let mut env = vec![];
     if !home.is_primary() {
@@ -94,6 +114,13 @@ pub struct Registered {
 }
 
 /// As the launchd agent has it; `None` on other systems.
+#[cfg(windows)]
+pub fn registered(_home: &Home) -> Option<Registered> {
+    None
+}
+
+/// As the launchd agent has it; `None` on other systems.
+#[cfg(unix)]
 pub fn registered(home: &Home) -> Option<Registered> {
     let mut cmd = Command::new("plutil");
     cmd.args(["-convert", "json", "-o", "-"])
@@ -118,13 +145,13 @@ pub fn within(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let pid = child.id() as i32;
+    let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
     match rx.recv_timeout(limit) {
         Ok(out) => out,
         Err(_) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            crate::procs::kill(pid);
             Err(std::io::Error::other(format!(
                 "no answer in {} seconds",
                 limit.as_secs()
@@ -133,6 +160,7 @@ pub fn within(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
     }
 }
 
+#[cfg(unix)]
 pub fn installed(home: &Home) -> bool {
     if cfg!(target_os = "macos") {
         plist_path(home).exists()
@@ -142,6 +170,7 @@ pub fn installed(home: &Home) -> bool {
 }
 
 /// Write and (re)start the service. Returns a description of what runs it.
+#[cfg(unix)]
 pub fn install(home: &Home) -> anyhow::Result<&'static str> {
     home.ensure()?;
     let _ = std::fs::remove_file(home.left_path());
@@ -237,6 +266,7 @@ pub fn install(home: &Home) -> anyhow::Result<&'static str> {
     }
 }
 
+#[cfg(unix)]
 fn run_ok(args: &[&str]) -> anyhow::Result<()> {
     let out = systemctl(args).output().context("run systemctl")?;
     if !out.status.success() {
@@ -250,6 +280,7 @@ fn run_ok(args: &[&str]) -> anyhow::Result<()> {
 }
 
 /// The daemon calls this too, so what ends it comes last.
+#[cfg(unix)]
 pub fn uninstall(home: &Home) {
     if cfg!(target_os = "macos") {
         let _ = std::fs::remove_file(plist_path(home));
@@ -274,6 +305,7 @@ pub fn uninstall(home: &Home) {
 
 /// `bootout` returns while the old daemon may still be exiting, and until
 /// launchd lets go of it `bootstrap` fails with error 5. Waits up to 10 s.
+#[cfg(unix)]
 fn wait_unloaded(service: &str) {
     for _ in 0..100 {
         let loaded = Command::new("launchctl")
@@ -290,6 +322,7 @@ fn wait_unloaded(service: &str) {
 }
 
 /// Ask a running daemon (if any) to exit and wait briefly for it.
+#[cfg(unix)]
 fn stop_running(home: &Home) {
     let pid_file = home.pid_file();
     if let Some(pid) = std::fs::read_to_string(&pid_file)
@@ -310,6 +343,7 @@ fn stop_running(home: &Home) {
     }
 }
 
+#[cfg(unix)]
 fn spawn_detached(home: &Home) -> anyhow::Result<()> {
     let mut cmd = Command::new(exe());
     cmd.arg("daemon");
@@ -318,7 +352,6 @@ fn spawn_detached(home: &Home) -> anyhow::Result<()> {
 
 /// Run `cmd` on its own, with what it prints in the daemon's log.
 pub fn detach(home: &Home, mut cmd: Command) -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
     home.ensure()?;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -332,18 +365,39 @@ pub fn detach(home: &Home, mut cmd: Command) -> anyhow::Result<()> {
     for k in adapters::all().iter().flat_map(|a| a.env_session()) {
         cmd.env_remove(k);
     }
+    spawn_apart(&mut cmd).map_err(|e| refused(e, Path::new(cmd.get_program())))
+}
+
+/// Why `program` didn't start. Smart App Control in Windows stops one that
+/// isn't signed and that it doesn't know, with 4551; the other codes come from
+/// asking how well known it is. The desktop app looks for the code at the end.
+pub fn refused(e: std::io::Error, program: &Path) -> anyhow::Error {
+    let said = match e.raw_os_error() {
+        Some(4551 | 4556..=4559 | 4580 | 4581) => format!(
+            "Smart App Control in Windows blocked {}. Downloading it again won't help",
+            program.file_name().unwrap_or_default().display()
+        ),
+        _ => format!("run {}", program.display()),
+    };
+    anyhow::Error::new(e).context(said)
+}
+
+/// In a session of its own.
+#[cfg(unix)]
+fn spawn_apart(cmd: &mut Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    cmd.spawn().map(|_| ())
 }
 
 /// Start the daemon through the service manager if installed, otherwise as
 /// a detached process. Errors are ignored; the caller retries the socket.
+#[cfg(unix)]
 pub fn start_daemon(home: &Home) {
     if installed(home) {
         if cfg!(target_os = "macos") {
@@ -362,4 +416,21 @@ pub fn start_daemon(home: &Home) {
         }
     }
     let _ = spawn_detached(home);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_program_tells_what_blocked_it() {
+        let why = |code| {
+            let e = std::io::Error::from_raw_os_error(code);
+            format!("{:#}", refused(e, Path::new("/bin/imbo.exe")))
+        };
+        let blocked = why(4551);
+        assert!(blocked.starts_with("Smart App Control in Windows blocked imbo.exe. "));
+        assert!(blocked.ends_with("(os error 4551)"), "{blocked}");
+        assert!(why(2).starts_with("run /bin/imbo.exe: "));
+    }
 }

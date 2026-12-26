@@ -88,7 +88,7 @@ impl Adapter for Cursor {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }

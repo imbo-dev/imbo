@@ -5,6 +5,8 @@
 //! Codex's App, get `codex queue`.
 
 mod asks;
+#[cfg(windows)]
+mod control;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,7 +20,8 @@ use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView};
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use serde_json::{Map, Value, json};
-use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::net::UnixStream as Control;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -32,6 +35,8 @@ use super::{
 };
 use crate::paths::{Home, exe, user_home};
 use crate::render;
+#[cfg(windows)]
+use control::Control;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// What someone waits for, a session opened or a job handed over, isn't given
@@ -975,7 +980,7 @@ fn by_exec(lock: &Path) -> bool {
         args.iter().skip(1).any(|a| a == "exec" || a == "e")
     };
     let mut pids = crate::procs::pids().into_iter().filter(exec);
-    pids.any(|pid| crate::procs::open_files(pid).contains(&lock))
+    pids.any(|pid| crate::procs::has_open(pid, &lock))
 }
 
 /// Whether the program that has the thread open is at a turn of it. Codex
@@ -1073,7 +1078,7 @@ fn registration(session_id: String) -> Option<Registration> {
 
 /// The path Codex itself uses: it resolves links in `CODEX_HOME`.
 fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::paths::canonical(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `_meta["x-codex-turn-metadata"]`, an object or a JSON string.
@@ -1200,7 +1205,7 @@ pub fn socket_path(home: &Path) -> PathBuf {
 }
 
 pub struct Rpc {
-    ws: WebSocketStream<UnixStream>,
+    ws: WebSocketStream<Control>,
     next: u64,
     /// How long one answer may take.
     within: Duration,
@@ -1213,7 +1218,7 @@ impl Rpc {
 
     async fn connect_within(home: &Path, within: Duration) -> Result<Self, String> {
         let path = socket_path(home);
-        let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(&path))
+        let stream = tokio::time::timeout(Duration::from_secs(2), Control::connect(&path))
             .await
             .map_err(|_| "connect timed out".to_string())?
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1559,6 +1564,7 @@ mod tests {
         assert!(!names("[mcp_servers.imbo", &home));
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_that_has_never_run_connects() {
         use std::os::unix::fs::PermissionsExt;
@@ -1584,13 +1590,16 @@ mod tests {
 
     #[test]
     fn a_draft_is_told_from_what_stopped_it() {
-        use std::os::unix::process::ExitStatusExt;
+        #[cfg(unix)]
+        let status = |code: i32| std::os::unix::process::ExitStatusExt::from_raw(code << 8);
+        #[cfg(windows)]
+        let status = |code: i32| std::os::windows::process::ExitStatusExt::from_raw(code as u32);
         let read = |code: i32, lines: &[Value], stderr: &str| {
             let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
             Drafter::read(
                 &CODEX,
                 &std::process::Output {
-                    status: std::process::ExitStatus::from_raw(code << 8),
+                    status: status(code),
                     stdout: lines.join("\n").into_bytes(),
                     stderr: stderr.into(),
                 },
@@ -1709,7 +1718,6 @@ mod tests {
 
     #[test]
     fn a_thread_something_else_has_loaded_isnt_closed() {
-        use std::os::fd::AsRawFd;
         const ID: &str = "01a29e39-36df-76b1-bca1-cdc1373075d8";
         let home = std::env::temp_dir().join(format!("imbo-codex-{}", uuid::Uuid::new_v4()));
         for dir in ["archived_sessions", "thread-writer-locks"] {
@@ -1721,7 +1729,7 @@ mod tests {
         let lock = std::fs::File::create(lock).unwrap();
         // What a Codex that was killed leaves behind.
         assert!(closed_in(home.clone(), ID).is_ok());
-        unsafe { assert_eq!(libc::flock(lock.as_raw_fd(), libc::LOCK_EX), 0) };
+        lock.lock().unwrap();
         assert_eq!(closed_in(home.clone(), ID).unwrap_err().reason, "window");
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -1770,7 +1778,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_open_in_the_app_is_online_until_it_closes() {
-        use std::os::fd::AsRawFd;
         const CHAT: &str = "01a29e39-36df-76b1-bca1-cdc1373075d8";
         const SCRIPT: &str = "01a29e39-36d0-76b1-bca1-cdc1373075d8";
         const PART: &str = "01a29e39-36d1-76b1-bca1-cdc1373075d8";
@@ -1794,7 +1801,7 @@ mod tests {
         std::fs::write(home.join(LOCKS).join(".coordination.lock"), "").unwrap();
         let lock = |id| {
             let file = std::fs::File::create(lock_of(&home, id)).unwrap();
-            unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
+            file.lock().unwrap();
             file
         };
         let locks = [CHAT, SCRIPT, PART, NEW].map(lock);
@@ -1820,7 +1827,7 @@ mod tests {
         // Closing the file isn't enough: a process another test starts at that
         // moment has it too.
         for file in locks {
-            unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_UN), 0) };
+            file.unlock().unwrap();
         }
         let r = deliver(CHAT, "hi", c.home_of(CHAT)).await;
         assert_eq!(r, Err("Codex closed the session".into()));
@@ -1841,6 +1848,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn reg(session_id: &str, home: Option<&Path>) -> Registration {
         Registration {
             session_id: session_id.into(),

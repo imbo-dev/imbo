@@ -36,6 +36,8 @@ const BUNDLES: [&str; 8] = [
     "xcodeproj",
     "xcworkspace",
 ];
+/// Where programs keep their files in the home folder.
+const OWN: &str = if cfg!(windows) { "AppData" } else { "Library" };
 /// A search doesn't look for a project among what tools put here.
 const MADE: [&str; 9] = [
     "node_modules",
@@ -51,13 +53,13 @@ const MADE: [&str; 9] = [
 
 fn home() -> PathBuf {
     let home = user_home();
-    std::fs::canonicalize(&home).unwrap_or(home)
+    crate::paths::canonical(&home).unwrap_or(home)
 }
 
 /// `path` as people write it, or without `~`.
 pub fn written(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
-        Some(rest) => home().join(rest.trim_start_matches('/')),
+        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
         None => path.into(),
     }
 }
@@ -122,7 +124,7 @@ pub fn make(d: &D) -> std::io::Result<PathBuf> {
             r => break r.map(|()| path)?,
         }
     };
-    let path = std::fs::canonicalize(path)?;
+    let path = crate::paths::canonical(path)?;
     let mut s = d.sessions.lock().unwrap();
     s.loose.insert(path.clone());
     let text: String = s
@@ -179,7 +181,7 @@ struct See {
 impl See {
     fn level(&self, path: &str) -> Result<FoldersResponse, Problem> {
         let missing = || no(ErrorCode::NotFound, "missing", "No such folder there.");
-        let at = std::fs::canonicalize(written(path)).map_err(|_| missing())?;
+        let at = crate::paths::canonical(written(path)).map_err(|_| missing())?;
         // Nothing outside, or that `inside` leaves out, is anyone's business,
         // but for a project there.
         if !listed(&at) && !is_used(&self.used, &at) {
@@ -271,8 +273,18 @@ impl See {
 fn listed(path: &Path) -> bool {
     path.strip_prefix(home()).is_ok_and(|rest| {
         let hidden = |c: Component| c.as_os_str().as_encoded_bytes().starts_with(b".");
-        !rest.starts_with("Library") && !rest.components().any(hidden)
+        !rest.starts_with(OWN) && !rest.components().any(hidden)
     })
+}
+
+/// Windows marks what it doesn't show, such as the links it keeps in the
+/// home folder for old programs.
+#[cfg(windows)]
+fn out_of_sight(e: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    e.metadata()
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
 }
 
 /// The folders in `at` that people know of, by name.
@@ -284,13 +296,17 @@ fn inside(at: &Path) -> std::io::Result<Vec<PathBuf>> {
         let bundle = Path::new(&name)
             .extension()
             .is_some_and(|x| BUNDLES.iter().any(|b| x == *b));
-        if name.starts_with('.') || bundle || (at == home && name == "Library") {
+        if name.starts_with('.') || bundle || (at == home && name == OWN) {
+            continue;
+        }
+        #[cfg(windows)]
+        if out_of_sight(&e) {
             continue;
         }
         let path = match e.file_type() {
             Ok(t) if t.is_dir() => e.path(),
             // A link to one, unless it leads away.
-            Ok(t) if t.is_symlink() => match std::fs::canonicalize(e.path()) {
+            Ok(t) if t.is_symlink() => match crate::paths::canonical(e.path()) {
                 Ok(p) if p.is_dir() && p.starts_with(&home) && !at.starts_with(&p) => p,
                 _ => continue,
             },

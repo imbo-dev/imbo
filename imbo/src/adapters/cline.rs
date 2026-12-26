@@ -74,7 +74,7 @@ impl Adapter for Cline {
             session_id: self.session(&[])?,
             messaging_socket: env("IMBO_CLINE_SOCKET"),
             messaging_token: env("IMBO_CLINE_TOKEN"),
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }

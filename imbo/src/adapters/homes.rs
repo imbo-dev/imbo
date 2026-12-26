@@ -11,7 +11,7 @@ use imbo_proto::local::ToolHome;
 use serde_json::Value;
 
 use super::{Adapter, Change, Connected};
-use crate::paths::{Home, tilde, user_home};
+use crate::paths::{HOME_VAR, Home, tilde, user_home};
 
 /// How a tool keeps its settings in a folder.
 pub trait Homes: Send + Sync {
@@ -77,7 +77,7 @@ pub fn find(h: &dyn Homes, login: &[(String, String)]) -> Vec<Row> {
     // process is takes much longer to tell.
     let named = |pid: u32| {
         let dir = crate::procs::env(pid, h.var())?;
-        let theirs = crate::procs::env(pid, "HOME").map(PathBuf::from);
+        let theirs = crate::procs::env(pid, HOME_VAR).map(PathBuf::from);
         (theirs.as_ref() == Some(&user)).then(|| dir.into())
     };
     let running = crate::procs::pids().into_iter().filter_map(named).collect();
@@ -110,9 +110,9 @@ fn look(
             continue;
         }
         // A tool may say where the folder it was given really is.
-        let real = std::fs::canonicalize(&dir).ok();
+        let real = crate::paths::canonical(&dir).ok();
         let resolved = i >= typed && real.as_ref() == Some(&dir);
-        if resolved && dirs.iter().any(|d| std::fs::canonicalize(d).ok() == real) {
+        if resolved && dirs.iter().any(|d| crate::paths::canonical(d).ok() == real) {
             continue;
         }
         dirs.push(dir);
@@ -136,8 +136,8 @@ fn look(
 /// The settings file of `dir` by its real path, there or not.
 pub fn settings_of(h: &dyn Homes, dir: &Path) -> PathBuf {
     let file = dir.join(h.settings());
-    std::fs::canonicalize(&file).unwrap_or_else(|_| {
-        std::fs::canonicalize(dir)
+    crate::paths::canonical(&file).unwrap_or_else(|_| {
+        crate::paths::canonical(dir)
             .unwrap_or_else(|_| dir.into())
             .join(h.settings())
     })
@@ -228,7 +228,7 @@ fn set_to(var: &str, text: &str, user: &Path) -> Vec<PathBuf> {
             Some(in_home) => format!("{user}{in_home}"),
             None => v,
         };
-        (v.starts_with('/') && !v.contains('$')).then(|| v.into())
+        (Path::new(&v).is_absolute() && !v.contains('$')).then(|| v.into())
     };
     text.match_indices(var)
         .filter_map(|(at, _)| value(&text[at + var.len()..]))
@@ -240,7 +240,7 @@ fn of_process(h: &dyn Homes, pid: u32) -> PathBuf {
     let set = |k| crate::procs::env(pid, k).filter(|v| !v.is_empty());
     set(h.var()).map_or_else(
         || {
-            set("HOME")
+            set(HOME_VAR)
                 .map_or_else(user_home, PathBuf::from)
                 .join(h.name())
         },
@@ -359,7 +359,7 @@ pub fn trouble(settings: &Path) -> Option<String> {
     }
     // Both tools write a new file and put it in the old one's place.
     let dir = settings.parent()?;
-    let real = std::fs::canonicalize(settings).ok();
+    let real = crate::paths::canonical(settings).ok();
     let locked = [
         Some(dir),
         real.as_deref(),
@@ -374,6 +374,13 @@ pub fn trouble(settings: &Path) -> Option<String> {
     None
 }
 
+/// Whether opening it to write works; a folder always counts as writable.
+#[cfg(windows)]
+pub fn can_write(path: &Path) -> bool {
+    path.is_dir() || std::fs::OpenOptions::new().append(true).open(path).is_ok()
+}
+
+#[cfg(unix)]
 pub fn can_write(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -559,7 +566,7 @@ mod tests {
     fn person() -> (Scratch, PathBuf, Theirs) {
         let dir = std::env::temp_dir().join(format!("imbo-homes-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let user = std::fs::canonicalize(&dir).unwrap();
+        let user = crate::paths::canonical(&dir).unwrap();
         let own = user.join(".claude");
         (Scratch(dir), user, Theirs { own, known: vec![] })
     }
@@ -627,6 +634,7 @@ mod tests {
         assert_eq!(sorted, all);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_with_one_settings_file_are_one() {
         use std::os::unix::fs::symlink;
@@ -669,9 +677,13 @@ mod tests {
 
     #[test]
     fn a_startup_file_names_folders() {
+        let drive = if cfg!(windows) { "C:" } else { "" };
         let of = |text: &str| {
-            let all = set_to("CLAUDE_CONFIG_DIR", text, Path::new("/h/me")).into_iter();
-            all.map(|p| p.display().to_string()).collect::<Vec<_>>()
+            let text = text.replace("=/", &format!("={drive}/"));
+            let me = format!("{drive}/h/me");
+            let all = set_to("CLAUDE_CONFIG_DIR", &text, Path::new(&me)).into_iter();
+            all.map(|p| p.display().to_string().replace(drive, ""))
+                .collect::<Vec<_>>()
         };
         assert_eq!(of("alias w='CLAUDE_CONFIG_DIR=~/.w claude'"), ["/h/me/.w"]);
         assert_eq!(
@@ -748,6 +760,7 @@ mod tests {
         assert_eq!(news(&list(true)), [true, true, false, false]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn says_why_a_settings_file_cant_be_changed() {
         use std::os::unix::fs::PermissionsExt;
@@ -796,7 +809,7 @@ mod tests {
         cut(&home, claude, std::slice::from_ref(&a), true);
         cut(&home, claude, &[b.clone(), a.clone()], true);
         cut(&home, cursor, &[], true);
-        let line = |d: &Path| format!("claude-code {}/settings.json\n", d.display());
+        let line = |d: &Path| format!("claude-code {}\n", d.join("settings.json").display());
         assert_eq!(read(), format!("{}{}cursor -\n", line(&b), line(&a)));
         cut(&home, claude, &[b], false);
         cut(&home, cursor, &[], false);

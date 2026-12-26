@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::paths::{Home, exe, tilde};
 use crate::ui;
 
+#[cfg(windows)]
+mod proxy;
+
 const DEFAULT_BASE: &str = "https://github.com/imbo-dev/imbo/releases/latest/download";
+/// The program's file.
+pub const PROGRAM: &str = if cfg!(windows) { "imbo.exe" } else { "imbo" };
 /// `imbo update` tries a failed download again after each of these, like
 /// install.sh: connections to GitHub sometimes drop mid-way, or for a while.
 const GAPS: [Duration; 3] = [
@@ -69,12 +74,17 @@ pub fn is_trial(v: &str) -> bool {
     v.contains('-')
 }
 
-fn curl(args: &[&str]) -> anyhow::Result<Output> {
+fn curl(args: &[&str], url: &str) -> anyhow::Result<Output> {
+    let mut curl = Command::new("curl");
     // Given up only when it stalls: the package takes minutes on a slow line.
-    Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "30"])
-        .args(["--speed-limit", "1000", "--speed-time", "30"])
-        .args(args)
+    curl.args(["-fsSL", "--connect-timeout", "30"]);
+    curl.args(["--speed-limit", "1000", "--speed-time", "30"]);
+    #[cfg(windows)]
+    if let Some(proxy) = proxy::to(url) {
+        curl.args(["-x", &proxy]);
+    }
+    curl.args(args)
+        .arg(url)
         .stdin(Stdio::null())
         .output()
         .context("run curl")
@@ -92,7 +102,7 @@ fn fetch(url: &str, to: &Path, gaps: &[Duration]) -> anyhow::Result<()> {
     let have = || std::fs::metadata(to).map_or(0, |m| m.len());
     let (mut most, mut left) = (0, gaps.iter());
     loop {
-        let out = curl(&["-C", "-", "-o", &to.to_string_lossy(), url])?;
+        let out = curl(&["-C", "-", "-o", &to.to_string_lossy()], url)?;
         if out.status.success() {
             return Ok(());
         }
@@ -131,7 +141,7 @@ fn latest(gaps: &[Duration]) -> anyhow::Result<String> {
     let url = format!("{}/version", base());
     let mut left = gaps.iter();
     let out = loop {
-        let out = curl(&[&url])?;
+        let out = curl(&[], &url)?;
         if out.status.success() {
             break out;
         }
@@ -183,6 +193,7 @@ fn platform() -> anyhow::Result<String> {
     let os = match std::env::consts::OS {
         "macos" => "macos",
         "linux" => "linux",
+        "windows" => "windows",
         o => bail!("unsupported system {o}"),
     };
     let arch = match std::env::consts::ARCH {
@@ -226,7 +237,12 @@ fn package(base: &str, pkg: &str, into: &Path, gaps: &[Duration]) -> anyhow::Res
 fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
     let pkg = format!("imbo-{}.tar.gz", platform()?);
     let at = package(base, &pkg, into, &GAPS)?;
-    let out = Command::new("tar")
+    // Windows' own, for Git for Windows has one that takes `C:` for a computer.
+    let tar = match std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+        Some(windows) => PathBuf::from(windows).join(r"System32\tar.exe"),
+        None => "tar".into(),
+    };
+    let out = Command::new(tar)
         .arg("-xzf")
         .arg(&at)
         .arg("-C")
@@ -241,7 +257,7 @@ fn download(base: &str, into: &Path) -> anyhow::Result<PathBuf> {
             why.lines().next().unwrap_or("tar failed")
         );
     }
-    let bin = into.join("imbo");
+    let bin = into.join(PROGRAM);
     if !bin.is_file() {
         bail!("the package has no imbo program");
     }
@@ -253,22 +269,36 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
     let out = Command::new(bin)
         .arg("--version")
         .output()
-        .with_context(|| format!("run {}", bin.display()))?;
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .strip_prefix("imbo ")
-        .filter(|v| out.status.success() && parse(v).is_some())
+        .map_err(|e| crate::service::refused(e, bin))?;
+    version_in(&String::from_utf8_lossy(&out.stdout))
+        .filter(|_| out.status.success())
         .map(str::to_string)
         .with_context(|| format!("{} doesn't run on this computer", bin.display()))
+}
+
+/// The version in "imbo 0.2.11" or "imbo 0.2.11 Windows preview".
+fn version_in(said: &str) -> Option<&str> {
+    let version = said.trim().strip_prefix("imbo ")?.split(' ').next()?;
+    parse(version).map(|_| version)
 }
 
 /// What is being put in place of a program is next to it under this name.
 const STAGED: &str = ".imbo-update-";
 
+/// Put the program `new` in place of `target`, and what it comes with.
+pub fn renew(new: &Path, target: &Path) -> anyhow::Result<()> {
+    // First: the old one runs the new program too, but not the other way.
+    #[cfg(windows)]
+    {
+        let name = crate::service::BACKGROUND;
+        replace(&new.with_file_name(name), &target.with_file_name(name))?;
+    }
+    replace(new, target)
+}
+
 /// Put `new` in place of `target`: copied next to it, then renamed over it.
 /// Only its content: a copy would take along macOS's mark of a download.
-pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     let staged = target.with_file_name(format!("{STAGED}{}", std::process::id()));
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -276,8 +306,12 @@ pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
     std::fs::read(new)
         .and_then(|program| std::fs::write(&staged, program))
         .and_then(|()| {
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-            std::fs::rename(&staged, target)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            }
+            swap(&staged, target)
         })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&staged);
@@ -285,16 +319,40 @@ pub fn replace(new: &Path, target: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", tilde(target)))
 }
 
-/// A folder for the new program, next to `target`: whether that can be
-/// replaced shows before downloading, and the one for temporary files may be
-/// full or let nothing run. What an update that broke off left is cleared away.
-fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
-    let dir = target.parent().unwrap_or(Path::new("/"));
+#[cfg(unix)]
+fn swap(new: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(new, target)
+}
+
+/// A program that runs can't be replaced on Windows, but it can be renamed.
+#[cfg(windows)]
+fn swap(new: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.exists() {
+        return std::fs::rename(new, target);
+    }
+    let old = format!("{STAGED}{}.old", uuid::Uuid::now_v7().simple());
+    let old = target.with_file_name(old);
+    std::fs::rename(target, &old)?;
+    std::fs::rename(new, target).inspect_err(|_| {
+        let _ = std::fs::rename(&old, target);
+    })
+}
+
+/// Clear away what updates left in `dir`. Programs that still run stay.
+pub fn clear(dir: &Path) {
     let there = std::fs::read_dir(dir).into_iter().flatten().flatten();
     for old in there.filter(|f| f.file_name().to_string_lossy().starts_with(STAGED)) {
         let _ = std::fs::remove_file(old.path());
         let _ = std::fs::remove_dir_all(old.path());
     }
+}
+
+/// A folder for the new program, next to `target`: whether that can be
+/// replaced shows before downloading, and the one for temporary files may be
+/// full or let nothing run. What an update that broke off left is cleared away.
+fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    clear(dir);
     let new = target.with_file_name(format!("{STAGED}{}.new", std::process::id()));
     std::fs::create_dir(&new).with_context(|| format!("write in {}", tilde(dir)))?;
     Ok(new)
@@ -319,7 +377,7 @@ pub async fn update() -> anyhow::Result<()> {
     );
     let res = download(&base, &tmp).and_then(|bin| {
         let v = version_of(&bin)?;
-        replace(&bin, &target)?;
+        renew(&bin, &target)?;
         Ok(v)
     });
     let _ = std::fs::remove_dir_all(&tmp);
@@ -331,9 +389,24 @@ pub async fn update() -> anyhow::Result<()> {
     ));
     // The new program restarts the daemon and reconnects the tools (ADR-026).
     // Started by the path the user ran, so the configs keep pointing there.
-    use std::os::unix::process::CommandExt;
-    let err = Command::new(&me).args(["setup", "--refresh"]).exec();
+    let err = become_it(Command::new(&me).args(["setup", "--refresh"]));
     bail!("Couldn't restart Imbo with the new program ({err}); run `imbo setup`")
+}
+
+/// Go on as `cmd`; returns only when that failed.
+#[cfg(unix)]
+pub fn become_it(cmd: &mut Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(cmd)
+}
+
+/// Go on as `cmd`, as far as Windows has that: this process waits for it and
+/// ends as it does. Returns only when it didn't start.
+#[cfg(windows)]
+pub fn become_it(cmd: &mut Command) -> std::io::Error {
+    match cmd.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => e,
+    }
 }
 
 fn failed(e: &anyhow::Error) -> anyhow::Error {
@@ -346,6 +419,16 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_program_tells_its_version() {
+        assert_eq!(version_in("imbo 0.2.11\n"), Some("0.2.11"));
+        assert_eq!(version_in("imbo 2.1.0-alpha.1\n"), Some("2.1.0-alpha.1"));
+        let windows = "imbo 2.1.0 Windows preview\r\n";
+        assert_eq!(version_in(windows), Some("2.1.0"));
+        assert_eq!(version_in("imbo: command not found\n"), None);
+        assert_eq!(version_in("imbo Windows preview\n"), None);
+    }
 
     /// A place to download from that breaks every answer off after `most`
     /// bytes. Its address, and where each request for the package started.
@@ -463,7 +546,12 @@ mod tests {
         let to = Path::new("/imbo-nowhere/p");
         let e = fetch(&format!("{url}/p"), to, &[Duration::ZERO; 3]).unwrap_err();
         let e = format!("{e:#}");
-        assert!(e.starts_with("write /imbo-nowhere/p: No such file"), "{e}");
+        // Windows says why in the person's language.
+        let why = if cfg!(windows) { "" } else { "No such file" };
+        assert!(
+            e.starts_with(&format!("write /imbo-nowhere/p: {why}")),
+            "{e}"
+        );
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 

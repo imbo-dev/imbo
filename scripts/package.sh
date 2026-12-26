@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build release packages into crates/dist: imbo-<platform>.tar.gz,
-# checksums.txt, install.sh and version, laid out like a GitHub release.
+# checksums.txt, install.sh, install.ps1 and version, laid out like a GitHub
+# release.
 #   scripts/package.sh                 # this computer's platform
 #   scripts/package.sh <target> <platform> [<target> <platform> …]
 set -eu
@@ -16,27 +17,33 @@ host_platform() {
   echo "$os-$arch"
 }
 
-pack() { # <binary> <platform>
+pack() { # <folder of the binaries> <platform>
   stage=$(mktemp -d)
-  cp "$1" "$stage/imbo"
-  chmod 755 "$stage/imbo"
-  tar -czf "$DIST/imbo-$2.tar.gz" -C "$stage" imbo
+  case "$2" in windows-*) set -- "$@" imbo.exe imbo-background.exe ;; *) set -- "$@" imbo ;; esac
+  dir=$1 platform=$2
+  shift 2
+  for f in "$@"; do
+    cp "$dir/$f" "$stage/$f"
+    chmod 755 "$stage/$f"
+  done
+  tar -czf "$DIST/imbo-$platform.tar.gz" -C "$stage" "$@"
   rm -rf "$stage"
-  echo "packed imbo-$2.tar.gz"
+  echo "packed imbo-$platform.tar.gz"
 }
 
 if [ $# -eq 0 ]; then
   cargo build --release -p imbo
-  pack target/release/imbo "$(host_platform)"
+  pack target/release "$(host_platform)"
 else
   while [ $# -ge 2 ]; do
-    cargo build --release -p imbo --target "$1"
-    pack "target/$1/release/imbo" "$2"
+    case "$2" in windows-*) features=background ;; *) features= ;; esac
+    cargo build --release -p imbo --features "$features" --target "$1"
+    pack "target/$1/release" "$2"
     shift 2
   done
 fi
 
-cp install.sh "$DIST/install.sh"
+cp install.sh install.ps1 "$DIST/"
 sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 > "$DIST/version"
 cd "$DIST"
 if command -v shasum >/dev/null 2>&1; then

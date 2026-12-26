@@ -2,7 +2,9 @@
 //! used, and when something was last typed into one of their terminals,
 //! which is all there is over SSH. Neither needs a permission.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 /// Used this recently, someone is there.
 const RECENT: Duration = Duration::from_secs(120);
@@ -45,13 +47,37 @@ fn hands_off() -> Option<Duration> {
     Duration::try_from_secs_f64(s).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Since the last key or mouse in this person's session.
+#[cfg(windows)]
+fn hands_off() -> Option<Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: written up to the size it says. Both count milliseconds since
+    // the computer started, and begin again after 49 days.
+    unsafe {
+        let ok = GetLastInputInfo(&mut last);
+        let since = GetTickCount().wrapping_sub(last.dwTime);
+        (ok != 0).then(|| Duration::from_millis(since.into()))
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn hands_off() -> Option<Duration> {
     // No telling: as if someone were there.
     Some(Duration::ZERO)
 }
 
+#[cfg(windows)]
+fn typed() -> Option<Duration> {
+    None
+}
+
 /// Since one of this user's terminals last got input.
+#[cfg(unix)]
 fn typed() -> Option<Duration> {
     use std::os::unix::fs::MetadataExt;
     let me = unsafe { libc::getuid() };

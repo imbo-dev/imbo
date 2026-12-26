@@ -1,35 +1,26 @@
 //! `~/.imbo/daemon.sock`: one JSON request per line, one response per line
 //! (API-LOCAL-001..011).
 
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use imbo_proto::api::{Account, MessageView};
 use imbo_proto::local::{DaemonStatus, LocalRequest, LocalResponse, NoResume};
+use imbo_proto::socket::{Listener, Stream, peer};
 use imbo_proto::{ErrorCode, Problem};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
 use super::D;
 use super::inbox::{Handed, pull, settled};
 use crate::adapters::{self, Registration};
 use crate::net;
-use crate::paths::{Credentials, Home};
+use crate::paths::Credentials;
 
-pub fn bind(home: &Home) -> anyhow::Result<UnixListener> {
-    let path = home.socket();
-    let _ = std::fs::remove_file(&path);
-    let l = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(l)
-}
-
-pub async fn serve(d: D, listener: UnixListener) {
+pub async fn serve(d: D, mut listener: Listener) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 let d = d.clone();
                 tokio::spawn(async move { conn(d, stream).await });
             }
@@ -41,8 +32,8 @@ pub async fn serve(d: D, listener: UnixListener) {
     }
 }
 
-pub(super) async fn conn(d: D, stream: UnixStream) {
-    let peer = stream.peer_cred().ok().and_then(|c| c.pid());
+pub(super) async fn conn(d: D, stream: Stream) {
+    let peer = peer(&stream);
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -147,7 +138,7 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
 /// up. This only stops a session that goes ahead by mistake: one that means
 /// to can detach a process first, or write those files itself. What needs
 /// the person for certain asks the server (`imbo-server/src/auth.rs`).
-async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalResponse> {
+async fn for_the_owner(req: &LocalRequest, peer: Option<u32>) -> Option<LocalResponse> {
     match req {
         LocalRequest::Call { path, .. } if !is_plain(path) => {
             return Some(LocalResponse::err(Problem::new(
@@ -168,7 +159,7 @@ async fn for_the_owner(req: &LocalRequest, peer: Option<i32>) -> Option<LocalRes
         _ => return None,
     }
     let who = tokio::task::spawn_blocking(move || {
-        let pid = peer.and_then(|p| u32::try_from(p).ok())?;
+        let pid = peer?;
         let tool = adapters::runs_inside(pid);
         // Its parents were there to be read only if it still is.
         crate::procs::parent(pid).map(|_| tool)
@@ -721,14 +712,26 @@ async fn hook_prompt(
     )
 }
 
+/// Both ends of a connection.
+#[cfg(test)]
+pub async fn pair() -> (Stream, Stream) {
+    let path = std::env::temp_dir().join(format!("imbo-{}.sock", uuid::Uuid::new_v4()));
+    let mut listener = imbo_proto::socket::bind(&path).unwrap();
+    let mine = imbo_proto::socket::connect(&path);
+    let (mine, theirs) = tokio::join!(mine, listener.accept());
+    std::fs::remove_file(path).unwrap();
+    (mine.unwrap(), theirs.unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn one_that_cannot_be_looked_up_is_not_the_owner() {
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        let pid = gone.id() as i32;
+        let program = if cfg!(windows) { "whoami" } else { "true" };
+        let mut gone = std::process::Command::new(program).spawn().unwrap();
+        let pid = gone.id();
         gone.wait().unwrap();
         for req in [
             LocalRequest::AllowPhone { on: true },
@@ -750,7 +753,7 @@ mod tests {
                 confirm: false,
             },
         ] {
-            for peer in [None, Some(-1), Some(pid)] {
+            for peer in [None, Some(0), Some(pid)] {
                 let r = for_the_owner(&req, peer).await.expect("refused");
                 assert_eq!(r.problem.unwrap().code(), Some(ErrorCode::Forbidden));
             }

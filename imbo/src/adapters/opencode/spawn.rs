@@ -55,6 +55,7 @@ pub(super) async fn serve() -> Result<Service, String> {
     // Away from the daemon's terminal, if it has one: the shell would stop
     // to get hold of it.
     // SAFETY: setsid is safe to call between fork and exec.
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -286,6 +287,7 @@ mod tests {
         assert_eq!(of("opencode --standalone -s ses_1"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_are_where_people_opened_sessions() {
         let db = Connection::open_in_memory().unwrap();

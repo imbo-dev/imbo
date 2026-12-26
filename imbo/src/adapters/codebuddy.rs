@@ -83,7 +83,7 @@ impl Adapter for CodeBuddy {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: std::os::unix::process::parent_id(),
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }

@@ -201,7 +201,7 @@ mod tests {
     use std::sync::Mutex;
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{TcpListener, UnixStream};
+    use tokio::net::TcpListener;
 
     use super::super::{Daemon, socket};
     use super::*;
@@ -308,7 +308,7 @@ mod tests {
 
     /// What a session's inbox tool gets, by number, and the count of unread.
     async fn take(d: &D) -> Result<(Vec<i64>, u64), String> {
-        let (mine, theirs) = UnixStream::pair().unwrap();
+        let (mine, theirs) = socket::pair().await;
         tokio::spawn(socket::conn(d.clone(), theirs));
         let mut mine = BufReader::new(mine);
         mine.write_all(ASK).await.unwrap();
@@ -358,7 +358,7 @@ mod tests {
             },
         )
         .await;
-        let (mut mine, theirs) = UnixStream::pair().unwrap();
+        let (mut mine, theirs) = socket::pair().await;
         let served = tokio::spawn(socket::conn(d.clone(), theirs));
         mine.write_all(ASK).await.unwrap();
         tokio::time::sleep(slow / 2).await;
@@ -374,7 +374,7 @@ mod tests {
         let ask = |confirm: &'static [u8]| {
             let d = d.clone();
             async move {
-                let (mine, theirs) = UnixStream::pair().unwrap();
+                let (mine, theirs) = socket::pair().await;
                 let served = tokio::spawn(socket::conn(d, theirs));
                 let mut mine = BufReader::new(mine);
                 let line = String::from_utf8_lossy(ASK).replace("}\n", ",\"confirm\":true}\n");
@@ -420,7 +420,7 @@ mod tests {
             handed.add(2, Uuid::from_u128(7));
         }
         let list = async |path: &str| {
-            let (mine, theirs) = UnixStream::pair().unwrap();
+            let (mine, theirs) = socket::pair().await;
             tokio::spawn(socket::conn(d.clone(), theirs));
             let mut mine = BufReader::new(mine);
             let ask = json!({ "op": "call", "method": "GET", "path": path });

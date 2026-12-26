@@ -21,7 +21,6 @@ pub mod spawn;
 mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -487,7 +486,7 @@ fn lock_single_instance(home: &Home) -> anyhow::Result<std::fs::File> {
         .write(true)
         .open(home.dir.join("daemon.lock"))
         .context("open daemon.lock")?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if f.try_lock().is_err() {
         anyhow::bail!(
             "another imbo daemon is already running for {}",
             home.dir.display()
@@ -515,11 +514,16 @@ pub async fn run() -> anyhow::Result<()> {
         }
     };
     std::fs::write(home.pid_file(), std::process::id().to_string())?;
+    // On macOS and Linux nothing of an update stays.
+    #[cfg(windows)]
+    if let Some(dir) = crate::paths::exe().parent() {
+        crate::update::clear(dir);
+    }
     crate::files::sweep_outbox(&home);
     resume::sweep(&home);
     let daemon = Arc::new(Daemon::new(home.clone()));
     info!(version = crate::VERSION, home = %home.dir.display(), "imbo daemon starting");
-    let listener = socket::bind(&home)?;
+    let listener = imbo_proto::socket::bind(&home.socket())?;
     tokio::spawn(socket::serve(daemon.clone(), listener));
     spawn::close_half_open(&daemon);
     tokio::spawn(monitor(daemon.clone()));
@@ -530,8 +534,13 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(activity::watch(daemon.clone()));
     tokio::spawn(crate::bundle::watch(home.clone()));
 
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut term = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate())?
+    };
+    #[cfg(windows)]
+    let mut term = tokio::signal::windows::ctrl_close()?;
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}

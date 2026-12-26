@@ -70,7 +70,7 @@ impl Adapter for CmdCode {
             session_id: self.session(&[])?,
             messaging_socket: env("IMBO_CMDCODE_SOCKET"),
             messaging_token: env("IMBO_CMDCODE_TOKEN"),
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }

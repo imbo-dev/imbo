@@ -18,11 +18,12 @@ export TH=$L/th TP=$L/tp TD=$L/td TA=$L/ta
 export I="$ROOT/target/debug/imbo" S="$ROOT/target/debug/imbo-server" IMBO="$ROOT/target/debug/imbo"
 export M="$ROOT/scripts/mcp-call.py"
 # The caller's Claude profile stays out too: imbo setup writes into $CLAUDE_CONFIG_DIR,
-# and test sessions sign in with ~/.claude like a fresh terminal.
+# and test sessions sign in with ~/.claude like a fresh terminal. A zsh started from
+# here on would read it back from ~/.zshenv, so its files are looked for in $L/zsh.
 unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDECODE \
   CLAUDE_CODE_ENTRYPOINT CLAUDE_PID CLAUDE_CODE_CHILD_SESSION CODEX_THREAD_ID AI_AGENT AGENT \
   CLAUDE_CONFIG_DIR ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
-export CODEX_HOME=$L/codex-home
+export CODEX_HOME=$L/codex-home ZDOTDIR=$L/zsh
 
 # Only bob's daemon sees the test Codex home; the others get an empty one.
 # None sees the Antigravity CLI sessions open on this computer: each looks in

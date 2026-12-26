@@ -4,8 +4,15 @@
 
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
 pub fn alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -14,13 +21,35 @@ pub fn alive(pid: u32) -> bool {
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// End `pid` at once.
+#[cfg(unix)]
+pub fn kill(pid: u32) {
+    // SAFETY: only sends a signal.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+/// Ask `pid` to close, as its terminal does when that goes away; `false`
+/// where a process can't be asked.
+#[cfg(unix)]
+pub fn ask_to_end(pid: u32) -> bool {
+    // SAFETY: only sends a signal.
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    true
+}
+
+/// The process that started this one.
+#[cfg(unix)]
+pub fn my_parent() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
 /// Parent of `pid`; `None` once the process is gone.
 #[cfg(target_os = "macos")]
 pub fn parent(pid: u32) -> Option<u32> {
     bsd_info(pid).map(|i| i.pbi_ppid)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn parent(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name in parentheses may hold spaces; the parent comes two fields
@@ -36,7 +65,7 @@ pub fn started(pid: u32) -> Option<u64> {
     bsd_info(pid).map(|i| i.pbi_start_tvsec)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn started(_pid: u32) -> Option<u64> {
     None
 }
@@ -47,7 +76,7 @@ pub fn in_a_terminal(pid: u32) -> bool {
     bsd_info(pid).is_some_and(|i| ![0, u32::MAX].contains(&i.e_tdev))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn in_a_terminal(pid: u32) -> bool {
     let tty = || {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -74,7 +103,7 @@ pub fn name(pid: u32) -> Option<String> {
     Some(name)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn name(pid: u32) -> Option<String> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     Some(s.trim().to_string())
@@ -98,7 +127,7 @@ pub fn memory(pid: u32) -> Option<u64> {
     (n == size).then_some(info.pti_resident_size)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn memory(pid: u32) -> Option<u64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let kb = s.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
@@ -168,7 +197,7 @@ fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
     (args, all.take_while(|v| !v.is_empty()).collect())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn started_with(pid: u32) -> (Vec<String>, Vec<String>) {
     let read = |file: &str| {
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/{file}")) else {
@@ -238,7 +267,7 @@ pub fn pids() -> Vec<u32> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn pids() -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return vec![];
@@ -276,7 +305,7 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
     (!raw.is_empty()).then(|| PathBuf::from(String::from_utf8_lossy(&raw).into_owned()))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
@@ -295,12 +324,13 @@ pub fn exe(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(buf).ok()?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn exe(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 /// Shells sit between a tool and the commands and hooks it runs.
+#[cfg(unix)]
 pub fn is_shell(pid: u32) -> bool {
     name(pid).is_some_and(|n| {
         matches!(
@@ -327,7 +357,7 @@ pub fn open_files(pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn open_files(pid: u32) -> Vec<PathBuf> {
     let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return vec![];
@@ -335,6 +365,12 @@ pub fn open_files(pid: u32) -> Vec<PathBuf> {
     dir.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
         .filter(|p| p.is_absolute())
         .collect()
+}
+
+/// Whether `pid` has `file` open.
+#[cfg(unix)]
+pub fn has_open(pid: u32, file: &std::path::Path) -> bool {
+    open_files(pid).iter().any(|f| f == file)
 }
 
 /// Those of `files` a process holds a `flock` on. Asked without taking it:
@@ -358,7 +394,7 @@ pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// By inode alone: on btrfs the device `/proc/locks` names isn't the one
 /// `stat` gives.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn locked(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     if files.is_empty() {
@@ -389,7 +425,7 @@ pub fn stdout_path() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(buf).ok()?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn stdout_path() -> Option<PathBuf> {
     std::fs::read_link("/proc/self/fd/1")
         .ok()
@@ -400,13 +436,12 @@ pub fn stdout_path() -> Option<PathBuf> {
 mod tests {
     #[test]
     fn a_lock_is_seen_without_taking_it() {
-        use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!("imbo-lock-{}", std::process::id()));
         let locked = || !super::locked(vec![path.clone()]).is_empty();
         assert!(!locked());
         let file = std::fs::File::create(&path).unwrap();
         assert!(!locked());
-        unsafe { assert_eq!(libc::flock(file.as_raw_fd(), libc::LOCK_EX), 0) };
+        file.lock().unwrap();
         assert!(locked());
         drop(file);
         assert!(!locked());
@@ -415,9 +450,9 @@ mod tests {
 
     #[test]
     fn a_process_names_its_own_program() {
-        let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let me = crate::paths::canonical(std::env::current_exe().unwrap()).unwrap();
         let found = super::exe(std::process::id()).unwrap();
-        assert_eq!(std::fs::canonicalize(found).unwrap(), me);
+        assert_eq!(crate::paths::canonical(found).unwrap(), me);
     }
 
     #[test]

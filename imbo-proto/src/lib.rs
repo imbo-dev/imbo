@@ -7,6 +7,8 @@ pub mod fit;
 pub mod frames;
 pub mod local;
 pub mod problem;
+#[cfg(feature = "socket")]
+pub mod socket;
 pub mod text;
 
 pub use problem::{Candidate, ErrorCode, Problem};

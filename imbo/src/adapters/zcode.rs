@@ -99,7 +99,7 @@ impl Adapter for Zcode {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -167,7 +167,7 @@ impl Adapter for Zcode {
         Box::pin(async move {
             let session_id =
                 text(input, &["sessionId", "session_id"]).or_else(|| env("ZCODE_SESSION_ID"))?;
-            let pid = unsafe { libc::getppid() } as u32;
+            let pid = crate::procs::my_parent();
             super::hook_register(self.id(), &session_id, pid).await;
             match event {
                 "Stop" => {
@@ -328,10 +328,15 @@ fn db_path() -> PathBuf {
 }
 
 /// ZCode keeps its config readable by the user only; so does Imbo.
+#[cfg(unix)]
 fn restrict(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
+
+/// The person's own folder is that on Windows already.
+#[cfg(windows)]
+fn restrict(_path: &Path) {}
 
 /// ZCode names MCP tools `mcp__<server>__<tool>`.
 fn allowed_names() -> Vec<Value> {

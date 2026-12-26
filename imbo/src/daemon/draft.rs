@@ -4,7 +4,6 @@
 //! owner only, who changes it before anyone else reads it.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -171,7 +170,19 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let gone = std::fs::remove_dir_all(&self.0);
+        if cfg!(windows) && gone.is_err() {
+            // In use there until the last of the tool's processes has ended.
+            let dir = std::mem::take(&mut self.0);
+            std::thread::spawn(move || {
+                for _ in 0..100 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if std::fs::remove_dir_all(&dir).is_ok() {
+                        break;
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -197,8 +208,10 @@ fn prepare(
 }
 
 /// The tool and whatever it started, killed with this.
+#[cfg(unix)]
 struct Group(i32);
 
+#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         // SAFETY: only sends a signal.
@@ -209,10 +222,17 @@ impl Drop for Group {
 async fn run(mut cmd: Command, input: String) -> std::io::Result<Output> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = tokio::process::Command::from(cmd).spawn()?;
+    #[cfg(unix)]
     let _group = child.id().map(|pid| Group(pid as i32));
+    #[cfg(windows)]
+    let _group = child
+        .raw_handle()
+        .map(crate::procs::Group::of)
+        .transpose()?;
     let stdin = child.stdin.take();
     let feed = async move {
         if let Some(mut stdin) = stdin {
@@ -515,9 +535,16 @@ mod tests {
     async fn one_that_is_stopped_takes_what_it_started_with_it() {
         let scratch = Scratch::new().unwrap();
         let dir = scratch.0.clone();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 60 & echo $! > child; wait"])
-            .current_dir(&dir);
+        let (program, args) = if cfg!(windows) {
+            let script = "$p = Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru; \
+                Set-Content child $p.Id; $p.WaitForExit()";
+            ("powershell", ["-NoProfile", "-Command", script].to_vec())
+        } else {
+            let script = "sleep 60 & echo $! > child; wait";
+            ("/bin/sh", ["-c", script].to_vec())
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(&dir);
         let task = tokio::spawn(async move {
             let _scratch = scratch;
             run(cmd, "x".repeat(1 << 20)).await
@@ -531,13 +558,13 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let pid = tokio::time::timeout(Duration::from_secs(20), child)
+        let pid = tokio::time::timeout(Duration::from_secs(60), child)
             .await
             .unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         for _ in 0..200 {
-            if !crate::procs::alive(pid) {
+            if !crate::procs::alive(pid) && !dir.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

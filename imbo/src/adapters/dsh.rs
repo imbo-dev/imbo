@@ -92,7 +92,7 @@ impl Adapter for Dsh {
             session_id: env("IMBO_DSH_SESSION")?,
             messaging_socket: env("IMBO_DSH_SOCKET"),
             messaging_token: env("IMBO_DSH_TOKEN"),
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -420,7 +420,7 @@ fn plugin_code(home: &Home) -> String {
 fn asked(name: &str, input: &Value, folder: &Path) -> Option<(&'static str, AskContent)> {
     let args = &input["arguments"];
     let given = |k: &str| args[k].as_str();
-    let cwd = &std::fs::canonicalize(input["cwd"].as_str()?).ok()?;
+    let cwd = &crate::paths::canonical(input["cwd"].as_str()?).ok()?;
     let edit = |files: Vec<AskFile>| {
         let content = AskContent {
             files,
@@ -461,7 +461,7 @@ fn asked(name: &str, input: &Value, folder: &Path) -> Option<(&'static str, AskC
 fn ran(args: &Value, cwd: &Path, folder: &Path) -> Option<(&'static str, AskContent)> {
     let text = args["command"].as_str()?;
     let given = cwd.join(args["workdir"].as_str().unwrap_or_default());
-    let at = std::fs::canonicalize(&given);
+    let at = crate::paths::canonical(&given);
     let inside = |at: &Path| at.starts_with(folder) || !cwd.starts_with(folder);
     Some(match at {
         Ok(at) if at == cwd => command(text, None),
@@ -756,7 +756,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("imbo-dsh-{name}-{}", std::process::id()));
             std::fs::create_dir_all(dir.join("w/my web")).unwrap();
             std::fs::create_dir_all(dir.join("out")).unwrap();
-            let dir = std::fs::canonicalize(dir).unwrap();
+            let dir = crate::paths::canonical(dir).unwrap();
             std::fs::write(dir.join("w/a.txt"), "one\ntwo\none\n").unwrap();
             Dir(dir)
         }
@@ -769,6 +769,7 @@ mod tests {
         }
 
         /// The files of an edit, as `path +added -removed`.
+        #[cfg(unix)]
         fn edits(&self, name: &str, arguments: Value) -> Option<Vec<String>> {
             let (about, content) = self.asks(name, arguments)?;
             assert_eq!(about, "edit");
@@ -788,6 +789,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_is_shown_with_where_it_runs() {
         let d = Dir::new("ran");
@@ -846,6 +848,7 @@ mod tests {
         assert_eq!(c.more, Some(7));
     }
 
+    #[cfg(unix)]
     #[test]
     fn edits_name_each_file_and_its_lines() {
         let d = Dir::new("edits");
@@ -876,6 +879,7 @@ mod tests {
         assert_eq!(edit(true), one("a.txt +4 -2"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_patch_names_every_file_it_touches() {
         let d = Dir::new("patch");
@@ -916,6 +920,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_in_another_folder_is_shown_from_there() {
         let d = Dir::new("left");

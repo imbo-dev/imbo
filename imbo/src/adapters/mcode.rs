@@ -77,7 +77,7 @@ impl Adapter for Mcode {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -136,7 +136,7 @@ impl Adapter for Mcode {
     fn hook<'a>(&'a self, event: &'a str, input: &'a Value) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             let session_id = input["session_id"].as_str().filter(|s| !s.is_empty())?;
-            let pid = own_process().unwrap_or_else(|| unsafe { libc::getppid() } as u32);
+            let pid = own_process().unwrap_or_else(crate::procs::my_parent);
             if event == "SessionEnd" {
                 // `/new` or switching sessions: the session goes offline.
                 // Its listener stays, for when the user switches back; one

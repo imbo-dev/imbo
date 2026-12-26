@@ -111,7 +111,7 @@ impl Adapter for Agy {
             session_id: session_id.into(),
             messaging_socket: None,
             messaging_token: None,
-            pid: unsafe { libc::getppid() } as u32,
+            pid: crate::procs::my_parent(),
             config_dir: None,
         })
     }
@@ -193,7 +193,7 @@ impl Adapter for Agy {
             if !opened_by_user(&data, session_id) {
                 return None;
             }
-            let pid = super::tool_process().unwrap_or_else(|| unsafe { libc::getppid() } as u32);
+            let pid = super::tool_process().unwrap_or_else(crate::procs::my_parent);
             // A run with `-p` ends with its answer: no messages for it.
             if print_mode(&crate::procs::args(pid)) {
                 return None;
@@ -295,8 +295,9 @@ impl Adapter for Agy {
             if !only.await.unwrap_or(false) {
                 return Err(None);
             }
-            // SAFETY: only sends a signal.
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if !crate::procs::ask_to_end(pid) {
+                return Err(None);
+            }
             for _ in 0..100 {
                 if !crate::procs::alive(pid) {
                     return Ok(());
@@ -324,8 +325,7 @@ impl Adapter for Agy {
         let lock = presence_dir().join(format!("{session_id}.lock"));
         // One not connected to Imbo, or a server that has it open.
         let has = |p: &u32| {
-            is_agy(crate::procs::name(*p).as_deref())
-                && crate::procs::open_files(*p).contains(&lock)
+            is_agy(crate::procs::name(*p).as_deref()) && crate::procs::has_open(*p, &lock)
         };
         if crate::procs::pids().iter().any(has) {
             return Err(open_elsewhere());
@@ -564,7 +564,7 @@ fn opened_by_user(data: &Path, session_id: &str) -> bool {
 /// links in the path followed.
 fn presence_dir() -> PathBuf {
     let dir = data_dir().join("presence");
-    std::fs::canonicalize(&dir).unwrap_or(dir)
+    crate::paths::canonical(&dir).unwrap_or(dir)
 }
 
 /// The conversation whose lock file is the only one in `presence` among
@@ -888,7 +888,7 @@ fn attach_command(home: &Home) -> String {
 /// hides all but the workspace, shows `attach` the three paths it needs:
 /// `imbo` itself, the sessions the hooks reported and the folder it writes.
 fn allow_rules(home: &Home) -> Vec<String> {
-    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let real = |p: PathBuf| crate::paths::canonical(&p).unwrap_or(p);
     let mut rules = vec![TOOLS_RULE.to_string(), attach_rule(home)];
     let imbo = exe();
     for path in [real(imbo.clone()), imbo] {
@@ -971,9 +971,10 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("imbo-agy-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Self(std::fs::canonicalize(dir).unwrap())
+            Self(crate::paths::canonical(dir).unwrap())
         }
 
+        #[cfg(unix)]
         fn folder(&self, name: &str) -> PathBuf {
             let dir = self.0.join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -988,8 +989,10 @@ mod tests {
     }
 
     /// A process that holds `locks` open, started with `args`.
+    #[cfg(unix)]
     struct Running(std::process::Child);
 
+    #[cfg(unix)]
     impl Running {
         fn new(locks: &[PathBuf], args: &[&str]) -> Self {
             use std::io::Read;
@@ -1011,6 +1014,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Running {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1057,6 +1061,7 @@ mod tests {
         assert!(!print_mode(agy));
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_are_the_trusted_ones_still_there_the_last_added_first() {
         let dir = Dir::new();
@@ -1072,6 +1077,7 @@ mod tests {
         assert_eq!(trusted_in(&settings), Vec::<PathBuf>::new());
     }
 
+    #[cfg(unix)]
     #[test]
     fn trust_adds_this_folder_and_leaves_the_rest() {
         let dir = Dir::new();
@@ -1099,6 +1105,7 @@ mod tests {
         assert_eq!(read(), both);
     }
 
+    #[cfg(unix)]
     #[test]
     fn settings_that_cannot_be_read_stay_as_they_are() {
         let dir = Dir::new();
@@ -1149,6 +1156,7 @@ mod tests {
         assert!(c.unset.iter().any(|k| k == "ANTIGRAVITY_CONVERSATION_ID"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_session_is_the_one_its_process_has_open() {
         let dir = Dir::new();
@@ -1163,6 +1171,7 @@ mod tests {
         assert_eq!(session_of(waits.0.id(), &dir.0), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_process_with_nothing_but_the_session_is_ended() {
         let dir = Dir::new();
@@ -1262,6 +1271,7 @@ mod tests {
         assert_eq!(TOOLS_RULE, format!("mcp({PLUGIN}_{PLUGIN}/*)"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_attach_rule_matches_the_command_and_nothing_longer() {
         let home = Home::resolve();
