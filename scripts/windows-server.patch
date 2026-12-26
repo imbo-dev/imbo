@@ -1,0 +1,158 @@
+diff --git a/imbo-server/src/dev.rs b/imbo-server/src/dev.rs
+index 4e7dd37..708da9d 100644
+--- a/imbo-server/src/dev.rs
++++ b/imbo-server/src/dev.rs
+@@ -400,8 +400,6 @@ pub async fn run_cli(cmd: DevCmd) -> anyhow::Result<()> {
+                         a.email
+                     ),
+                 )?;
+-                use std::os::unix::fs::PermissionsExt;
+-                std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600))?;
+                 println!("{}\t{}\t{}", a.name, a.account_id, home.display());
+             }
+         }
+diff --git a/imbo-server/src/find.rs b/imbo-server/src/find.rs
+index b5e33fc..30db62a 100644
+--- a/imbo-server/src/find.rs
++++ b/imbo-server/src/find.rs
+@@ -11,8 +11,6 @@
+ 
+ use std::collections::HashMap;
+ use std::io::Write;
+-use std::os::fd::AsRawFd;
+-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex};
+@@ -77,59 +75,30 @@ pub fn file(kind: u32) -> (usize, Sort) {
+     ((kind >> 2) as usize, sort)
+ }
+ 
+-/// A file nobody else sees, read like memory.
++/// A file of the real server, here kept in memory; `u64`s, as a mapping is aligned.
+ struct Sheet {
+-    at: *mut libc::c_void,
++    at: Vec<u64>,
+     len: usize,
+ }
+ 
+-// SAFETY: the bytes never change once they are mapped.
+-unsafe impl Send for Sheet {}
+-unsafe impl Sync for Sheet {}
+-
+ impl Sheet {
+-    fn write(dir: &Path, s: &Stream) -> std::io::Result<Self> {
+-        let path = dir.join(Uuid::new_v4().to_string());
+-        let mut open = std::fs::OpenOptions::new();
+-        let open = open.read(true).write(true).create_new(true).mode(0o600);
+-        let file = open.open(&path)?;
+-        std::fs::remove_file(&path)?;
+-        let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
++    fn write(_: &Path, s: &Stream) -> std::io::Result<Self> {
++        let mut out = Vec::with_capacity(s.part().size());
+         s.part().write(&mut out)?;
+         out.flush()?;
+-        drop(out);
+-        let len = s.part().size();
+-        // SAFETY: a new mapping of a file that is this long and that nothing writes to again.
+-        let at = unsafe {
+-            libc::mmap(
+-                std::ptr::null_mut(),
+-                len,
+-                libc::PROT_READ,
+-                libc::MAP_SHARED,
+-                file.as_raw_fd(),
+-                0,
+-            )
+-        };
+-        if at == libc::MAP_FAILED {
+-            return Err(std::io::Error::last_os_error());
+-        }
+-        Ok(Self { at, len })
++        let mut at = vec![0u64; out.len().div_ceil(8)];
++        // SAFETY: `at` has room for all of `out`.
++        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), at.as_mut_ptr().cast(), out.len()) };
++        Ok(Self { at, len: out.len() })
+     }
+ 
+     fn part(&self) -> Part<'_> {
+-        // SAFETY: mapped until this is dropped.
+-        let bytes = unsafe { std::slice::from_raw_parts(self.at.cast::<u8>(), self.len) };
++        // SAFETY: `write` made it this long.
++        let bytes = unsafe { std::slice::from_raw_parts(self.at.as_ptr().cast::<u8>(), self.len) };
+         Part::read(bytes).expect("written by this process")
+     }
+ }
+ 
+-impl Drop for Sheet {
+-    fn drop(&mut self) {
+-        // SAFETY: mapped by `write`, and no part outlives this.
+-        unsafe { libc::munmap(self.at, self.len) };
+-    }
+-}
+-
+ /// One conversation, laid out as far as it goes.
+ struct Laid {
+     sheets: Vec<Arc<Sheet>>,
+@@ -338,7 +307,7 @@ impl Finder {
+             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+             _ => {}
+         }
+-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
++        std::fs::create_dir(&dir)?;
+         Ok(Self {
+             dir,
+             db,
+diff --git a/imbo-server/src/main.rs b/imbo-server/src/main.rs
+index 273c5d2..00fae52 100644
+--- a/imbo-server/src/main.rs
++++ b/imbo-server/src/main.rs
+@@ -375,10 +375,5 @@ async fn account_cmd(cmd: AccountCmd) -> anyhow::Result<()> {
+ }
+ 
+ async fn wait_for_signal() {
+-    use tokio::signal::unix::{SignalKind, signal};
+-    let mut term = signal(SignalKind::terminate()).expect("signal handler");
+-    tokio::select! {
+-        _ = tokio::signal::ctrl_c() => {}
+-        _ = term.recv() => {}
+-    }
++    let _ = tokio::signal::ctrl_c().await;
+ }
+diff --git a/imbo-server/src/routes/health.rs b/imbo-server/src/routes/health.rs
+index 3487de2..62d6812 100644
+--- a/imbo-server/src/routes/health.rs
++++ b/imbo-server/src/routes/health.rs
+@@ -12,28 +12,12 @@ use imbo_proto::api::{Figures, Health, Stats};
+ use crate::error::{ApiResult, err};
+ use crate::state::St;
+ 
+-fn disk_free_pct(path: &std::path::Path) -> Option<f64> {
+-    use std::ffi::CString;
+-    use std::os::unix::ffi::OsStrExt;
+-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 || s.f_blocks == 0 {
+-        return None;
+-    }
+-    Some((s.f_bavail as f64 / s.f_blocks as f64 * 1000.0).round() / 10.0)
++fn disk_free_pct(_: &std::path::Path) -> Option<f64> {
++    None
+ }
+ 
+-/// Free bytes on the disk holding `path`.
+-#[allow(clippy::unnecessary_cast)] // field widths differ between macOS and Linux
+-pub(crate) fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+-    use std::ffi::CString;
+-    use std::os::unix::ffi::OsStrExt;
+-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+-        return None;
+-    }
+-    Some(s.f_bavail as u64 * s.f_frsize as u64)
++pub(crate) fn disk_free_bytes(_: &std::path::Path) -> Option<u64> {
++    None
+ }
+ 
+ pub async fn health(State(st): State<St>) -> ApiResult<Json<Health>> {

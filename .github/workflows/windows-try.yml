@@ -1,0 +1,123 @@
+# The Windows version tried out on GitHub's own Windows computers, one with an
+# Intel or AMD chip and one with ARM: unit tests, then scripts/windows-walk.py.
+# Only a push to the branch windows-try starts it; it releases nothing and has
+# no secrets.
+name: windows-try
+on:
+  push:
+    branches: [windows-try]
+permissions:
+  contents: read
+concurrency:
+  group: windows-try
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.arch }}-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-pc-windows-gnullvm
+      # As in release.yml.
+      - name: llvm-mingw
+        env:
+          MINGW: llvm-mingw-20261215-ucrt-ubuntu-22.04-aarch64
+          SHA256: 8285046ceb5fb848bcdb8db2bdaef075725453b128ab339f8d4498140dd62eb5
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$MINGW.tar.xz"
+          echo "$SHA256  mingw.tar.xz" | sha256sum -c
+          tar -xJf mingw.tar.xz
+          echo "$RUNNER_TEMP/$MINGW/bin" >> "$GITHUB_PATH"
+          name=$(echo "$TARGET" | tr - _) tool=${TARGET%%-*}-w64-mingw32
+          big=$(echo "$name" | tr a-z A-Z)
+          {
+            echo "CARGO_TARGET_${big}_LINKER=$tool-clang"
+            echo "CARGO_TARGET_${big}_RUSTFLAGS=-C target-feature=+crt-static"
+            echo "CC_$name=$tool-clang"
+            echo "CXX_$name=$tool-clang++"
+            echo "AR_$name=llvm-ar"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: the programs, as they are released
+        run: |
+          mkdir -p out/tests
+          cargo build --release --locked -p imbo --features background --target "$TARGET"
+          cp "target/$TARGET/release/imbo.exe" "target/$TARGET/release/imbo-background.exe" install.ps1 scripts/windows-walk.py out/
+      - name: the unit tests
+        run: |
+          cargo test --locked -p imbo -p imbo-proto --lib --bin imbo --target "$TARGET" --no-run --message-format json \
+            | jq -r 'select(.executable and .profile.test) | "\(.target.name)\t\(.executable)"' > tests.tsv
+          while IFS=$'\t' read -r name file; do llvm-strip -o "out/tests/$name.exe" "$file"; done < tests.tsv
+          ls -l out/tests
+      - name: a server for the walk
+        run: |
+          git apply scripts/windows-server.patch
+          cargo build --locked -p imbo-server --no-default-features --target "$TARGET"
+          llvm-strip -o out/imbo-server.exe "target/$TARGET/debug/imbo-server.exe"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: programs-${{ matrix.arch }}
+          path: out
+          retention-days: 3
+
+  walk:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x86_64 }
+          - { os: windows-11-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    # The PowerShell that Windows comes with, 5.1.
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: programs-${{ matrix.arch }}
+          path: programs
+      - name: unit tests
+        run: |
+          $failed = @()
+          foreach ($t in Get-ChildItem programs\tests\*.exe) {
+            "== $($t.BaseName)"
+            & $t.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $t.BaseName }
+          }
+          if ($failed) { throw "failed: $failed" }
+      # The computer with ARM has none.
+      - name: PostgreSQL
+        if: ${{ !cancelled() && matrix.arch == 'aarch64' }}
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-clang-aarch64-postgresql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PGBIN=C:\msys64\clangarm64\bin" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+      - name: walk
+        if: ${{ !cancelled() }}
+        timeout-minutes: 60
+        run: |
+          python -m pip install --quiet --disable-pip-version-check pywinpty==3.1.2
+          python programs\windows-walk.py programs
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: walk-${{ matrix.arch }}
+          path: C:\w\out
+          retention-days: 14
