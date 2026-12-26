@@ -1,5 +1,6 @@
 # The Windows version tried out on GitHub's own Windows computers, one with an
-# Intel or AMD chip and one with ARM: unit tests, then scripts/windows-walk.py.
+# Intel or AMD chip and one with ARM: unit tests, then scripts/windows-walk.py;
+# and Imbo for Linux inside WSL 2, on one more.
 # Only a push to the branch windows-try starts it; it releases nothing and has
 # no secrets.
 name: windows-try
@@ -126,5 +127,59 @@ jobs:
         if: always()
         with:
           name: walk-${{ matrix.arch }}
+          path: C:\w\out
+          retention-days: 14
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: the files of a release
+        run: |
+          cargo build --release --locked -p imbo
+          mkdir linux
+          tar -czf linux/imbo-linux-x86_64.tar.gz -C target/release imbo
+          cp install.sh linux/
+          sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml > linux/version
+          cd linux
+          sha256sum imbo-linux-x86_64.tar.gz > checksums.txt
+      - uses: actions/upload-artifact@v5
+        with:
+          name: programs-linux
+          path: linux
+          retention-days: 3
+
+  wsl:
+    needs: [build, linux]
+    runs-on: windows-2025
+    # Setting up WSL 2 now and then freezes the whole computer, and then no
+    # limit of a step's own ends it: actions/runner-images#14938.
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: programs-x86_64
+          path: programs
+      - uses: actions/download-artifact@v5
+        with:
+          name: programs-linux
+          path: programs/linux
+      - name: walk
+        run: |
+          python -m pip install --quiet --disable-pip-version-check pywinpty==3.1.2
+          python programs\windows-walk.py programs wsl
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: walk-wsl
           path: C:\w\out
           retention-days: 14

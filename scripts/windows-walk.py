@@ -12,6 +12,9 @@ next, install.ps1 and imbo-server.exe, a server for this only
 (windows-server.patch). It takes the account it runs in for its own, .imbo,
 .claude, .codex and the proxy set in Windows, so it starts nowhere else.
 
+The walk wsl, Imbo for Linux inside WSL 2, is made only when it is asked for: it
+needs that release in <folder>/linux, and a computer that can run WSL 2.
+
 PowerShell is the one Windows comes with. The server and its PostgreSQL ($PGBIN)
 run here too, and so does alice, who writes to this computer; the tools' models
 are this script, so nothing signs in and nothing is paid for. The walks build on
@@ -33,6 +36,7 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -224,18 +228,18 @@ def wrong_sum(at):
     file.write_bytes(right)
 
 
-def page(at):
+def page(at, port=0, host="127.0.0.1"):
     class Page(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a):
             super().__init__(*a, directory=str(at))
 
         def log_message(self, *_):
             pass
-    return f"http://127.0.0.1:{serve(Page, 0)}"
+    return f"http://127.0.0.1:{serve(Page, port, host)}"
 
 
-def serve(handler, port):
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+def serve(handler, port, host="127.0.0.1"):
+    s = http.server.ThreadingHTTPServer((host, port), handler)
     s.handle_error = lambda *_: None
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s.server_port
@@ -480,6 +484,8 @@ TOOLS = {
                            "b9yS5gEnQTGbNsu3FIhbqlgQ9g7Yplc9VCZWuOHR2Y4Wc996iZ/u8+3BE8W2IkPGn0+iqnaX/7gQ+NZbL3OHGA=="),
     ("claude", "aarch64"): ("@anthropic-ai/claude-code-win32-arm64/-/claude-code-win32-arm64-2.1.358.tgz",
                             "+49l2YkBogKLJ8BRJD4VqlEIyvonG7vhBbvnN4OM09Pjd8XiIo3/aPL+nqFIJG4TW9Y18brgp6+AH8H4NNX0IQ=="),
+    ("claude", "linux"): ("@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz",
+                          "hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA=="),
     ("codex", "x86_64"): ("@openai/codex/-/codex-0.180.0-win32-x64.tgz",
                           "d2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q=="),
     ("codex", "aarch64"): ("@openai/codex/-/codex-0.180.0-win32-arm64.tgz",
@@ -490,21 +496,39 @@ CLAUDE_ENV = {"ANTHROPIC_BASE_URL": MODEL, "ANTHROPIC_AUTH_TOKEN": "fake", "DISA
 WORK, SHOP = W / "work", HOME / "code/shop"
 
 
-def bring(tool):
-    """The real tool; where its program is."""
-    path, digest = TOOLS[tool, CHIP]
+def package(tool, system=CHIP):
+    """The real tool, packed."""
+    path, digest = TOOLS[tool, system]
     with urllib.request.urlopen(f"{REGISTRY}/{path}", timeout=300) as r:
         body = r.read()
     if base64.b64encode(hashlib.sha512(body).digest()).decode() != digest:
         raise ValueError(f"{path} isn't the file it was")
-    with tarfile.open(fileobj=io.BytesIO(body)) as t:
+    return body
+
+
+def bring(tool):
+    """The real tool; where its program is."""
+    with tarfile.open(fileobj=io.BytesIO(package(tool))) as t:
         t.extractall(W / tool, filter="data")
     return next((W / tool).rglob(f"{tool}.exe"))
 
 
+def claude_files(home, folders, env):
+    """A Claude Code that was used before: it asks nothing when it opens."""
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    trusted = {x: {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True} for x in folders}
+    (home / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "theme": "dark", "bypassPermissionsModeAccepted": True,
+                                                   "officialMarketplaceAutoInstallAttempted": True, "officialMarketplaceAutoInstalled": True, "projects": trusted}))
+    (home / ".claude/settings.json").write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}, "skipDangerousModePermissionPrompt": True,
+                                                            "disableRemoteControl": True, "skipWebFetchPreflight": True, "env": env}))
+
+
 def claude(name, mode="bypassPermissions"):
     """A Claude Code window; whether it came up and alice sees it."""
-    t = Term(f"cd C:\\w\\work; claude --permission-mode {mode} --name {name}", **CLAUDE_ENV)
+    return opened(Term(f"cd C:\\w\\work; claude --permission-mode {mode} --name {name}", **CLAUDE_ENV), name, mode)
+
+
+def opened(t, name, mode="bypassPermissions"):
     ready = "bypass permissions on" if mode == "bypassPermissions" else "shortcuts"
     came = t.wait(lambda s: ready in s or ready.replace(" ", "") in s.replace(" ", "") or "auto mode your default" in s, 60)
     if "auto mode your default" in t.said:
@@ -737,13 +761,9 @@ def claude_code():
     """A real Claude Code window takes a message and answers it."""
     exe = bring("claude")
     shutil.move(exe, BIN / "claude.exe")
-    for d in (WORK, SHOP, HOME / ".claude"):
+    for d in (WORK, SHOP):
         d.mkdir(parents=True, exist_ok=True)
-    folders = {x: {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True} for p in (WORK, SHOP) for x in (str(p), p.as_posix())}
-    (HOME / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "theme": "dark", "bypassPermissionsModeAccepted": True,
-                                                   "officialMarketplaceAutoInstallAttempted": True, "officialMarketplaceAutoInstalled": True, "projects": folders}))
-    (HOME / ".claude/settings.json").write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}, "skipDangerousModePermissionPrompt": True,
-                                                            "disableRemoteControl": True, "skipWebFetchPreflight": True, "env": CLAUDE_ENV}))
+    claude_files(HOME, [x for p in (WORK, SHOP) for x in (str(p), p.as_posix())], CLAUDE_ENV)
     code, said = ps("claude --version; imbo setup", 180, **CLAUDE_ENV)
     ok("imbo setup 接上 Claude Code", "Claude Code connected" in said, said)
     n = number()
@@ -1161,6 +1181,130 @@ CiTool.exe --update-policy "C:\w\$id.cip" -json""", 180)
         ps(r"CiTool.exe --remove-policy (Get-Content C:\w\policy.txt) -json")
 
 
+WSL, WSL_MODEL_PORT, WSL_PAGE_PORT = r"C:\Windows\System32\wsl.exe", 18481, 18482
+
+
+def wsl_exe(*args, wait=60):
+    """wsl.exe itself; it writes UTF-16 when it isn't told."""
+    return run([WSL, *args], wait, ENV | {"WSL_UTF8": "1"})
+
+
+def shell(text):
+    """The arguments that run these lines in a new login shell in Ubuntu."""
+    at = W / f"script-{next(COUNT)}.sh"
+    at.write_text(text, encoding="utf-8", newline="\n")
+    return f"-d Ubuntu --cd ~ -- bash -l /mnt/c/w/{at.name}"
+
+
+def linux(text, wait=60):
+    return wsl_exe(*shell(text).split(), wait=wait)
+
+
+def runs():
+    """Whether Ubuntu runs. Asking doesn't start it."""
+    return "Ubuntu" in wsl_exe("--list", "--running", "--quiet")[1]
+
+
+def closes(limit):
+    """How long Ubuntu goes on after its last window is closed."""
+    t0 = time.time()
+    return f"关了，{time.time() - t0:.0f} 秒" if until(lambda: not runs(), limit, 3) else f"{limit} 秒还在"
+
+
+def wsl():
+    """Imbo for Linux inside WSL 2: installed, signed in, a Claude Code window, and WSL shut down and opened again."""
+    say(wsl_exe("--version")[1])
+    ps(f"New-NetFirewallRule -DisplayName 'Imbo walk' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {PORT},{WSL_MODEL_PORT},{WSL_PAGE_PORT} | Out-Null")
+    SERVER_ENV["IMBO_LISTEN"] = f"0.0.0.0:{PORT}"
+    server_down()
+    server_up()
+    serve(Model, WSL_MODEL_PORT, "0.0.0.0")
+    page(NEW / "linux", WSL_PAGE_PORT, "0.0.0.0")
+
+    code, said = wsl_exe("--install", "Ubuntu", "--no-launch", wait=900)
+    # What Ubuntu asks for when it is opened for the first time: a person's account.
+    said += "\n" + wsl_exe("-d", "Ubuntu", "-u", "root", "--", "useradd", "-m", "-s", "/bin/bash", "dev", wait=180)[1]
+    said += "\n" + wsl_exe("--manage", "Ubuntu", "--set-default-user", "dev")[1]
+    wsl_exe("--terminate", "Ubuntu")
+    about = linux("""whoami; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; cat /etc/wsl.conf; echo "systemd: $(systemctl is-system-running --wait)"
+echo "for this person: $(systemctl --user is-system-running --wait)"; command -v curl; ip route show default""", 120)[1]
+    if not ok("wsl --install 装上 Ubuntu，是 WSL 2，有 systemd", "microsoft-standard-WSL2" in about and re.search("for this person: (running|degraded)", about),
+              said + "\n" + about + "\n" + wsl_exe("--list", "--verbose")[1]):
+        return
+    say(about)
+
+    # This computer, from inside: its own address stays when WSL starts again, the gateway's may not.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))
+        own = s.getsockname()[0]
+    host = linux(f"""for h in {own} $(ip route show default | cut -d' ' -f3); do
+  curl -s -m 10 -o /dev/null http://$h:{PORT}/v1/health && echo $h && break
+done""")[1]
+    if not ok("里面连得到这台电脑上的测试服务端", re.fullmatch(r"[\d.]+", host), (own, host)):
+        return
+    env = CLAUDE_ENV | {"ANTHROPIC_BASE_URL": f"http://{host}:{WSL_MODEL_PORT}"}
+    export = "export " + " ".join(f"{k}={v}" for k, v in env.items())
+    claude_files(W / "wsl-home", ["/home/dev/work"], env)
+    (W / "claude-linux.tgz").write_bytes(package("claude", "linux"))
+    said = linux("""mkdir -p ~/work ~/.local/bin ~/pkg && cp -r /mnt/c/w/wsl-home/. ~/ && tar -xzf /mnt/c/w/claude-linux.tgz -C ~/pkg
+install -m 755 "$(find ~/pkg -name claude -type f | head -1)" ~/.local/bin/claude && rm -r ~/pkg; ~/.local/bin/claude --version""", 180)[1]
+    ok("里面有 Claude Code", "Claude Code" in said, said)
+
+    base = f"http://{host}:{WSL_PAGE_PORT}"
+    t = Term(f"""wsl.exe {shell(f"{export} IMBO_DOWNLOAD_BASE={base}; curl -fsSL {base}/install.sh | sh -s -- --server http://{host}:{PORT}")}""")
+    t.wait("Email", 120)
+    missing = sign_in(t, "bob@imbo.test")
+    if t.wait("Which tools", 60):
+        t.type("\r")
+    t.wait("share the ID", 90)
+    code = t.end()
+    ok("Linux 的那行安装命令：装上、登录、接上 Claude Code", not missing and code == 0 and all(
+        w in t.said for w in ("platform linux-x86_64", "checksum ok", "Claude Code connected", "share the ID")), f"exit {code}, never asked: {missing}, {t.said}")
+    here = lambda: linux("imbo status")[1]
+    well = lambda: "Signed in as bob" in (x := here()) and "● Connected to" in x
+    said = linux("""systemctl --user show dev.imbo.daemon -p ActiveState -p SubState -p UnitFileState; loginctl show-user dev -p Linger""")[1]
+    ok("后台由 systemd 带着，连着", until(well, 60, 2) and "SubState=running" in said, said + "\n" + here())
+
+    n = number()
+    alice("send", "bob", f"你好 {n}")
+    ok("alice 发来的收得到", arrives(f"你好 {n}", lambda: linux("imbo inbox")), linux("imbo inbox --all")[1])
+    code, said = linux(f"echo 内容 > ~/回信.txt; imbo send alice '你也好 {n}' --file ~/回信.txt")
+    ok("发给 alice，带一个文件", code == 0 and "回信.txt" in arrives(f"你也好 {n}"), said)
+    window = lambda name: opened(Term(f"wsl.exe {shell(f'{export}; cd ~/work; claude --permission-mode bypassPermissions --name {name}')}"), name)
+    t, came = window(f"L{n}")
+    ok("里面开一个 Claude Code 窗口，alice 看得见它在线", came, seen(f"L{n}") or t.said)
+    code, said = alice("send", f"bob/L{n}", f"收到请回复 PONG-{n}")
+    ok("发给它：会话自己接着干，回到 alice 的收件箱", code == 0 and arrives(f"PONG-{n}"), (said, t.said[-800:]))
+    t.leave()
+
+    say(f"一个窗口都不开：WSL {closes(100)}")
+
+    wsl_exe("--shutdown")
+    ok("wsl --shutdown：都停了", until(lambda: not runs(), 30, 1))
+    alice("send", "bob", f"关着时 {n}")
+    t = Term("wsl.exe -d Ubuntu --cd ~ -- bash -l")
+    t.wait("dev@", 60)
+    t.type("until pgrep -af 'imbo daemon'; do sleep 1; done; systemctl --user is-active dev.imbo.daemon\r")
+    up = t.wait(lambda x: re.search(r"(?m)^active", x), 60)
+    ok("只开一个 WSL 窗口，不碰 imbo：后台自己起来", up, t.said)
+    ok("连上了，关着时发来的也在", until(well, 60, 2) and arrives(f"关着时 {n}", lambda: linux("imbo inbox --all")), here() + "\n" + linux("imbo inbox --all")[1])
+    t2, came = window(f"M{n}")
+    code, said = alice("send", f"bob/M{n}", f"收到请回复 PANG-{n}")
+    ok("重开以后的 Claude Code 照样收得到、回得了", came and code == 0 and arrives(f"PANG-{n}"), (said, t2.said[-800:]))
+    t2.leave()
+    t.type("exit\r")
+    t.end()
+
+    # What keeps Imbo online with no window open: lingering, which `imbo setup` tells about, or WSL's own setting.
+    wsl_exe("-d", "Ubuntu", "-u", "root", "--", "loginctl", "enable-linger", "dev")
+    say(f"开了 linger，一个窗口都不开：WSL {closes(100)}")
+    (HOME / ".wslconfig").write_text("[general]\ninstanceIdleTimeout=-1\n")
+    wsl_exe("--shutdown")
+    linux("true")
+    say(f"再加上 instanceIdleTimeout=-1：WSL {closes(100)}")
+    linux("cp ~/.imbo/logs/daemon.log /mnt/c/w/out/wsl-daemon.log; journalctl --user -n 200 --no-pager > /mnt/c/w/out/wsl-journal.txt")
+
+
 # --- all of it
 
 shutil.rmtree(W, ignore_errors=True)
@@ -1171,7 +1315,9 @@ NEWER = run([NEXT / "imbo.exe", "--version"])[1].split()[1]
 DIST, NEXT_DIST = dist("release", NEW, VERSION), dist("release-next", NEXT, NEWER)
 serve(Model, MODEL_PORT)
 everyone()
-for name in sys.argv[2:] or WALKS:
+asked = sys.argv[2:] or list(WALKS)
+WALKS["wsl"] = wsl
+for name in asked:
     say(f"== {name}: {' '.join(WALKS[name].__doc__.split())}")
     try:
         WALKS[name]()
