@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "imbo"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1731,11 +1731,11 @@ dependencies = [
 
 [[package]]
 name = "imbo-find"
-version = "2.0.1"
+version = "2.0.2"
 
 [[package]]
 name = "imbo-find-phone"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "imbo-find",
  "serde",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "imbo-proto"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "chrono",
  "jsonschema",
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "imbo-server"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "app-store-server-library",
