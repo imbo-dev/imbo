@@ -38,8 +38,10 @@ use crate::render;
 #[cfg(windows)]
 use control::Control;
 
-/// The first one Imbo was tried with.
-const MIN_VERSION: [u32; 3] = [0, 164, 0];
+/// 0.148.0 has no `codex queue --thread`, the one way into a window that
+/// isn't on Codex's server, and doesn't start that server unless it is
+/// [`installed`].
+const MIN_VERSION: [u32; 3] = [0, 149, 0];
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// What someone waits for, a session opened or a job handed over, isn't given
 /// up on before this: on a busy computer Codex's server is that slow to start
@@ -490,9 +492,11 @@ impl Adapter for Codex {
     }
 
     fn find(&self) -> Install {
-        bin().map_or(Install::Missing, |b| {
-            new_enough(Adapter::name(self), b, MIN_VERSION)
-        })
+        match bin() {
+            Some(bin) if installed(&config_dir()) => Install::Found(bin),
+            Some(bin) => new_enough(Adapter::name(self), bin, MIN_VERSION),
+            None => Install::Missing,
+        }
     }
 
     fn app(&self) -> Option<&'static str> {
@@ -1052,6 +1056,12 @@ fn bin() -> Option<PathBuf> {
     crate::paths::which("codex").or_else(in_app)
 }
 
+/// Whether Codex's own installer put one in for `home`. Before 0.156.0 its
+/// server starts from there or not at all: not from Homebrew's or npm's.
+fn installed(home: &Path) -> bool {
+    home.join("packages/standalone/current").exists()
+}
+
 fn in_app() -> Option<PathBuf> {
     super::in_app(
         Path::new("/"),
@@ -1522,10 +1532,15 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
         .env("PATH", crate::paths::path())
         .stdin(std::process::Stdio::null())
         .output();
-    tokio::time::timeout(SERVE_TIMEOUT, started)
+    let out = tokio::time::timeout(SERVE_TIMEOUT, started)
         .await
         .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
         .map_err(|e| format!("Codex's server didn't start: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && said.contains("standalone Codex install not found") {
+        let old = "This Codex can't run in the background; update it to 0.156.0 or later.";
+        return Rpc::connect(home).await.map_err(|_| old.into());
+    }
     Rpc::connect_within(home, SERVE_TIMEOUT).await
 }
 

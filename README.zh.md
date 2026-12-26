@@ -123,7 +123,7 @@ Windows 上，Imbo 眼下接 Claude Code 和 Codex，试过的是它们的命令
 | 从手机开新会话 | Claude Code、Codex、opencode 2.1 起、Antigravity CLI 1.6 起（要装 [Herdr Core](https://herdr.dev/core)） |
 | 给程序干活 | Claude Code、Codex |
 
-Claude Code 要 2.1.287 起，Codex 要 0.164.0 起。
+Claude Code 要 2.1.248 起，Codex 要 0.149.0 起；要从手机上开 Codex 会话，得 0.156.0 起。
 
 用 `-c`、`--no-daemon` 打开的 Codex，要批准时只在终端里问；用 `--enable`、`--disable` 打开、又选了这次不用后台服务的，也一样。想在手机上点头，把设置写进 `~/.codex/config.toml`。
 

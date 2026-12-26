@@ -345,7 +345,8 @@ def case_old():
     program(f"{H}/bin/claude", '#!/bin/sh\n[ "$1" = --version ] && echo "$(cat "$HOME/claude-version") (Claude Code)" || echo ok\n')
     program(f"{H}/bin/codex", f'#!/bin/sh\n[ "$1" = --version ] && {{ cat "$HOME/codex-version"; exit; }}\necho "$*" >> {log}\n'
             '[ "$1 $2" = "mcp add" ] && { mkdir -p "$CODEX_HOME"; printf "[mcp_servers.imbo]\\ncommand = \\"%s\\"\\nargs = [\\"mcp\\"]\\n" "$HOME/imbo" > "$CODEX_HOME/config.toml"; }\n'
-            '[ "$1 $2" = "mcp remove" ] && rm -f "$CODEX_HOME/config.toml"\nexit 0\n')
+            '[ "$1 $2" = "mcp remove" ] && rm -f "$CODEX_HOME/config.toml"\n'
+            '[ "$1" = app-server ] && { echo "Error: managed standalone Codex install not found at $CODEX_HOME/packages/standalone/current/codex" >&2; exit 1; }\nexit 0\n')
 
     def are(claude, codex):
         open(f"{H}/claude-version", "w").write(claude)
@@ -354,26 +355,31 @@ def case_old():
     def offered():
         return sorted(x["tool"] for x in S.computer(app).get("spawn") or [] if x["tool"] in ("claude-code", "codex"))
 
-    are("2.1.187", "codex-cli 0.142.1")
+    are("2.1.247", "codex-cli 0.148.0")
     t = found()
     why = {k: t[k].get("unsupported") for k in ("claude-code", "codex")}
-    ok("太旧的写明现在哪一版、要哪一版", why == {"claude-code": "Claude Code 2.1.187 is too old; Imbo works with 2.1.287 or later",
-                                         "codex": "Codex 0.142.1 is too old; Imbo works with 0.164.0 or later"}, why)
+    ok("太旧的写明现在哪一版、要哪一版", why == {"claude-code": "Claude Code 2.1.247 is too old; Imbo works with 2.1.248 or later",
+                                         "codex": "Codex 0.148.0 is too old; Imbo works with 0.149.0 or later"}, why)
     r = [connect("claude-code"), connect("codex")]
     ok("接不上，说的是同一句，什么都没改", [x.get("why") for x in r] == list(why.values()) and not os.path.exists(log) and told(app) == [], r)
-    are("2.1.287", "codex-cli 0.164.0")
+    are("2.1.248", "codex-cli 0.149.0")
     t = found()
     ok("换成刚够的版本，后台不用重启就认", not any(t[k].get("unsupported") for k in why), t)
     r = [connect("claude-code"), connect("codex")]
     ok("接得上", [x["state"] for x in r] == ["connected"] * 2 and until(lambda: set(told(app)) == set(why)), r)
     A.desktop(op="allow_phone", on=True)
     ok("手机上能开新会话", until(lambda: offered() == ["claude-code", "codex"]), offered())
-    are("2.1.187", "codex-cli 0.142.1")
+    v = S.done(app, S.opens(app, tool="codex")[1]["id"])
+    ok("这一版的 Codex 自己起不了后台：没开成，写明要哪一版", v["state"] == "failed" and v.get("detail") == "This Codex can't run in the background; update it to 0.156.0 or later.", v)
+    are("2.1.247", "codex-cli 0.148.0")
     restart()
     t = found()
     ok("接过以后又变旧：照样说太旧，手机上不给开新会话", all(t[k].get("unsupported") for k in why) and until(lambda: offered() == []), f"{offered()} {[t[k] for k in why]}")
     r = cut("codex")
     ok("太旧也断得干净", r == {"connected": False} and "mcp remove imbo" in open(log).read() and until(lambda: told(app) == ["claude-code"]), r)
+    os.makedirs(f"{HOME}/codex-none/packages/standalone/current")
+    ok("Codex 是官方脚本装的，一样旧也不拦", not found()["codex"].get("unsupported"), found()["codex"])
+    os.removedirs(f"{HOME}/codex-none/packages/standalone/current")
     are("nightly build", "codex-cli dev")
     t = found()
     ok("说不清自己哪一版的，不拦", not any(t[k].get("unsupported") for k in why), t)

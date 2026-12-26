@@ -34,8 +34,9 @@ use crate::{render, ui};
 
 mod turn;
 
-/// The first one Imbo was tried with; one from June never took a message.
-const MIN_VERSION: [u32; 3] = [2, 1, 287];
+/// 2.1.247 connects, but what is sent to its socket never shows up in the
+/// session, and Imbo can't tell.
+const MIN_VERSION: [u32; 3] = [2, 1, 248];
 
 pub static CLAUDE: Claude = Claude {
     sessions: Mutex::new(BTreeMap::new()),
