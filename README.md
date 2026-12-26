@@ -186,8 +186,8 @@ Sign in everywhere with the same email. The Mac app brings the command line
 with it, so a Mac with the app needs nothing else.
 
 On Windows, Imbo is a preview: the command line, for Claude Code and Codex. We
-tried it in a Windows 11 virtual machine on an Arm chip. Not tried yet: Windows
-10, computers with an Intel or AMD chip, and WSL 2. It won't install if Smart App
+tried it on Windows 11 with an Arm chip and on Windows Server 2025 with Intel and
+AMD chips. Not tried yet: Windows 10 and WSL 2. It won't install if Smart App
 Control is on in Windows 11. If something breaks on yours, write to
 [support@imbo.dev](mailto:support@imbo.dev).
 

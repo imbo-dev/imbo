@@ -32,8 +32,8 @@ Windows 11 开着「智能应用控制」的话装不了：Windows 会拦下 `im
 - **删程序之前，先关掉开着的会话。** `imbo uninstall` 停掉后台、让这台电脑退出登录，然后打印一条删程序和 `~/.imbo` 的命令。Windows 不让删正在运行的程序，而开着的 Claude Code、Codex 会话正把 `imbo.exe` 当 MCP 服务器跑着。
 - **`imbo update` 走系统设置里的代理**，和安装脚本一样；你自己设了 `http_proxy`、`https_proxy` 就听你的。Imbo 自己连服务器不走代理，哪个系统上都是。
 
-## 还没试过的
+## 在哪些电脑上试过
 
-Windows 10；Intel 和 AMD 芯片的电脑（x86_64 那份只在 ARM 电脑上靠 Windows 自带的模拟跑过）；WSL 2；智能应用控制拦下 Imbo 时打印的那句原因（会拦是试过的，打印出来的样子没有）。
+ARM 芯片的 Windows 11，Intel 和 AMD 芯片的 Windows Server 2025。还没试过的：Windows 10、Intel 或 AMD 芯片上的 Windows 11、WSL 2。
 
 在你的电脑上出了毛病，写信到 support@imbo.dev。

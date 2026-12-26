@@ -154,7 +154,7 @@ imbo program add "Error monitor"
 
 每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的 Mac 不用再装别的。
 
-Windows 上是试用版：只有命令行，能接 Claude Code 和 Codex。我们在一台 Windows 11 的 ARM 虚拟机上试过；Windows 10、Intel 和 AMD 芯片的电脑、WSL 2 都还没试过。Windows 11 开着「智能应用控制」的话装不了。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
+Windows 上是试用版：只有命令行，能接 Claude Code 和 Codex。我们在 ARM 芯片的 Windows 11、Intel 和 AMD 芯片的 Windows Server 2025 上试过；Windows 10 和 WSL 2 还没试过。Windows 11 开着「智能应用控制」的话装不了。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="Imbo 的 TestFlight 二维码"></a>

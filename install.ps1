@@ -48,7 +48,7 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
   $tmp = Join-Path ([IO.Path]::GetTempPath()) "imbo-install.$([guid]::NewGuid().ToString('N'))"
   try {
     Write-Host 'imbo ' -NoNewline; Dim 'installer'
-    Write-Host 'Windows preview: not tried yet on Windows 10, on Intel or AMD computers, or with WSL 2.'
+    Write-Host 'Windows preview: not tried yet on Windows 10 or with WSL 2.'
     # What the computer is, not what this PowerShell was built for.
     $chip = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
     $arch = switch ($chip) { 'AMD64' { 'x86_64' } 'ARM64' { 'aarch64' } default { throw "Imbo doesn't run on this computer ($chip)" } }

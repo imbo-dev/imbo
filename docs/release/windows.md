@@ -56,11 +56,9 @@ Windows yet.
   by `http_proxy` and `https_proxy` when you set them yourself. Imbo's own
   connection to the server doesn't use a proxy, on any system.
 
-## Not tried yet
+## Tried on
 
-Windows 10; computers with an Intel or AMD chip (the x86_64 build has only run
-on an Arm computer, through the emulation Windows comes with); WSL 2; the
-message Imbo prints when Smart App Control blocks it (the blocking itself we have
-seen, the message we haven't).
+Windows 11 with an Arm chip, and Windows Server 2025 with Intel and AMD chips.
+Not tried yet: Windows 10, Windows 11 on an Intel or AMD chip, and WSL 2.
 
 Write to support@imbo.dev when something breaks on yours.
