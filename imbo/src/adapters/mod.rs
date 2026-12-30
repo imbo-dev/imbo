@@ -71,14 +71,13 @@ static ALL: [&dyn Adapter; 19] = [
     &codex::CODEX,
 ];
 
-/// Those Imbo connects: on Windows the last two, Claude Code and Codex, so
-/// far. A session of the others is still known by its marks there.
+/// Those Imbo connects on Windows so far. A session of the others is still
+/// known by its marks there.
+static ON_WINDOWS: [&dyn Adapter; 3] = [&agy::AGY, &claude::CLAUDE, &codex::CODEX];
+
+/// Those Imbo connects.
 pub fn all() -> &'static [&'static dyn Adapter] {
-    if cfg!(windows) {
-        &ALL[ALL.len() - 2..]
-    } else {
-        &ALL
-    }
+    if cfg!(windows) { &ON_WINDOWS } else { &ALL }
 }
 
 /// The adapter for a tool ID, `None` for tools Imbo doesn't know.

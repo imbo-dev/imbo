@@ -11,6 +11,7 @@
 //! has all its conversations and tells the plugin's sidecar, `imbo hook
 //! antigravity sidecar`, the address and a token that is good as long as the
 //! sidecar runs. The App starts and ends it with itself (ADR-AGYAPP-001).
+//! On Windows Imbo connects the App alone.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,9 @@ const APP: &str = "Antigravity";
 /// The App's program that has its conversations; some builds add what they
 /// are for to the name.
 const HUB: &str = "language_server";
+/// In the plugin on Windows: what its hooks run. They go through `cmd /c`,
+/// which a quoted path doesn't survive, and start in the plugin's folder.
+const HOOK_FILE: &str = "hook.cmd";
 /// Antigravity CLI names a plugin's MCP server `<plugin>_<server>`; this
 /// rule lets its tools run without asking.
 const TOOLS_RULE: &str = "mcp(imbo_imbo/*)";
@@ -241,8 +245,9 @@ impl Adapter for Agy {
                     .map(|c| inject(&c)),
                 // Asked once per turn, and only when the turn ended on its
                 // own with nothing left running: an agent waiting for a
-                // background command would take the request for noise.
-                "Stop" => {
+                // background command would take the request for noise. The App
+                // needs no asking: its sidecar runs before any turn.
+                "Stop" if !cfg!(windows) => {
                     let asked = link(pid).map_or(Some(0), |l| l.asked())?;
                     if asked >= MAX_ASKS
                         || input["executionNum"].as_u64().unwrap_or(0) != 0
@@ -261,7 +266,7 @@ impl Adapter for Agy {
     }
 
     fn opens(&self) -> bool {
-        let Some(agy) = crate::paths::which("agy") else {
+        let Some(agy) = crate::paths::which("agy").filter(|_| !cfg!(windows)) else {
             return false;
         };
         let written = std::fs::metadata(&agy).and_then(|m| m.modified()).ok();
@@ -404,8 +409,8 @@ impl Adapter for Agy {
 
     fn find(&self) -> Install {
         match on_path("agy") {
-            Install::Missing => app().map_or(Install::Missing, Install::Found),
-            found => found,
+            Install::Found(agy) if !cfg!(windows) => Install::Found(agy),
+            _ => app().map_or(Install::Missing, Install::Found),
         }
     }
 
@@ -426,13 +431,19 @@ impl Adapter for Agy {
             "/antigravity-cli/",
             "/Antigravity.app/",
             "/opt/Antigravity/",
+            "/Programs/antigravity/",
         ]
     }
 
     fn changes(&self) -> Vec<Change> {
         let rules = |a: Allowed| {
             let list = a.at.join(".");
-            let what = format!("{list} for Imbo's tools and `imbo hook antigravity attach`");
+            let attach = if cfg!(windows) {
+                ""
+            } else {
+                " and `imbo hook antigravity attach`"
+            };
+            let what = format!("{list} for Imbo's tools{attach}");
             (a.file, what)
         };
         let plugin = (plugin_dir(), "plugin imbo".into());
@@ -447,6 +458,11 @@ impl Adapter for Agy {
         for (name, v) in plugin_files(home) {
             let path = dir.join(name);
             write_json(&path, &v).map_err(|e| format!("Couldn't write {} ({e})", tilde(&path)))?;
+        }
+        if cfg!(windows) {
+            let path = dir.join(HOOK_FILE);
+            std::fs::write(&path, hook_file(home))
+                .map_err(|e| format!("Couldn't write {} ({e})", tilde(&path)))?;
         }
         // The folders the rules name: the sandbox knows them by their real
         // paths.
@@ -566,6 +582,10 @@ async fn send_message(
 
 /// The App, where it is installed.
 fn app() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let at = user_home().join("AppData/Local/Programs/antigravity/Antigravity.exe");
+        return at.exists().then_some(at);
+    }
     super::in_app(
         Path::new("/"),
         &user_home(),
@@ -614,7 +634,11 @@ fn plugin_files(home: &Home) -> [(&'static str, Value); 4] {
     let handler = |event: &str| {
         json!({
             "type": "command",
-            "command": hook_command(home, &format!("hook {TOOL} {event}")),
+            "command": if cfg!(windows) {
+                format!(".\\{HOOK_FILE} {event}")
+            } else {
+                hook_command(home, &format!("hook {TOOL} {event}"))
+            },
             "timeout": 10,
         })
     };
@@ -656,6 +680,23 @@ fn plugin_files(home: &Home) -> [(&'static str, Value); 4] {
             }),
         ),
     ]
+}
+
+/// What [`HOOK_FILE`] says. The home directory stays a variable: a name that
+/// isn't ASCII is read wrong from the file, which is in the console's code
+/// page.
+fn hook_file(home: &Home) -> String {
+    let imbo = exe();
+    let imbo = match imbo.strip_prefix(user_home()) {
+        Ok(rest) => Path::new("%USERPROFILE%").join(rest),
+        Err(_) => imbo,
+    };
+    let second = if home.is_primary() {
+        String::new()
+    } else {
+        format!(" \"IMBO_HOME={}\"", home.dir.display())
+    };
+    format!("@\"{}\" hook {TOOL} %*{second}\r\n", imbo.display())
 }
 
 /// Antigravity CLI and the App keep a lock file for each conversation a user
@@ -842,8 +883,7 @@ fn hub_of(session_id: &str) -> Option<Hub> {
 }
 
 fn note_hub(pid: u32, data: &Path) {
-    let data = data.to_string_lossy();
-    if link(pid).is_none_or(|l| l.text("data") != data) {
+    if link(pid).is_none_or(|l| Path::new(l.text("data")) != data) {
         note_link(pid, "data", json!(data));
     }
 }
@@ -1215,7 +1255,11 @@ fn take_plugin(root: &mut Map<String, Value>) -> Vec<String> {
 /// `attach_command` run without asking, and the terminal sandbox, which
 /// hides all but the workspace, shows `attach` the three paths it needs:
 /// `imbo` itself, the sessions the hooks reported and the folder it writes.
+/// On Windows no agent runs `attach`.
 fn allow_rules(home: &Home) -> Vec<String> {
+    if cfg!(windows) {
+        return vec![TOOLS_RULE.to_string()];
+    }
     let real = |p: PathBuf| crate::paths::canonical(&p).unwrap_or(p);
     let mut rules = vec![TOOLS_RULE.to_string(), attach_rule(home)];
     let imbo = exe();
@@ -1728,16 +1772,29 @@ mod tests {
         let hooks = &files["hooks.json"][PLUGIN];
         for event in ["SessionStart", "PreInvocation", "Stop"] {
             let command = hooks[event][0]["command"].as_str().unwrap();
-            assert!(
-                command.ends_with(&format!("hook {TOOL} {event}")),
-                "{command}"
-            );
+            let want = if cfg!(windows) {
+                format!(".\\{HOOK_FILE} {event}")
+            } else {
+                format!("hook {TOOL} {event}")
+            };
+            assert!(command.ends_with(&want), "{command}");
         }
         assert_eq!(TOOLS_RULE, format!("mcp({PLUGIN}_{PLUGIN}/*)"));
         let sidecar = &files["sidecars/live/sidecar.json"];
         assert_eq!(sidecar["args"], json!(["hook", TOOL, "sidecar"]));
         // What it was told is good only while it runs.
         assert_eq!(sidecar["restart_policy"], "always");
+    }
+
+    #[test]
+    fn the_hook_file_hands_on_the_event_and_the_home() {
+        let said = |dir: PathBuf| hook_file(&Home { dir });
+        let first = said(user_home().join(".imbo"));
+        assert!(first.starts_with("@\""), "{first}");
+        assert!(first.ends_with("\" hook antigravity %*\r\n"), "{first}");
+        let second = said("/tmp/imbo-t/.bob".into());
+        let end = "\" hook antigravity %* \"IMBO_HOME=/tmp/imbo-t/.bob\"\r\n";
+        assert!(second.ends_with(end), "{second}");
     }
 
     #[cfg(unix)]
