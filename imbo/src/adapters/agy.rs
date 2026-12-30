@@ -490,7 +490,16 @@ impl Adapter for Agy {
     }
 
     fn disconnect(&self, home: &Home, _bin: Option<&Path>) {
-        let _ = std::fs::remove_dir_all(plugin_dir());
+        // On Windows a folder stays while a program started in it runs. The App
+        // ends the plugin's as soon as its files are gone.
+        for _ in 0..30 {
+            match std::fs::remove_dir_all(plugin_dir()) {
+                Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => break,
+            }
+        }
         let rules = allow_rules(home);
         for a in [for_cli(), for_app()] {
             let _ = edit_json(&a.file, "", |root| {
