@@ -11,7 +11,7 @@
 1. 在 Edge 的下载列表里，鼠标移到它上面，点「…」，选「保留」；弹出的卡片上，点「删除」旁边的小箭头，选「仍然保留」。
 2. 双击打开，出来蓝框，先点「更多信息」，再点「仍要运行」。
 
-它只给你这个账户装，不要管理员权限，装在 `%LOCALAPPDATA%\Programs\Imbo`，装完自己打开。用邮箱收到的验证码登录，再接上 Claude Code 和 Codex。命令行它自己带着，放在 `%USERPROFILE%\.local\bin`。想在 PowerShell 里直接打 `imbo`，把下面那行安装命令运行一次，它会把这个文件夹加进 PATH。
+它只给你这个账户装，不要管理员权限，装在 `%LOCALAPPDATA%\Programs\Imbo`，装完自己打开。用邮箱收到的验证码登录，再接上你用的编程工具。命令行它自己带着，放在 `%USERPROFILE%\.local\bin`。想在 PowerShell 里直接打 `imbo`，把下面那行安装命令运行一次，它会把这个文件夹加进 PATH。
 
 ## 只装命令行
 
@@ -41,7 +41,7 @@ Mac 桌面端能做的，Windows 桌面端也能做：聊天、查找、看图�
 
 在手机上点头是通的：窗口里的会话等着，卡片到手机上，点「同意」或「不同意」决定它做不做。从手机开新会话也是通的，先运行一次 `imbo spawn on`。
 
-眼下接两种编程工具：Claude Code 和 Codex。别的工具里的会话照样带着各自的标记显示出来，只是 Windows 上 Imbo 还不接它们。这两种我们试过的是命令行；装在 Claude、ChatGPT 这些 App 里的，和编辑器里的扩展，还没试过。
+眼下接三种编程工具：Claude Code、Codex 和 Antigravity 的 App。别的工具里的会话照样带着各自的标记显示出来，只是 Windows 上 Imbo 还不接它们，Antigravity 的命令行 `agy` 也在内。Claude Code 和 Codex 我们试过的是命令行；装在 Claude、ChatGPT 这些 App 里的，和编辑器里的扩展，还没试过。
 
 ## WSL 2
 
@@ -66,13 +66,14 @@ curl -fsSL https://imbo.dev/install | sh
 ## 怎么卸载
 
 1. 在桌面端的「设置 › 账号」里退出登录，勾上「同时清掉这台设备上的聊天记录」。
-2. 在 Windows 的「设置 › 应用 › 安装的应用」里卸载 Imbo。命令行是桌面端带来的话，最多过 10 分钟，后台会自己断开 Claude Code 和 Codex，然后停掉。
+2. 在 Windows 的「设置 › 应用 › 安装的应用」里卸载 Imbo。命令行是桌面端带来的话，最多过 10 分钟，后台会自己断开接着的编程工具，然后停掉。
 3. 命令行也要删的，关掉开着的会话，在 PowerShell 里运行 `& "$HOME\.local\bin\imbo.exe" uninstall`，再运行它打印的那条命令。
 
 ## 在哪些电脑上试过
 
 - **桌面端**：在 ARM 芯片的 Windows 11 上试过安装、登录、聊天、看图、放视频、通知和自己更新。在 Intel 或 AMD 芯片的 Windows Server 2025 上，只试过安装、打开、更新和卸载。
 - **命令行**：在 ARM 芯片的 Windows 11 上、Intel 和 AMD 芯片的 Windows Server 2025 上，「能做什么」里写的都试过。
+- **Antigravity 的 App** 2.43.1：在 Intel 芯片的 Windows Server 2025 上，试过接上、两头收发、重开和断开。
 - **WSL 2 里**：在 Windows Server 2025 上的 Ubuntu 26.04 里，试过安装、收发消息和文件、接 Claude Code。
 
 还没试过的：Windows 10、Intel 或 AMD 芯片上的 Windows 11。

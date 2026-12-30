@@ -19,7 +19,7 @@ It isn't signed yet, so Windows warns you before it runs:
 
 It installs for you alone, without administrator rights, in
 `%LOCALAPPDATA%\Programs\Imbo`, and opens. Sign in with the code sent to your
-email, then connect Claude Code and Codex. The app brings the command line
+email, then connect your coding agents. The app brings the command line
 with it, in `%USERPROFILE%\.local\bin`. To type `imbo` in PowerShell, run the
 command below once: it adds that folder to your PATH.
 
@@ -67,10 +67,11 @@ Approvals from your phone work: a session in a window waits, the card reaches
 your phone, and Allow or Don't allow decides what the session does. New sessions
 started from your phone work too, after `imbo spawn on`.
 
-Two coding agents are connected for now: Claude Code and Codex. Your sessions in
-the other tools still show up with their marks, but Imbo doesn't connect them on
-Windows yet. We tried the command lines of both; the Claude Code and Codex inside
-the Claude and ChatGPT apps, and the extensions in editors, we haven't.
+Three coding agents are connected for now: Claude Code, Codex and the Antigravity
+app. Your sessions in the other tools still show up with their marks, but Imbo
+doesn't connect them on Windows yet; that includes `agy`, Antigravity's command
+line. Of Claude Code and Codex we tried the command lines; the ones inside the
+Claude and ChatGPT apps, and the extensions in editors, we haven't.
 
 ## WSL 2
 
@@ -111,7 +112,7 @@ offline with it. To keep it online:
 1. In the app, open Settings › Account and sign out with "Also delete the messages
    on this device" ticked.
 2. In Windows, open Settings › Apps › Installed apps and uninstall Imbo. If the
-   app brought the command line, Claude Code and Codex are disconnected and the
+   app brought the command line, your coding agents are disconnected and the
    background daemon stops within about 10 minutes.
 3. To delete the command line too, close your sessions and run
    `& "$HOME\.local\bin\imbo.exe" uninstall` in PowerShell, then the command it
@@ -124,6 +125,8 @@ offline with it. To keep it online:
   an Intel or AMD chip, only installing, opening, updating and uninstalling.
 - **The command line**, on Windows 11 with an Arm chip and on Windows Server 2025
   with Intel and AMD chips: all that What works says about it.
+- **The Antigravity app** 2.43.1, on Windows Server 2025 with an Intel chip:
+  connecting, messages both ways, reopening it and disconnecting.
 - **In WSL 2**, with Ubuntu 26.04 on Windows Server 2025: installing, messages,
   files and Claude Code.
 

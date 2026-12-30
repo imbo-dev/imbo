@@ -124,9 +124,9 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
 
-On Windows, Imbo connects Claude Code and Codex so far, and we have only tried
-their command lines there. Sessions in the other tools still show up with their
-marks.
+On Windows, Imbo connects Claude Code, Codex and the Antigravity app so far. Of
+the first two, we have only tried the command lines there. Sessions in the other
+tools still show up with their marks.
 
 If you keep a config folder per account for Claude Code or Codex, every one can
 connect: run `imbo setup --all-folders`, or pick them in the Mac or Windows app
@@ -195,10 +195,10 @@ can start 50 jobs a day on imbo.dev.
 Sign in everywhere with the same email. The Mac and Windows apps bring the
 command line with them, so a computer with the app needs nothing else.
 
-On Windows, both the app and the command line are previews, for Claude Code and
-Codex. The app's installer isn't signed yet, so Windows warns you before it runs,
-and with Smart App Control on in Windows 11 neither one installs. [Imbo for
-Windows](docs/release/windows.md) says how to get past the warnings, what's
+On Windows, both the app and the command line are previews, for Claude Code,
+Codex and the Antigravity app. The app's installer isn't signed yet, so Windows
+warns you before it runs, and with Smart App Control on in Windows 11 neither one
+installs. [Imbo for Windows](docs/release/windows.md) says how to get past the warnings, what's
 different from the Mac and which computers we tried. If something breaks on yours,
 write to [support@imbo.dev](mailto:support@imbo.dev).
 

@@ -109,7 +109,7 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
 
-Windows 上，Imbo 眼下接 Claude Code 和 Codex，试过的是它们的命令行；别的工具里的会话照样带着各自的标记显示出来。
+Windows 上，Imbo 眼下接 Claude Code、Codex 和 Antigravity 的 App，前两种试过的是命令行；别的工具里的会话照样带着各自的标记显示出来。
 
 一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
 
@@ -160,7 +160,7 @@ imbo program add "Error monitor"
 
 每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的电脑不用再装别的。
 
-Windows 上，桌面端和命令行都是试用版，能接 Claude Code 和 Codex。桌面端的安装包还没有签名，打开前 Windows 会拦几次；Windows 11 开着「智能应用控制」的话，两样都装不了。怎么点过去、和 Mac 上有哪些不同、在哪些电脑上试过，都写在 [Windows 试用版](docs/release/windows.zh.md)里。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
+Windows 上，桌面端和命令行都是试用版，能接 Claude Code、Codex 和 Antigravity 的 App。桌面端的安装包还没有签名，打开前 Windows 会拦几次；Windows 11 开着「智能应用控制」的话，两样都装不了。怎么点过去、和 Mac 上有哪些不同、在哪些电脑上试过，都写在 [Windows 试用版](docs/release/windows.zh.md)里。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="Imbo 的 TestFlight 二维码"></a>
