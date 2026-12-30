@@ -962,9 +962,16 @@ fn folder_of(data: &Path, session_id: &str) -> Option<PathBuf> {
         .query_row(sql, [session_id], |r| r.get(0))
         .ok()?;
     let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
-    uris.iter()
-        .find_map(|u| u.strip_prefix("file://"))
-        .map(|p| percent_decode(p).unwrap_or_else(|| p.into()).into())
+    uris.iter().find_map(|u| path_in(u))
+}
+
+/// The path in a `file://` address. On Windows it has a slash before the
+/// drive.
+fn path_in(uri: &str) -> Option<PathBuf> {
+    let path = uri.strip_prefix("file://")?;
+    let path = percent_decode(path).unwrap_or_else(|| path.into());
+    let drive = cfg!(windows) && path.get(2..3) == Some(":");
+    Some(path[usize::from(drive)..].into())
 }
 
 /// The title the user gave the conversation, else the one Antigravity CLI
@@ -1537,6 +1544,14 @@ mod tests {
         assert_eq!(c.argv, ["/b/agy", "-r", "one"]);
         assert_eq!(c.folder, folder.path);
         assert!(c.unset.iter().any(|k| k == "ANTIGRAVITY_CONVERSATION_ID"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_workspace_starts_at_its_drive() {
+        let uri = "file:///c%3A/w/my%20%E9%A1%B9%E7%9B%AE";
+        assert_eq!(path_in(uri), Some(r"C:\w\my 项目".into()));
+        assert_eq!(path_in("https://imbo.dev"), None);
     }
 
     #[cfg(unix)]
