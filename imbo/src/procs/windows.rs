@@ -19,13 +19,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
@@ -364,32 +369,68 @@ pub struct Group(#[expect(dead_code)] OwnedHandle);
 impl Group {
     /// With `child` in it.
     pub fn of(child: HANDLE) -> std::io::Result<Self> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        // SAFETY: the job is this process's to close; `limits` outlives the
-        // call that reads it.
-        unsafe {
-            let job = CreateJobObjectW(null(), null());
-            if job.is_null() {
-                return Err(std::io::Error::last_os_error());
-            }
-            let group = Self(OwnedHandle::from_raw_handle(job));
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            ) == 0
-                || AssignProcessToJobObject(job, child) == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(group)
+        job(child, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).map(Self)
+    }
+}
+
+/// From now on, what this process starts may leave its job. A task of Windows'
+/// puts the daemon in one that nothing may leave, and Codex doesn't start its
+/// server there. Windows asks the innermost job only: what leaves this one is
+/// still in the task's, which ends nothing when the daemon does.
+pub fn let_leave() -> std::io::Result<()> {
+    // SAFETY: it stands for this process and isn't closed.
+    let me = unsafe { GetCurrentProcess() };
+    // The job lasts as long as a process is in it.
+    job(me, JOB_OBJECT_LIMIT_BREAKAWAY_OK).map(drop)
+}
+
+/// A job for `process`, within the one it may be in.
+fn job(process: HANDLE, limit: JOB_OBJECT_LIMIT) -> std::io::Result<OwnedHandle> {
+    // SAFETY: the job is this process's to close; `limits` outlives the call
+    // that reads it.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
+        let owned = OwnedHandle::from_raw_handle(job);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = limit;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(job, process) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+    use super::*;
+
+    #[test]
+    fn what_a_task_started_lets_its_own_leave() {
+        let leaves = || {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/c", "exit"]);
+            cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB).status()
+        };
+        // Where a task puts it.
+        job(unsafe { GetCurrentProcess() }, 0).unwrap();
+        let no = leaves().unwrap_err().raw_os_error();
+        assert_eq!(no, Some(ERROR_ACCESS_DENIED.cast_signed()));
+        let_leave().unwrap();
+        assert!(leaves().unwrap().success());
     }
 }

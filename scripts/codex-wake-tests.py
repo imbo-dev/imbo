@@ -301,13 +301,26 @@ def case_reasons():
     ok("那个窗口关了就能叫醒，两条都送到", until(lambda: heard("why-4") and heard("why-5"), 40) is not None, f"{heard('why-4')} 次、{heard('why-5')} 次")
     s.offline()
 
-    subprocess.run(["codex", "app-server", "daemon", "stop"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=120)
+    stop = lambda: subprocess.run(["codex", "app-server", "daemon", "stop"], capture_output=True, env={**os.environ, "CODEX_HOME": C.CODEX}, timeout=120)
+    stop()
     s.send("why-6")
     ok("Codex 的后台服务停了，照样叫醒", until(lambda: heard("why-6"), 40) is not None, f"{heard('why-6')} 次")
     s.offline()
 
-    C.codex("thread/delete", threadId=s.id)
+    stop()
+    packages = f"{C.CODEX}/packages"  # what the server runs from
+    os.rename(packages, packages + "-away")
+    open(packages, "w").close()
     s.send("why-7")
+    ok("它起不来：写它自己说的原因", (d := s.failed() or "").startswith("Codex's server didn't start: daemon executable not found"), d)
+    os.remove(packages)
+    os.rename(packages + "-away", packages)
+    s.send("why-8")
+    ok("又起得来了，照样叫醒，两条都送到", until(lambda: heard("why-7") and heard("why-8"), 40) is not None, f"{heard('why-7')} 次、{heard('why-8')} 次")
+    s.offline()
+
+    C.codex("thread/delete", threadId=s.id)
+    s.send("why-9")
     ok("会话记录删了", (d := s.failed()) == "No record of this session on this computer.", d)
 
 

@@ -901,35 +901,53 @@ def asks():
 
 @walk
 def spawn():
-    """A session opened from the phone."""
-    app, n = phone(), number()
+    """Sessions opened from the phone, and opened again there once closed."""
+    app = phone()
     device = lambda: next((d for d in call("GET", "/v1/devices", token=app)[1]["devices"] if d["online"]), {"id": None})
-    opens = lambda words: call("POST", f"/v1/devices/{device()['id']}/sessions",
-                               {"tool": "claude-code", "body": words, "client_msg_id": str(uuid.uuid4()), "folder": "~/code/shop"}, app)
-    status, body = opens("你好")
+    opens = lambda tool, words: call("POST", f"/v1/devices/{device()['id']}/sessions",
+                                     {"tool": tool, "body": words, "client_msg_id": str(uuid.uuid4()), "folder": "~/code/shop"}, app)
+    status, body = opens("claude-code", "你好")
     ok("没打开之前，从手机开不了", status == 403, (status, body))
     said = imbo("spawn", "on")[1]
     d = until(lambda: device().get("spawn"), 20)
-    ok("imbo spawn on：手机上看得到能开哪种", d and d[0]["tool"] == "claude-code", (said, d))
+    ok("imbo spawn on：手机上看得到能开哪种", d and [t["tool"] for t in d] == ["claude-code", "codex"], (said, d))
     status, body = call("POST", f"/v1/devices/{device()['id']}/folders", {"find": ""}, app)
     ok("手机上列出用过的文件夹", status == 200 and "~/code/shop" in [f["path"] for f in body["folders"]], body)
-    status, body = opens(f"请回复 PONG-{n}")
-    if not ok("手机上开一个会话", status == 202, (status, body)):
-        return
-    id = body.get("spawn", body)["id"]
-    now = lambda: call("GET", f"/v1/spawns/{id}", token=app)[1]["spawn"]
-    until(lambda: now()["state"] not in ("starting", "asking"), 60)
-    ok("开好了", now()["state"] == "started", now())
-    agent = lambda: next((g for g in call("GET", "/v1/agents", token=app)[1]["agents"] if g["id"] == id), {})
-    ok("名单里有它，在线，项目是 shop", until(lambda: agent().get("online") and (agent().get("project") or {}).get("name") == "shop"), agent())
-    boxes = []
+    for tool, name in (("claude-code", "Claude Code"), ("codex", "Codex")):
+        # As once the computer has started: nobody opened Codex, so its server isn't there.
+        rest = lambda more="": tool == "codex" and ps(f"codex app-server daemon stop\n{more}")
+        rest()
+        status, body = call("POST", f"/v1/devices/{device()['id']}/models", {"tool": tool, "folder": "~/code/shop"}, app)
+        ok(f"手机上开 {name} 会话之前，列得出能选的模型", status == 200 and body["models"], (status, body))
+        # Nobody ever did: Codex sets its server up first, which takes a while.
+        rest("Get-Process codex -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1\nRemove-Item -Recurse -Force $HOME\\.codex\\packages")
+        n = number()
+        status, body = opens(tool, f"请回复 PONG-{n}")
+        if not ok(f"手机上开一个 {name} 会话", status == 202, (status, body)):
+            continue
+        id = body.get("spawn", body)["id"]
+        now = lambda: call("GET", f"/v1/spawns/{id}", token=app)[1]["spawn"]
+        until(lambda: now()["state"] not in ("starting", "asking"), 60)
+        if not ok(f"{name}：开好了", now()["state"] == "started", (now(), daemon_log(15))):
+            continue
+        agent = lambda: next((g for g in call("GET", "/v1/agents", token=app)[1]["agents"] if g["id"] == id), {})
+        ok(f"{name}：名单里有它，在线，项目是 shop", until(lambda: agent().get("online") and (agent().get("project") or {}).get("name") == "shop"), agent())
+        boxes = []
 
-    def answered():
-        boxes.append(imbo("inbox")[1])
-        return any(f"PONG-{n}" in line and "请回复" not in line for line in boxes[-1].splitlines())
-    ok("它照第一句话做了，回给了本人", until(answered, 60, 2), boxes[-1])
-    status, body = call("POST", f"/v1/agents/{id}/end", {}, app)
-    ok("从手机结束它", status in (200, 202, 204) and until(lambda: not agent().get("online")), (status, body, agent()))
+        def answered(n):
+            boxes.append(imbo("inbox")[1])
+            return any(f"PONG-{n}" in line and "请回复" not in line for line in boxes[-1].splitlines())
+        ends = lambda: call("POST", f"/v1/agents/{id}/end", {}, app)
+        ok(f"{name}：它照第一句话做了，回给了本人", until(lambda: answered(n), 60, 2), boxes[-1])
+        status, body = ends()
+        ok(f"{name}：从手机结束它", status in (200, 202, 204) and until(lambda: not agent().get("online")), (status, body, agent()))
+        rest()
+        n = number()
+        status, body = call("POST", f"/v1/agents/{id}/messages", {"body": f"请回复 PONG-{n}", "client_msg_id": str(uuid.uuid4())}, app)
+        ok(f"{name}：关掉以后再给它发一句，它自己打开，回给了本人", status == 201 and until(lambda: answered(n), 60, 2),
+           (status, body, agent(), boxes[-1], daemon_log(15)))
+        ends()
+        rest()
     imbo("spawn", "off")
 
 

@@ -522,6 +522,10 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(dir) = crate::paths::exe().parent() {
         crate::update::clear(dir);
     }
+    #[cfg(windows)]
+    if let Err(e) = crate::procs::let_leave() {
+        warn!(error = %e, "what the daemon starts can't leave its job");
+    }
     crate::files::sweep_outbox(&home);
     resume::sweep(&home);
     let daemon = Arc::new(Daemon::new(home.clone()));
