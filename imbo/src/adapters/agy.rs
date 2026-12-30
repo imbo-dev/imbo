@@ -230,9 +230,6 @@ impl Adapter for Agy {
                 return None;
             }
             let pid = super::tool_process().unwrap_or_else(crate::procs::my_parent);
-            if is_hub(pid) {
-                note_hub(pid, &data);
-            }
             // A run with `-p` ends with its answer: no messages for it.
             if print_mode(&crate::procs::args(pid)) {
                 return None;
@@ -246,8 +243,8 @@ impl Adapter for Agy {
                 // Asked once per turn, and only when the turn ended on its
                 // own with nothing left running: an agent waiting for a
                 // background command would take the request for noise. The App
-                // needs no asking: its sidecar runs before any turn.
-                "Stop" if !cfg!(windows) => {
+                // needs no asking: its sidecar says how to reach it.
+                "Stop" if !cfg!(windows) && !is_hub(pid) => {
                     let asked = link(pid).map_or(Some(0), |l| l.asked())?;
                     if asked >= MAX_ASKS
                         || input["executionNum"].as_u64().unwrap_or(0) != 0
@@ -872,7 +869,8 @@ fn is_hub(pid: u32) -> bool {
     crate::procs::name(pid).is_some_and(|n| n.starts_with(HUB))
 }
 
-/// The hubs that run now, from what `attach` and the hooks noted.
+/// The hubs that run now, from what their sidecars noted. Without that no
+/// message goes in, so the hooks alone don't bring the App online.
 fn hubs() -> Vec<Hub> {
     links()
         .into_iter()
@@ -889,12 +887,6 @@ fn hub_of(session_id: &str) -> Option<Hub> {
     hubs()
         .into_iter()
         .find(|h| opened_by_user(&h.data, session_id))
-}
-
-fn note_hub(pid: u32, data: &Path) {
-    if link(pid).is_none_or(|l| Path::new(l.text("data")) != data) {
-        note_link(pid, "data", json!(data));
-    }
 }
 
 /// The App's conversations that count as open: something was said in the
