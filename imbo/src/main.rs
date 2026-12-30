@@ -138,6 +138,10 @@ enum Cmd {
     /// desktop App).
     #[command(hide = true)]
     Start,
+    /// Put this program where the command line lives (run by the desktop App's
+    /// installer on Windows).
+    #[command(hide = true)]
+    Place,
     /// Go on with a closed session in this terminal window (run by the file
     /// the daemon opens it with).
     #[command(hide = true)]

@@ -359,7 +359,7 @@ pub fn clear(dir: &Path) {
 /// A folder for the new program, next to `target`: whether that can be
 /// replaced shows before downloading, and the one for temporary files may be
 /// full or let nothing run. What an update that broke off left is cleared away.
-fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
+pub fn workshop(target: &Path) -> anyhow::Result<PathBuf> {
     let dir = target.parent().unwrap_or(Path::new("/"));
     clear(dir);
     let new = target.with_file_name(format!("{STAGED}{}.new", std::process::id()));

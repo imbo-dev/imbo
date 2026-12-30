@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use crate::adapters::{self, Install};
 use crate::paths::{Home, exe, user_home, write_private};
 use crate::service::{self, within};
-use crate::update::{PROGRAM, is_trial, newer, renew, version_of};
+use crate::update::{PROGRAM, is_trial, newer, renew, runs, version_of};
 
 /// How often the daemon looks whether its App is still there.
 const LOOK: Duration = Duration::from_secs(300);
@@ -114,18 +114,8 @@ pub async fn start(app: &Path) -> anyhow::Result<()> {
     if !places.contains(&usual) {
         places.push(usual);
     }
-    let (program, had) = settle(&home, &places)?;
-
-    let brought = Brought::read(&home);
-    if new_here || brought.is_some() {
-        Brought {
-            app: stays(app)
-                .then(|| app.to_path_buf())
-                .or(brought.as_ref().and_then(|b| b.app.clone())),
-            id: id_of(app).unwrap_or_default(),
-        }
-        .write(&home);
-    }
+    let (program, had) = settle(&home, &exe(), &places)?;
+    let brought = note(&home, app, new_here);
 
     let elsewhere = old.as_ref().is_some_and(|r| r.program != program);
     // Opened from the Finder, the App has none of what the person's terminal
@@ -152,7 +142,7 @@ pub async fn start(app: &Path) -> anyhow::Result<()> {
         service::detach(&home, with_env(&["setup", "--reconnect"]))?;
     }
     // The person put that command line there: the App tells them.
-    let replaced = had.filter(|_| brought.is_none());
+    let replaced = had.filter(|_| !brought);
     println!(
         "{}",
         json!({ "version": crate::VERSION, "replaced": replaced })
@@ -160,9 +150,49 @@ pub async fn start(app: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `imbo place`, run by the App's installer on Windows: the program is at the
+/// usual place before anyone signs in. Smart App Control runs what an
+/// installer it let through wrote, and what the App wrote that this installer
+/// opened, but not what the App copies when it is opened again later.
+pub fn place() -> anyhow::Result<()> {
+    let app = app().context("the App isn't next to this program")?;
+    let home = Home::resolve();
+    home.ensure()?;
+    let _turn = lock(&home)?;
+    let usual = usual(&home);
+    // One that runs is left to `start`, which connects the tools again.
+    if runs(&usual).is_ok() {
+        return Ok(());
+    }
+    let new_here = !usual.exists();
+    put(&exe(), &usual)?;
+    note(&home, &app, new_here);
+    Ok(())
+}
+
+/// Notes where the App is when the program is the one it brought. True when it
+/// was before.
+fn note(home: &Home, app: &Path, new_here: bool) -> bool {
+    let brought = Brought::read(home);
+    if new_here || brought.is_some() {
+        Brought {
+            app: stays(app)
+                .then(|| app.to_path_buf())
+                .or(brought.as_ref().and_then(|b| b.app.clone())),
+            id: id_of(app).unwrap_or_default(),
+        }
+        .write(home);
+    }
+    brought.is_some()
+}
+
 /// The first of `places` that is, or could be made, at least this new, and
 /// the version it had before when it was replaced.
-fn settle(home: &Home, places: &[PathBuf]) -> anyhow::Result<(PathBuf, Option<String>)> {
+fn settle(
+    home: &Home,
+    mine: &Path,
+    places: &[PathBuf],
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     let mut failed = None;
     for place in places {
         let had = version_of(place).ok();
@@ -180,12 +210,54 @@ fn settle(home: &Home, places: &[PathBuf]) -> anyhow::Result<(PathBuf, Option<St
         }
         // A link stays; what it points to is replaced.
         let target = place.canonicalize().unwrap_or_else(|_| place.clone());
-        match renew(&exe(), &target) {
+        // Smart App Control may let this one run, but not a copy. One that
+        // runs stays then. One that doesn't isn't put there again and again:
+        // the App asks every few seconds.
+        #[cfg(windows)]
+        if match had {
+            Some(_) => !copy_runs(mine, &target),
+            None => is_at(mine, &target),
+        } {
+            return Ok((place.clone(), None));
+        }
+        match put(mine, &target) {
             Ok(()) => return Ok((place.clone(), had)),
             Err(e) => failed = Some(e),
         }
     }
     Err(failed.context("no place for the program")?)
+}
+
+/// Whether a copy of `mine` next to `target` runs, with what it comes with.
+#[cfg(windows)]
+fn copy_runs(mine: &Path, target: &Path) -> bool {
+    let ran = crate::update::workshop(target).and_then(|dir| {
+        let copy = dir.join(PROGRAM);
+        let ran = renew(mine, &copy).and_then(|()| runs(&copy));
+        let _ = std::fs::remove_dir_all(dir);
+        ran
+    });
+    ran.is_ok()
+}
+
+/// Whether `mine` is at `target` already, with what it comes with.
+#[cfg(windows)]
+fn is_at(mine: &Path, target: &Path) -> bool {
+    [PROGRAM, service::BACKGROUND].iter().all(|f| {
+        let read = |at: &Path| std::fs::read(at.with_file_name(f)).ok();
+        read(mine) == read(target)
+    })
+}
+
+/// `mine` in place of `target`.
+fn put(mine: &Path, target: &Path) -> anyhow::Result<()> {
+    renew(mine, target)?;
+    // The daemon clears the old one away, but it may be blocked.
+    #[cfg(windows)]
+    if let Some(dir) = target.parent() {
+        crate::update::clear(dir);
+    }
+    Ok(())
 }
 
 /// A trial version doesn't take the released one off a computer in use.
@@ -400,6 +472,54 @@ mod tests {
         assert!(!keeps_off(true, "2.0.0-alpha.2", "2.0.0-alpha.1"));
         assert!(!keeps_off(true, "2.0.0", "0.2.36"));
         assert!(!keeps_off(false, "2.0.0-alpha.1", "0.2.36"));
+    }
+
+    /// The App asks again and again while Windows blocks the program.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_doesnt_run_is_put_there_once() {
+        let at = std::env::temp_dir().join(format!("imbo-bundle-{}", std::process::id()));
+        let (app, bin) = (at.join("app"), at.join("bin"));
+        let home = Home {
+            dir: at.join("home"),
+        };
+        let both = [crate::service::BACKGROUND, PROGRAM];
+        for dir in [&app, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Windows' own: they don't answer as Imbo does. For a file that is no
+        // program at all it opens a window that waits for someone.
+        let other = |name: &str| {
+            let windows = std::env::var_os("SystemRoot").unwrap();
+            std::fs::read(Path::new(&windows).join("System32").join(name)).unwrap()
+        };
+        let lay = |name| both.map(|f| std::fs::write(app.join(f), other(name)).unwrap());
+        let there = || {
+            let files = std::fs::read_dir(&bin).unwrap().map(|f| f.unwrap());
+            let mut files: Vec<_> = files
+                .map(|f| (f.file_name(), f.metadata().unwrap().modified().unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let settled = || {
+            let (_, had) = settle(&home, &app.join(PROGRAM), &[bin.join(PROGRAM)]).unwrap();
+            assert_eq!(had, None);
+            there()
+        };
+        std::fs::write(bin.join(".imbo-update-1.old"), "from an earlier version").unwrap();
+        lay("whoami.exe");
+        let first = settled();
+        assert!(first.iter().map(|(name, _)| name).eq(both), "{first:?}");
+        assert_eq!(settled(), first);
+
+        lay("where.exe");
+        assert!(settled().iter().map(|(name, _)| name).eq(both));
+        assert_eq!(
+            std::fs::read(bin.join(PROGRAM)).unwrap(),
+            other("where.exe")
+        );
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

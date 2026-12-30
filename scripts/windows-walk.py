@@ -266,6 +266,20 @@ CLEAN = r"""schtasks /Delete /F /TN "Imbo ($env:USERNAME)" 2>&1 | Out-Null
 Remove-Item -Recurse -Force "$env:USERPROFILE\.imbo", "$env:USERPROFILE\.local\bin\imbo.exe", "$env:USERPROFILE\.local\bin\imbo-background.exe", "$env:USERPROFILE\.local\bin\.imbo-update-*" -ErrorAction SilentlyContinue"""
 
 
+@contextlib.contextmanager
+def no_new_programs():
+    """For a while, what is put at the usual place doesn't run. What is there
+    already does, and so does the App's own: as with Smart App Control on."""
+    BIN.mkdir(parents=True, exist_ok=True)
+    for f in BIN.glob("*.exe"):
+        run(["icacls", f, "/inheritance:d"])
+    run(["icacls", BIN, "/deny", f"{os.environ['USERNAME']}:(OI)(CI)(IO)(X)"])
+    try:
+        yield
+    finally:
+        run(["icacls", BIN, "/remove:d", os.environ["USERNAME"]])
+
+
 def leftovers():
     return list(BIN.glob(".imbo-update-*"))
 
@@ -1032,6 +1046,20 @@ def desktop():
     """The programs in the desktop App's folder put themselves where they belong."""
     ps(CLEAN)
     lay(APP, NEW, desktop=True)
+    with no_new_programs():
+        said = app_start()
+        put = lambda: sorted((f.name, f.stat().st_mtime_ns) for f in BIN.glob("*imbo*"))
+        first = put()
+        again = app_start()
+        ok("拷到平常位置上的跑不起来：说清楚，再试也不重拷，不留旧文件",
+           "exit" in said and "exit" in again and put() == first and len(first) == 2, (said, again, first, put()))
+    code, said = run([APP / "imbo.exe", "place"])
+    ok("安装包那一步：换成跑得起来的，后台先不起", code == 0 and version() == VERSION and not daemon() and not leftovers(), said + ps(SEE)[1])
+    background = BIN / "imbo-background.exe"
+    run(["icacls", background, "/deny", f"{os.environ['USERNAME']}:(X)"])
+    was = background.stat().st_ino
+    code, said = run([APP / "imbo.exe", "place"])
+    ok("只有 imbo-background.exe 跑不起来，也换", code == 0 and background.stat().st_ino != was and not leftovers(), said + ps(SEE)[1])
     said = app_start(IMBO_FAULT_INJECT="app-gone")
     ok("桌面端带着的 imbo start 成了", f'"version":"{VERSION}"' in said, said)
     see = ps(SEE)[1]
@@ -1053,6 +1081,15 @@ def desktop_update():
     imbo("start")
     old = daemon()
     ok("自己装的那份起来了", old and version() == VERSION, ps(SEE)[1])
+    lay(APP, NEXT, desktop=True)
+    run([APP / "imbo.exe", "place"])
+    ok("安装包那一步：旧的跑得起来就不动", version() == VERSION and daemon() == old, ps(SEE)[1])
+    with no_new_programs():
+        said = app_start()
+        ok("新的拷过去跑不起来：旧的接着用", '"replaced":null' in said and version() == VERSION and daemon() == old and not leftovers(), said + ps(SEE)[1])
+    foreign(APP / "imbo-background.exe")
+    said = app_start()
+    ok("新的只有 imbo-background.exe 跑不起来：旧的接着用", '"replaced":null' in said and version() == VERSION and daemon() == old and not leftovers(), said + ps(SEE)[1])
     lay(APP, NEXT, desktop=True)
     said = app_start()
     ok("新的桌面端第一次打开，说把旧的换掉了", f'"version":"{NEWER}"' in said and f'"replaced":"{VERSION}"' in said, said)
