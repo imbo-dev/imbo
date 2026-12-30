@@ -51,6 +51,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// up on before this: on a busy computer Codex's server is that slow to start
 /// and to answer.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The first time, Codex copies itself to where its server runs from: 500 MB,
+/// 22 seconds on a Windows that has just started.
+const FIRST_SERVE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Codex may look for new models when asked for them; whoever asked waits
 /// for 20 seconds.
 const MODEL_WITHIN: Duration = Duration::from_secs(15);
@@ -1622,21 +1625,34 @@ fn archived(thread: &Value) -> bool {
 /// Connect to the app-server of `home`, started if it isn't running.
 async fn serve(home: &Path) -> Result<Rpc, String> {
     let codex = bin().ok_or("Codex isn't on PATH.")?;
+    let (within, late) = if home.join("packages/app-server-daemon/current").exists() {
+        (
+            SERVE_TIMEOUT,
+            "Codex's server didn't start within 20 seconds.",
+        )
+    } else {
+        (
+            FIRST_SERVE_TIMEOUT,
+            "Codex's server didn't start: it was still being set up after 45 seconds.",
+        )
+    };
     let started = tokio::process::Command::new(codex)
         .args(["app-server", "daemon", "start"])
         .env("CODEX_HOME", home)
         .env("PATH", crate::paths::path())
         .stdin(std::process::Stdio::null())
         .output();
-    let out = tokio::time::timeout(SERVE_TIMEOUT, started)
+    let out = tokio::time::timeout(within, started)
         .await
-        .map_err(|_| "Codex's server didn't start within 20 seconds.".to_string())?
+        .map_err(|_| late.to_string())?
         .map_err(|e| format!("Codex's server didn't start: {e}"))?;
     let said = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() && said.contains("standalone Codex install not found") {
         return Rpc::connect(home).await.map_err(|_| TOO_OLD.into());
     }
-    Rpc::connect_within(home, SERVE_TIMEOUT).await
+    let why = said.lines().find_map(|l| l.strip_prefix("Error: "));
+    let connected = Rpc::connect_within(home, SERVE_TIMEOUT).await;
+    connected.map_err(|e| why.map_or(e, |why| format!("Codex's server didn't start: {why}")))
 }
 
 async fn queue(thread: &str, text: &str, home: &Path) -> Result<&'static str, String> {

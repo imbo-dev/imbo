@@ -915,11 +915,12 @@ def spawn():
     ok("手机上列出用过的文件夹", status == 200 and "~/code/shop" in [f["path"] for f in body["folders"]], body)
     for tool, name in (("claude-code", "Claude Code"), ("codex", "Codex")):
         # As once the computer has started: nobody opened Codex, so its server isn't there.
-        rest = lambda: tool == "codex" and ps("codex app-server daemon stop")
+        rest = lambda more="": tool == "codex" and ps(f"codex app-server daemon stop\n{more}")
         rest()
         status, body = call("POST", f"/v1/devices/{device()['id']}/models", {"tool": tool, "folder": "~/code/shop"}, app)
         ok(f"手机上开 {name} 会话之前，列得出能选的模型", status == 200 and body["models"], (status, body))
-        rest()
+        # Nobody ever did: Codex sets its server up first, which takes a while.
+        rest("Get-Process codex -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1\nRemove-Item -Recurse -Force $HOME\\.codex\\packages")
         n = number()
         status, body = opens(tool, f"请回复 PONG-{n}")
         if not ok(f"手机上开一个 {name} 会话", status == 202, (status, body)):
