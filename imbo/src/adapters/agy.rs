@@ -913,10 +913,12 @@ fn in_use(data: &Path) -> Vec<String> {
 }
 
 /// The conversations with nothing new for a day. One just begun isn't in the
-/// App's list for half a second, so those it hasn't aren't among them.
+/// App's list for half a second and has no time there for another, the year
+/// being 1: it isn't among them.
 fn left_alone(data: &Path) -> HashSet<String> {
     let sql = "SELECT conversation_id FROM conversation_summaries \
-               WHERE julianday(last_modified_time) < julianday('now', '-1 day')";
+               WHERE julianday(last_modified_time) < julianday('now', '-1 day') \
+               AND last_modified_time NOT LIKE '0001-%'";
     let ids = |db: rusqlite::Connection| -> rusqlite::Result<HashSet<String>> {
         db.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
     };
@@ -1635,7 +1637,7 @@ mod tests {
             std::fs::create_dir_all(dir.0.join(sub)).unwrap();
             std::fs::write(dir.0.join(sub).join(name), text).unwrap();
         };
-        for id in ["new", "used", "old", "archived"] {
+        for id in ["new", "begun", "used", "old", "archived"] {
             make("presence", &format!("{id}.lock"), "");
         }
         make(
@@ -1649,7 +1651,8 @@ mod tests {
             r#"title:"Done"  archived:true"#,
         );
         let db = rusqlite::Connection::open(dir.0.join("conversation_summaries.db")).unwrap();
-        // Times as the App writes them; `new` isn't in the list yet.
+        // Times as the App writes them; `new` isn't in the list yet, and `begun`
+        // has just got there.
         db.execute_batch(
             r#"
             CREATE TABLE conversation_summaries
@@ -1657,6 +1660,7 @@ mod tests {
             INSERT INTO conversation_summaries VALUES
               ('used', '["file:///w/a"]', strftime('%Y-%m-%d %H:%M:%S', 'now', '-23 hours') || '.828091646+00:00'),
               ('archived', '', strftime('%Y-%m-%d %H:%M:%S', 'now') || '.1+00:00'),
+              ('begun', '', '0001-01-01 00:00:00+00:00'),
               ('old', '', strftime('%Y-%m-%d %H:%M:%S', 'now', '-25 hours') || '.828091646+00:00'),
               ('subagent', '', strftime('%Y-%m-%d %H:%M:%S', 'now') || '.1+00:00');
             "#,
@@ -1664,7 +1668,7 @@ mod tests {
         .unwrap();
         let mut ids = in_use(&dir.0);
         ids.sort();
-        assert_eq!(ids, ["new", "used"]);
+        assert_eq!(ids, ["begun", "new", "used"]);
 
         let hub = Hub {
             pid: 1,
