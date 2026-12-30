@@ -10,14 +10,16 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, MessageView};
+use imbo_proto::api::{Activity, MessageView, Model, ModelOffer};
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
+use imbo_proto::text::percent_encode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use super::models::{NoModel, Pick};
 use super::{
     Adapter, Ask, Change, Connected, Doing, Folder, Found, Install, Launch, Paste, PastedImage,
     Quiet, Registration, drop_empty, edit_json, env, in_a_window, no_record, object,
@@ -44,6 +46,8 @@ pub static OPENCODE: Opencode = Opencode {
     heard: Mutex::new(BTreeMap::new()),
     opening: Mutex::new(None),
     ended: Mutex::new(BTreeMap::new()),
+    models: Mutex::new(BTreeMap::new()),
+    names: Mutex::new(BTreeMap::new()),
 };
 
 pub struct Opencode {
@@ -57,6 +61,10 @@ pub struct Opencode {
     opening: Mutex<Option<Instant>>,
     /// Sessions the owner ended that a window may still show, and when.
     ended: Mutex<BTreeMap<String, DateTime<Utc>>>,
+    /// What each session goes on with, as its service said last (FLOW-MODEL).
+    models: Mutex<BTreeMap<String, Model>>,
+    /// What people call the models, by their IDs.
+    names: Mutex<BTreeMap<String, String>>,
 }
 
 struct Posted {
@@ -193,6 +201,7 @@ impl Adapter for Opencode {
                 let Some(s) = root_info(&id).await? else {
                     continue;
                 };
+                self.runs_on(&s).await;
                 let busy = busy.contains(&s.id);
                 if seen.insert(s.id.clone()) && !s.archived && !self.ended(&s, busy) {
                     if !busy {
@@ -208,6 +217,10 @@ impl Adapter for Opencode {
             }
             // Opened again later, it is a session like any other.
             self.ended.lock().unwrap().retain(|id, _| seen.contains(id));
+            self.models
+                .lock()
+                .unwrap()
+                .retain(|id, _| seen.contains(id));
             for id in quiet {
                 if !list.iter().any(|f| f.session_id == id) {
                     let _ = spawn::note_quiet(&id, false);
@@ -297,6 +310,63 @@ impl Adapter for Opencode {
         Box::pin(async move { spawn::tell(&spawn::serve().await?, session_id, text).await })
     }
 
+    /// Unknown until a new session's first turn, unless it was opened with a
+    /// pick.
+    fn model(&self, session_id: &str) -> Option<Model> {
+        self.models.lock().unwrap().get(session_id).cloned()
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let closed = || NoModel("closed", None);
+            let service = service_of(Some(session_id)).ok_or_else(closed)?;
+            let s = info(session_id).await.map_err(NoModel::other)?;
+            let s = s.ok_or_else(closed)?;
+            let offers = self.offers(&service, s.folder.as_deref()).await?;
+            self.runs_on(&s).await;
+            Ok(offers)
+        })
+    }
+
+    /// Taken from the next step on, also by the turn that is running.
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(async move {
+            let path = format!("/api/session/{session_id}/model");
+            let body = json!({ "model": spawn::model(pick) });
+            let said = api(Some(session_id), "POST", &path, Some(&body)).await;
+            match said.map_err(NoModel::other)? {
+                (200..=299, _) => {}
+                (404, _) => return Err(NoModel("closed", None)),
+                (status, v) => return Err(NoModel("refused", Some(answered(status, &v)))),
+            }
+            if let Ok(Some(s)) = info(session_id).await {
+                self.runs_on(&s).await;
+            }
+            Ok(false)
+        })
+    }
+
+    fn picks(&self) -> bool {
+        true
+    }
+
+    fn models_for_new<'a>(
+        &'a self,
+        folder: Option<&'a Folder>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let service = spawn::serve().await.map_err(NoModel::other)?;
+            self.offers(&service, folder.map(|f| &*f.path)).await
+        })
+    }
+
     fn opens(&self) -> bool {
         true
     }
@@ -325,7 +395,7 @@ impl Adapter for Opencode {
         })
     }
 
-    fn launch(&self, _folder: &Folder, first: &str) -> Option<Launch> {
+    fn launch(&self, folder: &Folder, first: &str, pick: Option<&Pick>) -> Option<Launch> {
         let opencode = program()?;
         let id = spawn::new_id();
         let kept: Vec<(&str, PathBuf)> = self
@@ -336,7 +406,14 @@ impl Adapter for Opencode {
         let set: Vec<(&str, &Path)> = kept.iter().map(|(k, v)| (*k, v.as_path())).collect();
         *self.opening.lock().unwrap() = Some(Instant::now());
         Some(Launch {
-            argv: spawn::opening(&set, &opencode.to_string_lossy(), &id, first),
+            argv: spawn::opening(
+                &set,
+                &opencode.to_string_lossy(),
+                &id,
+                first,
+                &folder.path,
+                pick,
+            ),
             session_id: Some(id),
             said: true,
         })
@@ -346,6 +423,7 @@ impl Adapter for Opencode {
         &'a self,
         folder: &'a Folder,
         _key: &'a str,
+        pick: Option<&'a Pick>,
     ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let service = spawn::serve().await?;
@@ -353,7 +431,7 @@ impl Adapter for Opencode {
             let name = opencode.file_name().unwrap_or_default().to_string_lossy();
             let id = spawn::new_id();
             spawn::note_quiet(&id, true)?;
-            if let Err(e) = spawn::create(&service, &id, &folder.path).await {
+            if let Err(e) = spawn::create(&service, &id, &folder.path, pick).await {
                 let _ = spawn::note_quiet(&id, false);
                 return Err(e);
             }
@@ -529,6 +607,54 @@ impl Adapter for Opencode {
 }
 
 impl Opencode {
+    /// What `service` has for sessions in `folder`, or where it runs itself.
+    async fn offers(
+        &self,
+        service: &Service,
+        folder: Option<&Path>,
+    ) -> Result<Vec<ModelOffer>, NoModel> {
+        let at = folder.map(|f| percent_encode(&f.to_string_lossy()));
+        let at = at.map_or(String::new(), |f| format!("?location%5Bdirectory%5D={f}"));
+        service.loaded(&at).await;
+        let path = format!("/api/model{at}");
+        let list = match service.call("GET", &path, None).await {
+            Ok((200, v)) => v,
+            // An opencode from before it could.
+            Ok((404, _)) => return Err(NoModel("update", None)),
+            Ok((status, v)) => return Err(NoModel::other(answered(status, &v))),
+            Err(e) => return Err(NoModel::other(e)),
+        };
+        let makers = service.get(&format!("/api/provider{at}")).await;
+        let offers = offered(&list, &makers.unwrap_or_default());
+        let names = offers.iter().map(|m| (m.id.clone(), m.name.clone()));
+        self.names.lock().unwrap().extend(names);
+        Ok(offers)
+    }
+
+    /// Keep what the session goes on with. The list is asked once for a model
+    /// not seen before; one that isn't on it goes by its ID.
+    async fn runs_on(&self, s: &Info) {
+        let model = match &s.model {
+            Some(m) => Some(m.clone()),
+            None => last_used(&s.id).await,
+        };
+        let Some(mut m) = model else {
+            self.models.lock().unwrap().remove(&s.id);
+            return;
+        };
+        let id = m.id.clone().unwrap_or_default();
+        let known = |s: &Self| s.names.lock().unwrap().get(&id).cloned();
+        if known(self).is_none() {
+            if let Some(service) = service_of(Some(&s.id)) {
+                let _ = self.offers(&service, s.folder.as_deref()).await;
+            }
+            let mut names = self.names.lock().unwrap();
+            names.entry(id.clone()).or_insert(id.clone());
+        }
+        m.name = known(self);
+        self.models.lock().unwrap().insert(s.id.clone(), m);
+    }
+
     /// A session that did nothing since its service is listened to: only
     /// the service knows since when.
     fn rests(&self, s: &Info) {
@@ -865,6 +991,20 @@ impl Service {
             _ => None,
         }
     }
+
+    /// The first question about a folder starts loading it, and its models are
+    /// missing until its plugins are there. opencode's own commands wait for
+    /// those too.
+    async fn loaded(&self, at: &str) {
+        let path = format!("/api/plugin{at}");
+        for _ in 0..50 {
+            let plugins = self.get(&path).await.unwrap_or_default();
+            if plugins.as_array().is_none_or(|p| !p.is_empty()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// The shared services that run, the one of release builds
@@ -938,6 +1078,8 @@ struct Info {
     folder: Option<PathBuf>,
     /// When its last turn ended.
     idle: Option<DateTime<Utc>>,
+    /// Its name isn't in here.
+    model: Option<Model>,
 }
 
 /// `None` when the service has no such session.
@@ -962,9 +1104,60 @@ async fn info(session_id: &str) -> Result<Option<Info>, String> {
                 .or(v["location"]["directory"].as_str())
                 .map(PathBuf::from),
             idle: asks::time(&v["time"]["idle"]).or(asks::time(&v["time"]["updated"])),
+            model: model_in(&v["model"]),
         })),
         (status, v) => Err(answered(status, &v)),
     }
+}
+
+/// What a session that was made without a model goes on with: that of its last
+/// answer.
+async fn last_used(session_id: &str) -> Option<Model> {
+    let path = format!("/api/session/{session_id}/message?type=assistant&limit=1");
+    let (_, said) = api(Some(session_id), "GET", &path, None).await.ok()?;
+    model_in(&said[0]["model"])
+}
+
+/// A session's `model`. Nobody picked how hard it thinks when that says
+/// `default`.
+fn model_in(v: &Value) -> Option<Model> {
+    let variant = v["variant"].as_str().filter(|v| *v != "default");
+    Some(Model {
+        id: Some(model_id(&v["providerID"], &v["id"])?),
+        effort: variant.map(String::from),
+        ..Default::default()
+    })
+}
+
+fn model_id(provider: &Value, id: &Value) -> Option<String> {
+    Some(format!("{}/{}", provider.as_str()?, id.as_str()?))
+}
+
+/// The models in the service's list that can be used, by its providers'
+/// names.
+fn offered(models: &Value, providers: &Value) -> Vec<ModelOffer> {
+    let all = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let providers = all(providers);
+    let group = |m: &Value| {
+        let p = providers.iter().find(|p| p["id"] == m["providerID"])?;
+        p["name"].as_str().map(String::from)
+    };
+    let one = |m: &Value| {
+        let efforts = all(&m["variants"]);
+        let efforts = efforts.iter().filter_map(|v| v["id"].as_str());
+        // As in its own list: that is what a model has when nobody picks.
+        let efforts = efforts.filter(|v| *v != "default");
+        Some(ModelOffer {
+            id: model_id(&m["providerID"], &m["id"])?,
+            name: m["name"].as_str().unwrap_or_default().into(),
+            group: group(m),
+            efforts: efforts.map(String::from).collect(),
+            ..Default::default()
+        })
+    };
+    let models = all(models);
+    let on = models.iter().filter(|m| m["enabled"] != false);
+    on.filter_map(one).collect()
 }
 
 /// The root session above `session_id`, as the service knows it.
@@ -1238,6 +1431,31 @@ mod tests {
         assert_eq!(version("1.19.4"), Some((1, 19)));
         assert_eq!(version("0.0.0-beta-17236"), Some((0, 0)));
         assert_eq!(version(""), None);
+    }
+
+    #[test]
+    fn models_go_by_their_provider() {
+        let list = json!([
+            { "id": "large", "providerID": "lab", "name": "Large", "enabled": true,
+              "variants": [{ "id": "default" }, { "id": "high" }, { "id": "low" }] },
+            { "id": "meta/llama", "providerID": "router", "name": "Llama", "enabled": true },
+            { "id": "off", "providerID": "lab", "name": "Off", "enabled": false },
+        ]);
+        let list = offered(&list, &json!([{ "id": "lab", "name": "My Lab" }]));
+        let ids: Vec<_> = list.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["lab/large", "router/meta/llama"]);
+        assert_eq!(list[0].group.as_deref(), Some("My Lab"));
+        assert_eq!(list[0].efforts, ["high", "low"]);
+        assert_eq!((&list[1].group, list[1].efforts.len()), (&None, 0));
+
+        let on = |variant| {
+            let m = json!({ "providerID": "lab", "id": "large", "variant": variant });
+            model_in(&m).unwrap()
+        };
+        assert_eq!(on("high").id.as_deref(), Some("lab/large"));
+        assert_eq!(on("high").effort.as_deref(), Some("high"));
+        assert_eq!(on("default").effort, None);
+        assert_eq!(model_in(&Value::Null), None);
     }
 
     #[test]

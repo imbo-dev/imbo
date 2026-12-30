@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
-use imbo_proto::api::{SPAWN_FAILS, SpawnResponse, SpawnView};
+use imbo_proto::api::{ModelPick, SPAWN_FAILS, SpawnResponse, SpawnView};
 use imbo_proto::frames::{ServerFrame, SpawnOrder};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -128,6 +128,8 @@ pub struct SpawnIn {
     tool: Option<String>,
     folder: Option<String>,
     project: Option<String>,
+    #[serde(flatten)]
+    pick: ModelPick,
     body: Option<String>,
     files: Option<Vec<Uuid>>,
     client_msg_id: Option<String>,
@@ -168,6 +170,13 @@ pub async fn open(
             format!("Imbo can't open that tool on {name}."),
         ));
     }
+    // With no session yet, an effort alone is one of no model's.
+    if !req.pick.is_sound() || (req.pick.model.is_none() && !req.pick.is_empty()) {
+        return Err(crate::models::not_sound());
+    }
+    if !req.pick.is_empty() && !here && !offered.iter().any(|t| t.tool == tool && t.models) {
+        return Err(crate::models::not_offered(&name));
+    }
     crate::billing::require_active(&st, c.account_id, "API-SPAWN").await?;
     if !draft.files.is_empty() {
         // Looked at again once the session is open and they are sent.
@@ -199,6 +208,7 @@ pub async fn open(
         tool,
         folder: req.folder,
         project: req.project,
+        pick: req.pick,
         by: c.via().into(),
         from,
         body: draft.body.clone(),

@@ -7,19 +7,24 @@
 //! only in the next prompt or tool call.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{MessageView, Model, ModelOffer};
 use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value, json};
 
+use super::models::{NoModel, Pick};
+use super::mods::{self, Mods, marketplace_name};
 use super::{
     Adapter, Change, Connected, Found, Install, More, Paste, PastedImage, Registration, allow_rule,
     drop_empty, edit_json, hook_command, object, on_path, read_json, remember, remembered_all, run,
-    server_env, set_hook,
+    run_in, server_env, set_hook,
 };
 use crate::paths::{Home, exe, user_home};
+
+mod model;
 
 /// The oldest version Imbo was tried with.
 const MIN_VERSION: [u32; 3] = [2, 191, 3];
@@ -29,9 +34,13 @@ const EVENTS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
 /// How much of the waiting messages one prompt takes along.
 const CONTEXT_LIMIT: usize = 8000;
 
-pub static CODEBUDDY: CodeBuddy = CodeBuddy;
+pub static CODEBUDDY: CodeBuddy = CodeBuddy {
+    mods: Mods::new(model::choices),
+};
 
-pub struct CodeBuddy;
+pub struct CodeBuddy {
+    mods: Mods,
+}
 
 impl Adapter for CodeBuddy {
     fn id(&self) -> &'static str {
@@ -128,10 +137,50 @@ impl Adapter for CodeBuddy {
         true
     }
 
+    /// `None` for a window that was open before the plugin was.
+    fn model(&self, session_id: &str) -> Option<Model> {
+        let pid = window(session_id).filter(|p| self.mods.attended(*p))?;
+        let mut m = self.mods.model(pid)?;
+        // One of its person's own that nobody has listed yet.
+        let own =
+            m.id.as_deref()
+                .and_then(|id| id.strip_prefix("custom-local:"));
+        m.name = m.name.or(own.map(String::from));
+        Some(m)
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let pid = window(session_id).ok_or(NoModel("closed", None))?;
+            self.mods.models(pid).await
+        })
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(async move {
+            let pid = window(session_id).ok_or(NoModel("closed", None))?;
+            self.mods.set(pid, pick).await
+        })
+    }
+
+    fn mods(&self) -> Option<&Mods> {
+        Some(&self.mods)
+    }
+
     /// A message the agent was told of and didn't fetch goes along with the
     /// next prompt.
     fn hook<'a>(&'a self, event: &'a str, input: &'a Value) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
+            if mods::EVENTS.contains(&event) {
+                return mods::hook(&model::OURS, event, input).await;
+            }
             let session_id = input["session_id"].as_str().filter(|s| !s.is_empty())?;
             super::hook_register(self.id(), session_id, super::tool_process()?).await;
             if event != "UserPromptSubmit" {
@@ -212,10 +261,11 @@ impl Adapter for CodeBuddy {
                 settings_file(),
                 format!("{RULE} in permissions.allow, SessionStart and UserPromptSubmit hooks"),
             ),
+            (dir().join("plugins"), "plugin imbo".into()),
         ]
     }
 
-    fn connect(&self, home: &Home, _bin: &Path) -> Result<Connected, String> {
+    fn connect(&self, home: &Home, bin: &Path) -> Result<Connected, String> {
         let server = json!({
             "command": exe().to_string_lossy(),
             "args": ["mcp"],
@@ -238,13 +288,25 @@ impl Adapter for CodeBuddy {
                 Ok(())
             },
         )?;
+        // Messages do without it.
+        let warning = add_plugin(home, bin).err().map(|e| {
+            format!(
+                "Couldn't add its plugin ({e}): Imbo won't show or change what its sessions run on"
+            )
+        });
         Ok(Connected {
-            detail: "MCP server imbo + session and prompt hooks; restart running sessions to load them",
-            warning: None,
+            detail: "MCP server imbo + session and prompt hooks + plugin; restart running sessions to load them",
+            warning,
         })
     }
 
-    fn disconnect(&self, home: &Home, _bin: Option<&Path>) {
+    fn disconnect(&self, home: &Home, bin: Option<&Path>) {
+        let plugin = format!("imbo@{}", marketplace_name(home));
+        if let Some(bin) = bin {
+            let _ = with_plugins(bin, &["uninstall", &plugin]);
+            let _ = with_plugins(bin, &["marketplace", "remove", &marketplace_name(home)]);
+        }
+        let _ = std::fs::remove_dir_all(plugin_dir(home));
         let _ = edit_json(&mcp_file(), "", |root| {
             if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
                 servers.remove("imbo");
@@ -264,9 +326,53 @@ impl Adapter for CodeBuddy {
                 }
                 drop_empty(root, "hooks");
             }
+            if let Some(Value::Object(plugins)) = root.get_mut("enabledPlugins") {
+                plugins.remove(&plugin);
+                drop_empty(root, "enabledPlugins");
+            }
             Ok(())
         });
     }
+}
+
+/// Installs the plugin that sees and changes what a window runs on.
+fn add_plugin(home: &Home, codebuddy: &Path) -> Result<(), String> {
+    let from = plugin_dir(home);
+    mods::marketplace(home, &from, |root| {
+        mods::manifest(root)?;
+        std::fs::write(
+            root.join("hooks/hooks.json"),
+            r#"{ "modules": ["./register.ts"] }"#,
+        )?;
+        let module = mods::module(home, imbo_proto::TOOL_CODEBUDDY);
+        Ok(std::fs::write(root.join("hooks/register.ts"), module)?)
+    })
+    .map_err(|e| e.to_string())?;
+    let market = marketplace_name(home);
+    let _ = with_plugins(codebuddy, &["marketplace", "remove", &market]);
+    with_plugins(codebuddy, &["marketplace", "add", &from.to_string_lossy()])?;
+    // It keeps what it has of a version, which may call an `imbo` that has
+    // moved since.
+    let _ = std::fs::remove_dir_all(cached(home));
+    with_plugins(codebuddy, &["install", &format!("imbo@{market}")])
+}
+
+fn with_plugins(codebuddy: &Path, args: &[&str]) -> Result<(), String> {
+    let args = [&["plugin"], args].concat();
+    let set = |cmd: &mut Command| {
+        cmd.env("DISABLE_AUTOUPDATER", "1");
+    };
+    run_in(codebuddy, &args, set).map(|_| ())
+}
+
+/// Where `imbo setup` keeps the plugin it has CodeBuddy install.
+fn plugin_dir(home: &Home) -> PathBuf {
+    home.dir.join("codebuddy-plugin")
+}
+
+/// Where CodeBuddy keeps the plugin.
+fn cached(home: &Home) -> PathBuf {
+    dir().join("plugins/cache").join(marketplace_name(home))
 }
 
 /// Whether the settings let Imbo's tools run without asking.
@@ -294,6 +400,12 @@ fn open_sessions() -> Vec<(String, u32)> {
             Some((session_id, pid))
         })
         .collect()
+}
+
+/// The process that has a session open.
+fn window(session_id: &str) -> Option<u32> {
+    let mut all = open_sessions().into_iter();
+    all.find(|(id, _)| id == session_id).map(|(_, pid)| pid)
 }
 
 /// What each live CodeBuddy process registered: a session, or a placeholder

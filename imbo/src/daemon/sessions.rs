@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use imbo_proto::api::{Activity, Project};
-use imbo_proto::frames::{ActivityItem, PresenceItem};
+use imbo_proto::api::{Activity, Model, Project};
+use imbo_proto::frames::{ActivityItem, ModelItem, PresenceItem};
 use imbo_proto::local::LocalSession;
 use imbo_proto::text::{clean_title, short_id};
 use sha2::{Digest, Sha256};
@@ -95,6 +95,8 @@ pub struct Sessions {
     reported: HashMap<Key, Told>,
     /// What the server was last told they are at.
     at: HashMap<Key, Activity>,
+    /// And run on.
+    models: HashMap<Key, Model>,
     /// [`crate::paths::Home::folders_key`].
     key: String,
     /// Folders made for one session each, which are nobody's project.
@@ -275,6 +277,7 @@ impl Sessions {
     pub fn hello(&mut self, hidden: &[Key]) -> Vec<PresenceItem> {
         self.reported.clear();
         self.at.clear();
+        self.models.clear();
         let mut items = vec![];
         for (k, e) in &self.map {
             if e.online && !is_one(hidden, k) {
@@ -309,6 +312,7 @@ impl Sessions {
             let key = (p.tool.clone(), p.session_id.clone());
             if !p.online {
                 self.at.remove(&key);
+                self.models.remove(&key);
             }
             self.reported.insert(key, Told::from(p));
         }
@@ -346,6 +350,25 @@ impl Sessions {
                 *at = i.activity.clone();
                 items.push(i);
             }
+        }
+        items
+    }
+
+    /// The same for what they run on.
+    pub fn models_now(&mut self, now: Vec<ModelItem>) -> Vec<ModelItem> {
+        let mut items = vec![];
+        for i in now {
+            let key = (i.tool.clone(), i.session_id.clone());
+            if !self.reported.get(&key).is_some_and(|told| told.online)
+                || self.models.get(&key) == i.model.as_ref()
+            {
+                continue;
+            }
+            match &i.model {
+                Some(m) => self.models.insert(key, m.clone()),
+                None => self.models.remove(&key),
+            };
+            items.push(i);
         }
         items
     }
@@ -421,6 +444,37 @@ mod tests {
         s.put(&key.0, found("a", "t"));
         s.changes(&[]);
         assert_eq!(s.at_now(at(Some("busy"))).len(), 1);
+    }
+
+    #[test]
+    fn what_a_session_runs_on_is_told_once() {
+        let mut s = Sessions::default();
+        let on = |id: Option<&str>| {
+            vec![ModelItem {
+                tool: "codex".into(),
+                session_id: "a".into(),
+                model: id.map(|id| Model {
+                    id: Some(id.into()),
+                    ..Default::default()
+                }),
+            }]
+        };
+        s.apply("codex", vec![found("a", "t")]);
+        assert!(s.models_now(on(Some("x"))).is_empty());
+        s.changes(&[]);
+        assert!(s.models_now(on(None)).is_empty());
+        assert_eq!(s.models_now(on(Some("x"))), on(Some("x")));
+        assert!(s.models_now(on(Some("x"))).is_empty());
+        assert_eq!(s.models_now(on(None)), on(None));
+        s.models_now(on(Some("x")));
+        // Again after a new connection, and when it comes back.
+        s.hello(&[]);
+        assert_eq!(s.models_now(on(Some("x"))).len(), 1);
+        s.apply("codex", vec![]);
+        s.changes(&[]);
+        s.apply("codex", vec![found("a", "t")]);
+        s.changes(&[]);
+        assert_eq!(s.models_now(on(Some("x"))).len(), 1);
     }
 
     #[test]

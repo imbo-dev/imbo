@@ -53,6 +53,9 @@ pub(super) async fn conn(d: D, stream: Stream) {
             }) => {
                 return super::listen::serve(&d, tool, session_id, pid, lines, w).await;
             }
+            Ok(LocalRequest::Attend { tool, pid }) => {
+                return super::models::attend(&d, tool, pid, lines, w).await;
+            }
             Ok(LocalRequest::Ask {
                 ask_id: id,
                 tool,
@@ -296,6 +299,18 @@ async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalR
             }
             LocalResponse::ok(200, Value::Null, None)
         }
+        LocalRequest::RunsOn { tool, pid, says } => {
+            super::models::says(d, &tool, pid, says);
+            LocalResponse::ok(200, Value::Null, None)
+        }
+        LocalRequest::Models {
+            tool,
+            folder,
+            project,
+        } => match super::models::of_new(d, &tool, folder, project).await {
+            Ok(m) => LocalResponse::ok(200, serde_json::to_value(m).unwrap_or_default(), None),
+            Err(p) => LocalResponse::err(p),
+        },
         LocalRequest::AskAgain { folder } => super::asks::ask_again(d, &folder),
         LocalRequest::AllowPhone { on } => super::spawn::allow(d, on),
         LocalRequest::OpenHere { client_msg_id } => super::spawn::open_here(d, client_msg_id),
@@ -432,7 +447,10 @@ async fn handle(d: &D, req: LocalRequest, handed: &mut Option<Handed>) -> LocalR
             d.sign_out().await;
             LocalResponse::ok(200, Value::Null, None)
         }
-        LocalRequest::Shutdown | LocalRequest::Wait { .. } | LocalRequest::Ask { .. } => {
+        LocalRequest::Shutdown
+        | LocalRequest::Wait { .. }
+        | LocalRequest::Attend { .. }
+        | LocalRequest::Ask { .. } => {
             unreachable!("handled in conn")
         }
     }

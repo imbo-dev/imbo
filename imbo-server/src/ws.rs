@@ -110,6 +110,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
     if st.hub.unregister(device, conn_id) {
         // Connection gone: every session reported by this device is offline.
         let stuck = st.activities.gone(device);
+        st.models.gone(device);
         st.calls.gone(device);
         let _ = sqlx::query(
             "UPDATE agents SET online = false, last_online_at = now() WHERE device_id = $1 AND online",
@@ -205,6 +206,7 @@ async fn handle(
         } => {
             st.hub.set_spawn(caller.device_id, spawn, wakes);
             let stuck = st.activities.gone(caller.device_id);
+            st.models.gone(caller.device_id);
             jobs::session_waits(st, caller.account_id, &stuck).await?;
             crate::spawn::hello(st, caller, since, &spawning);
             sqlx::query(
@@ -288,6 +290,7 @@ async fn handle(
         ClientFrame::Activity { sessions, now } => {
             activity::told(st, caller, sessions, now).await?
         }
+        ClientFrame::Models { sessions } => crate::models::told(st, caller, sessions).await?,
         ClientFrame::Ack {
             message_id,
             agent_id,
@@ -342,6 +345,20 @@ async fn handle(
         ClientFrame::Ended { call_id, how } => {
             st.calls
                 .answer(caller.device_id, call_id, Answer::Ended(how));
+        }
+        ClientFrame::Offers {
+            call_id,
+            found,
+            error,
+        } => {
+            let no = || Problem::new(ErrorCode::Unavailable, "The computer gave no answer.");
+            let how = found.ok_or_else(|| error.unwrap_or_else(no));
+            st.calls
+                .answer(caller.device_id, call_id, Answer::Offers(how));
+        }
+        ClientFrame::ModelSet { call_id, how } => {
+            st.calls
+                .answer(caller.device_id, call_id, Answer::ModelSet(how));
         }
         ClientFrame::JobOpened {
             job_id,
@@ -470,8 +487,11 @@ async fn apply_presence(
             if !before {
                 opened.push(id);
             }
-        } else if st.activities.closed(id) {
-            stuck.push(id);
+        } else {
+            st.models.closed(id);
+            if st.activities.closed(id) {
+                stuck.push(id);
+            }
         }
     }
     jobs::session_waits(st, caller.account_id, &stuck).await?;

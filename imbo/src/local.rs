@@ -97,7 +97,8 @@ impl Local {
         }
     }
 
-    async fn connect(&self) -> Option<Stream> {
+    /// `None` while no daemon is running.
+    pub async fn connect(&self) -> Option<Stream> {
         tokio::time::timeout(
             Duration::from_millis(500),
             socket::connect(self.home.socket()),

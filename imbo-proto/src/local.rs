@@ -143,6 +143,29 @@ pub enum LocalRequest {
         #[serde(flatten)]
         at: At,
     },
+    /// Imbo's helper beside a window of a tool, `pid`, whose plugin can
+    /// change what it runs on (FLOW-MODEL). The connection stays open: the
+    /// daemon writes `Errand`s, one a line, and takes a `RunsOn` a line.
+    Attend {
+        tool: String,
+        pid: u32,
+    },
+    /// What Imbo's plugin in the window says.
+    RunsOn {
+        tool: String,
+        pid: u32,
+        #[serde(flatten)]
+        says: RunsOn,
+    },
+    /// What a new session here could be opened with. The body is a
+    /// `ModelsResponse`.
+    Models {
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
     /// Ask before everything in this folder again.
     AskAgain {
         folder: PathBuf,
@@ -355,6 +378,47 @@ pub struct AtStep {
     pub input: Value,
     #[serde(default)]
     pub ended: Option<DateTime<Utc>>,
+}
+
+/// What the daemon wants of a tool's window. Helpers from before an update
+/// stay until their window closes, so this only ever gets more.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Errand {
+    /// Say what models there are to go on with.
+    List { id: uuid::Uuid },
+    /// Go on with these; what is left out stays.
+    Set {
+        id: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Another helper is there now: end.
+    Leave,
+}
+
+/// What a window runs on, said by itself or in answer to an `Errand`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RunsOn {
+    /// The errand's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<uuid::Uuid>,
+    /// What it goes on with from here, by the tool's own names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The turn it is at ends as it began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
+    /// The errand came to nothing, in the tool's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// To `List`: the models as the tool lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offers: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

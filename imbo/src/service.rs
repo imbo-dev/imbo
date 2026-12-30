@@ -1,9 +1,10 @@
 //! Keeping `imbo daemon` running: a launchd agent on macOS, a systemd user
 //! service on Linux, or a detached process when neither is available.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use anyhow::{Context, bail};
@@ -158,6 +159,61 @@ pub fn within(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
             )))
         }
     }
+}
+
+/// What `pick` finds in a line `cmd` prints, with `given`, which a pipe has
+/// to hold, on its stdin; all it said when that isn't there. It isn't waited
+/// for once it has answered: while a lot of files change on a Mac, Claude
+/// Code takes seconds to end.
+pub fn answered<T: Send + 'static>(
+    mut cmd: Command,
+    given: &[u8],
+    limit: Duration,
+    pick: impl Fn(&str) -> Option<T> + Send + 'static,
+) -> std::io::Result<Result<T, Output>> {
+    let (r, mut w) = std::io::pipe()?;
+    w.write_all(given)?;
+    drop(w);
+    let mut child = cmd
+        .stdin(r)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let mut out = BufReader::new(child.stdout.take().expect("piped"));
+    let mut err = child.stderr.take().expect("piped");
+    let err = std::thread::spawn(move || {
+        let mut said = vec![];
+        let _ = err.read_to_end(&mut said);
+        said
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stdout, mut line) = (vec![], vec![]);
+        while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Some(found) = pick(&String::from_utf8_lossy(&line)) {
+                let _ = tx.send(Ok(Ok(found)));
+                let since = Instant::now();
+                while since.elapsed() < limit && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            stdout.append(&mut line);
+        }
+        let all = child.wait().map(|status| Output {
+            status,
+            stdout,
+            stderr: err.join().unwrap_or_default(),
+        });
+        let _ = tx.send(all.map(Err));
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        crate::procs::kill(pid);
+        Err(std::io::ErrorKind::TimedOut.into())
+    })
 }
 
 #[cfg(unix)]
@@ -421,6 +477,27 @@ pub fn start_daemon(home: &Home) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_taken_before_the_program_ends() {
+        let ask = |script: &str, limit| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", script]);
+            let got = |line: &str| Some(line.strip_prefix("got ")?.trim().to_string());
+            answered(sh, b"hi\n", limit, got)
+        };
+        let (since, limit) = (Instant::now(), Duration::from_secs(5));
+        let answer = ask("echo so; read x; echo got $x; sleep 30", limit);
+        assert_eq!(answer.unwrap().unwrap(), "hi");
+        assert!(since.elapsed() < limit, "it was waited for");
+        let none = ask("echo so; echo no >&2; exit 3", limit);
+        let none = none.unwrap().unwrap_err();
+        assert_eq!(none.status.code(), Some(3));
+        assert_eq!((&*none.stdout, &*none.stderr), (&b"so\n"[..], &b"no\n"[..]));
+        let silent = ask("sleep 30", Duration::from_millis(300)).unwrap_err();
+        assert_eq!(silent.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn a_blocked_program_tells_what_blocked_it() {

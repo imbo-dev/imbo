@@ -119,7 +119,7 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Grok Build | An MCP server plus hooks |
 | Qwen Code | An MCP server |
 | Oh My Pi | An extension |
-| CodeBuddy Code | An MCP server plus hooks |
+| CodeBuddy Code | An MCP server, hooks and a plugin |
 | Command Code | A mod |
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |

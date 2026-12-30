@@ -37,6 +37,7 @@ class Windows {
 
 	connect() {
 		this.ws = new WebSocket(this.hub.url, [`cline-hub-auth.${this.hub.authToken}`]);
+		this.known = null;
 		this.ws.onerror = () => {};
 		this.ws.onclose = () => {
 			if (this.closed) return;
@@ -49,25 +50,37 @@ class Windows {
 		};
 		this.ws.onmessage = (e) => {
 			const { kind, envelope } = JSON.parse(e.data);
-			if (kind === "reply") this.asked.get(envelope.requestId)?.(envelope.payload?.session);
+			if (kind === "reply") this.asked.get(envelope.requestId)?.(envelope);
 			else if (/^session\.(created|attached|detached)$/.test(envelope?.event)) this.check().catch(() => {});
 		};
 	}
 
-	// Asks the hub now whether a window has the session open.
-	async check() {
+	ask(command, payload, within = 10_000) {
 		const requestId = String(++this.last);
-		const session = await new Promise((resolve, reject) => {
+		return new Promise((resolve, reject) => {
 			this.asked.set(requestId, resolve);
-			setTimeout(() => reject(new Error("Cline's hub doesn't answer")), 2000).unref?.();
+			setTimeout(() => reject(new Error("Cline's hub doesn't answer")), within).unref?.();
 			this.ws.send(
 				JSON.stringify({
 					kind: "command",
-					envelope: { version: "v1", command: "session.get", requestId, ...this.session },
+					envelope: { version: "v1", command, requestId, ...this.session, payload },
 				}),
 			);
 		}).finally(() => this.asked.delete(requestId));
-		const open = !!session?.participants?.length;
+	}
+
+	// The hub lists models only for those that have said who they are, which
+	// a connection does once.
+	async models(providerId) {
+		const me = { clientType: "imbo", displayName: "Imbo" };
+		await (this.known ??= this.ask("client.register", me).catch(() => {}));
+		return this.ask("providers.models.list", { providerId });
+	}
+
+	// Asks the hub now whether a window has the session open.
+	async check() {
+		const { payload } = await this.ask("session.get", undefined, 2000);
+		const open = !!payload?.session?.participants?.length;
 		if (open !== this.open) this.changed((this.open = open));
 		return open;
 	}
@@ -79,9 +92,21 @@ class Windows {
 	}
 }
 
+// How hard the session thinks, which Cline tells nobody but the hook below.
+// This file is loaded anew for each session.
+let effort;
+
 export default {
 	name: "imbo",
-	manifest: { capabilities: ["tools", "rules"] },
+	manifest: { capabilities: ["tools", "rules", "hooks"] },
+	hooks: {
+		// A turn goes on as it began, whatever has been picked since.
+		beforeModel({ snapshot, request }) {
+			if (snapshot?.iteration !== 1 || snapshot.parentAgentId) return;
+			const { thinking, reasoningEffort } = request?.options ?? {};
+			effort = reasoningEffort ?? { true: "medium", false: "none" }[thinking];
+		},
+	},
 	async setup(api, ctx) {
 		// The hub also loads plugins once with no session.
 		const sessionId = ctx.session?.sessionId;
@@ -103,7 +128,46 @@ export default {
 			if (!isOpen()) throw nobody;
 			return record(sessionId)?.metadata?.title?.split("\n")[0].slice(0, 200) ?? "";
 		};
-		const inbox = await openInbox("cline", deliver, title, () => record(sessionId)?.cwd);
+		const said = async (reply) => {
+			const { ok, payload, error } = await reply;
+			if (!ok) throw new Error(error.message);
+			return payload;
+		};
+		let offers;
+		const models = {
+			now: () => {
+				const { provider, model } = record(sessionId);
+				const id = `${provider}/${model}`;
+				// Its window holds the model itself and takes none from outside.
+				if (!windows) return { id, name: model, effort, fixed: "by_hand" };
+				// Nothing until it can be called by its name.
+				if (!offers) return void models.list().catch(() => {});
+				const m = offers.find((m) => m.id === id);
+				return { id, name: m?.name ?? model, effort: m?.efforts.length ? effort : undefined };
+			},
+			// Only what its own provider has: with another's model, the
+			// session would go on asking this one.
+			list: async () => {
+				const { provider } = record(sessionId);
+				const { models: all } = await said(windows.models(provider));
+				offers = all.map(({ id, name, supportsReasoning }) => ({
+					id: `${provider}/${id}`,
+					name: name ?? id,
+					efforts: supportsReasoning ? ["none", "low", "medium", "high", "xhigh"] : [],
+				}));
+				return offers;
+			},
+			set: async (id, to) => {
+				const { session } = await said(windows.ask("session.get"));
+				const updates = { modelId: id.slice(id.indexOf("/") + 1) };
+				if (to) Object.assign(updates, to === "none" ? { thinking: false } : { thinking: true, reasoningEffort: to });
+				else if (!offers.find((m) => m.id === id).efforts.length) updates.thinking = null;
+				await said(windows.ask("session.update_connection", { sessionId, updates }));
+				if (to) effort = to;
+				return session.status === "running";
+			},
+		};
+		const inbox = await openInbox("cline", deliver, title, () => record(sessionId)?.cwd, models);
 		const imbo = new ImboTools(IMBO, {
 			...ENV,
 			IMBO_CLINE_SESSION: sessionId,

@@ -12,7 +12,8 @@ use anyhow::Context;
 use base64::Engine;
 use futures::future::BoxFuture;
 use imbo_proto::api::{
-    Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView,
+    Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView, Model,
+    ModelOffer,
 };
 use imbo_proto::local::{LocalFile, LocalRequest, NoResume, ResumeCommand};
 use imbo_proto::socket;
@@ -22,6 +23,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
 use super::homes::{self, Homes, Row};
+use super::models::{NoModel, Pick, claude_name};
+use super::mods::{self, Mods, marketplace_name};
 use super::{
     Adapter, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch, NoDraft,
     Paste, PastedImage, Quiet, REFUSED, Registration, changed, clean_argv, command, complaint, env,
@@ -32,6 +35,7 @@ use crate::paths::{Home, exe, tilde, user_home};
 use crate::procs::alive;
 use crate::{render, ui};
 
+mod model;
 mod turn;
 
 /// 2.1.247 connects, but what is sent to its socket never shows up in the
@@ -42,6 +46,8 @@ pub static CLAUDE: Claude = Claude {
     sessions: Mutex::new(BTreeMap::new()),
     moved: Mutex::new(BTreeMap::new()),
     turns: Mutex::new(BTreeMap::new()),
+    mods: Mods::new(model::choices),
+    lists: model::Lists::new(),
 };
 
 /// Inserts that may fail in a row before a session falls back to the
@@ -57,6 +63,8 @@ pub struct Claude {
     /// keeps the ID it started with.
     moved: Mutex<BTreeMap<String, String>>,
     turns: Mutex<BTreeMap<String, turn::Turn>>,
+    mods: Mods,
+    lists: model::Lists,
 }
 
 /// What the session's tool process registered: its Claude Code process,
@@ -85,6 +93,14 @@ fn found(session_id: &str, pid: u32, dir: &Path) -> Found {
         title,
         online,
         folder: crate::procs::cwd(pid),
+    }
+}
+
+impl Claude {
+    /// The process and the config directory of an open session.
+    fn at(&self, session_id: &str) -> Option<(u32, PathBuf)> {
+        let map = self.sessions.lock().unwrap();
+        map.get(session_id).map(|s| (s.pid, s.dir.clone()))
     }
 }
 
@@ -366,12 +382,12 @@ impl Adapter for Claude {
         })
     }
 
-    fn launch(&self, folder: &Folder, _first: &str) -> Option<Launch> {
+    fn launch(&self, folder: &Folder, _first: &str, pick: Option<&Pick>) -> Option<Launch> {
         let claude = claude_bin()?.to_string_lossy().into_owned();
         let id = uuid::Uuid::new_v4().to_string();
-        let plugin = plugin_args();
+        let more = [plugin_args(), model::args(pick)].concat();
         let mut argv = vec![claude.as_str(), "--session-id", &id];
-        argv.extend(plugin.iter().map(String::as_str));
+        argv.extend(more.iter().map(String::as_str));
         let argv = if folder.config == default_dir() {
             clean_argv(&[], &["CLAUDE_CONFIG_DIR"], &argv)
         } else {
@@ -389,14 +405,15 @@ impl Adapter for Claude {
         &'a self,
         folder: &'a Folder,
         key: &'a str,
+        pick: Option<&'a Pick>,
     ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let (f, key) = (folder.clone(), key.to_string());
-            let text = tokio::task::spawn_blocking(move || {
-                background(&f.config, &f.path, &plugin_args(), &key)
-            })
-            .await
-            .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
+            let args = [plugin_args(), model::args(pick)].concat();
+            let text =
+                tokio::task::spawn_blocking(move || background(&f.config, &f.path, &args, &key))
+                    .await
+                    .map_err(|e| format!("Imbo couldn't open it: {e}"))??;
             let short =
                 opened(&text).ok_or("Claude Code opened it but didn't say which session it is.")?;
             Ok(Quiet {
@@ -427,6 +444,67 @@ impl Adapter for Claude {
 
     fn opens_quietly(&self) -> bool {
         true
+    }
+
+    /// Without the plugin's helper, the transcript says what it ran on last.
+    fn model(&self, session_id: &str) -> Option<Model> {
+        let (pid, dir) = self.at(session_id)?;
+        if self.mods.attended(pid) {
+            return self.mods.model(pid);
+        }
+        if model::settling() {
+            return None;
+        }
+        let file = read(&dir.join("sessions").join(format!("{pid}.json")))?;
+        let fixed = model::fixed(&file, model::installed())?;
+        let mut turns = self.turns.lock().unwrap();
+        let (id, effort) = turns.get_mut(session_id)?.answered()?.clone();
+        Some(Model {
+            name: claude_name(&id),
+            id: Some(id),
+            effort,
+            fixed: Some(fixed.into()),
+        })
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let (pid, _) = self.at(session_id).ok_or(NoModel("closed", None))?;
+            self.mods.models(pid).await
+        })
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(async move {
+            let (pid, _) = self.at(session_id).ok_or(NoModel("closed", None))?;
+            self.mods.set(pid, pick).await
+        })
+    }
+
+    fn picks(&self) -> bool {
+        true
+    }
+
+    fn models_for_new<'a>(
+        &'a self,
+        folder: Option<&'a Folder>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(model::of_new(&self.lists, folder))
+    }
+
+    fn mods(&self) -> Option<&Mods> {
+        Some(&self.mods)
+    }
+
+    fn hook<'a>(&'a self, event: &'a str, input: &'a Value) -> BoxFuture<'a, Option<String>> {
+        Box::pin(mods::hook(&model::OURS, event, input))
     }
 
     fn loads_itself(&self) -> bool {
@@ -943,6 +1021,9 @@ struct SessionFile {
     status_updated_at: Option<i64>,
     /// What started it: `cli`, `claude-desktop…`, `sdk-…`.
     entrypoint: Option<String>,
+    version: Option<String>,
+    /// In milliseconds.
+    started_at: Option<i64>,
     /// When its person last said something.
     prompted_at: Option<i64>,
     /// The background service's name for the session.
@@ -1641,21 +1722,8 @@ fn plugin_dir(home: &Home) -> PathBuf {
 
 /// Write a Claude Code plugin (MCP server + prompt hook) at `root`.
 pub fn write_plugin(home: &Home, root: &Path) -> anyhow::Result<()> {
+    mods::manifest(root)?;
     let exe = exe().to_string_lossy().into_owned();
-    std::fs::create_dir_all(root.join(".claude-plugin"))?;
-    std::fs::create_dir_all(root.join("hooks"))?;
-    let manifest = json!({
-        "name": "imbo",
-        "version": crate::VERSION,
-        "description": "Messages between agent sessions, across people and computers.",
-        "author": { "name": "Imbo" },
-        "homepage": "https://imbo.dev",
-        "license": "Apache-2.0"
-    });
-    std::fs::write(
-        root.join(".claude-plugin/plugin.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
     let server = json!({
         "command": exe,
         "args": ["mcp"],
@@ -1668,12 +1736,15 @@ pub fn write_plugin(home: &Home, root: &Path) -> anyhow::Result<()> {
             "UserPromptSubmit": [ { "hooks": [ hook_of(home, "prompt", 10) ] } ],
             // As long as its own prompt may stay open.
             "PermissionRequest": [ { "matcher": "*", "hooks": [ hook_of(home, "ask", 86400) ] } ]
-        }
+        },
+        "modules": ["./register.ts"]
     });
     std::fs::write(
         root.join("hooks/hooks.json"),
         serde_json::to_string_pretty(&hooks)?,
     )?;
+    let module = mods::module(home, imbo_proto::TOOL_CLAUDE);
+    std::fs::write(root.join("hooks/register.ts"), module)?;
     Ok(())
 }
 
@@ -1692,40 +1763,9 @@ fn hook_of(home: &Home, event: &str, timeout: u32) -> Value {
     json!({ "type": "command", "command": exe(), "args": args, "timeout": timeout })
 }
 
-/// The local marketplace `imbo setup` registers with Claude Code.
-fn write_marketplace(home: &Home) -> anyhow::Result<PathBuf> {
-    let dir = plugin_dir(home);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join(".claude-plugin"))?;
-    let market = json!({
-        "name": marketplace_name(home),
-        "owner": { "name": "Imbo" },
-        "plugins": [ {
-            "name": "imbo",
-            "source": "./plugin",
-            "description": "Messages between agent sessions, across people and computers.",
-            "version": crate::VERSION
-        } ]
-    });
-    std::fs::write(
-        dir.join(".claude-plugin/marketplace.json"),
-        serde_json::to_string_pretty(&market)?,
-    )?;
-    write_plugin(home, &dir.join("plugin"))?;
-    Ok(dir)
-}
-
-fn marketplace_name(home: &Home) -> String {
-    if home.is_primary() {
-        "imbo".into()
-    } else {
-        home.label().replace("dev.imbo.daemon.", "imbo-")
-    }
-}
-
-/// Add the plugin in the config directory `dir`.
 fn add_plugin(home: &Home, claude: &Path, dir: &Path) -> Result<(), String> {
-    let from = write_marketplace(home).map_err(|e| e.to_string())?;
+    let from = plugin_dir(home);
+    mods::marketplace(home, &from, |root| write_plugin(home, root)).map_err(|e| e.to_string())?;
     let market = marketplace_name(home);
     let run = |args: &[&str]| run_in(claude, args, |cmd| in_dir(cmd, dir));
     let _ = run(&["plugin", "marketplace", "remove", &market]);
@@ -2196,6 +2236,8 @@ mod tests {
             sessions: Mutex::default(),
             moved: Mutex::default(),
             turns: Mutex::default(),
+            mods: Mods::new(model::choices),
+            lists: model::Lists::new(),
         };
         let kept = Session {
             pid,

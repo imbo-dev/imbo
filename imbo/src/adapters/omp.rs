@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Step};
+use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Model, ModelOffer, Step};
 use imbo_proto::local::{At, LocalFile};
 use serde_json::{Map, Value};
 
+use super::models::{NoModel, Pick};
 use super::pi::version_of;
 use super::sockets::{Sockets, extension};
 use super::told::Told;
@@ -149,6 +150,25 @@ impl Adapter for Omp {
 
     fn note<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(self.sessions.note(session_id, text))
+    }
+
+    fn model(&self, session_id: &str) -> Option<Model> {
+        self.sessions.model(session_id)
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(self.sessions.models(session_id))
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(self.sessions.set_model(session_id, pick))
     }
 
     fn paste(&self) -> Paste {

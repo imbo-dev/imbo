@@ -326,7 +326,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     }
     let opens = spawn::Opens::new(d, a.id(), &folder.path);
     d.jobs.lock().unwrap().unnamed.insert(o.job_id, opens);
-    let launched = spawn::quiet(d, a, &folder).await;
+    let launched = spawn::quiet(d, a, &folder, None).await;
     let (q, opening) = {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.unnamed.remove(&o.job_id);

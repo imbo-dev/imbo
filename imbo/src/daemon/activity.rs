@@ -24,6 +24,7 @@ pub async fn watch(d: D) {
         if !d.link.lock().unwrap().connected {
             continue;
         }
+        super::models::tell(&d);
         let told = d.sessions.lock().unwrap().told();
         let (mut now, mut waits) = (vec![], HashSet::new());
         for key in told {

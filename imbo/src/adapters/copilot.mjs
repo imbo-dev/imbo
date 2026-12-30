@@ -66,6 +66,48 @@ const title = async () => {
 	return (name ?? "").trim().split("\n")[0].slice(0, 200);
 };
 
+// What the session goes on with, and what it could. The Copilot in VS Code
+// runs this too, where it isn't known to work: nothing is said there.
+let client;
+let next;
+let offers = [];
+
+const look = async () => {
+	next = await session.rpc.model.getCurrent();
+};
+
+const efforts = (m) => m?.capabilities.supports?.reasoning_effort ?? [];
+
+const models = {
+	now: () => {
+		if (client !== "github/cli" || !next?.modelId) return;
+		const m = offers.find((m) => m.id === next.modelId);
+		return { id: next.modelId, name: m?.name, effort: efforts(m).length > 1 ? next.reasoningEffort : undefined };
+	},
+	list: async () => {
+		offers = (await session.rpc.model.list()).list;
+		return offers.map((m) => ({
+			id: m.id,
+			name: m.name,
+			group: m.provider?.label ?? /^(.+?)\//.exec(m.id)?.[1],
+			efforts: efforts(m),
+		}));
+	},
+	// While a turn runs, another model waits for its end; another effort of
+	// the same one doesn't.
+	set: async (id, effort) => {
+		const { deferred } = await session.rpc.model.switchTo({
+			modelId: id,
+			reasoningEffort: effort,
+			requireAvailable: true,
+			deferIfModelChangeQueued: true,
+		});
+		if (deferred) next = { modelId: id, reasoningEffort: effort };
+		else await look();
+		return deferred;
+	},
+};
+
 // By request, what ends the card of each prompt that is still open.
 const asked = new Map();
 
@@ -119,6 +161,7 @@ const follow = () => {
 		// A sub-agent's turns and steps are events of this session too, and may
 		// go on after its own turn is over.
 		if (agentId) return;
+		if (type === "session.model_change" || type === "session.idle") look().catch(() => {});
 		if (type === "assistant.turn_start") at.busy(true);
 		else if (type === "session.idle" || type === "abort") at.busy(false);
 		else if (type === "tool.execution_start") {
@@ -136,7 +179,13 @@ const follow = () => {
 // it waits until the session is opened again.
 if (session.capabilities.ui?.elicitation) {
 	follow();
-	inbox = await openInbox("copilot", deliver, title);
+	inbox = await openInbox("copilot", deliver, title, undefined, models);
+	const known = async () => {
+		client = (await session.rpc.metadata.snapshot()).clientName;
+		await look();
+		await models.list();
+	};
+	known().catch(() => {});
 }
 const mine = new ImboTools(IMBO, {
 	...ENV,

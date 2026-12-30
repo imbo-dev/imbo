@@ -32,6 +32,8 @@ pub struct AppState {
     pub stats: Mutex<Option<(Instant, i64)>>,
     /// What open sessions are at (FLOW-ACTIVITY).
     pub activities: crate::activity::Activities,
+    /// What open sessions run on (FLOW-MODEL).
+    pub models: crate::models::Models,
     /// Closed sessions being opened on their computers (FLOW-WAKE).
     pub wakes: crate::wake::Wakes,
     /// New sessions being opened on their computers (FLOW-SPAWN).
@@ -66,6 +68,7 @@ impl AppState {
             push_locks: Mutex::new(HashMap::new()),
             stats: Mutex::new(None),
             activities: Default::default(),
+            models: Default::default(),
             wakes: Default::default(),
             spawns: Default::default(),
             calls: Default::default(),

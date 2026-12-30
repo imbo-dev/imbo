@@ -130,6 +130,35 @@ export default function (pi: any) {
 		return "";
 	};
 
+	// What omp's own picker offers for a model: off where it can stop thinking.
+	const efforts = ({ reasoning, thinking }: any): string[] => {
+		const levels = (reasoning && thinking?.efforts) || [];
+		const stops = levels.length && (!thinking.requiresEffort || thinking.suppressWhenOff);
+		return stops ? ["off", ...levels] : [...levels];
+	};
+	const known = (m: any) => ({ id: `${m.provider}/${m.id}`, name: m.name });
+	const models = (ctx: any) => {
+		const available = (): any[] => ctx.modelRegistry.getAvailable();
+		return {
+			now: () => {
+				const m = ctx.model;
+				return m && { ...known(m), effort: efforts(m).length > 1 ? pi.getThinkingLevel() : undefined };
+			},
+			list: async () => {
+				// omp puts its own copy here only for a bare literal; with a cast
+				// inside the brackets, Bun would download one.
+				const { providerDisplayName } = (await import("@oh-my-pi/pi-catalog/compat/auth").catch(() => ({}))) as any;
+				const group = (m: any) => providerDisplayName?.(m.provider) ?? m.provider;
+				return available().map((m) => ({ ...known(m), group: group(m), efforts: efforts(m), effort: m.thinking?.defaultLevel }));
+			},
+			set: async (id: string, effort?: string) => {
+				const m = available().find((m) => known(m).id === id);
+				if (!m || !(await pi.setModel(m))) throw new Error(`omp has no key for ${id}`);
+				if (effort) pi.setThinkingLevel(effort);
+			},
+		};
+	};
+
 	const open = async (_event: any, ctx: any) => {
 		const id = ctx.sessionManager.getSessionId();
 		// A subagent has its own session, but the main one talks to people.
@@ -141,7 +170,7 @@ export default function (pi: any) {
 		// `omp -p` ends with its answer: a message put in then would be lost,
 		// so it waits until the session is opened again.
 		if (ctx.mode !== "print" && ctx.mode !== "json") {
-			inbox = await openInbox("omp", (text: string) => deliver(ctx, text), () => title(ctx));
+			inbox = await openInbox("omp", (text: string) => deliver(ctx, text), () => title(ctx), undefined, models(ctx));
 			at = tellOwner(ENV.IMBO_HOST, id);
 			// omp may load extensions after the first turn began.
 			if (!ctx.isIdle()) work(ctx);

@@ -50,6 +50,12 @@ CLAUDE = r'''#!/usr/bin/env python3
 import glob, json, os, signal, socket, subprocess, sys, threading, time, uuid
 home, args, cwd = os.environ["HOME"], sys.argv[1:], os.path.realpath(os.getcwd())
 sessions = f"{home}/.claude/sessions"
+MODELS = [{"value": value, "resolvedModel": id, "displayName": name, "description": about, "supportedEffortLevels": efforts} for value, id, name, about, efforts in (
+    ("default", "claude-opus-5-6", "Default", "Opus 5.6", ["low", "medium", "high", "xhigh", "max"]),
+    ("opus", "claude-opus-5-6", "Opus", "Opus 5.6", ["low", "medium", "high", "xhigh", "max"]),
+    ("fable", "claude-fable-5-2", "Fable", "Fable 5.2 · Draws from usage credits", ["low", "medium", "high", "xhigh", "max"]),
+    ("sonnet", "claude-sonnet-5-6", "Sonnet", "Sonnet 5.6", ["low", "medium", "high"]),
+    ("haiku", "claude-haiku-4-5-20251001", "Haiku", "Haiku 4.5", []))]
 
 
 def tell(**req):
@@ -59,7 +65,13 @@ def tell(**req):
     return s.makefile().readline()
 
 
-if args[0] == "--bg":
+if "-p" in args:
+    if os.path.exists(f"{home}/mute"):
+        time.sleep(60)
+    q = json.loads(sys.stdin.readline())
+    models = MODELS if q["request"]["subtype"] == "list_models" else None
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": q["request_id"], "response": {"models": models}}}))
+elif args[0] == "--bg":
     known = json.load(open(f"{home}/.claude.json"))["projects"]
     if not any(v.get("hasTrustDialogAccepted") and (cwd + "/").startswith(f + "/") for f, v in known.items()):
         sys.exit("Workspace not trusted. Run claude there first.")
@@ -68,7 +80,7 @@ if args[0] == "--bg":
     id = str(uuid.uuid4())
     if not os.path.exists("silent"):
         there = len(glob.glob(f"{sessions}/*.json"))
-        subprocess.Popen([sys.executable, __file__, "--session", id], start_new_session=True,
+        subprocess.Popen([sys.executable, __file__, "--session", id, *args[1:]], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         while os.path.exists("late") and len(glob.glob(f"{sessions}/*.json")) == there:
             time.sleep(0.05)
@@ -106,6 +118,34 @@ elif args[0] in ("--session", "--session-id"):
                 if v["type"] == "user":
                     open(f"{home}/heard", "a").write(json.dumps({"id": id, "text": v["message"]["content"]}) + "\n")
     threading.Thread(target=hear, daemon=True).start()
+    with_what = dict(zip(args[2::2], args[3::2]))
+    on = {"model": with_what.get("--model", "claude-opus-5-6"), "effort": with_what.get("--effort", "high")}
+
+    def attend():
+        """Imbo's plugin in the window, with its helper."""
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(os.environ["IMBO_HOME"] + "/daemon.sock")
+        s.sendall(json.dumps({"op": "attend", "tool": "claude-code", "pid": me}).encode() + b"\n")
+        for q in map(json.loads, s.makefile()):
+            if q["op"] == "leave":
+                return
+            if q["op"] == "list":
+                says = {"offers": MODELS}
+            else:
+                on.update({k: q[k] for k in on if q.get(k)})
+                m = next(m for m in MODELS if on["model"] in (m["value"], m["resolvedModel"]))
+                on["model"] = m["resolvedModel"]
+                says = on if m["supportedEffortLevels"] else {"model": on["model"]}
+            s.sendall(json.dumps({"id": q["id"], **says}).encode() + b"\n")
+
+    def attends():
+        while True:
+            try:
+                attend()
+            except OSError:
+                pass
+            time.sleep(1)
+    threading.Thread(target=attends, daemon=True).start()
     while True:
         tell(op="register", tool="claude-code", session_id=id, pid=me, config_dir=None, messaging_socket=path, messaging_token="t")
         time.sleep(15)
@@ -347,7 +387,7 @@ def case_folders():
     ok("工具会话里打不开开关", (r := A.inside(op="allow_phone", on=True))["ok"] is False and not status()["phone"], r)
     switch(True, app)
     d = computer(app)
-    ok("打开以后，设备那一条里有能开的工具，没有文件夹", d["spawn"][0] == {"tool": "claude-code", "name": "Claude Code"}, d["spawn"])
+    ok("打开以后，设备那一条里有能开的工具，没有文件夹", d["spawn"][0] == {"tool": "claude-code", "name": "Claude Code", "models": True}, d["spawn"])
 
     s, f, b = look(app)
     ok("先列个人文件夹：没有隐藏的、资源库和应用程序包", s == 200 and b["at"] == "~"
@@ -453,6 +493,61 @@ def case_open():
     r1 = done(app, one)
     ok("同一个文件夹里同时开两个：后开的先好，两句话各进各的", early == "starting" and [how(r1), how(r2)] == [("started", None)] * 2
        and [[m["body"] for m in said(app, i)] for i in (one, two)] == [["先开的"], ["后开的"]], (early, r1, r2))
+
+
+def case_model():
+    """A new session on the model its owner picked (FLOW-MODEL)."""
+    app = begin()
+    os.makedirs(f"{H}/.claude", exist_ok=True)
+    open(f"{H}/.claude/settings.json", "w").write(json.dumps({"model": "opus", "modelSettings": {"claude-sonnet-5-6": {"effortLevel": "low"}}}))
+    at = f"/v1/devices/{computer(app)['id']}/models"
+
+    def models(token=app, **what):
+        s, b, _ = call("POST", at, {"tool": "claude-code", "folder": "~/code/shop", **what}, bearer=token)
+        return s, b
+    s, b = models()
+    ok("开之前看得到有哪些模型", s == 200 and [m["name"] for m in b["models"]] == ["Opus 5.6", "Fable 5.2", "Sonnet 5.6", "Haiku 4.5"] and "now" not in b, b)
+    of = {m["name"].split()[0]: m for m in b["models"]}
+    ok("档位、额外付费、在电脑上设过的档位都带着", (of["Opus"].get("effort"), of["Fable"].get("note"), of["Sonnet"].get("effort"), of["Haiku"].get("efforts")) == (None, "credits", "low", None), b["models"])
+    bob = P.app_token("bob@imbo.test")
+    ok("联系人和电脑上的程序都要不到", (models(bob)[0], models(P.computer_token(HOME))[0]) == (404, 403), "")
+    ok("没连上的工具，说没有", models(tool="codex")[0] in (400, 404, 503), models(tool="codex"))
+
+    def opened(words, **pick):
+        s, v = opens(app, words, folder="~/code/shop", **pick)
+        return (s, v) if s != 202 else done(app, v["id"])
+
+    def shows(id):
+        return until(lambda: agent(app, id).get("model"), 5)
+    v = opened("带着模型和档位", model=of["Sonnet"]["id"], effort="high")
+    ok("两样都选：开起来就在上面", how(v) == ("started", None) and shows(v["id"]) == {"id": "claude-sonnet-5-6", "name": "Sonnet 5.6", "effort": "high"}, (v, shows(v["id"])))
+    s, b, _ = call("POST", f"/v1/agents/{v['id']}/model", {"model": of["Fable"]["id"]}, bearer=app)
+    ok("开好以后照样能换", s == 200 and b["done"] and b["now"] == {"id": "claude-fable-5-2", "name": "Fable 5.2", "effort": "high"}, b)
+    v = opened("只选模型", model=of["Sonnet"]["id"])
+    ok("只选模型：思考强度是在电脑上给它设过的", how(v) == ("started", None) and shows(v["id"]) == {"id": "claude-sonnet-5-6", "name": "Sonnet 5.6", "effort": "low"}, (v, shows(v["id"])))
+    v = opened("只选不分档的", model=of["Haiku"]["id"])
+    ok("只选不分档的模型：没有思考强度", how(v) == ("started", None) and shows(v["id"]) == {"id": "claude-haiku-4-5-20251001", "name": "Haiku 4.5"}, (v, shows(v["id"])))
+    v = opened("都不选")
+    ok("都不选：跟工具自己的设置", how(v) == ("started", None) and (shows(v["id"]) or {}).get("name") == "Opus 5.6", (v, shows(v["id"])))
+    n = len(agents(app))
+    for what, pick in (("没有的模型", {"model": "claude-opus-4"}), ("那个模型没有的档位", {"model": of["Sonnet"]["id"], "effort": "max"})):
+        ok(f"{what}：说开不了，没有开出别的来", how(v := opened("不该开", **pick)) == ("failed", "model"), v)
+    ok("会话没有多出来", len(agents(app)) == n, len(agents(app)))
+    for pick in ({"model": "--yolo"}, {"effort": "high"}, {"model": "x" * 201}):
+        ok(f"不成样子的不收：{str(pick)[:24]}", opens(app, folder="~/code/shop", **pick)[0] == 400, opens(app, folder="~/code/shop", **pick))
+
+    open(f"{H}/mute", "w").close()
+    restart()
+    got = []
+    listing = threading.Thread(target=lambda: got.append(models()))
+    listing.start()
+    s, v = opens(app, folder="~/code/shop", model=of["Sonnet"]["id"])
+    v = done(app, v["id"], 30)
+    ok("挑好以后工具不应声了：没开成，不说成没有这个模型", how(v) == ("failed", "other") and v["detail"] == "The tool didn't answer.", v)
+    listing.join()
+    ok("这时要清单，说的也是没应答", got[0][0] == 503 and got[0][1].get("reason") == "silent", got[0])
+    ok("会话还是没有多出来", len(agents(app)) == n, len(agents(app)))
+    os.remove(f"{H}/mute")
 
 
 def case_unsent():

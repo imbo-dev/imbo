@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{MessageView, Model, ModelOffer};
 use imbo_proto::local::LocalFile;
 use serde_json::{Map, Value};
 
+use super::models::{NoModel, Pick};
 use super::sockets::{Sockets, extension};
 use super::{
     Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, env, on_path,
@@ -114,6 +115,25 @@ impl Adapter for Cline {
 
     fn note<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(self.sessions.note(session_id, text))
+    }
+
+    fn model(&self, session_id: &str) -> Option<Model> {
+        self.sessions.model(session_id)
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(self.sessions.models(session_id))
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(self.sessions.set_model(session_id, pick))
     }
 
     fn paste(&self) -> Paste {

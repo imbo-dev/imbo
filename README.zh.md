@@ -104,7 +104,7 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Grok Build | MCP 服务加钩子 |
 | Qwen Code | MCP 服务 |
 | Oh My Pi | 扩展 |
-| CodeBuddy Code | MCP 服务加钩子 |
+| CodeBuddy Code | MCP 服务、钩子加插件 |
 | Command Code | mod |
 | Codewhale | MCP 服务加它的控制接口 |
 | Cline CLI | 插件 |
