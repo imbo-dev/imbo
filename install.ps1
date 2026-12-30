@@ -46,6 +46,7 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
   }
 
   $tmp = Join-Path ([IO.Path]::GetTempPath()) "imbo-install.$([guid]::NewGuid().ToString('N'))"
+  $new = Join-Path $bin ".imbo-update-$([guid]::NewGuid().ToString('N')).new"
   try {
     Write-Host 'imbo ' -NoNewline; Dim 'installer'
     Write-Host 'Windows preview: not tried yet on Windows 10.'
@@ -73,9 +74,32 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
     }
     Ok 'checksum ok'
 
-    & $tar -xzf "$tmp\$pkg" -C $tmp
+    # Tried before they replace ones that work, and next to them: the folder for
+    # temporary files may let nothing run.
+    $null = New-Item -ItemType Directory -Force "$new\alone"
+    & $tar -xzf "$tmp\$pkg" -C $new
     if ($LASTEXITCODE -ne 0) { throw 'the package could not be unpacked' }
-    $null = New-Item -ItemType Directory -Force $bin
+    # With no imbo.exe next to it, this one ends at once.
+    Move-Item -LiteralPath "$new\imbo-background.exe" "$new\alone"
+    # Smart App Control and some antivirus programs let no program run that
+    # they don't know, and look at each by itself. Smart App Control says 4551,
+    # or one of the others when it asked how well known the program is.
+    try {
+      $program = 'imbo.exe'
+      $version = & "$new\$program" --version
+      $code = $LASTEXITCODE
+      $program = 'imbo-background.exe'
+      & "$new\alone\$program" | Out-Null
+    } catch {
+      $why = $_.Exception
+      while ($why -and $why -isnot [ComponentModel.Win32Exception]) { $why = $why.InnerException }
+      if ($why -and $why.NativeErrorCode -in 4551, 4556, 4557, 4558, 4559, 4580, 4581) {
+        throw "Smart App Control in Windows blocked $program. Downloading it again won't help."
+      }
+      throw "Windows didn't let $program run: $_"
+    }
+    if ($code -ne 0) { throw "imbo.exe doesn't run on this computer (exit code $code)" }
+    Move-Item -LiteralPath "$new\alone\imbo-background.exe" $new
     foreach ($program in 'imbo-background.exe', 'imbo.exe') {
       $target = Join-Path $bin $program
       # A program that runs can't be replaced, but it can be renamed. Imbo
@@ -83,20 +107,9 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
       if (Test-Path -LiteralPath $target) {
         Rename-Item -LiteralPath $target ".imbo-update-$([guid]::NewGuid().ToString('N')).old"
       }
-      Move-Item -LiteralPath "$tmp\$program" $target
+      Move-Item -LiteralPath "$new\$program" $target
     }
     $imbo = Join-Path $bin 'imbo.exe'
-    # Smart App Control and some antivirus programs let no program run that
-    # they don't know. Smart App Control says 4551, or one of the others when it
-    # asked how well known the program is.
-    try { $version = & $imbo --version } catch {
-      $why = $_.Exception
-      while ($why -and $why -isnot [ComponentModel.Win32Exception]) { $why = $why.InnerException }
-      if ($why -and $why.NativeErrorCode -in 4551, 4556, 4557, 4558, 4559, 4580, 4581) {
-        throw "Smart App Control in Windows blocked imbo.exe. Downloading it again won't help."
-      }
-      throw "Windows didn't let $imbo run: $_"
-    }
     Ok "installed $imbo ($version)"
 
     # Read and written as it is: other entries may name variables.
@@ -115,7 +128,7 @@ $setup = if ($args) { $args } else { @($env:IMBO_SETUP_ARGS -split ' ' | Where-O
     Write-Host ([char]0x2717) -ForegroundColor Red -NoNewline; Write-Host " $_"
     return
   } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $tmp, $new -ErrorAction SilentlyContinue
   }
 
   Write-Host ''

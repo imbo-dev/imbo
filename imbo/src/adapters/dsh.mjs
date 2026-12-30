@@ -179,8 +179,50 @@ export async function apply(ctx) {
 		return agent;
 	};
 
+	// What its sessions can go on with: what dsh's own page offers.
+	let offers;
+	const list = async () => {
+		const llm = ctx.get("llm");
+		const of = async (provider) => {
+			const all = await llm.listModels(provider.id);
+			return Promise.all(all.map(async (model) => {
+				const { reasoning } = await llm.resolveModelInfo(provider.id, model.id);
+				return {
+					id: `${provider.id}/${model.id}`,
+					name: model.name,
+					group: provider.name,
+					efforts: reasoning?.efforts.map((e) => e.id) ?? [],
+					effort: reasoning?.defaultEffort,
+					route: { provider: provider.id, model: model.id },
+				};
+			}));
+		};
+		// One that can't be reached takes none of the others away.
+		offers = (await Promise.all(llm.listProviders().map((p) => of(p).catch(() => [])))).flat();
+		return offers;
+	};
+
+	const now = (agent) => {
+		let at;
+		try {
+			at = agent.model.current();
+		} catch {
+			// Not there in an older dsh, which takes messages all the same.
+		}
+		if (!at) return null;
+		// Nothing until it can be called by its name.
+		if (!offers) {
+			list().catch(() => {});
+			return null;
+		}
+		const id = `${at.provider}/${at.model}`;
+		const m = offers.find((m) => m.id === id);
+		return { id, name: m?.name, effort: m?.efforts.length > 1 ? (at.reasoningEffort ?? m.effort) : undefined };
+	};
+
 	// One request per connection, one JSON line each way: `deliver` puts a
-	// message into a session, `info` lists the sessions this dsh has open.
+	// message into a session, `info` lists the sessions this dsh has open and
+	// what they run on, `models` and `set_model` are for one of them.
 	const answer = async (line) => {
 		const req = JSON.parse(line);
 		if (req.token !== token) throw new Error("wrong token");
@@ -193,7 +235,18 @@ export async function apply(ctx) {
 			opened(req.session).steer(createUserMessage({ content: [{ type: "text", text: req.text }], source: { kind: "user" } }));
 			return { ok: true };
 		}
-		if (req.op === "info") return { ok: true, sessions: ctx.agents.list().filter(ours).map((a) => a.id) };
+		if (req.op === "info") {
+			const all = ctx.agents.list().filter(ours);
+			return { ok: true, sessions: all.map((a) => a.id), models: Object.fromEntries(all.map((a) => [a.id, now(a)])) };
+		}
+		if (req.op === "models") return { ok: true, models: await list(), now: now(opened(req.session)) };
+		if (req.op === "set_model") {
+			const agent = opened(req.session);
+			const { route } = offers.find((m) => m.id === req.model);
+			// For this session alone; its page would keep it for new ones too.
+			agent.model.select({ ...route, ...(req.effort && { reasoningEffort: req.effort }) });
+			return { ok: true, later: false, now: now(agent) };
+		}
 		throw new Error("unknown request");
 	};
 	const server = createServer((conn) => {

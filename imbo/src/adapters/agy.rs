@@ -19,16 +19,17 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{MessageView, ModelOffer};
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use imbo_proto::text::percent_decode;
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
+use super::models::{NoModel, Pick};
 use super::{
     Adapter, Change, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
     clean_argv, drop_empty, edit_json, env, hook_command, in_a_window, no_record, object, on_path,
-    open_elsewhere, open_ro, read_json, remembered_all, run, server_env, write_json,
+    open_elsewhere, open_ro, read_json, remembered_all, run, run_within, server_env, write_json,
 };
 use crate::paths::{Home, exe, tilde, user_home};
 use crate::render;
@@ -57,6 +58,8 @@ const MAX_ASKS: u64 = 3;
 const INJECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The setting that lists the folders `agy` doesn't ask about.
 const TRUSTED: &str = "trustedWorkspaces";
+/// `agy` gets its models from Google.
+const LIST_WITHIN: Duration = Duration::from_secs(15);
 /// The oldest version with `--no-server`, which `launch` needs.
 const OPENS_SINCE: [u32; 3] = [1, 6, 0];
 
@@ -297,12 +300,33 @@ impl Adapter for Agy {
     /// The first message goes in with the command: before one, there is no
     /// conversation and nothing here can reach the session. `agy` holds it
     /// back until its user is signed in and the folder trusted.
-    fn launch(&self, _folder: &Folder, first: &str) -> Option<Launch> {
+    fn launch(&self, _folder: &Folder, first: &str, pick: Option<&Pick>) -> Option<Launch> {
         let agy = crate::paths::which("agy")?;
         Some(Launch {
-            argv: opening(&agy.to_string_lossy(), first),
+            argv: opening(&agy.to_string_lossy(), first, pick),
             session_id: None,
             said: true,
+        })
+    }
+
+    /// Only for new sessions: one that is open tells nobody its model, and
+    /// takes another only from its own window.
+    fn picks(&self) -> bool {
+        true
+    }
+
+    fn models_for_new<'a>(
+        &'a self,
+        _folder: Option<&'a Folder>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async {
+            let list = || {
+                let agy = crate::paths::which("agy").ok_or("Antigravity CLI isn't on PATH.")?;
+                run_within(&agy, &["models"], LIST_WITHIN, |_| ())
+            };
+            let said = tokio::task::spawn_blocking(list).await;
+            let said = said.map_err(|e| NoModel::other(e.to_string()))?;
+            Ok(offered(&said.map_err(NoModel::other)?))
         })
     }
 
@@ -736,9 +760,54 @@ fn locked_session(files: &[PathBuf], presence: &Path) -> Option<String> {
 /// The command that opens a session with `first`. Whatever its user set,
 /// not on the shared server: that holds many, and which one a window shows
 /// couldn't be told.
-fn opening(agy: &str, first: &str) -> Vec<String> {
+fn opening(agy: &str, first: &str, pick: Option<&Pick>) -> Vec<String> {
+    let model = pick.map(|p| match &p.effort {
+        Some(e) => format!("--model={}-{e}", p.model.id),
+        None => format!("--model={}", p.model.id),
+    });
     let first = format!("--prompt-interactive={first}");
-    clean_argv(&[], &[], &[agy, "--no-server", &first])
+    let mut argv = vec![agy, "--no-server"];
+    argv.extend(model.as_deref());
+    argv.push(&first);
+    clean_argv(&[], &[], &argv)
+}
+
+/// What `agy models` lists, an ID, a tab and a name a line. How hard a model
+/// thinks is at the end of both, as in `gemini-4-neon-high` and `Gemini Neon
+/// (High)`: lines that differ in nothing else are one model.
+fn offered(said: &str) -> Vec<ModelOffer> {
+    let apart = |(id, name): (&str, &str)| {
+        let (name, effort) = name.strip_suffix(')')?.rsplit_once(" (")?;
+        let effort = effort.to_lowercase().replace(' ', "-");
+        let id = id.strip_suffix(&effort)?.strip_suffix('-')?;
+        Some((id.to_string(), name.to_string(), effort))
+    };
+    let lines: Vec<_> = said.lines().filter_map(|l| l.split_once('\t')).collect();
+    let one_model = |id: &str| {
+        let of_it = lines.iter().filter_map(|l| apart(*l)).filter(|a| a.0 == id);
+        of_it.count() > 1 && lines.iter().all(|l| l.0 != id)
+    };
+    let mut out: Vec<ModelOffer> = vec![];
+    for line in &lines {
+        let (id, name, effort) = match apart(*line).filter(|a| one_model(&a.0)) {
+            Some((id, name, effort)) => (id, name, Some(effort)),
+            None => (line.0.into(), line.1.into(), None),
+        };
+        let at = out.iter().position(|m| m.id == id).unwrap_or(out.len());
+        if at == out.len() {
+            out.push(ModelOffer {
+                id,
+                name,
+                ..Default::default()
+            });
+        }
+        // `agy` takes whole IDs only, so one without a pick needs a default:
+        // the first listed, except where the list just goes from the least up.
+        let m = &mut out[at];
+        m.effort = m.effort.take().or(effort.clone().filter(|e| e != "low"));
+        m.efforts.extend(effort);
+    }
+    out
 }
 
 /// The conversation `pid` has open, when it is the only one.
@@ -1341,6 +1410,8 @@ fn note() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::models::{settle, tidy};
+    use imbo_proto::api::ModelPick;
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
@@ -1428,6 +1499,7 @@ mod tests {
         let argv = opening(
             "/bin/agy",
             "[from alice]\n-p --print\n\n---\n[Imbo message]",
+            None,
         );
         let unset = ["-u", "ANTIGRAVITY_CONVERSATION_ID"].map(String::from);
         assert!(argv.windows(2).any(|w| w == unset));
@@ -1441,6 +1513,59 @@ mod tests {
         );
         // The hooks leave runs with `-p` alone.
         assert!(!print_mode(agy));
+    }
+
+    #[test]
+    fn models_that_differ_in_how_hard_they_think_are_one() {
+        let said = "Fetching available models...\n\
+            gemini-4-neon-high\tGemini Neon (High)\n\
+            gemini-4-neon-xhigh\tGemini Neon (XHigh)\n\
+            gemini-4-neon-medium\tGemini Neon (Medium)\n\
+            gemini-4-neon-low\tGemini Neon (Low)\n\
+            gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+            gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+            claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+            claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+            claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+            gpt-oss-240b-high\tGPT-OSS 240B (High)\n\
+            new\tNew one (2027) (Extra High)\n";
+        let list = tidy(offered(said));
+        let one = |m: &ModelOffer| {
+            let efforts = m.efforts.join(" ");
+            let effort = m.effort.as_deref().unwrap_or("-");
+            format!("{} | {} | {efforts} | {effort}", m.id, m.name)
+        };
+        assert_eq!(
+            list.iter().map(one).collect::<Vec<_>>(),
+            [
+                "gemini-4-neon | Gemini Neon | low medium high xhigh | high",
+                "gemini-pro-orchestrator-neon | Orchestrator (Neon) |  | -",
+                "gemini-pro-orchestrator | Orchestrator (Carbon) |  | -",
+                "claude-opus-5-5 | Claude Opus 5.5 | low medium high | medium",
+                "gpt-oss-240b-high | GPT-OSS 240B (High) |  | -",
+                "new | New one (2027) (Extra High) |  | -",
+            ]
+        );
+        // Each opens by the ID it was listed with.
+        let opens = |id: &str, effort: Option<&str>| {
+            let want = ModelPick {
+                model: Some(id.into()),
+                effort: effort.map(String::from),
+            };
+            let pick = settle(&list, None, &want).unwrap();
+            let argv = opening("/bin/agy", "hi", Some(&pick));
+            assert_eq!(argv[argv.len() - 1], "--prompt-interactive=hi");
+            argv[argv.len() - 2].clone()
+        };
+        assert_eq!(opens("gemini-4-neon", None), "--model=gemini-4-neon-high");
+        assert_eq!(
+            opens("claude-opus-5-5", Some("low")),
+            "--model=claude-opus-5-5-low"
+        );
+        assert_eq!(
+            opens("gemini-pro-orchestrator", None),
+            "--model=gemini-pro-orchestrator"
+        );
     }
 
     #[cfg(unix)]

@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::sessions::{Key, Sessions};
 use super::{D, folders};
+use crate::adapters::models::Pick;
 use crate::adapters::{self, Adapter, Folder, Quiet};
 use crate::hc;
 use crate::paths::{Config, Home, write_private};
@@ -120,11 +121,12 @@ pub(super) async fn quiet(
     d: &D,
     a: &dyn Adapter,
     folder: &Folder,
+    pick: Option<&Pick>,
 ) -> Result<(Quiet, Opening), String> {
     let key = Uuid::new_v4().to_string();
     let opening = Opening(openings(&d.home).join(format!("{key}.json")));
     opening.note(a, folder, None);
-    match a.launch_quiet(folder, &key).await {
+    match a.launch_quiet(folder, &key, pick).await {
         Ok(q) => {
             opening.note(a, folder, Some(&q.session_id));
             Ok((q, opening))
@@ -321,6 +323,7 @@ pub fn opens(home: &Home) -> Vec<SpawnTool> {
     let one = |a: &&dyn Adapter| SpawnTool {
         tool: a.id().into(),
         name: a.name().into(),
+        models: a.picks(),
     };
     found.map(one).collect()
 }
@@ -506,12 +509,18 @@ async fn opened(
     path: &Path,
 ) -> Result<(String, String), Fail> {
     let folder = a.trust(path).await?;
+    let pick = super::models::picked(a, &folder, &o.pick).await;
+    let pick = pick.map_err(|no| match no.0 {
+        "gone" => Fail("model", None),
+        // What it has may still be the same: it couldn't be asked.
+        _ => Fail("other", Some(no.said())),
+    })?;
     let opens = Opens::new(d, a.id(), path);
     if let Some(g) = d.spawns.lock().unwrap().going.get_mut(&o.spawn_id) {
         g.opens = Some(opens);
     }
     if hc::find().is_none() {
-        let (q, opening) = quiet(d, a, &folder).await?;
+        let (q, opening) = quiet(d, a, &folder, pick.as_ref()).await?;
         let session = online(d, a, &q.session_id).await;
         if session.is_none() {
             let _ = a.close(&folder, &q.session_id).await;
@@ -531,7 +540,8 @@ async fn opened(
         }
         _ => NEXT.into(),
     };
-    let launch = a.launch(&folder, &first).ok_or(Fail("tool", None))?;
+    let launch = a.launch(&folder, &first, pick.as_ref());
+    let launch = launch.ok_or(Fail("tool", None))?;
     let since = chrono::Utc::now().timestamp_millis() as u64;
     let t = hc::run(&launch.argv, &folder.path.to_string_lossy(), &name).await?;
     match in_terminal(d, a, &folder, launch.session_id.clone(), since, &t).await {

@@ -213,7 +213,10 @@ pub async fn list_devices(
             },
         )
         .collect();
-    Ok(Json(DevicesResponse { devices }))
+    Ok(Json(DevicesResponse {
+        devices,
+        takes_models: true,
+    }))
 }
 
 pub async fn revoke_device(
@@ -344,6 +347,7 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                     crate::wake::opens(st, d, &r.tool, r.client_version.as_deref())
                 }),
             activity: activity(st, &r),
+            model: st.models.view(r.id).filter(|_| r.online),
             wake: wake(st, &r),
             id: r.id,
             short_id: r.short_id,

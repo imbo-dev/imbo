@@ -41,7 +41,24 @@ export default function (pi: ExtensionAPI) {
 		const deliver = (text: string) => {
 			pi.sendUserMessage(text, { deliverAs: "steer" });
 		};
-		inbox = await openInbox("pi", deliver, title);
+		// pi takes any level and keeps to what the model can.
+		const { getSupportedThinkingLevels } = (await import("@earendil-works/pi-ai/models").catch(() => ({}))) as any;
+		const efforts = (m: any): string[] => getSupportedThinkingLevels?.(m) ?? [];
+		const known = (m: any) => ({ id: `${m.provider}/${m.id}`, name: m.name });
+		const available = (): any[] => ctx.modelRegistry.getAvailable();
+		const models = {
+			now: () => {
+				const m = ctx.model as any;
+				return m && { ...known(m), effort: efforts(m).length > 1 ? pi.getThinkingLevel() : undefined };
+			},
+			list: () => available().map((m) => ({ ...known(m), group: ctx.modelRegistry.getProviderDisplayName(m.provider), efforts: efforts(m) })),
+			set: async (id: string, effort?: string) => {
+				const m = available().find((m) => known(m).id === id);
+				if (!m || !(await pi.setModel(m))) throw new Error(`pi has no key for ${id}`);
+				if (effort) pi.setThinkingLevel(effort as any);
+			},
+		};
+		inbox = await openInbox("pi", deliver, title, undefined, models);
 		pi.registerMcpServer("imbo", {
 			command: IMBO,
 			args: ["mcp"],

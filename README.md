@@ -119,7 +119,7 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Grok Build | An MCP server plus hooks |
 | Qwen Code | An MCP server |
 | Oh My Pi | An extension |
-| CodeBuddy Code | An MCP server plus hooks |
+| CodeBuddy Code | An MCP server, hooks and a plugin |
 | Command Code | A mod |
 | Codewhale | An MCP server plus its control socket |
 | Cline CLI | A plugin |
@@ -198,9 +198,9 @@ command line with them, so a computer with the app needs nothing else.
 On Windows, both the app and the command line are previews, for Claude Code,
 Codex and the Antigravity app. The app's installer isn't signed yet, so Windows
 warns you before it runs, and with Smart App Control on in Windows 11 neither one
-installs. [Imbo for Windows](docs/release/windows.md) says how to get past the warnings, what's
-different from the Mac and which computers we tried. If something breaks on yours,
-write to [support@imbo.dev](mailto:support@imbo.dev).
+installs. [Imbo for Windows](docs/release/windows.md) says how to get past the
+warnings, what's different from the Mac and which computers we tried. If something
+breaks on yours, write to [support@imbo.dev](mailto:support@imbo.dev).
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="QR code for the Imbo TestFlight link"></a>

@@ -264,22 +264,32 @@ def tc043():
 
     until(lambda: len(online()) == 30, 40)
     answered = [c.stdout.readline().strip() for c in calls]
-    rows = [l.split(None, 2) for l in subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout.splitlines()]
-    callers = {str(c.pid) for c in calls}
-    tools = [r[0] for r in rows if r[1] in callers and r[2] == f"{RELEASE} mcp"]
-    # RSS would count the program's own pages once for each of the 31 processes.
+    # Beside each window of Claude Code there is Imbo's helper too (FLOW-MODEL).
+    windows = [subprocess.Popen(["sh", "-c", '"$0" hook claude-code attend; :', RELEASE], env=env, stdout=subprocess.DEVNULL) for _ in wanted]
+
+    def under(parents, args):
+        rows = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace").stdout
+        rows = [l.split(None, 2) for l in rows.splitlines()]
+        return [r[0] for r in rows if r[1] in {str(p.pid) for p in parents} and r[2] == f"{RELEASE} {args}"]
+
+    tools = under(calls, "mcp")
+    until(lambda: len(under(windows, "hook claude-code attend")) == 30, 10)
+    time.sleep(3)
+    helpers = under(windows, "hook claude-code attend")
+    # RSS would count the program's own pages once for each of the 61 processes.
     if sys.platform == "linux":
         kb = lambda p: int(re.search(r"(?m)^Pss:\s+(\d+)", text(f"/proc/{p}/smaps_rollup")).group(1))  # noqa: E731
     else:
         def kb(p):
             n, unit = re.search(r"phys_footprint: (\d+) (KB|MB)", subprocess.run(["footprint", p], capture_output=True, text=True).stdout).groups()
             return int(n) * (1024 if unit == "MB" else 1)
-    each, own = [kb(p) for p in tools], kb(str(daemon.pid))
-    total = (sum(each) + own) * 1024 / 1e6
-    check("043", 1, "30 个会话占的内存", len(online()) == len(tools) == 30 and total <= 200,
-          f"登记 {len(online())} 个;imbo mcp {len(tools)} 个 {sum(each)} KB（每个 {min(each, default=0)}～{max(each, default=0)}）"
+    each, beside, own = [kb(p) for p in tools], [kb(p) for p in helpers], kb(str(daemon.pid))
+    total = (sum(each) + sum(beside) + own) * 1024 / 1e6
+    many = lambda all: f"{len(all)} 个 {sum(all)} KB（每个 {min(all, default=0)}～{max(all, default=0)}）"  # noqa: E731
+    check("043", 1, "30 个会话占的内存", len(online()) == len(tools) == len(helpers) == 30 and total <= 200,
+          f"登记 {len(online())} 个;imbo mcp {many(each)} + 窗口旁的小进程 {many(beside)}"
           f" + 常驻程序 {own} KB = {total:.0f} MB;inbox 都答了 {sorted(set(answered))};{sys.platform}")
-    for c in calls:
+    for c in calls + windows:
         c.terminate()
         c.wait()
     daemon.terminate()

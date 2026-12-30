@@ -13,6 +13,7 @@ mod inbox;
 pub mod jobs;
 mod link;
 pub mod listen;
+mod models;
 pub mod resume;
 mod sends;
 mod sessions;
@@ -66,6 +67,7 @@ pub struct Daemon {
     opening: Mutex<resume::Opening>,
     uploads: Mutex<files::Recent>,
     fetch_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    model_locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// One upload at a time per file (SHA-256, name): a caller that gave up
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
@@ -100,6 +102,7 @@ impl Daemon {
             opening: Mutex::default(),
             uploads: Mutex::new(HashMap::new()),
             fetch_locks: Mutex::new(HashMap::new()),
+            model_locks: Mutex::new(HashMap::new()),
             upload_locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(jobs::Jobs::load(&home)),
             asks: Mutex::default(),

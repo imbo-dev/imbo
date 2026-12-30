@@ -2,11 +2,12 @@
 """What real Claude Code sessions do with Imbo messages: TC-020, TC-022,
 TC-023, TC-027, TC-029 (what the window shows), TC-030, TC-053, TC-060,
 TC-065, TC-135, TC-309, TC-316, TC-356, TC-357, TC-358, TC-360, TC-374, TC-511,
-TC-526, TC-SEND-001, TC-SEE-005 and TC-SESSION-006 (docs/TEST.md), against the
-local server. TC-374, TC-SEND-001 and TC-SESSION-006 need a real model.
+TC-526, TC-SEND-001, TC-SEE-005, TC-SESSION-006 and TC-MODEL-004
+(docs/TEST.md), against the local server. TC-374, TC-SEND-001 and
+TC-SESSION-006 need a real model.
 
     . crates/scripts/local-env.sh
-    python3 crates/scripts/claude-tests.py <RUN-ID> [020 022 ... send look own]
+    python3 crates/scripts/claude-tests.py <RUN-ID> [020 022 ... send look own model]
 
 `claude` is the real program, the first on PATH or in $CLAUDE_BIN, in tmux
 windows of its own, with its settings and records in $L. Its model answers
@@ -45,6 +46,7 @@ WORK = os.path.realpath(L) + "/work"
 CONFIG = f"{L}/claude"
 PLUGIN = "mcp__plugin_imbo_imbo__"
 ENV = {}
+RAN_ON = []  # (model, how hard it thinks) of every step of a session
 
 
 # ---- the model
@@ -127,6 +129,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.reply("application/json", b"{}")
         if os.environ.get("MODEL_LOG"):
             open(os.environ["MODEL_LOG"], "a").write(json.dumps(req, ensure_ascii=False) + "\n")
+        if req.get("tools"):
+            RAN_ON.append((req["model"], (req.get("output_config") or {}).get("effort")))
         does = answer(req["messages"]) if req.get("tools") else "ok"
         time.sleep(0.6)  # no model is faster, and Claude Code writes its record a moment late
         if isinstance(does, tuple):
@@ -904,6 +908,60 @@ def tcown():
     shut("wown")
 
 
+def tcmodel():
+    """Its owner has an open window go on with another model (FLOW-MODEL)."""
+    web, file = pages("bob"), f"{CONFIG}/settings.json"
+    kept = open(file).read()
+    opened("wmodel", "--name", "T-MODEL")
+    shows = lambda: mine(web, "T-MODEL").get("model") or {}
+    check("MODEL-004", 1, "what it runs on shows before anything was said", until(lambda: shows().get("name"), 15) and not shows().get("fixed"), shows())
+    at = f"/v1/agents/{mine(web, 'T-MODEL')['id']}/model"
+
+    def said(words):
+        n = len(RAN_ON)
+        typed("wmodel", words)
+        until(lambda: len(RAN_ON) > n, 20)
+        until(lambda: "esc to interrupt" not in screen("wmodel"), 20)
+        time.sleep(1.5)
+        return RAN_ON[n:]
+    first = said("你好")
+    check("MODEL-004", 2, "how hard it thinks shows from its first turn on", first and until(lambda: shows().get("effort") == first[0][1], 6), (first, shows()))
+    c, b = web("GET", at + "s")
+    of = {m["name"].split()[0]: m for m in b["models"]}
+    check("MODEL-004", 3, "it lists its models, and how hard each can think", c == 200 and {"Opus", "Sonnet"} <= set(of) and "low" in of["Opus"]["efforts"], b)
+    c, b = web("POST", at, {"model": of["Sonnet"]["id"], "effort": "low"})
+    check("MODEL-004", 4, "another one, thinking less", b.get("done") and not b.get("later") and b["now"]["id"] == of["Sonnet"]["id"] and b["now"]["effort"] == "low", b)
+    ran = said("再说一句")
+    check("MODEL-004", 5, "the next turn runs on that", ran and set(ran) == {(of["Sonnet"]["id"], "low")}, ran)
+    check("MODEL-004", 6, "new sessions still open as before: the settings are byte for byte the same", open(file).read() == kept, open(file).read())
+
+    n = len(RAN_ON)
+    typed("wmodel", "跑 sleep 2 十次")
+    until(lambda: len(RAN_ON) > n + 1, 20)
+    c, b = web("POST", at, {"model": of["Opus"]["id"], "effort": "high"})
+    check("MODEL-004", 7, "in the middle of a turn: it says that comes after it, and shows what was picked", b.get("done") and b.get("later") and shows() == b["now"] and b["now"]["effort"] == "high", (b, shows()))
+    until(lambda: "esc to interrupt" not in screen("wmodel"), 60)
+    ran = said("做完了吗")
+    check("MODEL-004", 8, "the next turn runs on that, the settings are the same", ran and ran[-1] == (of["Opus"]["id"], "high") and open(file).read() == kept, ran)
+    c, b = web("POST", at, {"model": "claude-opus-4"})
+    check("MODEL-004", 9, "one it doesn't have is refused", (b.get("done"), b.get("reason")) == (False, "gone"), b)
+
+    typed("wmodel", "/model haiku")
+    time.sleep(1.5)
+    if "Switch model?" in screen("wmodel"):
+        tmux("send-keys", "-t", "wmodel", "Enter")
+        time.sleep(1.5)
+    c, b = web("GET", at + "s")
+    check("MODEL-004", 10, "changed at the computer: it shows once someone looks", b["now"]["id"] == of["Haiku"]["id"], b.get("now"))
+    daemon("bob")
+    check("MODEL-004", 11, "Imbo's daemon came again: the same", until(lambda: shows().get("id") == of["Haiku"]["id"] and not shows().get("fixed"), 20), shows())
+    c, b = web("POST", at, {"model": of["Opus"]["id"]})
+    check("MODEL-004", 12, "and it can be changed as before", b.get("done") and b["now"]["id"] == of["Opus"]["id"], b)
+    shut("wmodel")
+    check("MODEL-004", 13, "closed: nothing shows", until(lambda: not shows(), 15), shows())
+    open(file, "w").write(kept)
+
+
 def put_away():
     """Closes every window and session. Claude Code's background service goes
     too: left running it would answer for the next run, which has other keys."""
@@ -913,7 +971,7 @@ def put_away():
     subprocess.run(["sh", P.ENV, "down"], capture_output=True)
 
 
-CASES = [n[2:] for n in globals() if re.fullmatch(r"tc(\d+|send|look|own)", n)]
+CASES = [n[2:] for n in globals() if re.fullmatch(r"tc(\d+|send|look|own|model)", n)]
 
 
 def main():

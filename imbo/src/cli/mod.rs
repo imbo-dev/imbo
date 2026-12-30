@@ -75,6 +75,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
             | Cmd::Status
             | Cmd::Wait
             | Cmd::Start
+            | Cmd::Place
             | Cmd::Resume { .. }
             | Cmd::Dev(_)
     );
@@ -113,6 +114,7 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Update => crate::update::update().await,
         Cmd::Wait => wait::wait().await,
         Cmd::Start => setup::start().await,
+        Cmd::Place => crate::bundle::place(),
         Cmd::Resume { ticket } => resume::resume(ticket).await,
         Cmd::Dev(c) => dev::run(c).await,
         Cmd::Daemon | Cmd::Mcp | Cmd::Fit | Cmd::Hook { .. } => unreachable!("handled in main"),

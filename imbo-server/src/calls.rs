@@ -1,6 +1,6 @@
 //! What a computer is asked while its owner waits: which folders it has
-//! (FLOW-FOLDERS), and to end a session (FLOW-END). Answers go straight
-//! through and are kept nowhere.
+//! (FLOW-FOLDERS), to end a session (FLOW-END), and what one runs on
+//! (FLOW-MODEL). Answers go straight through and are kept nowhere.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
-use imbo_proto::api::{EndResponse, FolderLook, FoldersResponse};
+use imbo_proto::api::{EndResponse, FolderLook, FoldersResponse, ModelResponse, ModelsResponse};
 use imbo_proto::frames::ServerFrame;
 use imbo_proto::{ErrorCode, Problem};
 use tokio::sync::oneshot;
@@ -25,6 +25,8 @@ const ANSWER: Duration = Duration::from_secs(20);
 pub enum Answer {
     Folders(Result<FoldersResponse, Problem>),
     Ended(EndResponse),
+    Offers(Result<ModelsResponse, Problem>),
+    ModelSet(ModelResponse),
 }
 
 struct Call {
@@ -52,7 +54,7 @@ impl Calls {
 }
 
 /// `None` when the computer is away or says nothing.
-async fn ask(st: &St, device: Uuid, frame: impl FnOnce(Uuid) -> ServerFrame) -> Option<Answer> {
+pub async fn ask(st: &St, device: Uuid, frame: impl FnOnce(Uuid) -> ServerFrame) -> Option<Answer> {
     let (id, (tx, rx)) = (Uuid::now_v7(), oneshot::channel());
     {
         let mut map = st.calls.0.lock().unwrap();
@@ -83,9 +85,45 @@ pub async fn computer(st: &St, c: &Caller, raw: &str) -> ApiResult<(Uuid, String
         c.require_owner()?;
     }
     if !st.hub.connected(device) {
-        return Err(err(ErrorCode::Unavailable, format!("{name} is offline.")));
+        let away = err(ErrorCode::Unavailable, format!("{name} is offline."));
+        return Err(away.with("reason", "offline"));
     }
     Ok((device, name))
+}
+
+/// One of my sessions, by the ID in the address. From another computer only
+/// the person themselves reaches it.
+#[derive(sqlx::FromRow)]
+pub struct Session {
+    pub id: Uuid,
+    device_id: Option<Uuid>,
+    pub tool: String,
+    pub session_id: String,
+    pub online: bool,
+}
+
+impl Session {
+    pub async fn of(st: &St, c: &Caller, raw: &str) -> ApiResult<Self> {
+        let not_found = || err(ErrorCode::NotFound, "No such session.");
+        let s: Session = sqlx::query_as(
+            "SELECT id, device_id, tool, session_id, online FROM agents
+             WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'",
+        )
+        .bind(Uuid::parse_str(raw).map_err(|_| not_found())?)
+        .bind(c.account_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(not_found)?;
+        if s.device_id != Some(c.device_id) {
+            c.require_owner()?;
+        }
+        Ok(s)
+    }
+
+    /// Its computer, while that is there.
+    pub fn computer(&self, st: &St) -> Option<Uuid> {
+        self.device_id.filter(|d| st.hub.connected(*d))
+    }
 }
 
 /// `POST /v1/devices/{id}/folders`. A path never goes into an address,
@@ -125,35 +163,22 @@ pub async fn end(
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<EndResponse>> {
-    let not_found = || err(ErrorCode::NotFound, "No such session.");
-    let agent = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    let row: Option<(Option<Uuid>, String, String, bool)> = sqlx::query_as(
-        "SELECT device_id, tool, session_id, online FROM agents
-         WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'",
-    )
-    .bind(agent)
-    .bind(c.account_id)
-    .fetch_optional(&st.db)
-    .await?;
-    let (device, tool, session_id, online) = row.ok_or_else(not_found)?;
-    if device != Some(c.device_id) {
-        c.require_owner()?;
-    }
+    let s = Session::of(&st, &c, &id).await?;
     let no = |reason: &str| EndResponse {
         reason: Some(reason.into()),
         ..Default::default()
     };
-    let how = match device.filter(|d| st.hub.connected(*d)) {
+    let how = match s.computer(&st) {
         None => no("offline"),
-        Some(_) if !online => EndResponse {
+        Some(_) if !s.online => EndResponse {
             ended: true,
             ..Default::default()
         },
         Some(device) => {
             let frame = |call_id| ServerFrame::End {
                 call_id,
-                tool,
-                session_id,
+                tool: s.tool,
+                session_id: s.session_id,
             };
             match ask(&st, device, frame).await {
                 Some(Answer::Ended(how)) => how,
@@ -161,6 +186,6 @@ pub async fn end(
             }
         }
     };
-    tracing::info!(%agent, ended = how.ended, reason = how.reason.as_deref(), "end");
+    tracing::info!(agent = %s.id, ended = how.ended, reason = how.reason.as_deref(), "end");
     Ok(Json(how))
 }

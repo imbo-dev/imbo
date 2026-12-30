@@ -11,7 +11,11 @@ pub async fn hook(args: Vec<String>) -> anyhow::Result<()> {
             let Some(a) = adapters::get(tool) else {
                 return Ok(());
             };
-            let input = adapters::read_stdin();
+            // One that stays gets nothing there, not even its end.
+            let input = match event.as_str() {
+                "attend" => serde_json::Value::Null,
+                _ => adapters::read_stdin(),
+            };
             if let Some(out) = a.hook(event, &input).await {
                 use std::io::Write;
                 let mut stdout = std::io::stdout();

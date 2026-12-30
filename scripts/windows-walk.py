@@ -2,7 +2,7 @@
 """The Windows version walked through on a real Windows computer: installed by
 the line from the home page, signed in, messages and files both ways, the
 connection lost, real Claude Code and Codex windows, answers from the phone,
-updated, removed, brought by the desktop App.
+another model picked there, updated, removed, brought by the desktop App.
 
     python scripts/windows-walk.py <folder> [install talk ...]
 
@@ -24,7 +24,9 @@ left in C:/w/out; exits 1 when any step failed.
 """
 
 import base64
+import concurrent.futures
 import contextlib
+import ctypes
 import hashlib
 import http.client
 import http.server
@@ -42,6 +44,7 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
 import traceback
 import urllib.request
 import uuid
@@ -201,6 +204,14 @@ def lay(folder, src, desktop=False):
         shutil.copy(r"C:\Windows\System32\whoami.exe", folder / "imbo-desktop.exe")
 
 
+def foreign(program):
+    """Now one for another chip: Windows doesn't start it."""
+    all = bytearray(program.read_bytes())
+    at = int.from_bytes(all[0x3C:0x40], "little") + 4
+    all[at:at + 2] = b"\x00\x02"
+    program.write_bytes(all)
+
+
 def dist(name, src, version):
     """A folder like the files of a release."""
     at, pkg = W / name, f"imbo-windows-{CHIP}.tar.gz"
@@ -256,6 +267,24 @@ STOP = OURS + r"""$ours | Sort-Object Name -Descending | % { Stop-Process -Force
 CLEAN = r"""schtasks /Delete /F /TN "Imbo ($env:USERNAME)" 2>&1 | Out-Null
 """ + STOP + r"""Start-Sleep 1
 Remove-Item -Recurse -Force "$env:USERPROFILE\.imbo", "$env:USERPROFILE\.local\bin\imbo.exe", "$env:USERPROFILE\.local\bin\imbo-background.exe", "$env:USERPROFILE\.local\bin\.imbo-update-*" -ErrorAction SilentlyContinue"""
+
+
+@contextlib.contextmanager
+def no_new_programs():
+    """For a while, what is put at the usual place doesn't run. What is there
+    already does, and so does the App's own: as with Smart App Control on."""
+    BIN.mkdir(parents=True, exist_ok=True)
+    for f in BIN.glob("*.exe"):
+        run(["icacls", f, "/inheritance:d"])
+    run(["icacls", BIN, "/deny", f"{os.environ['USERNAME']}:(OI)(CI)(IO)(X)"])
+    try:
+        yield
+    finally:
+        run(["icacls", BIN, "/remove:d", os.environ["USERNAME"]])
+
+
+def leftovers():
+    return list(BIN.glob(".imbo-update-*"))
 
 
 def daemon():
@@ -386,7 +415,7 @@ def texts(c):
 
 def claude_does(req):
     """Sends the word it is asked for, writes the file it is asked for, or says 好."""
-    asks, sent, used = [], [], set()
+    asks, files, sent, used = [], [], [], set()
     for m in req["messages"]:
         for b in m["content"] if isinstance(m.get("content"), list) else []:
             if b.get("type") == "tool_use":
@@ -398,8 +427,9 @@ def claude_does(req):
         for t in texts(m.get("content")):
             to = re.search(r"with to set to (?:account ID )?(\S+?)[,;]? ", t)
             asks += [(to and to[1], w) for w in re.findall(WORD, t)]
-            if (file := re.search(r"写个文件 (\S+)", t)) and "Write" not in used:
-                return "Write", {"file_path": file[1], "content": "hello"}
+            files += re.findall(r"写个文件 (\S+)", t)
+    if files and "Write" not in used:
+        return "Write", {"file_path": files[0], "content": "hello"}
     has = {t["name"] for t in req["tools"]}
     name = next((n for n in has if n.endswith("__send")), None)
     for to, w in asks:
@@ -420,8 +450,12 @@ def codex_does(items):
         return {"to": to[1] if to else "alice", "body": word[1]}
 
 
+# The model and how hard it is to think, of each request with tools.
+HEARD = []
+
+
 class Model(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    protocol_version, wait = "HTTP/1.1", 0.6
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -431,8 +465,11 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.reply("application/json", b'{"input_tokens":1}')
         if "/messages" not in self.path:
             return self.reply("application/json", b"{}")
-        does = claude_does(req) if req.get("tools") else "ok"
-        time.sleep(0.6)
+        does = "ok"
+        if req.get("tools"):
+            HEARD.append((req["model"], (req.get("output_config") or {}).get("effort")))
+            does = claude_does(req)
+        time.sleep(self.wait)
         if isinstance(does, tuple):
             block = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:24], "name": does[0], "input": {}}
             delta, stop = {"type": "input_json_delta", "partial_json": json.dumps(does[1])}, "tool_use"
@@ -448,6 +485,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 5}}, {"type": "message_stop"})
 
     def codex(self, req):
+        HEARD.append((req["model"], (req.get("reasoning") or {}).get("effort")))
         does, rid = codex_does(req.get("input") or []), "resp_" + uuid.uuid4().hex
         if does:
             name, space = next(((u["name"], t.get("name") if t.get("tools") else None) for t in req.get("tools", []) for u in t.get("tools") or [t]
@@ -776,6 +814,31 @@ def claude_code():
     ok("关掉窗口：alice 那边变成不在线", until(lambda: "○" in seen(f"W{n}"), 40, 1), seen(f"W{n}"))
 
 
+CODEX_SERVER = HOME / ".codex/app-server-control/app-server-control.sock"
+
+
+def codex_window():
+    """A Codex window that was spoken to, and its line in alice's contacts."""
+    t = Term("cd C:\\w\\work; codex")
+    came = t.wait("for shortcuts", 60)
+    t.type("回复 ok")
+
+    def sent():
+        t.type("\r")  # while Codex is still starting, one isn't taken
+        return until(lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""), 10, 1)
+    line = until(sent, 60)
+    return t, came and line
+
+
+def codex_server():
+    """Codex's own server, which its windows start for somebody at the screen. It
+    outlives what starts it, and nothing does that a task of Windows' started,
+    this walk as a rule: so the desktop starts it."""
+    (W / "server.cmd").write_text("@codex app-server daemon start\r\n")
+    subprocess.run(["explorer.exe", str(W / "server.cmd")])
+    return until(CODEX_SERVER.exists, 40, 1)
+
+
 @walk
 def codex():
     """The same with a real Codex window."""
@@ -796,15 +859,8 @@ trust_level = "trusted"
     path_now()
     said = ps("codex --version; imbo setup", 180, **CLAUDE_ENV)[1]
     ok("imbo setup 接上 Codex", "Codex connected" in said, said)
-    t = Term("cd C:\\w\\work; codex")
-    came = t.wait("for shortcuts", 60)
-    t.type("回复 ok")
-
-    def sent():
-        t.type("\r")  # while Codex is still starting, one isn't taken
-        return until(lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""), 10, 1)
-    line = until(sent, 60)
-    ok("开一个窗口，alice 看得见它在线", came and line, line or t.said)
+    t, line = codex_window()
+    ok("开一个窗口，alice 看得见它在线", line, line or t.said)
     n, short = number(), re.search(r"bob/(\w{6})", line or "")
     code, said = alice("send", f"bob/{short[1] if short else '?'}", f"收到请回复 PONG-{n}")
     ok("发给它：会话自己接着干，回到 alice 的收件箱", code == 0 and arrives(f"PONG-{n}"), (said, t.said[-800:], daemon_log(15)))
@@ -877,6 +933,147 @@ def spawn():
     imbo("spawn", "off")
 
 
+@contextlib.contextmanager
+def windows_shown():
+    """The windows that show up on the desktop meanwhile, also for a moment. Those
+    of Windows' widgets, drawn by the browser's engine, come and go on their own."""
+    user32, there, new, over = ctypes.windll.user32, set(), {}, threading.Event()
+
+    def visible():
+        found = []
+        each = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(lambda w, _: found.append(w) or True)
+        user32.EnumWindows(each, None)
+        return [w for w in found if user32.IsWindowVisible(ctypes.c_void_p(w))]
+
+    def about(w):
+        kind, title, pid = ctypes.create_unicode_buffer(99), ctypes.create_unicode_buffer(99), ctypes.c_ulong()
+        user32.GetClassNameW(ctypes.c_void_p(w), kind, 99)
+        user32.GetWindowTextW(ctypes.c_void_p(w), title, 99)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(w), ctypes.byref(pid))
+        return f"{kind.value} “{title.value}” of {pid.value}"
+
+    def watch():
+        while not over.wait(0.005):
+            new.update((w, a) for w in visible() if w not in there and w not in new and "Chrome_WidgetWin" not in (a := about(w)))
+    there.update(visible())
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        yield new
+    finally:
+        over.set()
+
+
+def settled():
+    """How many requests there were, once none came for a while: every turn is over."""
+    while True:
+        at = len(HEARD)
+        time.sleep(3)
+        if len(HEARD) == at:
+            return at
+
+
+@walk
+def model():
+    """Sessions go on with a model picked on the phone, and a new one opens with one."""
+    app, n = phone(), number()
+    names = [f"M{n}", f"N{n}"]
+    agents = lambda: [a for a in call("GET", "/v1/agents", token=app)[1]["agents"] if a["online"]]
+    agent = lambda title: next((a for a in agents() if title in a["title"]), {})
+    now = lambda title: tuple((agent(title).get("model") or {}).get(k) for k in ("id", "effort"))
+    lists = lambda id: call("GET", f"/v1/agents/{id}/models", token=app)
+    pick = lambda id, to: call("POST", f"/v1/agents/{id}/model", {"model": to[0], "effort": to[1]}, app)[1]
+    picks = lambda body: [(m["id"], m["efforts"][0]) for m in body.get("models", []) if "efforts" in m]
+
+    def settings():
+        """Both tools' own, less the folders Codex trusts, which a new session adds to, and its window's notes."""
+        codex = tomllib.loads((HOME / ".codex/config.toml").read_text(encoding="utf-8"))
+        return (HOME / ".claude/settings.json").read_text(encoding="utf-8"), {k: v for k, v in codex.items() if k not in ("projects", "tui")}
+
+    with windows_shown() as shown:
+        subprocess.run(["cmd.exe", "/c", "ping -n 2 127.0.0.1"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        time.sleep(1)
+    ok("对照：开一个控制台窗口，看得到它冒出来", shown, shown)
+
+    with windows_shown() as shown:
+        terms = [claude(name)[0] for name in names]
+        ids = [until(lambda: (a := agent(name)).get("model") and a, 20) and agent(name)["id"] for name in names]
+        ok("手机上看得到两个窗口各在用什么模型", all(ids), (agents(), daemon_log(15)))
+        was = settings()
+        status, body = lists(ids[0])
+        others = [(id, "low") for id, _ in picks(body) if id != now(names[0])[0]]
+        ok("列得出 Claude Code 自己的模型，带着各自的档位", status == 200 and len(others) > 1, (status, body))
+        low, high = others[0], (others[1][0], "high")
+
+        said, at = pick(ids[0], low), settled()
+        ok("闲着时换：马上成", said["done"] and not said.get("later") and now(names[0]) == low, said)
+        alice("send", f"bob/{names[0]}", f"收到请回复 PONG-{n}")
+        ok("下一次请求就用它", arrives(f"PONG-{n}") and HEARD[at] == low, HEARD[at:])
+
+        Model.wait, at, file = 5, settled(), WORK / f"model-{n}.txt"
+        alice("send", f"bob/{names[0]}", f"写个文件 {file.as_posix()} 谢谢")
+        until(lambda: HEARD[at:], 30, 0.1)
+        said, Model.wait = pick(ids[0], high), 0.6
+        ok("忙着时换：手机上马上写成新的，说这一轮做完才生效", said["done"] and said.get("later") and now(names[0]) == high and not file.exists(), said)
+        until(file.exists, 30)
+        settled()
+        alice("send", f"bob/{names[0]}", f"收到请回复 PANG-{n}")
+        ok("模型从下一次请求起换，思考强度从下一轮起换", arrives(f"PANG-{n}") and HEARD[at:at + 2] == [low, (high[0], "low")] and HEARD[-1] == high, HEARD[at:])
+        terms[0].type(f"请回复 HAND-{n}")
+        terms[0].type("\r")
+        ok("换过以后，窗口里照常打得了字", arrives(f"HAND-{n}"), terms[0].said[-600:])
+
+        rounds = []
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for i in range(10):
+                to = (low, high) if i % 2 else (high, low)
+                first = pool.submit(pick, ids[0], to[0])
+                time.sleep(i / 1000)
+                said = [pool.submit(pick, ids[1], to[1]).result(), first.result()]
+                rounds.append(all(r["done"] for r in said) and tuple(map(now, names)) == to or said)
+        ok("两个窗口同时换，十次，各换各的", rounds == [True] * 10, rounds)
+        for t in terms:
+            t.leave()
+        ok("窗口关了，跟着它们的小程序也走了", until(lambda: " attend" not in ps(SEE)[1], 15, 1), ps(SEE)[1])
+
+    def in_codex():
+        """A new window of Codex's, and its session as the phone has it."""
+        until(lambda: not any(a["tool"] == "codex" for a in agents()), 90, 1)
+        t, _ = codex_window()
+        return t, until(lambda: next((a for a in agents() if a["tool"] == "codex" and a.get("model")), None), 20) or {}
+    imbo("spawn", "on")
+    device = until(lambda: next((d["id"] for d in call("GET", "/v1/devices", token=app)[1]["devices"] if d["online"] and d.get("spawn")), None), 20)
+    if not CODEX_SERVER.exists():
+        t, a = in_codex()
+        ok("Codex 自己的后台没起来：看得见窗口在用什么，说去电脑上换", a.get("model", {}).get("fixed") == "by_hand", (a, lists(a.get("id"))))
+        t.leave()
+        ok("Codex 自己的后台，从桌面上起得来", codex_server(), daemon_log(15))
+        time.sleep(3)  # its window closes
+    with windows_shown() as shown_too:
+        t, a = in_codex()
+        status, body = lists(a.get("id"))
+        said = pick(a.get("id"), to := (picks(body) or [("none", "none")])[-1])
+        at = settled()
+        t.type("回复 ok")
+        t.type("\r")
+        until(lambda: HEARD[at:], 30)
+        ok("后台起来了：Codex 的窗口也换得了，下一轮就用它", said.get("done") and HEARD[at:at + 1] == [to], (status, body, said, HEARD[at:]))
+        t.leave()
+
+        for tool, to in (("claude-code", high), ("codex", to)):
+            where, at = {"tool": tool, "folder": "~/code/shop"}, settled()
+            status, body = call("POST", f"/v1/devices/{device}/models", where, app)
+            ok(f"手机上新建 {tool} 会话之前，列得出能选的", status == 200 and to[0] in dict(picks(body)), (status, body))
+            first = {"body": f"请回复 PENG-{n}", "client_msg_id": str(uuid.uuid4()), "model": to[0], "effort": to[1]}
+            status, body = call("POST", f"/v1/devices/{device}/sessions", where | first, app)
+            until(lambda: HEARD[at:], 60)
+            ok(f"选好再开 {tool}：第一句就用它", status == 202 and HEARD[at:at + 1] == [to], (status, body, HEARD[at:]))
+            call("POST", f"/v1/agents/{body.get('spawn', body).get('id')}/end", {}, app)
+    imbo("spawn", "off")
+    ps("codex app-server daemon stop")
+    ok("换来换去，两边的设置没变", settings() == was, (was, settings()))
+    ok("从头到尾，桌面上没有闪出别的窗口", not (shown | shown_too), (shown, shown_too))
+
+
 @walk
 def update():
     """A newer version, with the daemon and a Claude Code window running."""
@@ -887,6 +1084,26 @@ def update():
     with wrong_sum(NEXT_DIST):
         said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)[1]
     ok("包和校验值对不上：说清楚，什么都不换", "Nothing was changed" in said and version() == VERSION and daemon() == old, said)
+    wrong = W / "wrong"
+    wrong.mkdir()
+    for f in ("imbo.exe", "imbo-background.exe"):
+        shutil.copy(r"C:\Windows\System32\whoami.exe", wrong / f)
+    wrong = page(dist("release-wrong", wrong, NEWER))
+    again = Term(f"irm {wrong}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=wrong)
+    again.wait("on this computer", 90)
+    again.end()
+    same = lambda: sha(BIN / "imbo.exe") == sha(NEW / "imbo.exe") and daemon() == old and not leftovers()
+    ok("新版跑不起来，用安装命令：说清楚，旧的不动", "imbo.exe doesn't run on this computer" in again.said and same(), again.said + ps(SEE)[1])
+    half = W / "half"
+    lay(half, NEXT)
+    foreign(half / "imbo-background.exe")
+    half = page(dist("release-half", half, NEWER))
+    again = Term(f"irm {half}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=half)
+    again.wait("didn't let", 90)
+    again.end()
+    ok("新版只有 imbo-background.exe 跑不起来，用安装命令：说清楚，旧的不动", "Windows didn't let imbo-background.exe run" in again.said and same(), again.said + ps(SEE)[1])
+    said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=half)[1]
+    ok("用 imbo update 也一样", "imbo-background.exe" in said and "Nothing was changed" in said and same(), said + ps(SEE)[1])
     code, said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)
     ok("imbo update：换成了更高的版本", code == 0 and f"{VERSION} → {NEWER}" in said and version() == NEWER, said)
     ok("后台也换了，只有一份", until(lambda: f"{NEWER} · daemon running" in imbo("status")[1], 60, 1) and daemon() not in ("", old)
@@ -895,7 +1112,7 @@ def update():
     ok("换之前就开着的窗口照样收得到、回得了", code == 0 and arrives(f"PONG-{n}"), (said, t.said[-600:]))
     t.leave()
     imbo("setup", "--refresh", wait=90)
-    ok("窗口关了、后台再起一次：换下来的旧文件清干净", until(lambda: not list(BIN.glob(".imbo-update-*")), 30, 1), ps(SEE)[1])
+    ok("窗口关了、后台再起一次：换下来的旧文件清干净", until(lambda: not leftovers(), 30, 1), ps(SEE)[1])
 
 
 ATTACK = r"""param($Owner, $Planted = '')
@@ -1000,6 +1217,20 @@ def desktop():
     """The programs in the desktop App's folder put themselves where they belong."""
     ps(CLEAN)
     lay(APP, NEW, desktop=True)
+    with no_new_programs():
+        said = app_start()
+        put = lambda: sorted((f.name, f.stat().st_mtime_ns) for f in BIN.glob("*imbo*"))
+        first = put()
+        again = app_start()
+        ok("拷到平常位置上的跑不起来：说清楚，再试也不重拷，不留旧文件",
+           "exit" in said and "exit" in again and put() == first and len(first) == 2, (said, again, first, put()))
+    code, said = run([APP / "imbo.exe", "place"])
+    ok("安装包那一步：换成跑得起来的，后台先不起", code == 0 and version() == VERSION and not daemon() and not leftovers(), said + ps(SEE)[1])
+    background = BIN / "imbo-background.exe"
+    run(["icacls", background, "/deny", f"{os.environ['USERNAME']}:(X)"])
+    was = background.stat().st_ino
+    code, said = run([APP / "imbo.exe", "place"])
+    ok("只有 imbo-background.exe 跑不起来，也换", code == 0 and background.stat().st_ino != was and not leftovers(), said + ps(SEE)[1])
     said = app_start(IMBO_FAULT_INJECT="app-gone")
     ok("桌面端带着的 imbo start 成了", f'"version":"{VERSION}"' in said, said)
     see = ps(SEE)[1]
@@ -1022,12 +1253,21 @@ def desktop_update():
     old = daemon()
     ok("自己装的那份起来了", old and version() == VERSION, ps(SEE)[1])
     lay(APP, NEXT, desktop=True)
+    run([APP / "imbo.exe", "place"])
+    ok("安装包那一步：旧的跑得起来就不动", version() == VERSION and daemon() == old, ps(SEE)[1])
+    with no_new_programs():
+        said = app_start()
+        ok("新的拷过去跑不起来：旧的接着用", '"replaced":null' in said and version() == VERSION and daemon() == old and not leftovers(), said + ps(SEE)[1])
+    foreign(APP / "imbo-background.exe")
+    said = app_start()
+    ok("新的只有 imbo-background.exe 跑不起来：旧的接着用", '"replaced":null' in said and version() == VERSION and daemon() == old and not leftovers(), said + ps(SEE)[1])
+    lay(APP, NEXT, desktop=True)
     said = app_start()
     ok("新的桌面端第一次打开，说把旧的换掉了", f'"version":"{NEWER}"' in said and f'"replaced":"{VERSION}"' in said, said)
     same = lambda: all(sha(BIN / f) == sha(NEXT / f) for f in ("imbo.exe", "imbo-background.exe"))
     ok("平常位置上那两个都成了新的", until(same, 40, 1), ps(SEE)[1])
     ok("正在跑的后台也换了，只有一份", until(lambda: daemon() not in ("", old), 60, 1) and ps(SEE)[1].count("imbo-background.exe pid") == 1, ps(SEE)[1])
-    ok("换下来的旧文件清干净", until(lambda: not list(BIN.glob(".imbo-update-*")), 40, 1), ps(SEE)[1])
+    ok("换下来的旧文件清干净", until(lambda: not leftovers(), 40, 1), ps(SEE)[1])
 
 
 # A name only the proxy knows: whoever gets a file from it went through the proxy.
@@ -1128,12 +1368,14 @@ def proxies():
         set_proxy()
 
 
-def image_hash(file):
-    """What Windows knows a program without a signature by."""
+def image_hashes(file):
+    """What Windows knows a program without a signature by: x64 goes by the
+    first, ARM64 by the second."""
     body = file.read_bytes()
     at = int.from_bytes(body[0x3C:0x40], "little") + 24
     # But for its checksum and the place of its signature.
-    return hashlib.sha256(body[:at + 64] + body[at + 68:at + 144] + body[at + 152:]).hexdigest().upper()
+    body = body[:at + 64] + body[at + 68:at + 144] + body[at + 152:]
+    return [kind(body).hexdigest().upper() for kind in (hashlib.sha1, hashlib.sha256)]
 
 
 @walk
@@ -1142,8 +1384,8 @@ def blocked():
     Smart App Control is turned on from the recovery screen only; this is a rule
     of the same kind, about the two newer programs."""
     rules = Path(r"C:\Windows\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml").read_text(encoding="utf-8-sig")
-    for i, f in enumerate(sorted(NEXT.glob("*.exe"))):
-        rules = rules.replace("<FileRules>", f'<FileRules><Deny ID="ID_DENY_D_{i}" FriendlyName="{f.name}" Hash="{image_hash(f)}" />')
+    for i, (name, hash) in enumerate((f.name, h) for f in sorted(NEXT.glob("*.exe")) for h in image_hashes(f)):
+        rules = rules.replace("<FileRules>", f'<FileRules><Deny ID="ID_DENY_D_{i}" FriendlyName="{name}" Hash="{hash}" />')
         rules = re.sub(r'(<FileRuleRef RuleID="ID_ALLOW_A_2"\s*/>)', rf'\1<FileRuleRef RuleID="ID_DENY_D_{i}" />', rules)
     (W / "deny.xml").write_text(rules, encoding="utf-8")
     set_rule = ps(r"""$ErrorActionPreference = 'Stop'
@@ -1168,6 +1410,15 @@ CiTool.exe --update-policy "C:\w\$id.cip" -json""", 180)
         t.wait(said, 90)
         t.end()
         ok("安装脚本：说是谁拦的，重下没用", f"{said} imbo.exe. Downloading it again won't help." in " ".join(t.said.split()), t.said)
+        half = W / "blocked-half"
+        lay(half, NEW)
+        shutil.copy(NEXT / "imbo-background.exe", half)
+        half = page(dist("release-blocked-half", half, VERSION))
+        t = Term(f"irm {half}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=half)
+        t.wait(said, 90)
+        t.end()
+        ok("只拦 imbo-background.exe，安装脚本也说得出是它", f"{said} imbo-background.exe. Downloading it again won't help." in " ".join(t.said.split())
+           and not (BIN / "imbo.exe").exists(), t.said)
         ps(CLEAN)
         lay(BIN, NEW)
         told = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)[1]
