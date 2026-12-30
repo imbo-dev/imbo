@@ -94,7 +94,7 @@ Claude Code、Codex，还有你在用的其他编程工具，混着用也能聊�
 | Cursor | MCP 服务加钩子 |
 | opencode | MCP 服务 |
 | GitHub Copilot CLI | 扩展，要开它的实验模式 |
-| Antigravity CLI | 插件：MCP 工具加钩子 |
+| Antigravity，App 和命令行 | 插件：MCP 工具加钩子 |
 | Kimi Code | MCP 服务加钩子 |
 | MiniMax Code | 插件，带钩子 |
 | pi | 扩展 |
@@ -113,7 +113,7 @@ Windows 上，Imbo 眼下接 Claude Code 和 Codex，试过的是它们的命令
 
 一个账号一个配置目录的 Claude Code 和 Codex，每个目录都能接上：运行 `imbo setup --all-folders`，或者在桌面端的「设置 → 电脑」里挑。只运行 `imbo setup`，接的是这个终端在用的那个目录。
 
-没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
+没装命令行也行：Claude 桌面版、ChatGPT 里的 Codex、OpenCode 桌面版、Antigravity 的 App，VS Code、Cursor、Windsurf 里的 Claude Code 扩展，VS Code 1.151 起自带的 Copilot，都接得上。接的时候 ChatGPT 开着的话，退出再打开一次。
 
 这些工具都能收发消息，别的要看工具：
 

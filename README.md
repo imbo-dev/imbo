@@ -109,7 +109,7 @@ next to them. Your terminal, your API keys and your plans stay where they are.
 | Cursor | An MCP server plus hooks |
 | opencode | An MCP server |
 | GitHub Copilot CLI | An extension, in its experimental mode |
-| Antigravity CLI | A plugin: MCP tools plus hooks |
+| Antigravity, the app and the CLI | A plugin: MCP tools plus hooks |
 | Kimi Code | An MCP server plus hooks |
 | MiniMax Code | A plugin with hooks |
 | pi | An extension |
@@ -133,7 +133,7 @@ connect: run `imbo setup --all-folders`, or pick them in the Mac or Windows app
 under Settings → Computers. Plain `imbo setup` connects only the folder your
 terminal uses.
 
-You don't need the command line either: the Claude and OpenCode
+You don't need the command line either: the Claude, OpenCode and Antigravity
 desktop apps, Codex in the ChatGPT app, the Claude Code extension in VS Code,
 Cursor or Windsurf, and the Copilot built into VS Code 1.151 or later all
 connect. If ChatGPT was open, quit and reopen it once.
