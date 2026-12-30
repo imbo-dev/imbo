@@ -6,7 +6,13 @@
 //! process, to run `imbo hook antigravity attach`, which permission rules
 //! let run inside the terminal sandbox; until then messages come with the
 //! next model call (ADR-068).
+//!
+//! The Antigravity App reads the same plugin. One process of its, the hub,
+//! has all its conversations and tells the plugin's sidecar, `imbo hook
+//! antigravity sidecar`, the address and a token that is good as long as the
+//! sidecar runs. The App starts and ends it with itself (ADR-AGYAPP-001).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -31,6 +37,11 @@ const TOOL: &str = imbo_proto::TOOL_AGY;
 const CONTEXT_LIMIT: usize = 9000;
 /// The plugin's folder, and its MCP server's key.
 const PLUGIN: &str = "imbo";
+/// The App, by name.
+const APP: &str = "Antigravity";
+/// The App's program that has its conversations; some builds add what they
+/// are for to the name.
+const HUB: &str = "language_server";
 /// Antigravity CLI names a plugin's MCP server `<plugin>_<server>`; this
 /// rule lets its tools run without asking.
 const TOOLS_RULE: &str = "mcp(imbo_imbo/*)";
@@ -97,6 +108,7 @@ impl Adapter for Agy {
         &[
             "ANTIGRAVITY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
             "ANTIGRAVITY_TRAJECTORY_ID",
             "ANTIGRAVITY_SOURCE_METADATA",
             "ANTIGRAVITY_LS_ADDRESS",
@@ -104,8 +116,9 @@ impl Adapter for Agy {
         ]
     }
 
-    /// The MCP server runs under the `agy` process. Runs with `-p` don't
-    /// register through the hooks, so a call of theirs does it here.
+    /// The MCP server runs under the `agy` process, or the App's hub. Runs
+    /// with `-p` don't register through the hooks, so a call of theirs does
+    /// it here.
     fn announce_call(&self, session_id: &str) -> Option<Registration> {
         Some(Registration {
             session_id: session_id.into(),
@@ -117,12 +130,18 @@ impl Adapter for Agy {
     }
 
     fn register(&self, r: Registration) -> Option<Found> {
+        if is_hub(r.pid) {
+            return Some(hub_of(&r.session_id)?.found(&r.session_id));
+        }
         super::remember(TOOL, r.pid, &r.session_id);
         Some(found(&r.session_id, r.pid, crate::procs::alive(r.pid)))
     }
 
     fn adopt(&self, session_id: &str) -> Option<Found> {
-        let pid = process_of(session_id)?;
+        if let Some(hub) = hub_of(session_id) {
+            return Some(hub.found(session_id));
+        }
+        let pid = window_of(session_id)?;
         Some(found(session_id, pid, crate::procs::alive(pid)))
     }
 
@@ -132,11 +151,12 @@ impl Adapter for Agy {
 
     /// The session each running `agy` process has open. The hooks report
     /// it, but none runs before the user's first prompt: until then the
-    /// conversation is the one whose lock file the process holds.
+    /// conversation is the one whose lock file the process holds. Of the
+    /// App's conversations, those in use while it runs.
     fn discover(&self) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async {
-            let open = tokio::task::spawn_blocking(|| {
-                let mut open = remembered_all(TOOL);
+            tokio::task::spawn_blocking(|| {
+                let mut open = windows();
                 let presence = presence_dir();
                 for pid in crate::procs::pids() {
                     if open.iter().any(|(p, _)| *p == pid)
@@ -150,15 +170,18 @@ impl Adapter for Agy {
                         open.push((pid, id));
                     }
                 }
-                open
+                forget_links(&open);
+                let mut all: Vec<_> = open
+                    .into_iter()
+                    .map(|(pid, id)| found(&id, pid, true))
+                    .collect();
+                for hub in hubs() {
+                    all.extend(in_use(&hub.data).iter().map(|id| hub.found(id)));
+                }
+                all
             })
             .await
-            .map_err(|e| e.to_string())?;
-            forget_links(&open);
-            Ok(open
-                .into_iter()
-                .map(|(pid, id)| found(&id, pid, true))
-                .collect())
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -180,8 +203,17 @@ impl Adapter for Agy {
 
     fn hook<'a>(&'a self, event: &'a str, input: &'a Value) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            if event == "attach" {
-                return Some(attach());
+            match event {
+                "attach" => return Some(attach(None)),
+                "sidecar" => {
+                    let said = attach(Some(std::process::id()));
+                    let hub = crate::procs::my_parent();
+                    while crate::procs::alive(hub) {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    return Some(said);
+                }
+                _ => {}
             }
             let session_id = input["conversationId"].as_str().filter(|s| !s.is_empty())?;
             // Subagents run the hooks too, each under a conversation of
@@ -189,11 +221,14 @@ impl Adapter for Agy {
             let data = input["artifactDirectoryPath"]
                 .as_str()
                 .and_then(|p| Path::new(p).parent()?.parent().map(Path::to_path_buf))
-                .unwrap_or_else(data_dir);
+                .unwrap_or_else(told_dir);
             if !opened_by_user(&data, session_id) {
                 return None;
             }
             let pid = super::tool_process().unwrap_or_else(crate::procs::my_parent);
+            if is_hub(pid) {
+                note_hub(pid, &data);
+            }
             // A run with `-p` ends with its answer: no messages for it.
             if print_mode(&crate::procs::args(pid)) {
                 return None;
@@ -217,7 +252,7 @@ impl Adapter for Agy {
                     {
                         return None;
                     }
-                    save_link(pid, &json!({ "asked": asked + 1 }));
+                    note_link(pid, "asked", json!(asked + 1));
                     Some(json!({ "decision": "continue", "reason": attach_request() }).to_string())
                 }
                 _ => None,
@@ -226,7 +261,7 @@ impl Adapter for Agy {
     }
 
     fn opens(&self) -> bool {
-        let Install::Found(agy) = self.find() else {
+        let Some(agy) = crate::paths::which("agy") else {
             return false;
         };
         let written = std::fs::metadata(&agy).and_then(|m| m.modified()).ok();
@@ -287,9 +322,10 @@ impl Adapter for Agy {
     }
 
     /// Told to stop, `agy` closes; `agy -r <id>` opens the conversation again.
+    /// The App's hub would take every conversation with it.
     fn end<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), Option<String>>> {
         Box::pin(async move {
-            let pid = process_of(session_id).ok_or(None)?;
+            let pid = window_of(session_id).ok_or(None)?;
             let id = session_id.to_string();
             let only = tokio::task::spawn_blocking(move || is_only(&id, pid, &presence_dir()));
             if !only.await.unwrap_or(false) {
@@ -311,10 +347,14 @@ impl Adapter for Agy {
     }
 
     fn closed(&self, session_id: &str) -> Result<Folder, NoResume> {
+        if opened_by_user(&app_data(), session_id) {
+            let why = "It's in the Antigravity App, which goes on with it itself.";
+            return Err(NoResume::new("tool", why));
+        }
         crate::paths::which("agy").ok_or_else(no_program)?;
         let config = data_dir();
         let path = folder_of(&config, session_id).ok_or_else(no_record)?;
-        if process_of(session_id).is_some() {
+        if window_of(session_id).is_some() {
             return Err(open_elsewhere());
         }
         Ok(Folder { path, config })
@@ -343,14 +383,15 @@ impl Adapter for Agy {
             if super::fault(TOOL) {
                 return Err("fault injected".into());
             }
-            send(session_id, &render::for_codex(m, files)).await?;
+            let title = format!("{} · Imbo", render::sender(m));
+            send(session_id, &title, &render::for_codex(m, files)).await?;
             info!(msg = m.id, session = %session_id, "delivered into Antigravity CLI session");
             Ok(())
         })
     }
 
     fn note<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(send(session_id, text))
+        Box::pin(send(session_id, "Imbo", text))
     }
 
     fn paste(&self) -> Paste {
@@ -362,37 +403,42 @@ impl Adapter for Agy {
     }
 
     fn find(&self) -> Install {
-        let app = || {
-            super::in_app(
-                Path::new("/"),
-                &user_home(),
-                "Antigravity.app",
-                "opt/Antigravity",
-            )
-        };
         match on_path("agy") {
-            Install::Missing if app().is_some() => Install::NeedsCli {
-                app: "Antigravity",
-                cli: "agy",
-            },
+            Install::Missing => app().map_or(Install::Missing, Install::Found),
             found => found,
         }
     }
 
-    /// Homebrew runs it as `antigravity`, a name the desktop App may have
-    /// too; the folder it is in is the CLI's own.
+    fn listed(&self) -> &'static str {
+        app().map_or(self.name(), |_| APP)
+    }
+
+    fn app(&self) -> Option<&'static str> {
+        let on_path = crate::paths::which("agy").is_some();
+        app().filter(|_| !on_path).map(|_| APP)
+    }
+
+    /// Homebrew runs it as `antigravity`; the folder it is in is the CLI's
+    /// own, and so are the App's.
     fn processes(&self) -> &'static [&'static str] {
-        &["agy", "/antigravity-cli/"]
+        &[
+            "agy",
+            "/antigravity-cli/",
+            "/Antigravity.app/",
+            "/opt/Antigravity/",
+        ]
     }
 
     fn changes(&self) -> Vec<Change> {
-        vec![
-            (plugin_dir(), "plugin imbo".into()),
-            (
-                settings_file(),
-                "permissions.allow for Imbo's tools and `imbo hook antigravity attach`".into(),
-            ),
-        ]
+        let rules = |a: Allowed| {
+            let list = a.at.join(".");
+            let what = format!("{list} for Imbo's tools and `imbo hook antigravity attach`");
+            (a.file, what)
+        };
+        let plugin = (plugin_dir(), "plugin imbo".into());
+        std::iter::once(plugin)
+            .chain(allowed_here().into_iter().map(rules))
+            .collect()
     }
 
     /// Antigravity CLI reads its plugins when a session starts.
@@ -409,56 +455,63 @@ impl Adapter for Agy {
                 .map_err(|e| format!("Couldn't create {} ({e})", tilde(&dir)))?;
         }
         let rules = allow_rules(home);
-        let by_hand = format!("\"permissions\": {{\"allow\": {}}}", json!(rules));
-        let warning = edit_json(&settings_file(), &by_hand, |root| {
-            let allow = object(root, "permissions")?
-                .entry("allow")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .ok_or("`permissions.allow` isn't a list")?;
-            allow.retain(|r| !our_rule(r, home, &rules));
-            allow.extend(rules.iter().map(|r| json!(r)));
-            Ok(())
-        })
-        .err();
+        let ours = |r: &Value| our_rule(r, home, &rules);
+        let failed: Vec<String> = allowed_here()
+            .iter()
+            .filter_map(|a| {
+                let by_hand =
+                    a.at.iter()
+                        .rev()
+                        .fold(json!(rules), |v, k| json!({ *k: v }));
+                let edit = |root: &mut _| put_rules(root, a.at, &rules, ours);
+                edit_json(&a.file, &by_hand.to_string(), edit).err()
+            })
+            .collect();
         Ok(Connected {
             detail: "plugin imbo: MCP server + hooks",
-            warning,
+            warning: (!failed.is_empty()).then(|| failed.join("\n")),
         })
     }
 
     fn disconnect(&self, home: &Home, _bin: Option<&Path>) {
         let _ = std::fs::remove_dir_all(plugin_dir());
-        let _ = edit_json(&settings_file(), "", |root| {
-            if let Some(Value::Object(permissions)) = root.get_mut("permissions") {
-                if let Some(Value::Array(allow)) = permissions.get_mut("allow") {
-                    let rules = allow_rules(home);
-                    allow.retain(|r| !our_rule(r, home, &rules));
-                }
-                drop_empty(permissions, "allow");
-            }
-            drop_empty(root, "permissions");
+        let rules = allow_rules(home);
+        for a in [for_cli(), for_app()] {
+            let _ = edit_json(&a.file, "", |root| {
+                take_rules(root, a.at, &|r| our_rule(r, home, &rules));
+                Ok(())
+            });
+        }
+        let mut projects = vec![];
+        let _ = edit_json(&for_app().file, "", |root| {
+            projects = take_plugin(root);
             Ok(())
         });
+        for id in projects {
+            let _ = std::fs::remove_file(config_dir().join(format!("projects/{id}.json")));
+        }
     }
 }
 
-/// Hand `text` to the agent API of the session's `agy` process. Tried 3
-/// times; after that the process's sessions get their messages with the
-/// next model call.
-async fn send(session_id: &str, text: &str) -> Result<(), String> {
-    let Some((pid, l)) =
-        process_of(session_id).and_then(|pid| Some((pid, link(pid).filter(Link::usable)?)))
+/// Hand `text` to the agent API of the session's `agy` process, or of the
+/// App, which shows it as `title`. Tried 3 times; after that the `agy`
+/// process's sessions get their messages with the next model call.
+async fn send(session_id: &str, title: &str, text: &str) -> Result<(), String> {
+    let hub = hub_of(session_id).map(|h| h.pid);
+    let Some((pid, l)) = hub
+        .or_else(|| window_of(session_id))
+        .and_then(|pid| Some((pid, link(pid).filter(Link::usable)?)))
     else {
         return Err("the session's agy process hasn't run attach".into());
     };
     // The process's own program, not one the sandbox could name.
-    let Some(agy) = crate::procs::exe(pid) else {
+    let Some(program) = crate::procs::exe(pid) else {
         return Err("the session's agy process has exited".into());
     };
+    let title = hub.map(|_| title);
     let mut last = String::new();
     for attempt in 0..MAX_INJECT_FAILURES {
-        match send_message(&agy, &l, session_id, text).await {
+        match send_message(&program, &l, session_id, title, text).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 warn!(session = %session_id, attempt = attempt + 1, error = %e, "Antigravity CLI insert failed");
@@ -467,18 +520,28 @@ async fn send(session_id: &str, text: &str) -> Result<(), String> {
             }
         }
     }
-    let mut v = l.0.clone();
-    v["failed"] = json!(true);
-    save_link(pid, &v);
-    warn!(session = %session_id, "insert failed 3 times; this agy process's sessions now get messages with the next model call");
+    // One conversation of the App's says nothing about the others.
+    if hub.is_none() {
+        note_link(pid, "failed", json!(true));
+        warn!(session = %session_id, "insert failed 3 times; this agy process's sessions now get messages with the next model call");
+    }
     Err(last)
 }
 
-/// `agy agentapi send-message` puts a message into a conversation; the
-/// address and token reach it through its environment.
-async fn send_message(agy: &Path, l: &Link, session_id: &str, text: &str) -> Result<(), String> {
-    let mut cmd = tokio::process::Command::new(agy);
-    cmd.args(["agentapi", "send-message", session_id, text])
+/// `agentapi send-message`, of `agy` and of the App's hub, puts a message
+/// into a conversation; the address and token reach it through its
+/// environment.
+async fn send_message(
+    program: &Path,
+    l: &Link,
+    session_id: &str,
+    title: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(["agentapi", "send-message"])
+        .args(title.map(|t| format!("--title={t}")))
+        .args([session_id, text])
         .env("ANTIGRAVITY_LS_ADDRESS", l.text("address"))
         .env("ANTIGRAVITY_CSRF_TOKEN", l.text("token"))
         // The API listens on this computer.
@@ -501,17 +564,41 @@ async fn send_message(agy: &Path, l: &Link, session_id: &str, text: &str) -> Res
     Ok(())
 }
 
-/// Where Antigravity CLI reads its customizations.
+/// The App, where it is installed.
+fn app() -> Option<PathBuf> {
+    super::in_app(
+        Path::new("/"),
+        &user_home(),
+        "Antigravity.app",
+        "opt/Antigravity",
+    )
+}
+
+/// Where Antigravity CLI and the App read their customizations.
 fn config_dir() -> PathBuf {
     user_home().join(".gemini/config")
 }
 
-/// Where Antigravity CLI keeps its conversations and settings; it tells
-/// the commands it runs.
+/// Where the App keeps its conversations.
+fn app_data() -> PathBuf {
+    user_home().join(".gemini/antigravity")
+}
+
+/// Where Antigravity CLI keeps its conversations and settings. It tells the
+/// commands it runs, and so does the App of its own.
 fn data_dir() -> PathBuf {
-    env("ANTIGRAVITY_APP_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home().join(".gemini/antigravity-cli"))
+    Some(told_dir())
+        .filter(|dir| *dir != app_data())
+        .unwrap_or_else(cli_data)
+}
+
+fn cli_data() -> PathBuf {
+    user_home().join(".gemini/antigravity-cli")
+}
+
+/// Where the conversation this runs in is kept.
+fn told_dir() -> PathBuf {
+    env("ANTIGRAVITY_APP_DATA_DIR").map_or_else(cli_data, PathBuf::from)
 }
 
 fn plugin_dir() -> PathBuf {
@@ -523,7 +610,7 @@ fn settings_file() -> PathBuf {
 }
 
 /// The plugin's files, by name.
-fn plugin_files(home: &Home) -> [(&'static str, Value); 3] {
+fn plugin_files(home: &Home) -> [(&'static str, Value); 4] {
     let handler = |event: &str| {
         json!({
             "type": "command",
@@ -532,7 +619,14 @@ fn plugin_files(home: &Home) -> [(&'static str, Value); 3] {
         })
     };
     [
-        ("plugin.json", json!({ "name": PLUGIN })),
+        (
+            "plugin.json",
+            json!({
+                "name": PLUGIN,
+                "displayName": "Imbo",
+                "description": "Messages between agent sessions, across people and computers.",
+            }),
+        ),
         (
             "mcp_config.json",
             json!({ "mcpServers": { PLUGIN: {
@@ -549,11 +643,24 @@ fn plugin_files(home: &Home) -> [(&'static str, Value); 3] {
                 "Stop": [handler("Stop")],
             } }),
         ),
+        // Only the App runs it.
+        (
+            "sidecars/live/sidecar.json",
+            json!({
+                "command": exe().to_string_lossy(),
+                "args": ["hook", TOOL, "sidecar"],
+                "env": server_env(home, TOOL),
+                "restart_policy": "always",
+                "display_name": "Imbo",
+                "description": "Tells Imbo how to reach this App's conversations.",
+            }),
+        ),
     ]
 }
 
-/// Antigravity CLI keeps a lock file for each conversation a user or a
-/// `-p` run opened, and none for a subagent's.
+/// Antigravity CLI and the App keep a lock file for each conversation a user
+/// or a `-p` run opened, and none for a subagent's. It goes with the
+/// conversation when that is deleted.
 fn opened_by_user(data: &Path, session_id: &str) -> bool {
     data.join("presence")
         .join(format!("{session_id}.lock"))
@@ -650,14 +757,16 @@ fn trust_in(settings: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// The session behind a command the agent runs. A subagent's commands name
-/// its own conversation: they count as the session the `agy` process above
-/// has open.
+/// its own conversation, and since 2.43 the one the user opened too: they
+/// count as that, or as the session the `agy` process above has open.
 fn command_session() -> Option<String> {
     let id = env("ANTIGRAVITY_CONVERSATION_ID")?;
-    if opened_by_user(&data_dir(), &id) {
+    if opened_by_user(&told_dir(), &id) {
         return Some(id);
     }
-    Some(super::ancestor_session(TOOL).map_or(id, |(_, s)| s))
+    env("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+        .or_else(|| super::ancestor_session(TOOL).map(|(_, s)| s))
+        .or(Some(id))
 }
 
 /// `agy` was started to answer one prompt and exit.
@@ -671,12 +780,105 @@ fn print_mode(args: &[String]) -> bool {
         .any(|name| matches!(name, "p" | "print" | "prompt"))
 }
 
+/// The `agy` processes with the session each has open.
+fn windows() -> Vec<(u32, String)> {
+    let mut all = remembered_all(TOOL);
+    all.retain(|(pid, _)| !is_hub(*pid));
+    all
+}
+
 /// The `agy` process that has `session_id` open.
-fn process_of(session_id: &str) -> Option<u32> {
-    remembered_all(TOOL)
+fn window_of(session_id: &str) -> Option<u32> {
+    windows()
         .into_iter()
         .find(|(_, s)| s == session_id)
         .map(|(pid, _)| pid)
+}
+
+/// The process that has `session_id`: its own `agy`, or the App's hub.
+fn process_of(session_id: &str) -> Option<u32> {
+    window_of(session_id).or_else(|| hub_of(session_id).map(|h| h.pid))
+}
+
+/// The process that has the App's conversations, all of them.
+struct Hub {
+    pid: u32,
+    /// Where it keeps them.
+    data: PathBuf,
+}
+
+impl Hub {
+    fn found(&self, session_id: &str) -> Found {
+        Found {
+            session_id: session_id.into(),
+            title: title(&self.data, session_id).unwrap_or_default(),
+            online: !archived(&self.data, session_id),
+            folder: folder_of(&self.data, session_id),
+        }
+    }
+}
+
+fn is_hub(pid: u32) -> bool {
+    crate::procs::name(pid).is_some_and(|n| n.starts_with(HUB))
+}
+
+/// The hubs that run now, from what `attach` and the hooks noted.
+fn hubs() -> Vec<Hub> {
+    links()
+        .into_iter()
+        .filter_map(|pid| {
+            let data = PathBuf::from(link(pid)?.text("data"));
+            (data.is_absolute() && is_hub(pid)).then_some(Hub { pid, data })
+        })
+        .collect()
+}
+
+/// The hub that has `session_id`. The API says yes to a message for any ID:
+/// one that is deleted has to be told here.
+fn hub_of(session_id: &str) -> Option<Hub> {
+    hubs()
+        .into_iter()
+        .find(|h| opened_by_user(&h.data, session_id))
+}
+
+fn note_hub(pid: u32, data: &Path) {
+    let data = data.to_string_lossy();
+    if link(pid).is_none_or(|l| l.text("data") != data) {
+        note_link(pid, "data", json!(data));
+    }
+}
+
+/// The App's conversations that count as open: something was said in the
+/// last day, and they aren't archived. The App unloads one that has been idle
+/// for half an hour, and loads it again for a message.
+fn in_use(data: &Path) -> Vec<String> {
+    let old = left_alone(data);
+    let Ok(dir) = std::fs::read_dir(data.join("presence")) else {
+        return vec![];
+    };
+    dir.filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+        .filter_map(|p| Some(p.file_stem()?.to_str()?.to_string()))
+        .filter(|id| !old.contains(id) && !archived(data, id))
+        .collect()
+}
+
+/// The conversations with nothing new for a day. One just begun isn't in the
+/// App's list for half a second, so those it hasn't aren't among them.
+fn left_alone(data: &Path) -> HashSet<String> {
+    let sql = "SELECT conversation_id FROM conversation_summaries \
+               WHERE julianday(last_modified_time) < julianday('now', '-1 day')";
+    let ids = |db: rusqlite::Connection| -> rusqlite::Result<HashSet<String>> {
+        db.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+    };
+    open_ro(&data.join("conversation_summaries.db"))
+        .and_then(|db| ids(db).ok())
+        .unwrap_or_default()
+}
+
+fn archived(data: &Path, session_id: &str) -> bool {
+    annotations(data, session_id)
+        .is_some_and(|t| annotation(&t, "archived").is_some_and(|v| v == "true"))
 }
 
 fn found(session_id: &str, pid: u32, online: bool) -> Found {
@@ -702,7 +904,7 @@ fn resuming(agy: &Path, folder: &Folder, session_id: &str) -> ResumeCommand {
 }
 
 /// The first folder of a conversation's workspace, from the list Antigravity
-/// CLI keeps of them.
+/// CLI, or the App, keeps of them.
 fn folder_of(data: &Path, session_id: &str) -> Option<PathBuf> {
     let sql = "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1";
     let uris: String = open_ro(&data.join("conversation_summaries.db"))?
@@ -717,9 +919,7 @@ fn folder_of(data: &Path, session_id: &str) -> Option<PathBuf> {
 /// The title the user gave the conversation, else the one Antigravity CLI
 /// made up for it.
 fn title(data: &Path, session_id: &str) -> Option<String> {
-    let named = std::fs::read_to_string(data.join(format!("annotations/{session_id}.pbtxt")))
-        .ok()
-        .and_then(|t| annotated_title(&t));
+    let named = annotations(data, session_id).and_then(|t| annotated_title(&t));
     named.or_else(|| {
         let cache = std::fs::read_to_string(data.join("cache/conversation_metadata.json")).ok()?;
         let v: Value = serde_json::from_str(&cache).ok()?;
@@ -730,13 +930,42 @@ fn title(data: &Path, session_id: &str) -> Option<String> {
     })
 }
 
-/// `title` in a conversation's annotations, a protobuf text file: other
-/// than ASCII is written as octal bytes.
+/// What the user set on a conversation, a protobuf text file.
+fn annotations(data: &Path, session_id: &str) -> Option<String> {
+    std::fs::read_to_string(data.join(format!("annotations/{session_id}.pbtxt"))).ok()
+}
+
+/// The value of `key` as `text` has it. The fields are on a line each or all
+/// on one; a value ends at the first space outside of quotes and braces.
+fn annotation<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = text;
+    loop {
+        let (name, value) = rest.split_once(':')?;
+        let value = value.trim_start();
+        let (mut quoted, mut escaped, mut depth) = (false, false, 0);
+        let end = value.find(|c: char| {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '{' if !quoted => depth += 1,
+                '}' if !quoted => depth -= 1,
+                _ => {}
+            }
+            c.is_whitespace() && !quoted && depth == 0
+        });
+        let (value, after) = value.split_at(end.unwrap_or(value.len()));
+        if name.trim() == key {
+            return Some(value);
+        }
+        rest = after;
+    }
+}
+
+/// `title` in a conversation's annotations: other than ASCII is written as
+/// octal bytes.
 fn annotated_title(text: &str) -> Option<String> {
-    let quoted = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("title:"))?
-        .trim()
+    let quoted = annotation(text, "title")?
         .strip_prefix('"')?
         .strip_suffix('"')?;
     let mut bytes = vec![];
@@ -775,10 +1004,12 @@ fn annotated_title(text: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// What Imbo keeps for one `agy` process: the times its stop hook asked
-/// for `attach`, then the agent API `attach` found (address and token),
-/// and whether inserts through it kept failing. The agent can write this
-/// file from inside the terminal sandbox, so nothing in it is run.
+/// What Imbo keeps for one `agy` process or hub: the times its stop hook
+/// asked for `attach`, then the agent API `attach` found (address and
+/// token), and whether inserts through it kept failing; for a hub, where it
+/// keeps its conversations, and the sidecar the token was given to. The
+/// agent can write this file from inside the terminal sandbox, so nothing in
+/// it is run.
 struct Link(Value);
 
 impl Link {
@@ -817,11 +1048,13 @@ fn pids_dir(home: &Home) -> PathBuf {
     home.state().join("pids").join(TOOL)
 }
 
+/// `None` too once the sidecar it came from is gone, with the App or because
+/// the person turned the plugin off there.
 fn link(pid: u32) -> Option<Link> {
     let path = links_dir(&Home::resolve()).join(format!("{pid}.json"));
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?)
-        .ok()
-        .map(Link)
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let sidecar = v["sidecar"].as_u64().and_then(|pid| pid.try_into().ok());
+    sidecar.is_none_or(crate::procs::alive).then_some(Link(v))
 }
 
 /// Kept private: the token lets its holder put messages into the session.
@@ -831,43 +1064,56 @@ fn save_link(pid: u32, v: &Value) -> bool {
     crate::paths::write_private(&dir.join(format!("{pid}.json")), v.to_string().as_bytes()).is_ok()
 }
 
-/// Drop what is kept for `agy` processes that have exited.
-fn forget_links(open: &[(u32, String)]) {
+/// `save_link`, with the rest of what is kept.
+fn note_link(pid: u32, key: &str, value: Value) -> bool {
+    let mut v = link(pid).map_or_else(|| json!({}), |l| l.0);
+    v[key] = value;
+    save_link(pid, &v)
+}
+
+/// The processes something is kept for.
+fn links() -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir(links_dir(&Home::resolve())) else {
-        return;
+        return vec![];
     };
-    for e in dir.filter_map(|e| e.ok()) {
-        let pid = e
-            .path()
-            .file_stem()
-            .and_then(|n| n.to_str()?.parse::<u32>().ok());
-        let gone = match pid {
-            Some(pid) => !open.iter().any(|(p, _)| *p == pid) && !crate::procs::alive(pid),
-            None => false,
-        };
-        if gone {
-            let _ = std::fs::remove_file(e.path());
+    dir.filter_map(|e| e.ok()?.path().file_stem()?.to_str()?.parse().ok())
+        .collect()
+}
+
+/// Drop what is kept for `agy` processes that have exited, and hubs.
+fn forget_links(open: &[(u32, String)]) {
+    let dir = links_dir(&Home::resolve());
+    for pid in links() {
+        if !open.iter().any(|(p, _)| *p == pid) && !crate::procs::alive(pid) {
+            let _ = std::fs::remove_file(dir.join(format!("{pid}.json")));
         }
     }
 }
 
-/// `imbo hook antigravity attach`, run by the agent: its environment names
-/// the agent API of the `agy` process above. Nothing here needs the
-/// daemon, which the terminal sandbox hides. Returns what the agent reads.
-fn attach() -> String {
+/// `imbo hook antigravity attach`, run by the agent, and the start of the
+/// `sidecar`, which gives its process: the environment names the agent API of
+/// the `agy` process or hub above. Nothing here needs the daemon, which the
+/// terminal sandbox hides. Returns what the agent reads.
+fn attach(sidecar: Option<u32>) -> String {
     let (Some(address), Some(token)) =
         (env("ANTIGRAVITY_LS_ADDRESS"), env("ANTIGRAVITY_CSRF_TOKEN"))
     else {
         return "Imbo: this command only works when an Antigravity CLI agent runs it.\n".into();
     };
-    let Some(pid) = super::ancestor_session(TOOL)
-        .map(|(pid, _)| pid)
+    let known = |pid: &u32| is_hub(*pid) || super::remembered(TOOL, *pid).is_some();
+    let Some(pid) = crate::procs::ancestors()
+        .into_iter()
+        .find(known)
         .or_else(super::tool_process)
     else {
         return "Imbo: couldn't find the Antigravity CLI process.\n".into();
     };
-    let saved = save_link(pid, &json!({ "address": address, "token": token }));
-    if saved {
+    let mut l = json!({ "address": address, "token": token });
+    if is_hub(pid) {
+        l["data"] = json!(told_dir());
+        l["sidecar"] = json!(sidecar);
+    }
+    if save_link(pid, &l) {
         "Imbo: connected. Messages now reach this session as they arrive.\n".into()
     } else {
         "Imbo: the terminal sandbox kept this command from Imbo's files. Run it once more outside the sandbox.\n".into()
@@ -883,7 +1129,89 @@ fn attach_command(home: &Home) -> String {
     )
 }
 
-/// What `imbo setup` adds to `permissions.allow`: Imbo's tools and
+/// A list of what runs without asking: its file, and where it is in there.
+struct Allowed {
+    file: PathBuf,
+    at: &'static [&'static str],
+}
+
+fn for_cli() -> Allowed {
+    Allowed {
+        file: settings_file(),
+        at: &["permissions", "allow"],
+    }
+}
+
+fn for_app() -> Allowed {
+    Allowed {
+        file: config_dir().join("config.json"),
+        at: &["userSettings", "globalPermissionGrants", "allow"],
+    }
+}
+
+/// The lists of what is installed here.
+fn allowed_here() -> Vec<Allowed> {
+    let app = app().map(|_| for_app());
+    let cli = app.is_none() || crate::paths::which("agy").is_some();
+    cli.then(for_cli).into_iter().chain(app).collect()
+}
+
+/// `rules` in the list at `at`, in place of those of `ours` that are there.
+fn put_rules(
+    root: &mut Map<String, Value>,
+    at: &[&str],
+    rules: &[String],
+    ours: impl Fn(&Value) -> bool,
+) -> Result<(), String> {
+    let [path @ .., list] = at else { return Ok(()) };
+    let mut holder = root;
+    for key in path {
+        holder = object(holder, key)?;
+    }
+    let allow = holder
+        .entry(*list)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("`{}` isn't a list", at.join(".")))?;
+    allow.retain(|r| !ours(r));
+    allow.extend(rules.iter().map(|r| json!(r)));
+    Ok(())
+}
+
+/// Take those of `ours` out of the list at `at`, and what that leaves empty.
+fn take_rules(root: &mut Map<String, Value>, at: &[&str], ours: &dyn Fn(&Value) -> bool) {
+    let [key, rest @ ..] = at else { return };
+    match root.get_mut(*key) {
+        Some(Value::Array(allow)) => allow.retain(|r| !ours(r)),
+        Some(Value::Object(holder)) => take_rules(holder, rest, ours),
+        _ => {}
+    }
+    drop_empty(root, key);
+}
+
+/// Take out what the App noted about the plugin, as its own Remove does: that
+/// the user turned it off, which would hold for the next one too, and a
+/// project for what it runs beside itself. Returns those projects' ids.
+fn take_plugin(root: &mut Map<String, Value>) -> Vec<String> {
+    let mut projects = vec![];
+    if let Some(Value::Object(plugins)) = root.get_mut("plugins") {
+        plugins.shift_remove(PLUGIN);
+    }
+    if let Some(Value::Object(sidecars)) = root.get_mut("sidecars") {
+        sidecars.retain(|name, v| {
+            let ours = name.split('/').next() == Some(PLUGIN);
+            if ours && let Some(id) = v["projectId"].as_str() {
+                projects.push(id.to_string());
+            }
+            !ours
+        });
+    }
+    drop_empty(root, "plugins");
+    drop_empty(root, "sidecars");
+    projects
+}
+
+/// What `imbo setup` adds to those lists: Imbo's tools and
 /// `attach_command` run without asking, and the terminal sandbox, which
 /// hides all but the workspace, shows `attach` the three paths it needs:
 /// `imbo` itself, the sessions the hooks reported and the folder it writes.
@@ -919,7 +1247,7 @@ fn escape(text: &str) -> String {
     pattern
 }
 
-/// A rule in `permissions.allow` that `imbo setup` wrote for this Imbo
+/// A rule in one of the lists that `imbo setup` wrote for this Imbo
 /// home: one of `rules`, or the command rule of an `imbo` at another path.
 fn our_rule(rule: &Value, home: &Home, rules: &[String]) -> bool {
     let Some(rule) = rule.as_str() else {
@@ -1226,6 +1554,143 @@ mod tests {
         assert_eq!(annotated_title("pinned:true\n"), None);
     }
 
+    /// As the App and `agy` 1.6 write them, a real one each.
+    #[test]
+    fn annotations_are_read_when_they_are_on_one_line() {
+        let open = r#"title:"Run Shell Command Sleep"  last_user_view_time:{seconds:1798607803  nanos:938000000}"#;
+        assert_eq!(
+            annotated_title(open).as_deref(),
+            Some("Run Shell Command Sleep")
+        );
+        assert_eq!(annotation(open, "archived"), None);
+        let put_away = r#"last_user_view_time:{seconds:1  nanos:2}  title:"a \"b: {\" archived:true"  archived:true  archival_status_timestamp:{seconds:3}"#;
+        assert_eq!(
+            annotated_title(put_away).as_deref(),
+            Some("a \"b: {\" archived:true")
+        );
+        assert_eq!(annotation(put_away, "archived"), Some("true"));
+        // Only its own fields, not those inside of one.
+        assert_eq!(annotation(open, "nanos"), None);
+        assert_eq!(annotation("", "title"), None);
+    }
+
+    #[test]
+    fn the_apps_conversations_count_for_a_day_unless_put_away() {
+        let dir = Dir::new();
+        assert!(in_use(&dir.0).is_empty());
+        let make = |sub: &str, name: &str, text: &str| {
+            std::fs::create_dir_all(dir.0.join(sub)).unwrap();
+            std::fs::write(dir.0.join(sub).join(name), text).unwrap();
+        };
+        for id in ["new", "used", "old", "archived"] {
+            make("presence", &format!("{id}.lock"), "");
+        }
+        make(
+            "annotations",
+            "used.pbtxt",
+            r#"title:"Mine"  archived:false"#,
+        );
+        make(
+            "annotations",
+            "archived.pbtxt",
+            r#"title:"Done"  archived:true"#,
+        );
+        let db = rusqlite::Connection::open(dir.0.join("conversation_summaries.db")).unwrap();
+        // Times as the App writes them; `new` isn't in the list yet.
+        db.execute_batch(
+            r#"
+            CREATE TABLE conversation_summaries
+              (conversation_id TEXT, workspace_uris TEXT, last_modified_time DATETIME);
+            INSERT INTO conversation_summaries VALUES
+              ('used', '["file:///w/a"]', strftime('%Y-%m-%d %H:%M:%S', 'now', '-23 hours') || '.828091646+00:00'),
+              ('archived', '', strftime('%Y-%m-%d %H:%M:%S', 'now') || '.1+00:00'),
+              ('old', '', strftime('%Y-%m-%d %H:%M:%S', 'now', '-25 hours') || '.828091646+00:00'),
+              ('subagent', '', strftime('%Y-%m-%d %H:%M:%S', 'now') || '.1+00:00');
+            "#,
+        )
+        .unwrap();
+        let mut ids = in_use(&dir.0);
+        ids.sort();
+        assert_eq!(ids, ["new", "used"]);
+
+        let hub = Hub {
+            pid: 1,
+            data: dir.0.clone(),
+        };
+        let used = hub.found("used");
+        assert!(used.online);
+        assert_eq!(used.title, "Mine");
+        assert_eq!(used.folder, Some("/w/a".into()));
+        // Something was said in it just now: the hooks register it.
+        assert!(!hub.found("archived").online);
+        assert_eq!(hub.found("new").folder, None);
+    }
+
+    /// The App keeps its settings in the same file.
+    #[test]
+    fn rules_go_into_the_apps_settings_and_out_again() {
+        let mine = |r: &Value| r.as_str().is_some_and(|r| r.starts_with("ours"));
+        let rules = ["ours 1".to_string(), "ours 2".into()];
+        let at = for_app().at;
+        let read = |v: &Map<String, Value>| Value::Object(v.clone());
+        let mut root = Map::new();
+        put_rules(&mut root, at, &rules, mine).unwrap();
+        let only = json!({ "userSettings": { "globalPermissionGrants": { "allow": ["ours 1", "ours 2"] } } });
+        assert_eq!(read(&root), only);
+        take_rules(&mut root, at, &mine);
+        assert_eq!(read(&root), json!({}));
+
+        let theirs = json!({
+            "plugins": { "swarm": { "enabled": true } },
+            "userSettings": {
+                "enableTerminalSandbox": false,
+                "globalPermissionGrants": { "allow": ["command(sleep 15)"], "deny": ["command(rm)"] },
+            },
+        });
+        let mut root = theirs.as_object().unwrap().clone();
+        for _ in 0..2 {
+            put_rules(&mut root, at, &rules, mine).unwrap();
+        }
+        let grants = &root["userSettings"]["globalPermissionGrants"];
+        assert_eq!(
+            grants["allow"],
+            json!(["command(sleep 15)", "ours 1", "ours 2"])
+        );
+        assert_eq!(grants["deny"], json!(["command(rm)"]));
+        take_rules(&mut root, at, &mine);
+        assert_eq!(read(&root), theirs);
+
+        let mut root = Map::from_iter([("userSettings".to_string(), json!([]))]);
+        let e = put_rules(&mut root, at, &rules, mine).unwrap_err();
+        assert_eq!(e, "`userSettings` isn't an object");
+        take_rules(&mut root, at, &mine);
+    }
+
+    #[test]
+    fn what_the_app_noted_about_the_plugin_goes_with_it() {
+        let v = json!({
+            "plugins": { "imbo": { "enabled": false }, "swarm": { "enabled": true } },
+            "sidecars": {
+                "imbo/live": { "projectId": "p1", "schemaVersion": 1 },
+                "imbological/x": { "projectId": "p2" },
+            },
+            "userSettings": {},
+        });
+        let mut root = v.as_object().unwrap().clone();
+        assert_eq!(take_plugin(&mut root), ["p1"]);
+        let left = json!({
+            "plugins": { "swarm": { "enabled": true } },
+            "sidecars": { "imbological/x": { "projectId": "p2" } },
+            "userSettings": {},
+        });
+        assert_eq!(Value::Object(root), left);
+
+        let v = json!({ "sidecars": { "imbo/live": {} } });
+        let mut root = v.as_object().unwrap().clone();
+        assert!(take_plugin(&mut root).is_empty());
+        assert!(root.is_empty());
+    }
+
     #[test]
     fn a_process_is_asked_until_attach_has_run() {
         assert_eq!(Link(json!({})).asked(), Some(0));
@@ -1269,6 +1734,10 @@ mod tests {
             );
         }
         assert_eq!(TOOLS_RULE, format!("mcp({PLUGIN}_{PLUGIN}/*)"));
+        let sidecar = &files["sidecars/live/sidecar.json"];
+        assert_eq!(sidecar["args"], json!(["hook", TOOL, "sidecar"]));
+        // What it was told is good only while it runs.
+        assert_eq!(sidecar["restart_policy"], "always");
     }
 
     #[cfg(unix)]

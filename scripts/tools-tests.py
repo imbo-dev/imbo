@@ -289,8 +289,16 @@ def case_apps():
     apps = {"claude-code", "codex", "opencode"}
     ok("App 自带命令行的都列出来，标着只装了 App", {k for k, x in t.items() if x.get("app_only")} == apps | {"antigravity", "copilot-cli"} and not any("unsupported" in t[k] for k in apps), t)
     ok("各写是哪个 App", {k: x["app"] for k, x in t.items() if "app" in x} == {"claude-code": "VS Code", "codex": "ChatGPT", "opencode": "OpenCode", "copilot-cli": "VS Code", "antigravity": "Antigravity"}, t)
-    a = t["antigravity"]
-    ok("Antigravity 说要装 agy，接它是没装", (a["name"], a["needs_cli"]) == ("Antigravity", "agy") and "needs_cli" not in t["codex"] and connect("antigravity") == {"state": "missing"}, a)
+    grants = lambda: read(".gemini/config/config.json").get("userSettings", {}).get("globalPermissionGrants", {}).get("allow", [])
+    os.makedirs(f"{H}/.gemini/config/projects")
+    json.dump({"plugins": {"imbo": {"enabled": False}, "swarm": {"enabled": True}}, "userSettings": {"globalPermissionGrants": {"allow": ["command(ls)"]}}}, open(f"{H}/.gemini/config/config.json", "w"))
+    a, r = t["antigravity"], connect("antigravity")
+    ok("只有 Antigravity 的 App 也接得上，放行规则写进它的设置", (a["name"], r) == ("Antigravity", {"state": "connected"}) and grants()[0] == "command(ls)" and "mcp(imbo_imbo/*)" in grants() and os.path.exists(f"{H}/.gemini/config/plugins/imbo/sidecars/live/sidecar.json") and not os.path.exists(f"{H}/.gemini/antigravity-cli/settings.json"), (a, r, grants()))
+    v = read(".gemini/config/config.json")
+    v["sidecars"] = {"imbo/live": {"projectId": "p1", "schemaVersion": 1}}
+    json.dump(v, open(f"{H}/.gemini/config/config.json", "w"))
+    open(f"{H}/.gemini/config/projects/p1.json", "w").write("{}")
+    ok("断开还原，App 替插件记的也清掉", cut("antigravity") == {"connected": False} and read(".gemini/config/config.json") == {"plugins": {"swarm": {"enabled": True}}, "userSettings": {"globalPermissionGrants": {"allow": ["command(ls)"]}}} and os.listdir(f"{H}/.gemini/config/projects") == [] and not os.path.exists(f"{H}/.gemini/config/plugins/imbo"), read(".gemini/config/config.json"))
     ok("VS Code 太旧：写要哪一版，接不上", "1.147.0 is too old" in t["copilot-cli"]["unsupported"] and connect("copilot-cli")["state"] == "unsupported", t["copilot-cli"])
     config = os.path.expanduser(t["codex"]["changes"][0]["path"].replace("~", H, 1))
     os.makedirs(os.path.dirname(config), exist_ok=True)

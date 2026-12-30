@@ -251,19 +251,18 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
     let had = home.tools();
     let windows = adapters::windows();
     let look = |a: &'static dyn Adapter| {
-        let (mut name, mut unsupported, mut needs_cli) = (a.listed(), None, None);
+        let mut unsupported = None;
         match a.find() {
             Install::Found(_) => {}
             Install::Missing => return None,
             Install::Unsupported(why) => unsupported = Some(why),
-            Install::NeedsCli { app, cli } => (name, needs_cli) = (app, Some(cli.into())),
         }
-        let app = a.app().or(needs_cli.as_ref().map(|_| name));
+        let app = a.app();
         let had = had.iter().any(|t| t == a.id());
         let known = open.get(a.id()).map_or(&[][..], Vec::as_slice);
         let mut tool = LocalTool {
             tool: a.id().into(),
-            name: name.into(),
+            name: a.listed().into(),
             // Until it is connected, only some tools say what is open.
             sessions: known.len().max(pids(&windows, a).len()) as u32,
             connected: had,
@@ -271,7 +270,7 @@ fn installed(home: &Home, open: &Open, login: &[(String, String)]) -> Vec<LocalT
             changes: a.changes().into_iter().map(shown).collect(),
             app_only: app.is_some(),
             app: app.map(Into::into),
-            needs_cli,
+            needs_cli: None,
             replaces: (a.id() == imbo_proto::TOOL_GROK)
                 .then(adapters::grok::took_over)
                 .flatten()
@@ -312,7 +311,7 @@ fn connect_one(
 ) -> ToolConnected {
     let bin = match a.find() {
         Install::Found(bin) => bin,
-        Install::Missing | Install::NeedsCli { .. } => return ToolConnected::Missing,
+        Install::Missing => return ToolConnected::Missing,
         Install::Unsupported(why) => return ToolConnected::Unsupported { why },
     };
     let ask = a.more(home);

@@ -475,7 +475,7 @@ def tc639():
     s["permissions"]["allow"].insert(0, "command(git status)")
     json.dump(s, open(conf, "w"))
     files, hooks = sorted(os.listdir(f"{plugins}/imbo")), json.load(open(f"{plugins}/imbo/hooks.json"))["imbo"]
-    check("639", 1, "the plugin's three files and three events", files == ["hooks.json", "mcp_config.json", "plugin.json"] and sorted(hooks) == ["PreInvocation", "SessionStart", "Stop"], f"{files}; {sorted(hooks)}")
+    check("639", 1, "the plugin's files and three events", files == ["hooks.json", "mcp_config.json", "plugin.json", "sidecars"] and sorted(hooks) == ["PreInvocation", "SessionStart", "Stop"], f"{files}; {sorted(hooks)}")
     rc, said = imbo("dev", "connect", "antigravity")
     check("639", 2, "connecting again works", rc == 0, f"exit {rc}; {said.strip()}")
     s = json.load(open(conf))
