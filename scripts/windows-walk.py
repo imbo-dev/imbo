@@ -1197,12 +1197,14 @@ def proxies():
         set_proxy()
 
 
-def image_hash(file):
-    """What Windows knows a program without a signature by."""
+def image_hashes(file):
+    """What Windows knows a program without a signature by: x64 goes by the
+    first, ARM64 by the second."""
     body = file.read_bytes()
     at = int.from_bytes(body[0x3C:0x40], "little") + 24
     # But for its checksum and the place of its signature.
-    return hashlib.sha256(body[:at + 64] + body[at + 68:at + 144] + body[at + 152:]).hexdigest().upper()
+    body = body[:at + 64] + body[at + 68:at + 144] + body[at + 152:]
+    return [kind(body).hexdigest().upper() for kind in (hashlib.sha1, hashlib.sha256)]
 
 
 @walk
@@ -1211,8 +1213,8 @@ def blocked():
     Smart App Control is turned on from the recovery screen only; this is a rule
     of the same kind, about the two newer programs."""
     rules = Path(r"C:\Windows\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml").read_text(encoding="utf-8-sig")
-    for i, f in enumerate(sorted(NEXT.glob("*.exe"))):
-        rules = rules.replace("<FileRules>", f'<FileRules><Deny ID="ID_DENY_D_{i}" FriendlyName="{f.name}" Hash="{image_hash(f)}" />')
+    for i, (name, hash) in enumerate((f.name, h) for f in sorted(NEXT.glob("*.exe")) for h in image_hashes(f)):
+        rules = rules.replace("<FileRules>", f'<FileRules><Deny ID="ID_DENY_D_{i}" FriendlyName="{name}" Hash="{hash}" />')
         rules = re.sub(r'(<FileRuleRef RuleID="ID_ALLOW_A_2"\s*/>)', rf'\1<FileRuleRef RuleID="ID_DENY_D_{i}" />', rules)
     (W / "deny.xml").write_text(rules, encoding="utf-8")
     set_rule = ps(r"""$ErrorActionPreference = 'Stop'
