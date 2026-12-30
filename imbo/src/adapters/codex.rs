@@ -7,6 +7,7 @@
 mod asks;
 #[cfg(windows)]
 mod control;
+mod model;
 mod turn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::{Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView};
+use imbo_proto::api::{
+    Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView, Model, ModelOffer,
+};
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use serde_json::{Map, Value, json};
 #[cfg(unix)]
@@ -28,6 +31,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use super::homes::{self, Homes};
+use super::models::{NoModel, Pick};
 use super::{
     Adapter, Ask, CONNECTED, Change, Connected, Doing, Drafter, Folder, Found, Install, Launch,
     NoDraft, Paste, PastedImage, Quiet, Registration, clean_argv, complaint, env, in_a_window,
@@ -47,12 +51,16 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// up on before this: on a busy computer Codex's server is that slow to start
 /// and to answer.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Codex may look for new models when asked for them; whoever asked waits
+/// for 20 seconds.
+const MODEL_WITHIN: Duration = Duration::from_secs(15);
 /// A session seen only through its own tool calls stays online this long:
 /// nothing tells when it closes.
 const ADOPTED_TTL: Duration = Duration::from_secs(30 * 60);
 /// A reported `CODEX_HOME` is watched this long after its last report; tool
 /// processes report every 15 seconds.
 const HOME_TTL: Duration = Duration::from_secs(2 * 60);
+const TOO_OLD: &str = "This Codex can't run in the background; update it to 0.156.0 or later.";
 /// How Codex answers `thread/read` for a thread it has no record of.
 const NO_RECORD: &str = "thread not loaded";
 /// The `CODEX_HOME` each session was seen in, and those Imbo was connected in.
@@ -76,6 +84,7 @@ pub static CODEX: Codex = Codex {
         adopted: BTreeMap::new(),
         loaded: BTreeMap::new(),
         elsewhere: BTreeMap::new(),
+        models: BTreeMap::new(),
         homes: BTreeMap::new(),
         noted: BTreeSet::new(),
     }),
@@ -98,6 +107,8 @@ struct State {
     /// Threads something else has open: Codex's App, or a window without the
     /// app-server.
     elsewhere: BTreeMap<String, Elsewhere>,
+    /// What each of these goes on with, and when that was asked (FLOW-MODEL).
+    models: BTreeMap<String, (Instant, Model)>,
     /// `CODEX_HOME`s tool processes reported, and when they last did.
     homes: BTreeMap<PathBuf, Instant>,
     /// Threads whose `CODEX_HOME` is on disk in `HOMES`.
@@ -323,14 +334,13 @@ impl Adapter for Codex {
         out
     }
 
-    fn launch(&self, folder: &Folder, _first: &str) -> Option<Launch> {
-        let codex = bin()?;
+    fn launch(&self, folder: &Folder, _first: &str, pick: Option<&Pick>) -> Option<Launch> {
+        let codex = bin()?.to_string_lossy().into_owned();
+        let more = model::args(pick);
+        let mut argv = vec![codex.as_str()];
+        argv.extend(more.iter().map(String::as_str));
         Some(Launch {
-            argv: clean_argv(
-                &[("CODEX_HOME", &folder.config)],
-                &[],
-                &[&codex.to_string_lossy()],
-            ),
+            argv: clean_argv(&[("CODEX_HOME", &folder.config)], &[], &argv),
             session_id: None,
             said: false,
         })
@@ -355,12 +365,12 @@ impl Adapter for Codex {
         &'a self,
         folder: &'a Folder,
         _key: &'a str,
+        pick: Option<&'a Pick>,
     ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(async move {
             let mut rpc = serve(&folder.config).await?;
-            let r = rpc
-                .call("thread/start", json!({ "cwd": folder.path }))
-                .await?;
+            let start = model::start(&folder.path, pick);
+            let r = rpc.call("thread/start", start).await?;
             rpc.close().await;
             let id = r["thread"]["id"]
                 .as_str()
@@ -374,6 +384,57 @@ impl Adapter for Codex {
 
     fn opens_quietly(&self) -> bool {
         true
+    }
+
+    fn model(&self, session_id: &str) -> Option<Model> {
+        let st = self.state.lock().unwrap();
+        st.models.get(session_id).map(|(_, m)| m.clone())
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let mut rpc = self.server_of(session_id).await?;
+            let read = model::read(&mut rpc, session_id).await;
+            let listed = model::offers(&mut rpc).await;
+            rpc.close().await;
+            self.goes_on(session_id, read?.0);
+            listed
+        })
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(async move {
+            let mut rpc = self.server_of(session_id).await?;
+            let set = model::set(&mut rpc, session_id, pick).await;
+            rpc.close().await;
+            let (on, busy) = set?;
+            self.goes_on(session_id, on);
+            Ok(busy)
+        })
+    }
+
+    fn picks(&self) -> bool {
+        true
+    }
+
+    fn models_for_new<'a>(
+        &'a self,
+        folder: Option<&'a Folder>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let config = folder.map_or_else(|| real(&config_dir()), |f| f.config.clone());
+            let mut rpc = serve(&config).await.map_err(model::why)?;
+            let listed = model::for_new(&mut rpc, folder).await;
+            rpc.close().await;
+            listed
+        })
     }
 
     /// The window it is open in says so, and offers to open it again.
@@ -643,11 +704,27 @@ impl Codex {
         Ok(())
     }
 
+    /// The app-server that has a thread loaded: nothing else takes another
+    /// model for one.
+    async fn server_of(&self, thread: &str) -> Result<Rpc, NoModel> {
+        let Where::Loaded(home) = self.home_of(thread) else {
+            return Err(NoModel("by_hand", None));
+        };
+        let connected = Rpc::connect_within(&home, MODEL_WITHIN).await;
+        connected.map_err(model::why)
+    }
+
+    fn goes_on(&self, thread: &str, with: Model) {
+        let mut st = self.state.lock().unwrap();
+        st.models.insert(thread.into(), (Instant::now(), with));
+    }
+
     /// Threads loaded in the watched app-servers, those open elsewhere, plus
     /// threads that called within `ADOPTED_TTL`. One that was seen closing is
     /// offline however lately it called; Codex unloads one a minute after its
     /// last window closed.
     async fn open_in(&self, homes: Vec<PathBuf>) -> Result<Vec<Found>, String> {
+        let began = Instant::now();
         let mut loaded = BTreeMap::new();
         let mut threads = vec![];
         let mut held = vec![];
@@ -675,6 +752,7 @@ impl Codex {
             adopted,
             loaded,
             elsewhere,
+            models,
             noted,
             ..
         } = &mut *st;
@@ -696,7 +774,16 @@ impl Codex {
                 id: id.clone(),
                 title: of.remove(id).unwrap_or_default(),
                 cwd: folder.clone(),
+                // A turn may be so long that its start isn't found.
+                on: model::ran_on(&e.home, id)
+                    .or_else(|| Some(model::by_hand(models.get(id)?.1.clone()))),
             });
+        }
+        let mut told = std::mem::take(models);
+        for t in &threads {
+            let last = told.remove(&t.id).filter(|(at, _)| *at > began);
+            let now = last.or_else(|| Some((began, t.on.clone()?)));
+            models.extend(now.map(|now| (t.id.clone(), now)));
         }
         let called = adopted
             .iter()
@@ -998,7 +1085,6 @@ fn by_exec(lock: &Path) -> bool {
 /// touches the lock when it opens a thread, which tells a turn it is at from
 /// one that ended with the program before.
 fn in_turn(home: &Path, thread: &str) -> bool {
-    const TAIL: u64 = 256 << 10;
     let opened = std::fs::metadata(lock_of(home, thread)).and_then(|m| m.modified());
     let Some((opened, mut file)) = opened
         .ok()
@@ -1010,10 +1096,7 @@ fn in_turn(home: &Path, thread: &str) -> bool {
     let opened = Time::from(opened) - chrono::Duration::seconds(1);
     let about = file.metadata().ok();
     let size = about.as_ref().map_or(0, |m| m.len());
-    let mut tail = vec![];
-    let _ = file.seek(SeekFrom::Start(size.saturating_sub(TAIL)));
-    let _ = file.read_to_end(&mut tail);
-    let tail = String::from_utf8_lossy(&tail);
+    let tail = tail(&mut file, size);
     let lines = tail.lines().rev();
     let mut lines = lines
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -1036,6 +1119,16 @@ fn in_turn(home: &Path, thread: &str) -> bool {
         });
     // The end of a turn is near the end of the file, its start need not be.
     mark.unwrap_or(size > TAIL)
+}
+
+/// How much of the end of a record is read.
+const TAIL: u64 = 256 << 10;
+
+fn tail(record: &mut std::fs::File, size: u64) -> String {
+    let mut tail = vec![];
+    let _ = record.seek(SeekFrom::Start(size.saturating_sub(TAIL)));
+    let _ = record.read_to_end(&mut tail);
+    String::from_utf8_lossy(&tail).into_owned()
 }
 
 /// The threads any program has open in `home`. A program that was killed
@@ -1337,6 +1430,8 @@ struct Thread {
     pub title: String,
     /// The folder it was begun in.
     pub cwd: PathBuf,
+    /// What it goes on with.
+    pub on: Option<Model>,
 }
 
 /// The first of `threads` begun in `folder` at `since` or later, by the time
@@ -1410,6 +1505,7 @@ async fn loaded_threads(home: &Path) -> Result<Option<(Vec<String>, Vec<Thread>)
             id,
             title,
             cwd: PathBuf::from(t["cwd"].as_str().unwrap_or_default()),
+            on: Some(model::on(t)),
         });
     }
     rpc.close().await;
@@ -1538,8 +1634,7 @@ async fn serve(home: &Path) -> Result<Rpc, String> {
         .map_err(|e| format!("Codex's server didn't start: {e}"))?;
     let said = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() && said.contains("standalone Codex install not found") {
-        let old = "This Codex can't run in the background; update it to 0.156.0 or later.";
-        return Rpc::connect(home).await.map_err(|_| old.into());
+        return Rpc::connect(home).await.map_err(|_| TOO_OLD.into());
     }
     Rpc::connect_within(home, SERVE_TIMEOUT).await
 }
@@ -1685,6 +1780,7 @@ mod tests {
             id: id.into(),
             title: String::new(),
             cwd: cwd.into(),
+            on: None,
         };
         let threads = vec![
             thread("01a29e33-879e-7010-8164-1bbee8d41f33", "/w/demo"),
@@ -1863,6 +1959,7 @@ mod tests {
                 adopted: BTreeMap::new(),
                 loaded: BTreeMap::new(),
                 elsewhere: BTreeMap::new(),
+                models: BTreeMap::new(),
                 homes: BTreeMap::new(),
                 noted: BTreeSet::new(),
             }),

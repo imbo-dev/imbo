@@ -23,6 +23,8 @@ pub(super) struct Turn {
     len: u64,
     last: Option<Last>,
     signed_out: bool,
+    /// See [`Turn::answered`], as of this length.
+    from: (u64, Option<(String, Option<String>)>),
 }
 
 impl Turn {
@@ -58,6 +60,15 @@ impl Turn {
             a.doing = self.last.as_ref().and_then(Last::now);
         }
         Some(a)
+    }
+
+    /// The model its newest answer came from, and how hard that thought.
+    pub(super) fn answered(&mut self) -> Option<&(String, Option<String>)> {
+        if self.from.0 != self.len {
+            let newest = last_lines(self.path.as_ref()?).find_map(|v| from(&v));
+            self.from = (self.len, newest.or(self.from.1.take()));
+        }
+        self.from.1.as_ref()
     }
 
     fn read(&mut self) {
@@ -128,6 +139,17 @@ fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, bool) {
         }
     }
     (last, signed_out.unwrap_or_default())
+}
+
+fn from(v: &Value) -> Option<(String, Option<String>)> {
+    if v["type"] != "assistant" || v["isSidechain"] == true {
+        return None;
+    }
+    // What Claude Code wrote itself is from none.
+    let model = v["message"]["model"]
+        .as_str()
+        .filter(|m| *m != "<synthetic>")?;
+    Some((model.into(), v["effort"].as_str().map(String::from)))
 }
 
 fn step(b: &Value) -> Option<Step> {
@@ -224,6 +246,24 @@ mod tests {
         assert_eq!(of(&[said("x"), todo, helper]), None);
         let tool = uses("m1", "o", "mcp__shop__refund", json!({ "order": 7 }));
         assert_eq!(of(&[said("x"), tool]), is("other", "shop · refund", false));
+    }
+
+    #[test]
+    fn what_answered_last_is_told_from_helpers_and_notices() {
+        let by = |model: &str, effort: Value| json!({ "type": "assistant", "effort": effort, "message": { "model": model } });
+        let mut helper = by("claude-haiku-5-5", json!("low"));
+        helper["isSidechain"] = json!(true);
+        let lines = [
+            by("claude-opus-5-6", json!("high")),
+            by("claude-sonnet-5-6", Value::Null),
+            helper,
+            by("<synthetic>", Value::Null),
+            said("x"),
+        ];
+        let newest = lines.iter().rev().find_map(from);
+        assert_eq!(newest, Some(("claude-sonnet-5-6".into(), None)));
+        let high = Some("high".to_string());
+        assert_eq!(from(&lines[0]), Some(("claude-opus-5-6".into(), high)));
     }
 
     #[test]

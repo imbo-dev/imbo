@@ -12,7 +12,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::Activity;
+use imbo_proto::api::{Activity, Model};
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -56,8 +56,9 @@ type Change = (&'static str, Option<i64>);
 #[derive(Debug, PartialEq)]
 enum News {
     Changed(Change),
-    /// The whole frame: what a session is at now, to nobody but its owner.
-    Activity(String),
+    /// The whole frame: what a session is at or runs on now, to nobody but
+    /// its owner.
+    Whole(String),
 }
 
 struct Conn {
@@ -112,9 +113,19 @@ impl Events {
         let mut v = serde_json::json!(a);
         v["type"] = "activity".into();
         v["agent_id"] = agent.to_string().into();
+        self.whole(account_id, v);
+    }
+
+    /// `model` is `None` when that can't be told any more.
+    pub fn model(&self, account_id: i32, agent: Uuid, model: Option<&Model>) {
+        let v = serde_json::json!({ "type": "model", "agent_id": agent, "model": model });
+        self.whole(account_id, v);
+    }
+
+    fn whole(&self, account_id: i32, frame: serde_json::Value) {
         for c in self.conns.lock().unwrap().values() {
             if c.account == account_id && c.channels {
-                let _ = c.tx.send(News::Activity(v.to_string()));
+                let _ = c.tx.send(News::Whole(frame.to_string()));
             }
         }
     }
@@ -239,7 +250,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
             news = rx.recv() => {
                 let text = match news {
                     Some(News::Changed(change)) => frame(change),
-                    Some(News::Activity(text)) => text,
+                    Some(News::Whole(text)) => text,
                     None => break,
                 };
                 if sink.send(Message::Text(text.into())).await.is_err() { break; }
@@ -329,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_session_is_at_goes_to_its_owner_whole() {
+    fn what_a_session_is_at_and_runs_on_goes_to_its_owner_whole() {
         let e = Events::default();
         let (_, mut old) = e.register(1, false);
         let (_, mut new) = e.register(1, true);
@@ -338,16 +349,25 @@ mod tests {
             state: Some("busy".into()),
             ..Default::default()
         };
-        e.activity(1, Uuid::nil(), &a);
-        let Some(News::Activity(text)) = new.try_recv().ok() else {
-            panic!()
+        let m = Model {
+            name: Some("Opus 5.6".into()),
+            ..Default::default()
         };
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        e.activity(1, Uuid::nil(), &a);
+        e.model(1, Uuid::nil(), Some(&m));
+        e.model(1, Uuid::nil(), None);
         let id = Uuid::nil().to_string();
-        assert_eq!(
-            v,
-            serde_json::json!({ "type": "activity", "agent_id": id, "state": "busy" })
-        );
+        for want in [
+            serde_json::json!({ "type": "activity", "agent_id": id, "state": "busy" }),
+            serde_json::json!({ "type": "model", "agent_id": id, "model": { "name": "Opus 5.6" } }),
+            serde_json::json!({ "type": "model", "agent_id": id, "model": null }),
+        ] {
+            let Some(News::Whole(text)) = new.try_recv().ok() else {
+                panic!()
+            };
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v, want);
+        }
         assert!(old.try_recv().is_err() && other.try_recv().is_err());
     }
 
@@ -372,7 +392,7 @@ mod tests {
         let drain = |rx: &mut mpsc::UnboundedReceiver<News>| {
             let next = || match rx.try_recv().ok()? {
                 News::Changed(change) => Some(change),
-                News::Activity(text) => panic!("{text}"),
+                News::Whole(text) => panic!("{text}"),
             };
             std::iter::from_fn(next).collect::<Vec<_>>()
         };

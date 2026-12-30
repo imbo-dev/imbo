@@ -332,6 +332,45 @@ fn handle(d: &D, f: ServerFrame) -> bool {
                 d.send_frame(ClientFrame::Ended { call_id, how });
             });
         }
+        ServerFrame::Models {
+            call_id,
+            tool,
+            session_id,
+            folder,
+            project,
+        } => {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let look = match session_id {
+                    Some(s) => super::models::of_session(&d, (tool, s)).await,
+                    None if super::spawn::allowed(&d.home) => {
+                        super::models::of_new(&d, &tool, folder, project).await
+                    }
+                    None => Err(Problem::new(ErrorCode::Forbidden, super::spawn::OFF)),
+                };
+                let (found, error) = match look {
+                    Ok(f) => (Some(f), None),
+                    Err(e) => (None, Some(e)),
+                };
+                d.send_frame(ClientFrame::Offers {
+                    call_id,
+                    found,
+                    error,
+                });
+            });
+        }
+        ServerFrame::SetModel {
+            call_id,
+            tool,
+            session_id,
+            pick,
+        } => {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let how = super::models::set(&d, (tool, session_id), pick).await;
+                d.send_frame(ClientFrame::ModelSet { call_id, how });
+            });
+        }
         ServerFrame::Job(order) => {
             info!(job = %order.job_id, program = %order.program, access = %order.access, "job");
             super::jobs::begin(d.clone(), order);

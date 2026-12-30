@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::api::{
     Account, Activity, DeviceTool, EndResponse, FolderLook, FoldersResponse, JobContent, MessageId,
-    MessageView, Project, QuestionContent, RequestId, SpawnTool,
+    MessageView, Model, ModelPick, ModelResponse, ModelsResponse, Project, QuestionContent,
+    RequestId, SpawnTool,
 };
 use crate::problem::Problem;
 
@@ -52,6 +53,15 @@ pub struct ActivityItem {
     pub session_id: String,
     #[serde(flatten)]
     pub activity: Activity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelItem {
+    pub tool: String,
+    pub session_id: String,
+    /// `None` when that can't be told any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +113,10 @@ pub enum ClientFrame {
         /// daemons from before 2.1 don't say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         now: Option<DateTime<Utc>>,
+    },
+    /// What some of the sessions reported before run on now (FLOW-MODEL).
+    Models {
+        sessions: Vec<ModelItem>,
     },
     /// The tools on this computer changed, or what may be opened here from
     /// elsewhere; all of them, as in `hello`. Daemons from before only say
@@ -165,6 +179,20 @@ pub enum ClientFrame {
         call_id: Uuid,
         #[serde(flatten)]
         how: EndResponse,
+    },
+    /// Answer to `models`; without `found`, `error` says why.
+    Offers {
+        call_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        found: Option<ModelsResponse>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Problem>,
+    },
+    /// Answer to `set_model`.
+    ModelSet {
+        call_id: Uuid,
+        #[serde(flatten)]
+        how: ModelResponse,
     },
     /// Answer to `job`: this session was opened for it and has it.
     JobOpened {
@@ -254,6 +282,9 @@ pub struct SpawnOrder {
     /// `Project::key` of a folder used before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// What to open it with; the tool's own default for what is left out.
+    #[serde(flatten)]
+    pub pick: ModelPick,
     /// Where the owner asked from: `app`, `web` or `desktop`, and then which
     /// computer.
     pub by: String,
@@ -340,6 +371,26 @@ pub enum ServerFrame {
         call_id: Uuid,
         tool: String,
         session_id: String,
+    },
+    /// Say what this session could run on, or without `session_id` what a
+    /// new one could, in a folder as `spawn` has it (FLOW-MODEL).
+    Models {
+        call_id: Uuid,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Have this session go on with another model, or think harder or less.
+    SetModel {
+        call_id: Uuid,
+        tool: String,
+        session_id: String,
+        #[serde(flatten)]
+        pick: ModelPick,
     },
     /// Open a session for this job.
     Job(JobOrder),

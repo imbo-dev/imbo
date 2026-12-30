@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """What real Codex windows do with Imbo messages: TC-021, TC-024, TC-062,
-TC-066 and TC-779 (docs/TEST.md), against the local server.
+TC-066, TC-779 and TC-MODEL-005 (docs/TEST.md), against the local server.
 
     . crates/scripts/local-env.sh
-    python3 crates/scripts/codex-tests.py <RUN-ID> [021 024 062 066 779]
+    python3 crates/scripts/codex-tests.py <RUN-ID> [021 024 062 066 779 model]
 
 The Codex, its settings and the model are those of codex-job-tests.py: a real
 Codex under bob's daemon, no sign-in, and a model played by this script. The
@@ -40,8 +40,9 @@ def said(items):
 
 
 def reply(items):
-    """Does what the last message asks: ten short commands, a reply, a picture; or says so."""
+    """Does what the last message asks: ten short commands, a reply, a picture; or says so. SLOW is six seconds later."""
     at, last = said(items)[-1]
+    time.sleep(6 * ("SLOW" in last))
     calls = [m for m in items if m.get("type") == "function_call"]
     lines = sum("LINE-" in m.get("arguments", "") for m in calls)
     if any("LINES" in t for _, t in said(items)) and lines < 10:
@@ -244,7 +245,50 @@ IMBO_HOST = "codex"
     window.wait()
 
 
-CASES = [n[2:] for n in globals() if re.fullmatch(r"tc\d+", n)]
+def tcmodel():
+    """Its owner has an open window go on with another model (FLOW-MODEL)."""
+    me, file = {"bearer": P.app_token("bob@imbo.test")}, f"{CODEX}/config.toml"
+    s = opened()
+    kept = open(file).read()
+    view = lambda: next(a for a in P.call("GET", "/v1/agents", **me)[1]["agents"] if a["session_id"] == s)
+    at = f"/v1/agents/{view()['id']}/model"
+
+    def ran_on():
+        """(model, how hard it thinks) of each turn, as Codex wrote it down."""
+        rows = map(json.loads, open(glob.glob(f"{CODEX}/sessions/**/*{s}.jsonl", recursive=True)[0]))
+        return [(x["payload"]["model"], x["payload"].get("effort")) for x in rows if x["type"] == "turn_context"]
+
+    def said(words, wait=25):
+        n = len(turns(s))
+        typed(words)
+        until(lambda: len(turns(s)) > n and turns(s)[-1][-1].get("role") == "assistant", wait)
+        return ran_on()[-1]
+
+    def pick(**what):
+        return P.call("POST", at, what, **me)[1]
+    b = P.call("GET", at + "s", **me)[1]
+    of = {m["name"]: m for m in b["models"]}
+    check("MODEL-005", 1, "it lists its models, and how hard each can think", len(of) > 2 and all(n.startswith("GPT-") for n in of if n != "fake") and max(len(m.get("efforts", [])) for m in of.values()) > 3, b)
+    one, two = [m for m in b["models"] if len(m.get("efforts", [])) > 3][:2]
+    got = pick(model=one["id"], effort="high")
+    check("MODEL-005", 2, "another one", got.get("done") and got["now"] == {"id": one["id"], "name": one["name"], "effort": "high"}, got)
+    check("MODEL-005", 3, "the next turn runs on that", said("回复 ok 一") == (one["id"], "high"), ran_on())
+    n = len(turns(s))
+    typed("SLOW")
+    until(lambda: len(turns(s)) > n, 10)
+    time.sleep(1)
+    got = pick(model=two["id"], effort="low")
+    check("MODEL-005", 4, "in the middle of a turn: it says that comes after it, and shows what was picked", got.get("done") and got.get("later") and until(lambda: view().get("model") == got["now"], 5), (got, view().get("model")))
+    until(lambda: turns(s)[-1][-1].get("role") == "assistant", 40)
+    check("MODEL-005", 5, "that turn ended as it began", ran_on()[-1] == (one["id"], "high"), ran_on())
+    check("MODEL-005", 6, "the next runs on what was picked", said("回复 ok 二") == (two["id"], "low"), ran_on())
+    got = pick(model="gpt-none")
+    check("MODEL-005", 7, "one it doesn't have is refused", (got.get("done"), got.get("reason")) == (False, "gone"), got)
+    check("MODEL-005", 8, "new sessions still open as before", open(file).read() == kept, open(file).read())
+    closed()
+
+
+CASES = [n[2:] for n in globals() if re.fullmatch(r"tc(\d+|model)", n)]
 
 
 def main():

@@ -1,7 +1,8 @@
 //! FLOW-SPAWN and FLOW-END for opencode. A window opens with the ID its
 //! session will have and the owner's first message: opencode makes the
 //! session as it sends that, with the person's own model and agent. Without
-//! a terminal the session is made through the background service.
+//! a terminal, or with a model picked for it, the session is made through the
+//! background service.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use super::asks::place;
 use super::{Info, Opencode, Service, answered, config_dir, id_tail, program, service_of, version};
+use crate::adapters::models::Pick;
 use crate::adapters::{Doing, clean_argv, env, run};
 use crate::paths::{Home, write_private};
 
@@ -90,10 +92,47 @@ pub(super) fn new_id() -> String {
 }
 
 /// The command for a window that sends `first` as soon as it is up, in a new
-/// session called `id`.
-pub(super) fn opening(set: &[(&str, &Path)], opencode: &str, id: &str, first: &str) -> Vec<String> {
-    let argv = [opencode, "--session", id, "--prompt", first];
-    clean_argv(set, &[], &argv)
+/// session called `id`. A window takes no model: with a pick, the session is
+/// there before it.
+pub(super) fn opening(
+    set: &[(&str, &Path)],
+    opencode: &str,
+    id: &str,
+    first: &str,
+    folder: &Path,
+    pick: Option<&Pick>,
+) -> Vec<String> {
+    let window = ["--session", id, "--prompt", first];
+    let make;
+    let argv: &[&str] = match pick {
+        None => &[opencode],
+        Some(_) => {
+            make = wanted(id, folder, pick).to_string();
+            let run = r#"o=$1; "$o" api POST /api/session -d "$2" >/dev/null && shift 2 && exec "$o" "$@""#;
+            &["/bin/sh", "-c", run, "sh", opencode, &make]
+        }
+    };
+    clean_argv(set, &[], &[argv, &window].concat())
+}
+
+/// A session to make.
+fn wanted(id: &str, folder: &Path, pick: Option<&Pick>) -> Value {
+    let mut v = json!({ "id": id, "location": { "directory": folder } });
+    if let Some(p) = pick {
+        v["model"] = model(p);
+    }
+    v
+}
+
+/// A pick as opencode takes it. A model's ID may have slashes, a provider's
+/// has none.
+pub(super) fn model(pick: &Pick) -> Value {
+    let (provider, id) = pick.model.id.split_once('/').unwrap_or_default();
+    let mut v = json!({ "providerID": provider, "id": id });
+    if let Some(e) = &pick.effort {
+        v["variant"] = json!(e);
+    }
+    v
 }
 
 /// The folders people opened sessions in, the latest used first. A session
@@ -115,8 +154,13 @@ pub(super) fn folders(db: &Connection) -> Vec<PathBuf> {
     read().unwrap_or_default()
 }
 
-pub(super) async fn create(s: &Service, id: &str, folder: &Path) -> Result<(), String> {
-    let body = json!({ "id": id, "location": { "directory": folder } });
+pub(super) async fn create(
+    s: &Service,
+    id: &str,
+    folder: &Path,
+    pick: Option<&Pick>,
+) -> Result<(), String> {
+    let body = wanted(id, folder, pick);
     match s.call("POST", "/api/session", Some(&body)).await? {
         (200..=299, _) => Ok(()),
         (status, v) => Err(answered(status, &v)),
@@ -267,7 +311,7 @@ mod tests {
 
         let first = "[from me] fix the tests\n--session x";
         let set = [("OPENCODE_DB", Path::new("/d/my db"))];
-        let argv = opening(&set, "/b/opencode", &id, first);
+        let argv = opening(&set, "/b/opencode", &id, first, Path::new("/w/pay"), None);
         assert_eq!(argv[0], "/usr/bin/env");
         let clean = argv.windows(2).any(|a| a == ["-u", "OPENCODE_SESSION_ID"]);
         assert!(clean, "{argv:?}");
@@ -275,6 +319,44 @@ mod tests {
         assert_eq!(argv[at - 1], "OPENCODE_DB=/d/my db");
         assert_eq!(argv[at + 1..], ["--session", &id, "--prompt", first]);
         assert_eq!(named(&argv[at..]), Some(id));
+    }
+
+    #[cfg(unix)]
+    fn picked(id: &str, effort: Option<&str>) -> Pick {
+        Pick {
+            model: imbo_proto::api::ModelOffer {
+                id: id.into(),
+                ..Default::default()
+            },
+            effort: effort.map(String::from),
+        }
+    }
+
+    /// With `echo` for opencode: what it is run with, a line each time.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_with_a_model_is_there_before_its_window() {
+        let folder = Path::new("/w/it's \"here\"");
+        let first = "fix $HOME\n`the` tests";
+        let run = |opencode: &str, pick: &Pick| {
+            let argv = opening(&[], opencode, "ses_1", first, folder, Some(pick));
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let pick = picked("router/meta/llama", Some("high"));
+        let window = format!("--session ses_1 --prompt {first}\n");
+        assert_eq!(run("/bin/echo", &pick), window);
+        assert_eq!(run("/usr/bin/false", &pick), "", "no window without it");
+
+        let made = wanted("ses_1", folder, Some(&pick));
+        assert_eq!(made["location"]["directory"], "/w/it's \"here\"");
+        let model = json!({ "providerID": "router", "id": "meta/llama", "variant": "high" });
+        assert_eq!(made["model"], model);
+        let made = wanted("ses_1", folder, Some(&picked("lab/plain", None)));
+        assert_eq!(made["model"], json!({ "providerID": "lab", "id": "plain" }));
     }
 
     #[test]
@@ -322,6 +404,8 @@ mod tests {
             heard: Default::default(),
             opening: Default::default(),
             ended: Default::default(),
+            models: Default::default(),
+            names: Default::default(),
         };
         let at = |s: i64| DateTime::from_timestamp(1_797_987_600 + s, 0);
         let info = |idle| Info {
@@ -332,6 +416,7 @@ mod tests {
             revert: false,
             folder: None,
             idle,
+            model: None,
         };
         let end = || {
             opencode
@@ -400,7 +485,9 @@ mod tests {
             "/api/session/ses_next/inbox": [{ "id": "msg_2" }],
         });
         let (s, mut sent) = service(pages).await;
-        create(&s, "ses_new", Path::new("/w/pay")).await.unwrap();
+        create(&s, "ses_new", Path::new("/w/pay"), None)
+            .await
+            .unwrap();
         for id in ["ses_said", "ses_next", "ses_unknown", "ses_new"] {
             stop(&s, id).await.unwrap();
             drop_unused(&s, id).await;

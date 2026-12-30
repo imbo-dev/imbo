@@ -22,6 +22,7 @@ mod limits;
 mod mail;
 mod markdown;
 mod media;
+mod models;
 mod notify;
 mod pay;
 mod push;

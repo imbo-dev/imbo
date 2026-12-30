@@ -17,6 +17,8 @@ pub mod hermes;
 pub mod homes;
 pub mod kimi;
 pub mod mcode;
+pub mod models;
+pub mod mods;
 mod now;
 pub mod omp;
 pub mod opencode;
@@ -33,7 +35,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, AskContent, AskFile, MessageView};
+use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Model, ModelOffer};
 use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
 use imbo_proto::text::visible;
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,7 @@ use uuid::Uuid;
 
 use crate::local::Local;
 use crate::paths::Home;
+use models::{NoModel, Pick};
 
 /// Every tool Imbo works with. Without `IMBO_HOST` a session is recognised
 /// by the first adapter that claims it, so the order matters when two tools
@@ -640,7 +643,8 @@ pub trait Adapter: Send + Sync {
     /// How to open a new session in a terminal, with the tool's own
     /// permission mode. `first` is the owner's first message as it goes into
     /// a session; it comes in like any other unless the launch says it.
-    fn launch(&self, _folder: &Folder, _first: &str) -> Option<Launch> {
+    /// Without `pick` it runs on what the tool is set to.
+    fn launch(&self, _folder: &Folder, _first: &str, _pick: Option<&Pick>) -> Option<Launch> {
         None
     }
 
@@ -661,6 +665,7 @@ pub trait Adapter: Send + Sync {
         &'a self,
         _folder: &'a Folder,
         _key: &'a str,
+        _pick: Option<&'a Pick>,
     ) -> BoxFuture<'a, Result<Quiet, String>> {
         Box::pin(std::future::ready(Err(format!(
             "Opening {} needs Herdr Core on this computer.",
@@ -731,6 +736,50 @@ pub trait Adapter: Send + Sync {
 
     /// What Imbo's extension in the tool says the session is at now.
     fn at(&self, _session_id: &str, _at: At) {}
+
+    /// What the session goes on with, `later` picks included (FLOW-MODEL);
+    /// `None` when that can't be told.
+    fn model(&self, _session_id: &str) -> Option<Model> {
+        None
+    }
+
+    /// What it could go on with.
+    fn models<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(std::future::ready(Err(NoModel("by_hand", None))))
+    }
+
+    /// Have it go on with `pick`, one of `models`, and leave what other
+    /// sessions run on as it is. `true` when the turn it is at ends as it
+    /// began.
+    fn set_model<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(std::future::ready(Err(NoModel("by_hand", None))))
+    }
+
+    /// Whether `launch` and `launch_quiet` take a pick.
+    fn picks(&self) -> bool {
+        false
+    }
+
+    /// What a new session could be opened with, in `folder` or wherever the
+    /// tool goes first.
+    fn models_for_new<'a>(
+        &'a self,
+        _folder: Option<&'a Folder>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(std::future::ready(Err(NoModel("by_hand", None))))
+    }
+
+    /// For a tool whose windows change it themselves.
+    fn mods(&self) -> Option<&mods::Mods> {
+        None
+    }
 
     /// What a session opened in `folder` wants to do, from the tool's name
     /// for it and what it is given: one of [`imbo_proto::api::ASKS`], and
@@ -996,6 +1045,15 @@ fn nearest<'a>(folders: &'a [Folder], path: &Path) -> Option<&'a Folder> {
     above
         .max_by_key(|f| f.path.components().count())
         .or(folders.first())
+}
+
+/// `path` with the settings a session `a` opens there gets, whether or not it
+/// is trusted yet.
+pub fn settled_in(a: &dyn Adapter, path: PathBuf) -> Option<Folder> {
+    a.trusted(&path).or_else(|| {
+        let config = nearest(&a.folders(), &path)?.config.clone();
+        Some(Folder { path, config })
+    })
 }
 
 /// A folder a tool trusts, by its real path, when a new session may open in
@@ -1467,15 +1525,22 @@ fn tool_process() -> Option<u32> {
 
 /// A tool's JSON config; a missing or empty file reads as `{}`.
 fn read_json(path: &Path) -> Result<Value, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(e.to_string()),
-    };
+    as_json(&read_text(path)?)
+}
+
+/// A tool's config file; a missing one reads as an empty one.
+fn read_text(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        text => text.map_err(|e| e.to_string()),
+    }
+}
+
+fn as_json(text: &str) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("not valid JSON: {e}"))?;
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
     if !v.is_object() {
         return Err("not a JSON object".into());
     }

@@ -164,6 +164,9 @@ pub struct DeviceTool {
 pub struct SpawnTool {
     pub tool: String,
     pub name: String,
+    /// The model of a new session can be chosen (FLOW-MODEL).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub models: bool,
 }
 
 /// A look at a computer's folders (FLOW-FOLDERS): one level of them, those
@@ -225,15 +228,17 @@ pub struct SpawnView {
 }
 
 /// `off`: the computer doesn't allow it from elsewhere. `tool`: this tool
-/// isn't there or can't be opened. `folder`: no such folder, or the whole
+/// isn't there or can't be opened. `model`: it doesn't have the model that
+/// was picked, or not with that effort. `folder`: no such folder, or the whole
 /// home folder. `denied`, `unanswered`: at the computer, about the folder.
 /// `canceled`: by me. `stuck`: the tool waits for an answer at the computer.
 /// `ended`: the tool ended right away. `slow`: it didn't come online in
 /// time. `lost`: the computer went away or started again. `unsent`: it
 /// opened, but my message didn't get to it. `other`: see `detail`.
-pub const SPAWN_FAILS: [&str; 12] = [
+pub const SPAWN_FAILS: [&str; 13] = [
     "off",
     "tool",
+    "model",
     "folder",
     "denied",
     "unanswered",
@@ -266,6 +271,12 @@ pub struct EndResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevicesResponse {
     pub devices: Vec<Device>,
+    /// Always true. An older server says nothing here: it passes over the
+    /// model in a request for a new session and answers as if all were well,
+    /// so a client that asks its own computer for the models must not offer
+    /// them.
+    #[serde(default)]
+    pub takes_models: bool,
 }
 
 // ---- contacts & requests ----
@@ -514,6 +525,10 @@ pub struct Agent {
     /// session of mine; to clients that know channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Box<MessageView>>,
+    /// What it runs on; absent when its tool doesn't say, and while it is
+    /// closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
     #[serde(flatten)]
     pub activity: Activity,
 }
@@ -559,6 +574,116 @@ pub struct Step {
 }
 
 pub const MAX_STEP_CHARS: usize = 100;
+
+/// What a session runs on (FLOW-MODEL). The server keeps it only in memory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Model {
+    /// The tool's own ID of it, a `ModelOffer::id` when it is on offer. Not
+    /// known until the session's first turn with some tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// As people say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How hard it thinks, in the tool's own word; absent for a model that
+    /// has one way to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Why it can't be changed from here, one of [`MODEL_FIXED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
+}
+
+/// `reopen`: once the session is closed and opened again it can. `update`:
+/// the tool is too old. `by_hand`: only at its computer.
+pub const MODEL_FIXED: [&str; 3] = ["reopen", "update", "by_hand"];
+
+/// A model a session can go on with, or be opened with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelOffer {
+    pub id: String,
+    pub name: String,
+    /// Whose it is, where a tool has more than one maker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// How hard it can think, the least first; empty when it has one way to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// How hard it thinks unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// `credits`: it is paid for on top of the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelsResponse {
+    pub models: Vec<ModelOffer>,
+    /// What the session runs on; absent when that isn't known, and for a new
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<Model>,
+}
+
+/// What a session is to run on from now on. Without `model` it keeps its
+/// own; without `effort` it thinks as hard as before, as far as the model
+/// can.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelPick {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Characters of a model's ID or name, and of how hard it thinks.
+pub const MAX_MODEL_CHARS: usize = 200;
+pub const MAX_EFFORT_CHARS: usize = 32;
+
+impl ModelPick {
+    /// Leaves everything as the tool has it.
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none()
+    }
+
+    /// Both may be what a tool offers: one opened with them gets them on its
+    /// command line, where nothing may pass for an option.
+    pub fn is_sound(&self) -> bool {
+        let sound = |s: &Option<String>, max| {
+            s.as_deref().is_none_or(|s| {
+                (1..=max).contains(&s.chars().count())
+                    && !s.starts_with('-')
+                    && !s.contains(char::is_control)
+            })
+        };
+        sound(&self.model, MAX_MODEL_CHARS) && sound(&self.effort, MAX_EFFORT_CHARS)
+    }
+}
+
+/// How changing it went.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelResponse {
+    pub done: bool,
+    /// The turn it is at ends as it began; it takes from the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
+    /// What it runs on now, `later` or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<Model>,
+    /// Why not, one of [`MODEL_FIXED`] or [`MODEL_FAILS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The tool's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `closed`: the session is. `offline`: its computer is. `silent`: its
+/// computer, or the tool, didn't answer. `gone`: the tool no longer has that
+/// model, or the model that effort. `refused`: the tool said no. `other`:
+/// see `detail`.
+pub const MODEL_FAILS: [&str; 6] = ["closed", "offline", "silent", "gone", "refused", "other"];
 
 /// How opening an offline session on its computer went (API-014).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

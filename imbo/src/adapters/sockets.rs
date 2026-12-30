@@ -1,17 +1,18 @@
 //! Sessions reached through a socket that Imbo's extension opens inside the
 //! tool (`inbox.js`): the daemon puts messages in through it and asks it for
-//! the title.
+//! the title and the model.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use imbo_proto::api::MessageView;
+use imbo_proto::api::{MessageView, Model, ModelOffer};
 use imbo_proto::local::LocalFile;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
+use super::models::{NoModel, Pick};
 use super::{Found, Registration, TAKEN_WITHIN, socket_call};
 use crate::paths::{Home, exe};
 use crate::render;
@@ -34,7 +35,13 @@ struct Session {
     inbox: Option<(String, String)>,
     /// The inbox didn't answer when it was last asked.
     silent: bool,
+    /// What it goes on with, as the extension said last (FLOW-MODEL).
+    model: Option<Model>,
 }
+
+/// A tool takes this long to list its models or change one at most: whoever
+/// asked waits for 20 seconds.
+const MODEL_WITHIN: Duration = Duration::from_secs(15);
 
 impl Sockets {
     pub const fn new(tool: &'static str) -> Self {
@@ -71,15 +78,16 @@ impl Sockets {
         let mut map = self.sessions.lock().unwrap();
         map.retain(|id, s| self.shared || s.pid != r.pid || *id == r.session_id);
         let inbox = r.messaging_socket.zip(r.messaging_token);
-        let silent = map
-            .get(&r.session_id)
-            .is_some_and(|s| s.silent && s.inbox == inbox);
+        let same = map.get(&r.session_id).filter(|s| s.inbox == inbox);
+        let silent = same.is_some_and(|s| s.silent);
+        let model = same.and_then(|s| s.model.clone());
         map.insert(
             r.session_id.clone(),
             Session {
                 pid: r.pid,
                 inbox,
                 silent,
+                model,
             },
         );
         drop(map);
@@ -122,6 +130,9 @@ impl Sockets {
                     let answer = socket_call(&socket, &req, Duration::from_secs(1)).await;
                     if let Some(s) = self.sessions.lock().unwrap().get_mut(&session_id) {
                         s.silent = answer.is_err();
+                        if let Ok(v) = &answer {
+                            s.model = model_in(v);
+                        }
                     }
                     match answer {
                         Ok(v) => (
@@ -181,6 +192,68 @@ impl Sockets {
         let req = json!({ "token": token, "op": "deliver", "text": text });
         socket_call(&socket, &req, TAKEN_WITHIN).await.map(|_| ())
     }
+
+    pub fn model(&self, session_id: &str) -> Option<Model> {
+        self.get(session_id)?.model
+    }
+
+    pub async fn models(&self, session_id: &str) -> Result<Vec<ModelOffer>, NoModel> {
+        let v = self
+            .model_call(session_id, json!({ "op": "models" }))
+            .await?;
+        offers_in(&v)
+    }
+
+    pub async fn set_model(&self, session_id: &str, pick: &Pick) -> Result<bool, NoModel> {
+        let req = json!({ "op": "set_model", "model": pick.model.id, "effort": pick.effort });
+        let v = self.model_call(session_id, req).await?;
+        Ok(v["later"].as_bool().unwrap_or_default())
+    }
+
+    /// The answer says what the session goes on with from here.
+    async fn model_call(&self, session_id: &str, mut req: Value) -> Result<Value, NoModel> {
+        let closed = |_| NoModel("closed", None);
+        let (socket, token) = self.inbox(session_id).map_err(closed)?;
+        req["token"] = json!(token);
+        let v = model_call(&socket, &req).await?;
+        if let Some(s) = self.sessions.lock().unwrap().get_mut(session_id) {
+            s.model = model_in(&json!({ "model": v["now"] }));
+        }
+        Ok(v)
+    }
+}
+
+pub(super) async fn model_call(socket: &str, req: &Value) -> Result<Value, NoModel> {
+    socket_call(socket, req, MODEL_WITHIN)
+        .await
+        .map_err(|e| match e.as_str() {
+            "timed out" => NoModel("silent", None),
+            // Its window closed a moment ago.
+            c if c.starts_with("connect ") => NoModel("closed", None),
+            _ => NoModel("refused", Some(e)),
+        })
+}
+
+/// `model` in an answer. An extension from before it could tell stays in its
+/// window until that closes.
+pub(super) fn model_in(info: &Value) -> Option<Model> {
+    let old = Model {
+        fixed: Some("reopen".into()),
+        ..Default::default()
+    };
+    match info.get("model") {
+        Some(m) => serde_json::from_value(m.clone()).ok(),
+        None => Some(old),
+    }
+}
+
+/// `models` in an answer. One it tells oddly takes none of the others away.
+pub(super) fn offers_in(answer: &Value) -> Result<Vec<ModelOffer>, NoModel> {
+    let listed = answer["models"]
+        .as_array()
+        .ok_or_else(|| NoModel::other("It lists no models."))?;
+    let read = |m: &Value| serde_json::from_value(m.clone()).ok();
+    Ok(listed.iter().filter_map(read).collect())
 }
 
 /// An extension's source with the shared parts, this Imbo's program and
@@ -219,6 +292,19 @@ mod tests {
     }
 
     #[test]
+    fn a_model_told_oddly_takes_none_of_the_others_away() {
+        let told = json!({ "models": [
+            { "id": "a", "name": "A", "efforts": ["low", "high"] },
+            { "id": "b", "name": "B", "efforts": false },
+            { "id": "c" },
+            { "id": "d", "name": "D" },
+        ]});
+        let ids = offers_in(&told).unwrap().into_iter().map(|m| m.id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["a", "d"]);
+        assert!(offers_in(&json!({ "ok": true })).is_err());
+    }
+
+    #[test]
     fn a_process_has_the_session_it_registered_last() {
         let s = Sockets::new("pi");
         let me = std::process::id();
@@ -247,6 +333,21 @@ mod tests {
         assert_eq!(s.channel("a"), "queue");
         assert_eq!(s.ready("a"), Err("session-offline"));
         assert!(s.note("a", "hello").await.is_err());
+    }
+
+    #[test]
+    fn an_extension_that_never_heard_of_models_has_to_be_loaded_again() {
+        let says = |v: Value| model_in(&v);
+        let on = Model {
+            id: Some("a/b".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let now = json!({ "ok": true, "model": { "id": "a/b", "effort": "high" } });
+        assert_eq!(says(now), Some(on));
+        assert_eq!(says(json!({ "ok": true, "model": null })), None);
+        let old = says(json!({ "ok": true, "title": "t" })).unwrap();
+        assert_eq!(old.fixed.as_deref(), Some("reopen"));
     }
 
     #[tokio::test]

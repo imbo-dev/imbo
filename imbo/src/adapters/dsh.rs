@@ -10,11 +10,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Step};
+use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Model, ModelOffer, Step};
 use imbo_proto::local::{At, LocalFile};
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
+use super::models::{NoModel, Pick};
+use super::sockets::{model_call, model_in, offers_in};
 use super::told::Told;
 use super::{
     Adapter, Change, Connected, Found, Install, Paste, PastedImage, Registration, TAKEN_WITHIN,
@@ -49,6 +51,8 @@ struct Session {
     pid: u32,
     socket: String,
     token: String,
+    /// What it goes on with, as the plugin said last (FLOW-MODEL).
+    model: Option<Model>,
 }
 
 impl Adapter for Dsh {
@@ -101,14 +105,19 @@ impl Adapter for Dsh {
         let (Some(socket), Some(token)) = (r.messaging_socket, r.messaging_token) else {
             return self.adopt(&r.session_id);
         };
-        self.sessions.lock().unwrap().insert(
+        let mut map = self.sessions.lock().unwrap();
+        let same = map.get(&r.session_id).filter(|s| s.socket == socket);
+        let model = same.and_then(|s| s.model.clone());
+        map.insert(
             r.session_id.clone(),
             Session {
                 pid: r.pid,
                 socket,
                 token,
+                model,
             },
         );
+        drop(map);
         self.adopt(&r.session_id)
     }
 
@@ -143,24 +152,26 @@ impl Adapter for Dsh {
             let mut found = vec![];
             for (socket, (token, pid)) in plugins {
                 let req = json!({ "token": token, "op": "info" });
-                let open: Option<Vec<String>> =
-                    match socket_call(&socket, &req, Duration::from_secs(1)).await {
-                        Ok(v) => v["sessions"].as_array().map(|a| {
-                            a.iter()
-                                .filter_map(|s| s.as_str().map(str::to_string))
-                                .collect()
-                        }),
-                        Err(_) => None,
-                    };
+                let says = socket_call(&socket, &req, Duration::from_secs(1)).await;
+                let says = says.unwrap_or_default();
+                let open: Option<Vec<String>> = says["sessions"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                });
                 let open = open.unwrap_or_default();
                 let mut map = self.sessions.lock().unwrap();
                 map.retain(|id, s| s.socket != socket || open.contains(id));
                 for id in open {
-                    map.entry(id.clone()).or_insert_with(|| Session {
+                    let s = map.entry(id.clone()).or_insert_with(|| Session {
                         pid,
                         socket: socket.clone(),
                         token: token.clone(),
+                        model: None,
                     });
+                    // An older plugin says nothing of models.
+                    let model = says.get("models").map(|m| json!({ "model": m[&id] }));
+                    s.model = model_in(&model.unwrap_or_default());
                     if !archived.contains(&id) {
                         found.push(Found {
                             title: title(&id),
@@ -257,6 +268,32 @@ impl Adapter for Dsh {
         })
     }
 
+    fn model(&self, session_id: &str) -> Option<Model> {
+        self.sessions.lock().unwrap().get(session_id)?.model.clone()
+    }
+
+    fn models<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ModelOffer>, NoModel>> {
+        Box::pin(async move {
+            let v = self.ask(session_id, json!({ "op": "models" })).await?;
+            offers_in(&v)
+        })
+    }
+
+    fn set_model<'a>(
+        &'a self,
+        session_id: &'a str,
+        pick: &'a Pick,
+    ) -> BoxFuture<'a, Result<bool, NoModel>> {
+        Box::pin(async move {
+            let req = json!({ "op": "set_model", "model": pick.model.id, "effort": pick.effort });
+            let v = self.ask(session_id, req).await?;
+            Ok(v["later"].as_bool().unwrap_or_default())
+        })
+    }
+
     fn paste(&self) -> Paste {
         Paste::Path(" To send an image the user pasted, put its file path in files.")
     }
@@ -339,6 +376,22 @@ impl Adapter for Dsh {
             }
         }
         let _ = std::fs::remove_dir_all(dsh_home().join("imbo"));
+    }
+}
+
+impl Dsh {
+    /// Asks the plugin about a session's model; the answer says what the
+    /// session goes on with from here.
+    async fn ask(&self, session_id: &str, mut req: Value) -> Result<Value, NoModel> {
+        let s = self.sessions.lock().unwrap().get(session_id).cloned();
+        let s = s.ok_or(NoModel("closed", None))?;
+        req["token"] = json!(s.token);
+        req["session"] = json!(session_id);
+        let v = model_call(&s.socket, &req).await?;
+        if let Some(s) = self.sessions.lock().unwrap().get_mut(session_id) {
+            s.model = model_in(&json!({ "model": v["now"] }));
+        }
+        Ok(v)
     }
 }
 
