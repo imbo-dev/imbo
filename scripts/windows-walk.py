@@ -822,12 +822,16 @@ def codex_window():
     t = Term("cd C:\\w\\work; codex")
     came = t.wait("for shortcuts", 60)
     t.type("回复 ok")
-
-    def sent():
-        t.type("\r")  # while Codex is still starting, one isn't taken
-        return until(lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""), 10, 1)
-    line = until(sent, 60)
+    line = enter(t, lambda: next((x for x in alice("contact", "list")[1].splitlines() if "Codex" in x and "●" in x), ""))
     return t, came and line
+
+
+def enter(t, sent):
+    """Enter in a Codex window, until what was typed is `sent`. Codex marks when it is idle
+    or at work with a sequence Windows doesn't know. Windows then asks the terminal where
+    its cursor is and waits half a second for the answer, which this one doesn't give. Keys
+    typed meanwhile come to Codex all at once: a paste to it, and Enter a new line in there."""
+    return until(lambda: t.type("\r") or until(sent, 10, 1), 60)
 
 
 def codex_server():
@@ -1072,8 +1076,7 @@ def model():
         said = pick(a.get("id"), to := (picks(body) or [("none", "none")])[-1])
         at = settled()
         t.type("回复 ok")
-        t.type("\r")
-        until(lambda: HEARD[at:], 30)
+        enter(t, lambda: HEARD[at:])
         ok("后台起来了：Codex 的窗口也换得了，下一轮就用它", said.get("done") and HEARD[at:at + 1] == [to], (status, body, said, HEARD[at:]))
         t.leave()
 
