@@ -89,6 +89,8 @@ def answer(msgs):
         for t in texts(m):
             if "sleep 2 十次" in t:
                 job = ["sleep 2", 10]
+            if "[Request interrupted by user" in t:
+                job = None
             to = re.search(r"with to set to (?:account ID )?(\S+?)[,;]? ", t)
             for w in re.findall(r"(?:请回复 |with the (?:single )?word )([A-Z]+(?:-\d+)?|pong-\d+)", t):
                 asks.append((to and to[1], w))
@@ -222,7 +224,7 @@ def opened(w, *args, **env):
 
     def ready():
         s = screen(w)
-        if "Make auto mode your default" in s:
+        if "Make auto mode your default" in s or "Try the new fullscreen renderer?" in s:
             tmux("send-keys", "-t", w, "Escape")
             return None
         return "bypass permissions on" in s
@@ -957,8 +959,34 @@ def tcmodel():
     check("MODEL-004", 11, "Imbo's daemon came again: the same", until(lambda: shows().get("id") == of["Haiku"]["id"] and not shows().get("fixed"), 20), shows())
     c, b = web("POST", at, {"model": of["Opus"]["id"]})
     check("MODEL-004", 12, "and it can be changed as before", b.get("done") and b["now"]["id"] == of["Opus"]["id"], b)
+
+    def stopped(*before):
+        """Stops a turn, with `before` picked in the middle of it."""
+        n = len(RAN_ON)
+        typed("wmodel", "跑 sleep 2 十次")
+        until(lambda: len(RAN_ON) > n + 1, 20)
+        picked = [web("POST", at, {"effort": e})[1] for e in before]
+        tmux("send-keys", "-t", "wmodel", "Escape")
+        until(lambda: "esc to interrupt" not in screen("wmodel"), 20)
+        return picked
+    since = open(file).read()  # /model at the computer was its person's own
+    (b,) = stopped("low")
+    ran = said("停下了")
+    check("MODEL-004", 13, "its person stops the turn a change waits for: the next one runs on it", b.get("done") and b.get("later") and set(ran) == {(of["Opus"]["id"], "low")}, (b, ran))
+    stopped()
+    c, b = web("POST", at, {"effort": "max"})
+    ran = said("又停下了")
+    check("MODEL-004", 14, "picked after a stop: taken, and the next turn runs on it", b.get("done") and not b.get("later") and set(ran) == {(of["Opus"]["id"], "max")}, (b, ran))
+    check("MODEL-004", 15, "the settings are the same after that, too", open(file).read() == since, (since, open(file).read()))
+    stopped()
+    web("POST", at, {"effort": "low"})
+    typed("wmodel", "/effort medium")
+    time.sleep(1.5)
+    web("GET", at + "s")
+    ran = said("听我的")
+    check("MODEL-004", 16, "picked, then changed at the computer, then someone looks: the computer's wins", set(ran) == {(of["Opus"]["id"], "medium")} and shows().get("effort") == "medium", (ran, shows()))
     shut("wmodel")
-    check("MODEL-004", 13, "closed: nothing shows", until(lambda: not shows(), 15), shows())
+    check("MODEL-004", 17, "closed: nothing shows", until(lambda: not shows(), 15), shows())
     open(file, "w").write(kept)
 
 
