@@ -201,6 +201,14 @@ def lay(folder, src, desktop=False):
         shutil.copy(r"C:\Windows\System32\whoami.exe", folder / "imbo-desktop.exe")
 
 
+def foreign(program):
+    """Now one for another chip: Windows doesn't start it."""
+    all = bytearray(program.read_bytes())
+    at = int.from_bytes(all[0x3C:0x40], "little") + 4
+    all[at:at + 2] = b"\x00\x02"
+    program.write_bytes(all)
+
+
 def dist(name, src, version):
     """A folder like the files of a release."""
     at, pkg = W / name, f"imbo-windows-{CHIP}.tar.gz"
@@ -256,6 +264,10 @@ STOP = OURS + r"""$ours | Sort-Object Name -Descending | % { Stop-Process -Force
 CLEAN = r"""schtasks /Delete /F /TN "Imbo ($env:USERNAME)" 2>&1 | Out-Null
 """ + STOP + r"""Start-Sleep 1
 Remove-Item -Recurse -Force "$env:USERPROFILE\.imbo", "$env:USERPROFILE\.local\bin\imbo.exe", "$env:USERPROFILE\.local\bin\imbo-background.exe", "$env:USERPROFILE\.local\bin\.imbo-update-*" -ErrorAction SilentlyContinue"""
+
+
+def leftovers():
+    return list(BIN.glob(".imbo-update-*"))
 
 
 def daemon():
@@ -887,6 +899,26 @@ def update():
     with wrong_sum(NEXT_DIST):
         said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)[1]
     ok("包和校验值对不上：说清楚，什么都不换", "Nothing was changed" in said and version() == VERSION and daemon() == old, said)
+    wrong = W / "wrong"
+    wrong.mkdir()
+    for f in ("imbo.exe", "imbo-background.exe"):
+        shutil.copy(r"C:\Windows\System32\whoami.exe", wrong / f)
+    wrong = page(dist("release-wrong", wrong, NEWER))
+    again = Term(f"irm {wrong}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=wrong)
+    again.wait("on this computer", 90)
+    again.end()
+    same = lambda: sha(BIN / "imbo.exe") == sha(NEW / "imbo.exe") and daemon() == old and not leftovers()
+    ok("新版跑不起来，用安装命令：说清楚，旧的不动", "imbo.exe doesn't run on this computer" in again.said and same(), again.said + ps(SEE)[1])
+    half = W / "half"
+    lay(half, NEXT)
+    foreign(half / "imbo-background.exe")
+    half = page(dist("release-half", half, NEWER))
+    again = Term(f"irm {half}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=half)
+    again.wait("didn't let", 90)
+    again.end()
+    ok("新版只有 imbo-background.exe 跑不起来，用安装命令：说清楚，旧的不动", "Windows didn't let imbo-background.exe run" in again.said and same(), again.said + ps(SEE)[1])
+    said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=half)[1]
+    ok("用 imbo update 也一样", "imbo-background.exe" in said and "Nothing was changed" in said and same(), said + ps(SEE)[1])
     code, said = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)
     ok("imbo update：换成了更高的版本", code == 0 and f"{VERSION} → {NEWER}" in said and version() == NEWER, said)
     ok("后台也换了，只有一份", until(lambda: f"{NEWER} · daemon running" in imbo("status")[1], 60, 1) and daemon() not in ("", old)
@@ -895,7 +927,7 @@ def update():
     ok("换之前就开着的窗口照样收得到、回得了", code == 0 and arrives(f"PONG-{n}"), (said, t.said[-600:]))
     t.leave()
     imbo("setup", "--refresh", wait=90)
-    ok("窗口关了、后台再起一次：换下来的旧文件清干净", until(lambda: not list(BIN.glob(".imbo-update-*")), 30, 1), ps(SEE)[1])
+    ok("窗口关了、后台再起一次：换下来的旧文件清干净", until(lambda: not leftovers(), 30, 1), ps(SEE)[1])
 
 
 ATTACK = r"""param($Owner, $Planted = '')
@@ -1027,7 +1059,7 @@ def desktop_update():
     same = lambda: all(sha(BIN / f) == sha(NEXT / f) for f in ("imbo.exe", "imbo-background.exe"))
     ok("平常位置上那两个都成了新的", until(same, 40, 1), ps(SEE)[1])
     ok("正在跑的后台也换了，只有一份", until(lambda: daemon() not in ("", old), 60, 1) and ps(SEE)[1].count("imbo-background.exe pid") == 1, ps(SEE)[1])
-    ok("换下来的旧文件清干净", until(lambda: not list(BIN.glob(".imbo-update-*")), 40, 1), ps(SEE)[1])
+    ok("换下来的旧文件清干净", until(lambda: not leftovers(), 40, 1), ps(SEE)[1])
 
 
 # A name only the proxy knows: whoever gets a file from it went through the proxy.
@@ -1168,6 +1200,15 @@ CiTool.exe --update-policy "C:\w\$id.cip" -json""", 180)
         t.wait(said, 90)
         t.end()
         ok("安装脚本：说是谁拦的，重下没用", f"{said} imbo.exe. Downloading it again won't help." in " ".join(t.said.split()), t.said)
+        half = W / "blocked-half"
+        lay(half, NEW)
+        shutil.copy(NEXT / "imbo-background.exe", half)
+        half = page(dist("release-blocked-half", half, VERSION))
+        t = Term(f"irm {half}/install.ps1 | iex", IMBO_DOWNLOAD_BASE=half)
+        t.wait(said, 90)
+        t.end()
+        ok("只拦 imbo-background.exe，安装脚本也说得出是它", f"{said} imbo-background.exe. Downloading it again won't help." in " ".join(t.said.split())
+           and not (BIN / "imbo.exe").exists(), t.said)
         ps(CLEAN)
         lay(BIN, NEW)
         told = imbo("update", wait=150, IMBO_DOWNLOAD_BASE=base)[1]

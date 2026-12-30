@@ -276,6 +276,15 @@ pub fn version_of(bin: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("{} doesn't run on this computer", bin.display()))
 }
 
+/// The same, and what the program comes with starts too: Smart App Control
+/// asks about each by itself.
+pub fn runs(bin: &Path) -> anyhow::Result<String> {
+    let version = version_of(bin)?;
+    #[cfg(windows)]
+    crate::service::starts(&bin.with_file_name(crate::service::BACKGROUND))?;
+    Ok(version)
+}
+
 /// The version in "imbo 0.2.11" or "imbo 0.2.11 Windows preview".
 fn version_in(said: &str) -> Option<&str> {
     let version = said.trim().strip_prefix("imbo ")?.split(' ').next()?;
@@ -376,7 +385,7 @@ pub async fn update() -> anyhow::Result<()> {
         ui::dim(format!("downloading imbo {latest} from {base}"))
     );
     let res = download(&base, &tmp).and_then(|bin| {
-        let v = version_of(&bin)?;
+        let v = runs(&bin)?;
         renew(&bin, &target)?;
         Ok(v)
     });

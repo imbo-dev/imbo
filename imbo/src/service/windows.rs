@@ -5,7 +5,7 @@
 
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -14,7 +14,9 @@ use imbo_proto::local::LocalRequest;
 use imbo_proto::socket;
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
-use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
+use windows_sys::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+};
 
 use super::{exe, within, xml_escape};
 use crate::adapters;
@@ -109,6 +111,17 @@ fn joined(args: &[String]) -> String {
 
 fn background() -> PathBuf {
     exe().with_file_name(BACKGROUND)
+}
+
+/// Whether Windows starts `program`. It is ended before it does anything.
+pub fn starts(program: &Path) -> anyhow::Result<()> {
+    let mut started = Command::new(program)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .map_err(|e| super::refused(e, program))?;
+    started.kill()?;
+    started.wait()?;
+    Ok(())
 }
 
 /// The time limit, the battery and the low priority are what a task has when
