@@ -112,6 +112,102 @@ pub fn settle(
     })
 }
 
+/// The model a task sheet names, by its ID, its name or enough words of
+/// either to tell it from the others: `opus`, `gpt-6`. `Err` says what
+/// there is instead.
+pub fn named(offers: &[ModelOffer], model: &str, effort: Option<&str>) -> Result<Pick, String> {
+    let same =
+        |m: &&ModelOffer| m.id.eq_ignore_ascii_case(model) || m.name.eq_ignore_ascii_case(model);
+    let names = |of: &[&ModelOffer]| {
+        let names: Vec<&str> = of.iter().map(|m| m.name.as_str()).collect();
+        names.join(", ")
+    };
+    let found = match offers.iter().find(same) {
+        Some(m) => m,
+        None => {
+            let want = words(model);
+            let scored: Vec<(usize, &ModelOffer)> = offers
+                .iter()
+                .filter_map(|m| {
+                    let more = [&m.id, &m.name]
+                        .into_iter()
+                        .filter_map(|t| beyond(&words(t), &want));
+                    Some((more.min()?, m))
+                })
+                .collect();
+            let least = scored.iter().map(|(n, _)| *n).min();
+            let best: Vec<&ModelOffer> = scored
+                .iter()
+                .filter(|(n, _)| Some(*n) == least)
+                .map(|(_, m)| *m)
+                .collect();
+            match best[..] {
+                [one] => one,
+                [] => {
+                    let all: Vec<&ModelOffer> = offers.iter().collect();
+                    return Err(format!(
+                        "There is no model {model}. There are {}.",
+                        names(&all)
+                    ));
+                }
+                _ => return Err(format!("{model} could be {}. Write which.", names(&best))),
+            }
+        }
+    };
+    if let Some(e) = effort
+        && !found.efforts.iter().any(|o| o == e)
+    {
+        return Err(match found.efforts.is_empty() {
+            true => format!(
+                "How hard {} thinks can't be chosen: leave {e} out.",
+                found.name
+            ),
+            false => format!(
+                "{} can't think at {e}. It can at {}.",
+                found.name,
+                found.efforts.join(", ")
+            ),
+        });
+    }
+    Ok(Pick {
+        effort: effort.map(String::from).or(found.effort.clone()),
+        model: found.clone(),
+    })
+}
+
+/// `claude-opus-5-6` and `Opus5.6` in the pieces people write: letters and
+/// numbers apart.
+fn words(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut last = ' ';
+    for c in name.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            let number = c.is_ascii_digit() && !last.is_ascii_digit();
+            match out.last_mut() {
+                Some(w) if last.is_alphanumeric() && !number => w.push(c),
+                _ => out.push(c.to_string()),
+            }
+        }
+        last = c;
+    }
+    out
+}
+
+/// How many words `has` has beyond all of `want`. Who writes a version means
+/// that one: `sonnet 4` isn't 4.5.
+fn beyond(has: &[String], want: &[String]) -> Option<usize> {
+    let version = |w: &&String| w.len() < 4 && w.bytes().all(|b| b.is_ascii_digit());
+    if want.is_empty() || !want.iter().all(|w| has.contains(w)) {
+        return None;
+    }
+    if want.iter().any(|w| version(&w))
+        && !has.iter().filter(version).eq(want.iter().filter(version))
+    {
+        return None;
+    }
+    Some(has.len().saturating_sub(want.len()))
+}
+
 fn nearest<'a>(efforts: &'a [String], had: &str) -> Option<&'a str> {
     if let Some(same) = efforts.iter().find(|e| *e == had) {
         return Some(same);
@@ -234,6 +330,54 @@ mod tests {
         assert_eq!(settle(Some(&on("z", None)), None, Some("high")), gone);
         let p = settle(Some(&now), None, Some("high")).unwrap();
         assert_eq!((p.model.id, p.effort), ("a".into(), Some("high".into())));
+    }
+
+    #[test]
+    fn a_sheet_names_a_model_as_people_write_it() {
+        let list = |ids: &[&str]| {
+            tidy(
+                ids.iter()
+                    .map(|id| offer(id, &["low", "high"], Some("low")))
+                    .collect(),
+            )
+        };
+        let offers = list(&[
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-sonnet-5-6",
+            "claude-haiku-4-5-20251001",
+        ]);
+        let go = |m: &str, e| named(&offers, m, e).map(|p| (p.model.id, p.effort));
+        for (written, id) in [
+            ("opus", "claude-opus-5-6"),
+            ("Opus 5.6", "claude-opus-5-6"),
+            ("opus5.6", "claude-opus-5-6"),
+            ("opus 5.6 1m", "claude-opus-5-6[1m]"),
+            ("CLAUDE-SONNET-5-6", "claude-sonnet-5-6"),
+            ("haiku 4.5", "claude-haiku-4-5-20251001"),
+        ] {
+            assert_eq!(
+                go(written, Some("high")),
+                Ok((id.into(), Some("high".into()))),
+                "{written}"
+            );
+        }
+        assert_eq!(go("sonnet", None).unwrap().1.as_deref(), Some("low"));
+        for wrong in ["opus 5.5", "opus 6.5", "haiku 4", "gpt-6", "-"] {
+            let why = go(wrong, None).unwrap_err();
+            assert!(why.contains("Sonnet 5.6, Haiku 4.5"), "{why}");
+        }
+        assert!(go("claude", None).unwrap_err().contains("Write which"));
+        assert!(go("opus", Some("max")).unwrap_err().contains("low, high"));
+        let gpt = list(&["gpt-6", "gpt-6-mini", "gpt-6.1", "gpt-6-codex"]);
+        assert_eq!(named(&gpt, "gpt 6", None).unwrap().model.id, "gpt-6");
+        assert_eq!(named(&gpt, "codex", None).unwrap().model.id, "gpt-6-codex");
+        let plain = [offer("local", &[], None)];
+        assert!(
+            named(&plain, "local", Some("high"))
+                .unwrap_err()
+                .contains("leave high out")
+        );
     }
 
     #[test]

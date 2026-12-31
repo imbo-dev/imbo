@@ -42,6 +42,9 @@ pub enum ProgramCmd {
         /// Most jobs in 24 hours, below your account's own limit.
         #[arg(long)]
         per_day: Option<i32>,
+        /// Let it write tasks of its own, too, where the folder has task sheets committed in imbo/.
+        #[arg(long)]
+        any_task: bool,
         /// Print the key as JSON, for a script: `id`, `name`, `key`, and `secret` with --callback.
         #[arg(long)]
         json: bool,
@@ -88,8 +91,9 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
             folder,
             callback,
             per_day,
+            any_task,
             json,
-        }) => add(name, &tool, folder, callback, per_day, json).await,
+        }) => add(name, &tool, folder, callback, per_day, any_task, json).await,
         Some(ProgramCmd::Access { program, access }) => set_access(&program, &access).await,
         Some(ProgramCmd::On { program }) => {
             let p = find(&program).await?;
@@ -163,7 +167,7 @@ pub async fn run(cmd: Option<ProgramCmd>) -> anyhow::Result<()> {
     }
 }
 
-async fn all() -> anyhow::Result<ProgramsResponse> {
+pub(super) async fn all() -> anyhow::Result<ProgramsResponse> {
     api_as("GET", "/v1/programs", None).await
 }
 
@@ -250,51 +254,29 @@ async fn add(
     folder: Option<PathBuf>,
     callback: Option<String>,
     per_day: Option<i32>,
+    any_task: bool,
     as_json: bool,
 ) -> anyhow::Result<()> {
-    if !matches!(env_actor(), Ok(None)) {
-        return stop("Only you can add a program, from a terminal outside any agent session.");
-    }
+    outside_a_session()?;
     let Some(a) = adapters::get(tool).filter(|a| a.opens_quietly()) else {
         return stop("Jobs can be done by claude-code or codex.");
     };
     let folder = pick(a, folder)?;
-    if on_a_plan(a, &folder) {
-        return stop(format!("{} {ON_A_PLAN}", a.name()));
-    }
-    let home = Home::resolve();
-    let made: ProgramCreated = api_as(
-        "POST",
-        "/v1/programs",
-        Some(json!({
-            "name": name,
-            "tool": a.id(),
-            "folder": tilde(&folder.path),
-            "callback": callback,
-            "per_day": per_day,
-        })),
-    )
-    .await?;
+    let sheets = !any_task && crate::sheets::any(&folder.path).await;
+    let made = make(a, folder.clone(), &name, callback, per_day, sheets, false).await?;
     let p = made.program;
-    let place = Place {
-        name: p.program.name.clone(),
-        tool: a.id().into(),
-        folder: folder.clone(),
-    };
-    let kept = change_places(&home, |all| {
-        all.insert(p.program.id, place);
-    });
-    if let Err(e) = kept {
-        // A key without a place to work can't do anything; don't leave one.
-        let _ = api("DELETE", &format!("/v1/programs/{}", p.program.id), None).await;
-        return Err(e);
-    }
     ui::ok_line(&format!(
         "{} can hand jobs to {} in {}.",
         ui::name(&p.program.name),
         a.name(),
         tilde(&folder.path)
     ));
+    if sheets {
+        eprintln!(
+            "  It does the task sheets committed in imbo/ there and nothing else. {}",
+            ui::dim("--any-task lets it do others.")
+        );
+    }
     let secret = p.callback.as_ref().map(|_| made.secret);
     if as_json {
         let mut out = json!({ "id": p.program.id, "name": p.program.name, "key": made.key });
@@ -322,6 +304,58 @@ async fn add(
         a.name()
     );
     Ok(())
+}
+
+fn outside_a_session() -> anyhow::Result<()> {
+    if !matches!(env_actor(), Ok(None)) {
+        return stop("Only you can add a program, from a terminal outside any agent session.");
+    }
+    Ok(())
+}
+
+/// A program of the person's that works in `folder`.
+pub(super) async fn make(
+    a: &dyn Adapter,
+    folder: Folder,
+    name: &str,
+    callback: Option<String>,
+    per_day: Option<i32>,
+    sheets: bool,
+    dev: bool,
+) -> anyhow::Result<ProgramCreated> {
+    outside_a_session()?;
+    if on_a_plan(a, &folder) {
+        return stop(format!("{} {ON_A_PLAN}", a.name()));
+    }
+    let made: ProgramCreated = api_as(
+        "POST",
+        "/v1/programs",
+        Some(json!({
+            "name": name,
+            "tool": a.id(),
+            "folder": tilde(&folder.path),
+            "callback": callback,
+            "per_day": per_day,
+        })),
+    )
+    .await?;
+    let p = &made.program.program;
+    let place = Place {
+        name: p.name.clone(),
+        tool: a.id().into(),
+        folder,
+        sheets,
+        dev,
+    };
+    let kept = change_places(&Home::resolve(), |all| {
+        all.insert(p.id, place);
+    });
+    if let Err(e) = kept {
+        // A key without a place to work can't do anything; don't leave one.
+        let _ = api("DELETE", &format!("/v1/programs/{}", p.id), None).await;
+        return Err(e);
+    }
+    Ok(made)
 }
 
 const FOUR: &str =

@@ -77,7 +77,7 @@ fn about_of(raw: &str) -> ApiResult<Option<String>> {
 
 /// The room in the path, locked against anyone else changing what it is or
 /// who is in it.
-async fn locked(tx: &mut PgConnection, c: &Caller, id: i64) -> ApiResult<Room> {
+pub async fn locked(tx: &mut PgConnection, c: &Caller, id: i64) -> ApiResult<Room> {
     let missing = || rooms::missing(id);
     let room = rooms::find(&mut *tx, id, c.account_id)
         .await?
@@ -752,7 +752,7 @@ async fn bring(
 
 /// Share locks on everyone about to come in, before any group's lock: an
 /// account being deleted has its row locked and then waits for those.
-async fn lock_people(
+pub async fn lock_people(
     tx: &mut PgConnection,
     me: i32,
     accounts: &[i32],
@@ -978,7 +978,10 @@ async fn done_before(
     Ok(Some((StatusCode::OK, Json(opened))))
 }
 
-async fn topic_of(db: impl sqlx::PgExecutor<'_>, root: i64) -> Result<Option<i64>, sqlx::Error> {
+pub async fn topic_of(
+    db: impl sqlx::PgExecutor<'_>,
+    root: i64,
+) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM conversations WHERE root_id = $1")
         .bind(root)
         .fetch_optional(db)
@@ -987,7 +990,7 @@ async fn topic_of(db: impl sqlx::PgExecutor<'_>, root: i64) -> Result<Option<i64
 
 /// A session reads what was said in a topic before it speaks there or says
 /// what came of it, as it does before a send.
-async fn read_first(st: &St, c: &Caller, id: i64, seen: Option<i64>) -> ApiResult<()> {
+pub async fn read_first(st: &St, c: &Caller, id: i64, seen: Option<i64>) -> ApiResult<()> {
     match rooms::find(&st.db, id, c.account_id).await? {
         Some(room) if room.topic() => {
             room.check_open()?;
@@ -1040,22 +1043,31 @@ pub async fn open_topic(
     let parent = locked(&mut tx, &c, channel).await?;
     parent.check_open()?;
     let there = topic_of(&mut *tx, root).await?;
-    let id =
-        match there {
-            Some(id) => id,
-            None => sqlx::query_scalar(
-                "INSERT INTO conversations (kind, in_group, channel_id, root_id, title, opened_by)
-                 VALUES ('topic', $1, $2, $3, $4, $5) RETURNING id",
-            )
-            .bind(parent.group_id)
-            .bind(channel)
-            .bind(root)
-            .bind(req.title()?)
-            .bind(me)
-            .fetch_one(&mut *tx)
-            .await?,
-        };
+    let id = match there {
+        Some(id) => id,
+        None => new_topic(&mut tx, &parent, root, &req.title()?, me).await?,
+    };
     say_first(&st, &c, tx, id, there.is_none(), &req, draft).await
+}
+
+pub async fn new_topic(
+    tx: &mut PgConnection,
+    parent: &Room,
+    root: i64,
+    title: &str,
+    by: i32,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO conversations (kind, in_group, channel_id, root_id, title, opened_by)
+         VALUES ('topic', $1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(parent.group_id)
+    .bind(parent.id)
+    .bind(root)
+    .bind(title)
+    .bind(by)
+    .fetch_one(tx)
+    .await
 }
 
 /// Opens a huddle, which belongs to no group.
@@ -1256,19 +1268,29 @@ pub async fn close(
         let done = done.ok_or_else(|| err(ErrorCode::Unavailable, "Retry."))?;
         return closed(done.message_id).await;
     };
-    sqlx::query(
-        "UPDATE conversations SET closed_at = now(), closed_by = $2, closing_id = $3 WHERE id = $1",
-    )
-    .bind(id)
-    .bind(c.account_id)
-    .bind(written.message_id())
-    .execute(&mut *tx)
-    .await?;
-    let drafts = crate::drafts::close(&mut tx, id).await?;
+    let drafts = shut(&mut tx, &c, id, written.message_id()).await?;
     tx.commit().await?;
     drafts.tell(&st);
     let sent = finish(&st, &c, written).await?;
     closed(sent.message_id).await
+}
+
+/// The topic is over, with this message for what came of it.
+pub async fn shut(
+    tx: &mut PgConnection,
+    c: &Caller,
+    topic: i64,
+    message: i64,
+) -> Result<crate::drafts::Gone, sqlx::Error> {
+    sqlx::query(
+        "UPDATE conversations SET closed_at = now(), closed_by = $2, closing_id = $3 WHERE id = $1",
+    )
+    .bind(topic)
+    .bind(c.account_id)
+    .bind(message)
+    .execute(&mut *tx)
+    .await?;
+    crate::drafts::close(tx, topic).await
 }
 
 pub async fn reopen(

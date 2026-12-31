@@ -20,6 +20,7 @@ mod procs;
 mod render;
 mod service;
 mod sessions;
+mod sheets;
 mod topic;
 mod ui;
 mod update;
@@ -127,6 +128,21 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<cli::program::ProgramCmd>,
     },
+    /// Check this project's task sheets (imbo/*.md) and write the code that calls them, imbo/index.js.
+    Tasks {
+        /// Write nothing; fail when something is wrong or out of date. For CI.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Try this project's task sheets: its code calls them, and their jobs are done on this computer.
+    #[command(args_conflicts_with_subcommands = true)]
+    Dev {
+        /// The port its code finds this at.
+        #[arg(long, default_value_t = 4626)]
+        port: u16,
+        #[command(subcommand)]
+        cmd: Option<cli::dev::DevCmd>,
+    },
     /// Daemon, connection and sessions on this computer.
     Status,
     /// Download and install the latest version, keeping your sign-in and tools.
@@ -159,9 +175,6 @@ enum Cmd {
     /// Hook entry points: `imbo hook prompt` (Claude Code), `imbo hook <tool> <event>`.
     #[command(hide = true)]
     Hook { args: Vec<String> },
-    /// Development helpers.
-    #[command(hide = true, subcommand)]
-    Dev(cli::dev::DevCmd),
 }
 
 fn main() {

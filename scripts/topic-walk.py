@@ -283,7 +283,7 @@ def main():
     for n in NAMES:
         session(n)
     ids = wait("all three are on Imbo", lambda: (lambda r: r if len(r) == 3 else None)(dict((t, str(i)) for t, i in T.sql(
-        "SELECT a.title, a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.title = ANY(%s) AND a.online AND d.api = 2", NAMES))), 90)
+        "SELECT a.title, a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.title = ANY(%s) AND a.online AND d.api >= 2", NAMES))), 90)
     if not ids:
         sys.exit(f"{T.sql('SELECT title, tool, online FROM agents')}\n{open(f'{L}/bob/daemon.log').read()[-2000:]}")
     g, _ = T.group("发布群", "bob")

@@ -9,7 +9,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use imbo_proto::frames::SIGN_IN_REVOKED;
 use imbo_proto::{
-    API_CHANNELS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_REQUEST_ID, HEADER_UNREAD,
+    API_CHANNELS, API_PROGRAMS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_REQUEST_ID,
+    HEADER_UNREAD,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -72,21 +73,27 @@ pub struct Caller {
     /// The client knows channels; the others see each group as one
     /// conversation, its main channel.
     pub channels: bool,
+    /// It knows messages from programs; the others get the program's name
+    /// in front of what it said.
+    pub programs: bool,
+}
+
+fn version(api: Option<&str>) -> i16 {
+    api.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
 }
 
 /// Whether the version of the interface a client gives knows channels.
 pub fn knows_channels(api: Option<&str>) -> bool {
-    api.and_then(|v| v.trim().parse::<i16>().ok())
-        .is_some_and(|v| v >= API_CHANNELS)
+    version(api) >= API_CHANNELS
 }
 
 impl Caller {
     /// What messages are written for when they go to this client.
     pub fn client(&self) -> Client {
-        if self.channels {
-            Client::Now
-        } else {
-            self.old_client()
+        match (self.channels, self.programs) {
+            (true, true) => Client::Now,
+            (true, false) => Client::NoPrograms,
+            _ => self.old_client(),
         }
     }
 
@@ -257,6 +264,7 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
         app: None,
         confirmed: true,
         channels: false,
+        programs: false,
     })
 }
 
@@ -312,6 +320,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         // email and delete the account, and any program there can make one.
         confirmed: !from_computer,
         channels: false,
+        programs: false,
     })
 }
 
@@ -386,6 +395,7 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         web: None,
         app: None,
         channels: false,
+        programs: false,
     })
 }
 
@@ -765,7 +775,8 @@ pub async fn require(State(st): State<St>, mut req: Request, next: Next) -> Resp
         Ok(c) => c,
         Err(e) => return turned_away(&st, req, e).await,
     };
-    caller.channels = knows_channels(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
+    let api = version(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
+    (caller.channels, caller.programs) = (api >= API_CHANNELS, api >= API_PROGRAMS);
     if let Err(e) = permitted(&st, &caller, &req) {
         return turned_away(&st, req, e).await;
     }

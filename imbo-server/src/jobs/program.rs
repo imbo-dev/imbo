@@ -5,8 +5,10 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use imbo_proto::API_PROGRAMS;
 use imbo_proto::ErrorCode;
-use imbo_proto::api::{JobContent, JobResponse};
+use imbo_proto::api::{JobContent, JobResponse, SheetFile};
+use imbo_proto::sheet::{By, Sheet};
 use serde::Deserialize;
 use sqlx::PgConnection;
 use tokio::sync::broadcast::error::RecvError;
@@ -14,7 +16,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::info;
 use uuid::Uuid;
 
-use super::{For, JobRow, PATIENCE, end, no_job, put, row, say, view};
+use super::{For, JobRow, PATIENCE, Sent, channel, end, no_job, put, row, say, view};
 use crate::auth::token_hash;
 use crate::error::{ApiError, ApiResult, err, rate_limited};
 use crate::routes::Body;
@@ -105,7 +107,11 @@ pub async fn start(
 ) -> ApiResult<(StatusCode, Json<JobResponse>)> {
     let p = program(&st, &headers).await?;
     let bad = |d: &str| Err(err(ErrorCode::InvalidRequest, d));
-    let c = req.content;
+    let mut c = req.content;
+    let sheet = match c.sheet.take() {
+        Some(file) => Some(read(&mut c, file, req.timeout_s)?),
+        None => None,
+    };
     let task = c.task.as_deref().unwrap_or_default();
     if task.trim().is_empty() || task.chars().count() > MAX_TASK_CHARS {
         return bad("content.task must be 1 to 8000 characters.");
@@ -117,7 +123,10 @@ pub async fn start(
     if size(&c.schema) > MAX_SCHEMA_BYTES {
         return bad("content.schema can be at most 50 KB.");
     }
-    let work_s = req.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S);
+    let work_s = match &sheet {
+        Some((sheet, _)) => sheet.within_s,
+        None => req.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S),
+    };
     if !(10..=24 * 3600).contains(&work_s) {
         return bad("timeout_s must be 10 to 86400.");
     }
@@ -141,15 +150,15 @@ pub async fn start(
         return Ok((StatusCode::ACCEPTED, shown(&st, &p, id).await?));
     }
     paid?;
-    let now: Option<(bool, String, Option<Uuid>, Option<i32>)> = sqlx::query_as(
-        "SELECT p.turned_on, p.access, d.id, p.per_day FROM programs p
+    let now: Option<(bool, String, Option<Uuid>, Option<i16>, Option<i32>)> = sqlx::query_as(
+        "SELECT p.turned_on, p.access, d.id, d.api, p.per_day FROM programs p
          LEFT JOIN devices d ON d.id = p.device_id AND d.revoked_at IS NULL
          WHERE p.id = $1 AND p.revoked_at IS NULL",
     )
     .bind(p.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((on, access, device, per_day)) = now else {
+    let Some((on, access, device, api, per_day)) = now else {
         return Err(bad_key());
     };
     if !on {
@@ -162,10 +171,27 @@ pub async fn start(
             "The computer this program works on is signed out of Imbo. The owner needs to sign in there again.",
         ));
     };
+    if sheet.is_some() && api.unwrap_or(1) < API_PROGRAMS {
+        return Err(shut(
+            "The computer this program works on has an Imbo that doesn't know task sheets yet. Its owner needs to run `imbo update` there.",
+        ));
+    }
+    // Before a job counts: who wrote the sheet can put its channel right.
+    let to = match &sheet {
+        Some((sheet, sent)) if !sent.dev => match &sheet.by {
+            By::Channel(to) => {
+                let comes_back = !sheet.returns.is_empty();
+                Some(channel::find(&mut tx, p.account_id, to, comes_back).await?)
+            }
+            By::Session(_) => None,
+        },
+        _ => None,
+    };
     room_today(&st, &mut tx, &p, per_day).await?;
     let sql = format!(
-        "INSERT INTO jobs (id, program_id, account_id, key, access, offline, work_s, due_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + {PATIENCE})"
+        "INSERT INTO jobs (id, program_id, account_id, key, access, offline, work_s, sheet, channel_id, due_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                 now() + CASE WHEN $8::text IS NULL THEN {PATIENCE} ELSE make_interval(secs => $7) END)"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
@@ -175,8 +201,11 @@ pub async fn start(
         .bind(&access)
         .bind(!st.hub.connected(device))
         .bind(work_s)
+        .bind(sheet.as_ref().map(|(s, _)| &s.name))
+        .bind(to)
         .execute(&mut *tx)
         .await?;
+    put(&mut tx, id, "sheet", 0, &sheet.map(|(_, sent)| sent)).await?;
     put(&mut tx, id, "task", 0, &c.task).await?;
     put(&mut tx, id, "input", 0, &c.input).await?;
     put(&mut tx, id, "schema", 0, &c.schema).await?;
@@ -185,6 +214,23 @@ pub async fn start(
     st.jobs.work.notify_one();
     st.events.send(p.account_id, "programs");
     Ok((StatusCode::ACCEPTED, shown(&st, &p, id).await?))
+}
+
+/// What a sheet says of a job stands in for what a program would.
+fn read(c: &mut JobContent, file: SheetFile, timeout_s: Option<i32>) -> ApiResult<(Sheet, Sent)> {
+    if c.task.is_some() || c.schema.is_some() || timeout_s.is_some() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "With content.sheet, the task, the schema and the time are what the sheet says: leave out content.task, content.schema and timeout_s.",
+        ));
+    }
+    let sheet = Sheet::parse(&file.name, &file.text).map_err(|w| {
+        let place = format!("{}/{}.md", imbo_proto::sheet::FOLDER, file.name);
+        err(ErrorCode::InvalidRequest, format!("{place}, {w}."))
+    })?;
+    c.task = Some(sheet.task.clone());
+    c.schema = sheet.schema();
+    Ok((sheet, Sent { file, dev: c.dev }))
 }
 
 /// 24 hours, counted for all the account's programs together and for this

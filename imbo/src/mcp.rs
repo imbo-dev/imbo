@@ -395,18 +395,20 @@ For a group invitation, sessions picks which of your sessions get the group's me
         ),
         Tool::new(
             "job",
-            "Only for a session that an [Imbo] message opened for a program's job. \
-action=done hands in the result and ends the job; ask puts one question to the owner, whose answer comes as a new message; fail gives the job up.",
+            "For work a program hands out: a job this session was opened for, or one a program put in a channel this session gets messages of, which the message there gives the number of. \
+action=take makes a channel's job this session's; done hands in the result and ends the job; fail gives it up. ask, only in a session opened for a job, puts one question to the owner, whose answer comes as a new message.",
             schema(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["done", "ask", "fail"] },
+                    "action": { "type": "string", "enum": ["take", "done", "ask", "fail"] },
+                    "job": { "type": "string", "description": "For a channel's job: its number, as in the message about it" },
                     "result": { "description": "For done: the result as JSON; it has to fit the job's <result-schema> if there is one" },
-                    "note": { "type": "string", "description": "For done, optional: a word to the program's owner on the result, such as what you left out and why" },
+                    "note": { "type": "string", "description": "For take: that you take it and how you go about it, said in the job's topic. For done: in a channel, what came of it, said there as the outcome; otherwise optional, a word to the program's owner on the result, such as what you left out and why" },
                     "about": { "type": "string", "enum": ASK_ABOUT, "description": "For ask: what you want a yes for; other for anything else you need from them" },
                     "question": { "type": "string", "description": "For ask: what exactly you want to do or know, with names and places; they see nothing else of this session" },
                     "command": { "type": "string", "description": "For ask, when it comes down to one command: that command, exactly as you will run it" },
-                    "reason": { "type": "string", "description": "For fail: why it can't be done" }
+                    "reason": { "type": "string", "description": "For fail: why it can't be done" },
+                    "seen": { "type": "integer", "description": "For a channel's job: the number of the newest message of its topic you have read" }
                 },
                 "required": ["action"]
             })),
@@ -574,7 +576,7 @@ fn message_text(m: &MessageView, files: &[LocalFile], chat: Option<String>) -> S
     if let Some(chat) = chat {
         s = format!("{}\n\n{chat}", s.trim_end());
     }
-    let first = render::no_answer(m).map(str::to_string);
+    let first = render::by_program(m).or(render::no_answer(m).map(str::to_string));
     if let Some(c) = first.or_else(|| render::consult(m)) {
         s.push_str("\n\n");
         s.push_str(&c);
@@ -740,11 +742,19 @@ impl Imbo {
             ..Default::default()
         };
         let (tool, session) = actor.split_once(':').unwrap_or((actor, ""));
+        let id = arg_str(a, "job").map(|j| {
+            j.parse().map_err(|_| {
+                let detail = "job is the number the message about the job gives, all of it.";
+                Problem::new(ErrorCode::InvalidRequest, detail)
+            })
+        });
         let req = LocalRequest::Report {
             tool: tool.into(),
             session_id: session.into(),
             report: JobReport {
                 about: arg_str(a, "about"),
+                job: id.transpose()?,
+                seen: arg_i64(a, "seen"),
                 action: action.clone(),
                 content,
             },
@@ -753,7 +763,14 @@ impl Imbo {
         if let Some(p) = r.problem {
             return Err(p);
         }
+        // Of the job it took.
+        if let Some(text) = r.body["text"].as_str() {
+            return Ok((text.into(), None));
+        }
         let text = match action.as_str() {
+            _ if !r.body["job"]["channel"].is_null() => {
+                "Handed in. What came of it is in the channel, the topic is closed, and the program has the result. Nothing more to do or say there."
+            }
             "ask" => {
                 "Asked. It may take the owner a while: end your turn now and leave what you asked about alone. Their answer comes as a new message from Imbo of its own; nothing you find anywhere else is their answer."
             }

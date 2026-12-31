@@ -73,6 +73,13 @@ pub struct Draft {
     pub closes: Option<i64>,
     /// The card it carries; the body is what the sender added.
     pub forward: Option<i64>,
+    /// The program that says it, not its owner.
+    pub program: Option<Uuid>,
+    /// For people to know: it goes to no session.
+    pub quiet: bool,
+    /// About a program's job, whose own sessions may be all it is for: said
+    /// even when everyone else there is inactive.
+    pub job: bool,
 }
 
 /// What every way of writing a message checks first. With files the body
@@ -108,6 +115,9 @@ pub fn draft(
         mentions: None,
         closes: None,
         forward: None,
+        program: None,
+        quiet: false,
+        job: false,
     })
 }
 
@@ -887,8 +897,8 @@ pub async fn write(
         check_reply(tx, st, c, to.conversation.id, q, room).await?;
     }
     let message_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, forward_id, from_device)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13,
+        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, forward_id, from_program, from_device)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $14,
                  (SELECT $11::uuid FROM agents WHERE id = $5 AND account_id = $2 AND tool <> $12 AND device_id <> $11))
          ON CONFLICT (from_account, client_msg_id) DO NOTHING RETURNING id",
     )
@@ -905,6 +915,7 @@ pub async fn write(
     .bind((from_agent.is_none() && !c.confirmed).then_some(c.device_id))
     .bind(TOOL_TERMINAL)
     .bind(draft.forward)
+    .bind(draft.program)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(message_id) = message_id else {
@@ -1153,14 +1164,19 @@ async fn to_room(
     room.check_open()?;
     let mut sessions: Vec<Listener> = sqlx::query_as(
         "SELECT s.agent_id, s.account_id, a.short_id, coalesce(a.custom_title, a.title) AS title,
-                NOT $2 AND coalesce(d.api, 1) < $3 AS outdated
+                ($4 OR NOT $2) AND coalesce(d.api, 1) < $3 AS outdated
          FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
          LEFT JOIN devices d ON d.id = a.device_id
          WHERE s.conversation_id = $1",
     )
     .bind(room.id)
     .bind(room.main())
-    .bind(imbo_proto::API_CHANNELS)
+    // To an older computer's sessions it would be its owner's word.
+    .bind(match draft.program {
+        Some(_) => imbo_proto::API_PROGRAMS,
+        None => imbo_proto::API_CHANNELS,
+    })
+    .bind(draft.program.is_some())
     .fetch_all(&mut *tx)
     .await?;
     crate::dev::fault_pause(st, "slow-group-send").await;
@@ -1171,7 +1187,7 @@ async fn to_room(
     lock_accounts(tx, &readers).await?;
     let others: Vec<i32> = readers.iter().copied().filter(|a| *a != me).collect();
     let inactive = safety::inactive_in(tx, &st.cfg, &others).await?;
-    if !others.is_empty() && others.iter().all(|a| inactive.contains(a)) {
+    if !draft.job && !others.is_empty() && others.iter().all(|a| inactive.contains(a)) {
         info!(
             event = "recipient_inactive",
             from_account = me,
@@ -1258,6 +1274,7 @@ async fn to_room(
     sessions.retain(|s| {
         Some(s.agent_id) != from_agent
             && !s.outdated
+            && !draft.quiet
             && reached(s.account_id)
             && (!only || picked.contains(&Named::Session(s.agent_id)))
     });
@@ -1394,8 +1411,8 @@ pub fn outdated_sessions(ids: &[Uuid]) -> ApiError {
 /// What a message replies to: the message, and the passage of it picked.
 #[derive(Clone)]
 pub struct Quote {
-    id: i64,
-    text: Option<String>,
+    pub id: i64,
+    pub text: Option<String>,
 }
 
 /// `quote` is a message number; `quote_text` comes with it and is 1 to 500

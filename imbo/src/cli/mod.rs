@@ -14,6 +14,7 @@ pub mod session;
 pub mod setup;
 pub mod spawn;
 mod status;
+mod tasks;
 pub mod topic;
 mod wait;
 
@@ -77,7 +78,8 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
             | Cmd::Start
             | Cmd::Place
             | Cmd::Resume { .. }
-            | Cmd::Dev(_)
+            | Cmd::Dev { .. }
+            | Cmd::Tasks { check: true }
     );
     let r = match cmd {
         Cmd::Setup(a) => setup::setup(a).await,
@@ -116,7 +118,9 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
         Cmd::Start => setup::start().await,
         Cmd::Place => crate::bundle::place(),
         Cmd::Resume { ticket } => resume::resume(ticket).await,
-        Cmd::Dev(c) => dev::run(c).await,
+        Cmd::Tasks { check } => tasks::tasks(check),
+        Cmd::Dev { cmd: Some(c), .. } => dev::run(c).await,
+        Cmd::Dev { cmd: None, port } => tasks::dev(port).await,
         Cmd::Daemon | Cmd::Mcp | Cmd::Fit | Cmd::Hook { .. } => unreachable!("handled in main"),
     };
     if hint {

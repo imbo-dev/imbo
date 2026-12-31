@@ -121,8 +121,9 @@ pub async fn copy(
     sqlx::query(
         "INSERT INTO forward_items (forward_id, n, from_account, session_title, session_avatar, session_tool, body, inner_id, said_at)
          SELECT $1, row_number() OVER (ORDER BY m.id), m.from_account,
-                coalesce(a.custom_title, a.title), a.avatar, a.tool, m.body, m.forward_id, m.created_at
-         FROM messages m LEFT JOIN agents a ON a.id = m.from_agent_id WHERE m.id = ANY($2)",
+                coalesce(a.custom_title, a.title, p.name), a.avatar, a.tool, m.body, m.forward_id, m.created_at
+         FROM messages m LEFT JOIN agents a ON a.id = m.from_agent_id
+         LEFT JOIN programs p ON p.id = m.from_program WHERE m.id = ANY($2)",
     )
     .bind(card)
     .bind(messages)

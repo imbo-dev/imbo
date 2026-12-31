@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use imbo_proto::api::{
     AccountRef, AgentRef, ChatEvent, ConversationRef, Cover, FileView, GroupRef, Mention,
-    MessageView, Project, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard, TopicRef,
+    MessageView, ProgramRef, Project, Receipt, Receipts, ReplyRef, Sender, Sibling, TopicCard,
+    TopicRef,
 };
 use imbo_proto::{MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES};
 use sqlx::PgPool;
@@ -53,6 +54,10 @@ struct MessageRow {
     from_agent_id: Option<Uuid>,
     from_via: Option<String>,
     unconfirmed: Option<String>,
+    program: Option<Uuid>,
+    program_name: Option<String>,
+    program_avatar: Option<Uuid>,
+    job: Option<Uuid>,
     agent_short_id: Option<String>,
     agent_title: Option<String>,
     agent_tool: Option<String>,
@@ -142,12 +147,20 @@ pub async fn for_a_session(
 /// What messages are written for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Client {
-    /// It knows channels, and cards.
+    /// It knows channels, cards and programs.
     Now,
+    /// 2.0 and 2.1: it takes what a program says for its owner's words.
+    NoPrograms,
     /// The web page or the App from before 2.0: a person reads it.
     OldApp,
     /// A computer from before 2.0: its sessions read it too.
     OldComputer,
+}
+
+impl Client {
+    fn channels(self) -> bool {
+        matches!(self, Self::Now | Self::NoPrograms)
+    }
 }
 
 /// Message views by id, in id order. `viewer` decides which side of a direct
@@ -175,7 +188,7 @@ pub async fn plain(
     viewer: i32,
     client: Client,
 ) -> Result<Vec<MessageView>, sqlx::Error> {
-    let channels = client == Client::Now;
+    let channels = client.channels();
     let db = &st.db;
     if ids.is_empty() {
         return Ok(vec![]);
@@ -208,6 +221,9 @@ pub async fn plain(
                 c.name AS room_name, c.channel_id, c.title AS room_title, m.closes, t.title AS closes_title,
                 m.from_account, fa.name AS from_name, m.from_agent_id, m.from_via,
                 CASE WHEN m.from_device IS NOT NULL THEN coalesce(fd.name, '') END AS unconfirmed,
+                p.id AS program, p.name AS program_name, p.avatar_id AS program_avatar,
+                (SELECT j.id FROM jobs j WHERE m.from_program = j.program_id AND j.message_id = coalesce(m.quote, m.id)
+                   AND j.agent_id IS NULL AND j.finished_at IS NULL) AS job,
                 ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
                 c.account_lo, c.account_hi,
                 m.to_agent_id, ta.short_id AS to_short_id, coalesce(ta.custom_title, ta.title) AS to_title, ta.tool AS to_tool, ta.avatar AS to_avatar,
@@ -220,6 +236,7 @@ pub async fn plain(
          LEFT JOIN agents ag ON ag.id = m.from_agent_id
          LEFT JOIN agents ta ON ta.id = m.to_agent_id
          LEFT JOIN devices fd ON fd.id = m.from_device
+         LEFT JOIN programs p ON p.id = m.from_program
          WHERE m.id = ANY($1)
          ORDER BY m.id",
     )
@@ -262,12 +279,13 @@ pub async fn plain(
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, String, String, Option<String>, i64)>(
-            "SELECT m.id, a.name, m.body,
+            "SELECT m.id, coalesce(p.name, a.name), m.body,
                     (SELECT f.name FROM files f WHERE f.message_id = m.id ORDER BY f.created_at, f.id LIMIT 1),
                     (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id)
              FROM messages m
              JOIN accounts a ON a.id = m.from_account
              JOIN conversations c ON c.id = m.conversation_id
+             LEFT JOIN programs p ON p.id = m.from_program
              WHERE m.id = ANY($1)
                AND (c.kind = 'direct' OR m.from_account NOT IN
                     (SELECT blocked_id FROM blocks WHERE account_id = $2))",
@@ -357,6 +375,12 @@ pub async fn plain(
                     .take(MAX_FILES)
                     .collect();
             }
+            let program = r.program.zip(r.program_name);
+            if client != Client::Now
+                && let Some((_, name)) = &program
+            {
+                body = format!("[{name}]\n\n{body}");
+            }
             let to = match (r.to_agent_id, r.to_short_id, r.to_title, r.to_tool) {
                 (Some(id), Some(short_id), Some(title), Some(tool)) => Some(AgentRef {
                     id,
@@ -383,7 +407,8 @@ pub async fn plain(
                 }),
                 enc: None,
                 forward,
-                from_me: r.from_account == viewer && r.from_agent_id.is_none(),
+                from_me: r.from_account == viewer && r.from_agent_id.is_none() && program.is_none(),
+                job: r.job,
                 state: None,
                 siblings: vec![],
                 likes: vec![],
@@ -393,8 +418,13 @@ pub async fn plain(
                     account_id: r.from_account,
                     name: r.from_name,
                     agent,
-                    via: r.from_via,
+                    via: r.from_via.filter(|_| program.is_none()),
                     unconfirmed: r.unconfirmed,
+                    program: program.map(|(id, name)| ProgramRef {
+                        id,
+                        name,
+                        avatar_url: avatar::url_of(&st.cfg, r.program_avatar),
+                    }),
                 },
                 conversation: ConversationRef {
                     kind: kind_for(&r.kind, channels).into(),
@@ -644,7 +674,9 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                     agent,
                     via: None,
                     unconfirmed: None,
+                    program: None,
                 },
+                job: None,
                 body: String::new(),
                 created_at: r.created_at,
                 files: vec![],

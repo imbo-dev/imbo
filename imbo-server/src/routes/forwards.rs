@@ -99,6 +99,9 @@ pub async fn forward(
                 quote: None,
                 mentions: None,
                 closes: None,
+                program: None,
+                quiet: false,
+                job: false,
                 forward: Some(card),
             };
             *done = Some(match (&p.to, &p.session) {

@@ -5,6 +5,7 @@
 //! was written about it goes through unread, in [`JobContent`].
 
 pub mod calls;
+pub mod channel;
 pub mod computer;
 pub mod owner;
 pub mod program;
@@ -16,7 +17,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
-    ASK_COMPUTER, JobContent, JobQuestion, JobSession, JobView, ProgramRef, QuestionContent,
+    ASK_COMPUTER, JobBy, JobChannel, JobContent, JobQuestion, JobSession, JobView, ProgramRef,
+    QuestionContent, SheetFile,
 };
 use imbo_proto::frames::{JobOrder, ServerFrame};
 use serde::Serialize;
@@ -113,6 +115,8 @@ fn take<T: DeserializeOwned>(parts: &mut Parts, job: Uuid, part: &str, n: i32) -
 #[derive(Clone, Copy, PartialEq)]
 enum For {
     Program,
+    /// The session that took it in a channel, whoever's it is.
+    Taker,
     List,
     Owner,
 }
@@ -121,12 +125,17 @@ impl For {
     fn parts(self) -> &'static [&'static str] {
         match self {
             For::Program => &["question", "command", "result", "note", "reason"],
+            For::Taker => &["task", "input", "schema"],
             For::List => &["task", "question", "command", "note", "reason"],
             For::Owner => &[
                 "task", "input", "schema", "question", "command", "result", "note", "reason",
                 "answer",
             ],
         }
+    }
+
+    fn its_owner(self) -> bool {
+        matches!(self, For::List | For::Owner)
     }
 }
 
@@ -152,13 +161,22 @@ struct JobRow {
     short_id: Option<String>,
     title: Option<String>,
     online: Option<bool>,
+    sheet: Option<String>,
+    made_by: Option<sqlx::types::Json<JobBy>>,
+    channel_id: Option<i64>,
+    channel_name: Option<String>,
+    group_name: Option<String>,
+    message_id: Option<i64>,
+    topic_id: Option<i64>,
 }
 
 const JOB_SQL: &str =
     "SELECT j.id, j.key, j.program_id, j.account_id, p.name, p.avatar_id, j.access, j.state, j.rev,
             j.error, j.rejections, j.offline, j.created_at, j.started_at, j.due_at, j.finished_at,
-            a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.online
-     FROM jobs j JOIN programs p ON p.id = j.program_id LEFT JOIN agents a ON a.id = j.agent_id";
+            a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.online,
+            j.sheet, j.made_by, j.channel_id, c.name AS channel_name, g.name AS group_name, j.message_id, j.topic_id
+     FROM jobs j JOIN programs p ON p.id = j.program_id LEFT JOIN agents a ON a.id = j.agent_id
+     LEFT JOIN conversations c ON c.id = j.channel_id LEFT JOIN chat_groups g ON g.id = c.in_group";
 
 #[derive(sqlx::FromRow)]
 struct QuestionRow {
@@ -205,7 +223,18 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             started_at: r.started_at,
             due_at: r.due_at,
             finished_at: r.finished_at,
+            sheet: r.sheet,
+            by: r.made_by.map(|b| b.0),
+            channel: r.channel_id.map(|id| JobChannel {
+                id,
+                name: r.channel_name,
+                group: r.group_name,
+                message: r.message_id,
+                topic: r.topic_id,
+            }),
             content: JobContent {
+                sheet: None,
+                dev: false,
                 task: take(&mut parts, r.id, "task", 0),
                 input: take(&mut parts, r.id, "input", 0),
                 schema: take(&mut parts, r.id, "schema", 0),
@@ -230,7 +259,7 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             answered_at: q.answered_at,
             allow: q.allow,
             by: q.via.clone(),
-            ask_id: q.ask_id.filter(|_| whose != For::Program),
+            ask_id: q.ask_id.filter(|_| whose.its_owner()),
             content: None,
         };
         if v.state == "waiting"
@@ -245,11 +274,14 @@ async fn views(st: &St, rows: Vec<JobRow>, whose: For) -> Result<Vec<JobView>, s
             v.content.command = part("command");
         }
         if whose != For::Program {
+            // For the taker too: it says in the channel what it is about.
             v.program = Some(ProgramRef {
                 id: r.program_id,
                 name: r.name,
                 avatar_url: crate::avatar::url_of(&st.cfg, r.avatar_id),
             });
+        }
+        if whose.its_owner() {
             v.access = Some(r.access);
             if let (Some(agent_id), Some(short_id), Some(title)) = (r.agent_id, r.short_id, r.title)
             {
@@ -293,6 +325,8 @@ async fn view(st: &St, r: JobRow, whose: For) -> ApiResult<JobView> {
 struct Job {
     id: Uuid,
     account_id: i32,
+    /// The computer that works on it: the program's, and once a channel has
+    /// it, that of the session that took it.
     device_id: Option<Uuid>,
     agent_id: Option<Uuid>,
     state: String,
@@ -300,25 +334,23 @@ struct Job {
     calls_back: bool,
 }
 
-/// `UPDATE jobs j SET … FROM programs p WHERE p.id = j.program_id AND …`
-/// returns a [`Job`] with this.
-const RETURNING: &str = "RETURNING j.id, j.account_id, p.device_id, j.agent_id, j.state,
-    j.rejections, p.callback IS NOT NULL AS calls_back";
+/// A [`Job`], of `jobs j` and its `programs p`.
+const JOB: &str = "j.id, j.account_id, CASE WHEN j.vouched_at IS NULL THEN p.device_id
+      ELSE (SELECT a.device_id FROM agents a WHERE a.id = j.agent_id) END AS device_id,
+    j.agent_id, j.state, j.rejections, p.callback IS NOT NULL AS calls_back";
 
 /// One of the account's jobs, locked; `RequestClosed` once it is over.
 async fn lock(tx: &mut PgConnection, account: i32, id: Uuid) -> ApiResult<Job> {
-    let job: Job = sqlx::query_as(
-        "SELECT j.id, j.account_id, p.device_id, j.agent_id, j.state, j.rejections,
-                p.callback IS NOT NULL AS calls_back
-         FROM jobs j JOIN programs p ON p.id = j.program_id
-         WHERE j.id = $1 AND j.account_id = $2 FOR UPDATE OF j",
-    )
-    .bind(id)
-    .bind(account)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(no_job)?;
-    Ok(job)
+    let sql = format!(
+        "SELECT {JOB} FROM jobs j JOIN programs p ON p.id = j.program_id
+         WHERE j.id = $1 AND j.account_id = $2 FOR UPDATE OF j"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(no_job)
 }
 
 impl Job {
@@ -348,7 +380,7 @@ async fn end(
         "UPDATE jobs j SET state = $2, error = $3, rev = rev + 1, finished_at = now(),
                 due_at = NULL, left_s = NULL
          FROM programs p WHERE p.id = j.program_id AND j.id = ANY($1) AND j.finished_at IS NULL
-         {RETURNING}"
+         RETURNING {JOB}"
     );
     let ended: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(ids)
@@ -402,7 +434,7 @@ async fn ask(
     let sql = format!(
         "UPDATE jobs j SET state = 'waiting', rev = rev + 1, due_at = now() + {PATIENCE},
                 left_s = greatest(1, ceil(extract(epoch FROM j.due_at - now())))::int
-         FROM programs p WHERE p.id = j.program_id AND j.id = $1 {RETURNING}"
+         FROM programs p WHERE p.id = j.program_id AND j.id = $1 RETURNING {JOB}"
     );
     let asked: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(job)
@@ -417,7 +449,7 @@ async fn go_on(tx: &mut PgConnection, job: Uuid) -> Result<Vec<Job>, sqlx::Error
     let sql = format!(
         "UPDATE jobs j SET state = 'working', rev = rev + 1,
                 due_at = now() + make_interval(secs => j.left_s), left_s = NULL
-         FROM programs p WHERE p.id = j.program_id AND j.id = $1 {RETURNING}"
+         FROM programs p WHERE p.id = j.program_id AND j.id = $1 RETURNING {JOB}"
     );
     let on: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(job)
@@ -514,17 +546,18 @@ pub fn spawn_worker(st: St) {
 
 async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
-    let late: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, state FROM jobs WHERE finished_at IS NULL AND due_at < now()
+    let late: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, state, channel_id IS NOT NULL AND agent_id IS NULL FROM jobs WHERE finished_at IS NULL AND due_at < now()
          FOR UPDATE SKIP LOCKED",
     )
     .fetch_all(&mut *tx)
     .await?;
     let mut ended = vec![];
-    for (id, state) in late {
+    for (id, state, nobodys) in late {
         let error = match state.as_str() {
             "queued" => "never_started",
             "waiting" => "no_answer",
+            _ if nobodys => "no_taker",
             _ => "too_long",
         };
         ended.extend(end(&mut tx, &[id], "expired", Some(error)).await?);
@@ -532,7 +565,8 @@ async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
     tx.commit().await?;
     say(st, &ended);
     presence(st, settled).await?;
-    hand_out(st).await
+    hand_out(st).await?;
+    channel::tick(st, settled).await
 }
 
 /// Whether the computers with open jobs are there, for the programs that
@@ -540,7 +574,7 @@ async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
 async fn presence(st: &St, settled: bool) -> Result<(), sqlx::Error> {
     let devices: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT p.device_id FROM jobs j JOIN programs p ON p.id = j.program_id
-         WHERE j.finished_at IS NULL AND p.device_id IS NOT NULL",
+         WHERE j.finished_at IS NULL AND j.vouched_at IS NULL AND p.device_id IS NOT NULL",
     )
     .fetch_all(&st.db)
     .await?;
@@ -561,7 +595,7 @@ async fn presence(st: &St, settled: bool) -> Result<(), sqlx::Error> {
         let sql = format!(
             "UPDATE jobs j SET offline = $1, rev = rev + 1 FROM programs p
              WHERE p.id = j.program_id AND p.device_id = ANY($2)
-               AND j.finished_at IS NULL AND j.offline <> $1 {RETURNING}"
+               AND j.finished_at IS NULL AND j.vouched_at IS NULL AND j.offline <> $1 RETURNING {JOB}"
         );
         let mut tx = st.db.begin().await?;
         let changed: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -585,15 +619,20 @@ async fn presence(st: &St, settled: bool) -> Result<(), sqlx::Error> {
 
 /// Give each connected computer the jobs it has room for, oldest first.
 async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
-    let waiting: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT j.id, p.device_id FROM jobs j JOIN programs p ON p.id = j.program_id
+    let waiting: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT j.id, p.device_id, j.channel_id IS NOT NULL FROM jobs j JOIN programs p ON p.id = j.program_id
          WHERE j.state = 'queued' AND j.sent_at IS NULL AND p.device_id IS NOT NULL ORDER BY j.id",
     )
     .fetch_all(&st.db)
     .await?;
     let mut room: HashMap<Uuid, i64> = HashMap::new();
-    for (job, device) in waiting {
+    for (job, device, channel) in waiting {
         if !st.hub.takes_jobs(device) {
+            continue;
+        }
+        if channel {
+            // It only has to vouch for the sheet.
+            order(st, job, device).await?;
             continue;
         }
         let left = match room.get(&device) {
@@ -605,7 +644,8 @@ async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
                          - count(*) FILTER (WHERE j.state <> 'waiting'),
                        $3 - count(*))
                      FROM jobs j JOIN programs p ON p.id = j.program_id
-                     WHERE p.device_id = $1 AND j.finished_at IS NULL AND j.sent_at IS NOT NULL",
+                     WHERE p.device_id = $1 AND j.finished_at IS NULL AND j.sent_at IS NOT NULL
+                       AND j.channel_id IS NULL",
                 )
                 .bind(device)
                 .bind(AT_ONCE)
@@ -624,8 +664,17 @@ async fn hand_out(st: &St) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// The sheet a job was started with, as it is kept.
+#[derive(Serialize, serde::Deserialize)]
+struct Sent {
+    #[serde(flatten)]
+    file: SheetFile,
+    /// `imbo dev` sent it.
+    dev: bool,
+}
+
 async fn order(st: &St, job: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
-    let mut parts = parts(st, &[job], &["task", "input", "schema"]).await?;
+    let mut parts = parts(st, &[job], &["sheet", "task", "input", "schema"]).await?;
     let sent: Option<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE jobs j SET sent_at = now() FROM programs p
          WHERE p.id = j.program_id AND j.id = $1 AND j.state = 'queued' AND j.sent_at IS NULL
@@ -637,12 +686,15 @@ async fn order(st: &St, job: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
     let Some((program_id, program, access)) = sent else {
         return Ok(false);
     };
+    let sheet: Option<Sent> = take(&mut parts, job, "sheet", 0);
     let order = JobOrder {
         job_id: job,
         program_id,
         program,
         access,
         content: JobContent {
+            dev: sheet.as_ref().is_some_and(|s| s.dev),
+            sheet: sheet.map(|s| s.file),
             task: take(&mut parts, job, "task", 0),
             input: take(&mut parts, job, "input", 0),
             schema: take(&mut parts, job, "schema", 0),
@@ -664,7 +716,8 @@ async fn cleanup(st: &St) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
     let pictures: Vec<Option<Uuid>> = sqlx::query_scalar(
         "DELETE FROM programs p WHERE revoked_at IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.program_id = p.id) RETURNING avatar_id",
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.program_id = p.id)
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_program = p.id) RETURNING avatar_id",
     )
     .fetch_all(&mut *tx)
     .await?;

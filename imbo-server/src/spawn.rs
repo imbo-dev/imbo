@@ -408,6 +408,7 @@ mod tests {
                 app: Some(id),
                 confirmed: true,
                 channels: false,
+                programs: false,
             },
             device: id,
             tool: imbo_proto::TOOL_CLAUDE.into(),

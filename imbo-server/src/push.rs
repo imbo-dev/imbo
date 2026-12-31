@@ -136,8 +136,8 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
     // block sent. How much of it rings is up to the person: for each
     // conversation, and for a whole group over that (ADR-057, API-085).
     let recipients: Vec<Recipient> = sqlx::query_as(
-        "SELECT r.account_id, m.from_account, fa.name AS from_name,
-                fa.avatar_id AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
+        "SELECT r.account_id, m.from_account, coalesce(pr.name, fa.name) AS from_name,
+                CASE WHEN pr.id IS NULL THEN fa.avatar_id ELSE pr.avatar_id END AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
                 (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id) AS forwarded,
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, ag.short_id AS session_short,
@@ -161,6 +161,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
          JOIN accounts fa ON fa.id = m.from_account
          LEFT JOIN chat_groups g ON g.id = cv.in_group
          LEFT JOIN agents ag ON ag.id = m.from_agent_id
+         LEFT JOIN programs pr ON pr.id = m.from_program
          LEFT JOIN devices dv ON dv.id = ag.device_id
          LEFT JOIN conversation_prefs cp ON cp.account_id = r.account_id AND cp.conversation_id = cv.id
          LEFT JOIN group_prefs gp ON gp.account_id = r.account_id AND gp.group_id = cv.in_group
@@ -169,7 +170,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
                   EXISTS (SELECT 1 FROM message_mentions mm
                           WHERE mm.message_id = m.id AND mm.account_id = r.account_id AND mm.agent_id IS NULL) AS mention) n
          WHERE m.id = $1
-           AND NOT (m.from_account = r.account_id AND m.from_agent_id IS NULL)
+           AND NOT (m.from_account = r.account_id AND m.from_agent_id IS NULL AND m.from_program IS NULL)
            AND (cv.kind = 'direct' OR NOT EXISTS (
                 SELECT 1 FROM blocks b WHERE b.account_id = r.account_id AND b.blocked_id = m.from_account))
            AND NOT coalesce(gp.muted, false)

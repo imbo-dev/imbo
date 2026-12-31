@@ -9,7 +9,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, Stream, StreamExt};
-use imbo_proto::api::{Account, DeviceTool, Project};
+use imbo_proto::api::{Account, DeviceTool, JobBy, Project};
 use imbo_proto::frames::{
     CLOSE_UNAUTHORIZED, ClientFrame, PresenceItem, SIGN_IN_REVOKED, ServerFrame,
 };
@@ -364,7 +364,20 @@ async fn handle(
             job_id,
             tool,
             session_id,
-        } => jobs::computer::opened(st, caller, job_id, &tool, &session_id).await?,
+            model,
+            effort,
+        } => {
+            let by = JobBy {
+                tool,
+                model,
+                effort,
+                ..Default::default()
+            };
+            jobs::computer::opened(st, caller, job_id, &session_id, by).await?;
+        }
+        ClientFrame::JobVouched { job_id } => {
+            jobs::channel::vouched(st, caller, job_id).await?;
+        }
         ClientFrame::JobEnded {
             job_id,
             error,

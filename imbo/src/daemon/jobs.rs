@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use imbo_proto::api::{JobContent, JobReport, JobResponse, QuestionContent};
 use imbo_proto::frames::{ClientFrame, JobOrder};
 use imbo_proto::local::LocalResponse;
+use imbo_proto::sheet::{By, Sheet};
 use imbo_proto::{ErrorCode, Problem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,10 +19,12 @@ use uuid::Uuid;
 
 use super::sessions::Sessions;
 use super::{D, socket, spawn};
+use crate::adapters::models::{Pick, named, tidy};
 use crate::adapters::{self, Adapter, Doing, Folder};
 use crate::fit;
 use crate::job;
 use crate::paths::{Home, write_private};
+use crate::sheets;
 
 /// Where a program set up here works.
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,6 +33,13 @@ pub struct Place {
     pub tool: String,
     #[serde(flatten)]
     pub folder: Folder,
+    /// It does the task sheets committed there and nothing else.
+    #[serde(default)]
+    pub sheets: bool,
+    /// It is for trying sheets out from this computer (`imbo dev`), before
+    /// they are committed.
+    #[serde(default)]
+    pub dev: bool,
 }
 
 pub fn places(home: &Home) -> BTreeMap<Uuid, Place> {
@@ -84,6 +94,11 @@ struct Held {
     tool: String,
     folder: Folder,
     session: String,
+    /// What its sheet had it opened with, by name.
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     schema: Option<Value>,
     #[serde(default)]
     owed: Option<Owed>,
@@ -225,7 +240,7 @@ fn dir(home: &Home) -> PathBuf {
     home.state().join("jobs")
 }
 
-fn tool_name(a: &dyn Adapter) -> String {
+pub(super) fn tool_name(a: &dyn Adapter) -> String {
     format!("{}job", a.tool_prefix())
 }
 
@@ -252,7 +267,16 @@ pub fn begin(d: D, order: JobOrder) {
                 return;
             }
         }
-        let opened = open(&d, &order).await;
+        let opened = match look_up(&d, order).await {
+            Ok(Work::Here(work)) => open(&d, &work).await,
+            Ok(Work::Channel) => {
+                info!(job = %id, "sheet vouched for");
+                d.jobs.lock().unwrap().opening.remove(&id);
+                d.send_frame(ClientFrame::JobVouched { job_id: id });
+                return;
+            }
+            Err(why) => Err(why),
+        };
         let begun = {
             let mut jobs = d.jobs.lock().unwrap();
             let stopped = jobs.opening.remove(&id) == Some(true);
@@ -288,6 +312,8 @@ fn opened_frame(job_id: Uuid, h: &Held) -> ClientFrame {
         job_id,
         tool: h.tool.clone(),
         session_id: h.session.clone(),
+        model: h.model.clone(),
+        effort: h.effort.clone(),
     }
 }
 
@@ -302,39 +328,139 @@ fn ended_frame(job_id: Uuid, error: String, reason: String) -> ClientFrame {
     }
 }
 
+fn no(why: impl Into<String>) -> (String, String) {
+    ("not_opened".into(), why.into())
+}
+
+/// What an order comes down to on this computer.
+enum Work {
+    /// A session of its own.
+    Here(Here),
+    /// The channel's sessions do it; its sheet was all there was to look up.
+    Channel,
+}
+
+struct Here {
+    order: JobOrder,
+    adapter: &'static dyn Adapter,
+    folder: Folder,
+    pick: Option<Pick>,
+    /// A word on the task for the session.
+    about: Option<String>,
+}
+
+/// Who does the job, and with what. What a sheet says is read here again:
+/// the server's word for it doesn't count, nor for its being committed.
+async fn look_up(d: &D, mut o: JobOrder) -> Result<Work, (String, String)> {
+    let place = places(&d.home)
+        .remove(&o.program_id)
+        .ok_or_else(|| no("This program isn't set up on this computer."))?;
+    let folder = place.folder;
+    if !folder.path.is_dir() {
+        return Err(no(format!("Its folder {} is gone.", folder.path.display())));
+    }
+    let adapter = |tool: &str| {
+        let a = adapters::get(tool).filter(|a| a.opens_quietly());
+        a.ok_or_else(|| no("Imbo can't open this tool."))
+    };
+    let Some(file) = o.content.sheet.take() else {
+        if place.sheets {
+            return Err(no(
+                "This program only does the task sheets committed in its folder. Send one, or set the program up again with --any-task.",
+            ));
+        }
+        return Ok(Work::Here(Here {
+            adapter: adapter(&place.tool)?,
+            order: o,
+            folder,
+            pick: None,
+            about: None,
+        }));
+    };
+    let sheet = Sheet::parse(&file.name, &file.text)
+        .map_err(|w| no(format!("imbo/{}.md, {w}.", file.name)))?;
+    if o.content.dev && !place.dev {
+        return Err(no(
+            "Only `imbo dev` on this computer can try out a sheet that isn't committed.",
+        ));
+    }
+    let mut about = None;
+    if !o.content.dev {
+        let c = sheets::committed(&folder.path, &file.name, &file.text).await;
+        let c = c.map_err(no)?;
+        about = (!c.here).then(|| job::newer(&file.name, &c.commit));
+    }
+    o.content.task = Some(sheet.task.clone());
+    o.content.schema = sheet.schema();
+    let (adapter, folder, pick) = match &sheet.by {
+        By::Channel(_) if !o.content.dev => return Ok(Work::Channel),
+        // Trying it out bothers nobody else.
+        By::Channel(_) => (adapter(&place.tool)?, folder, None),
+        By::Session(uses) => {
+            let a = adapter(uses.tool)?;
+            let folder = match a.id() == place.tool {
+                true => folder,
+                false => a.trusted(&folder.path).ok_or_else(|| {
+                    let (tool, folder) = (a.name(), folder.path.display());
+                    no(format!(
+                        "The sheet wants {tool}, which hasn't been used in {folder} on this computer. Open it there once and trust the folder."
+                    ))
+                })?,
+            };
+            let offers = a.models_for_new(Some(&folder)).await.map(tidy);
+            let offers = offers.map_err(|e| {
+                no(format!(
+                    "{} didn't say which models there are: {}",
+                    a.name(),
+                    e.said()
+                ))
+            })?;
+            let pick = named(&offers, &uses.model, uses.effort.as_deref())
+                .map_err(|e| no(format!("{}: {e}", a.name())))?;
+            (a, folder, Some(pick))
+        }
+    };
+    Ok(Work::Here(Here {
+        order: o,
+        adapter,
+        folder,
+        pick,
+        about,
+    }))
+}
+
 /// A new session that has the job, kept as one to close until the job has
 /// begun; the error is the job's, with a reason.
-async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
-    let no = |why: String| ("not_opened".to_string(), why);
+async fn open(d: &D, work: &Here) -> Result<(), (String, String)> {
+    let Here {
+        order: o,
+        adapter: a,
+        folder,
+        pick,
+        about,
+    } = work;
+    let a = *a;
     if let Some(s) = &o.content.schema {
         fit::schema(s)
             .await
             .map_err(|e| ("bad_schema".to_string(), e))?;
     }
-    let place = places(&d.home)
-        .remove(&o.program_id)
-        .ok_or_else(|| no("This program isn't set up on this computer.".into()))?;
-    let a = adapters::get(&place.tool)
-        .filter(|a| a.opens_quietly())
-        .ok_or_else(|| no("Imbo can't open this tool.".into()))?;
-    let folder = place.folder;
-    if !folder.path.is_dir() {
-        return Err(no(format!("Its folder {} is gone.", folder.path.display())));
-    }
-    if on_a_plan(a, &folder) {
+    if on_a_plan(a, folder) {
         return Err(no(format!("{} {ON_A_PLAN}", a.name())));
     }
     let opens = spawn::Opens::new(d, a.id(), &folder.path);
     d.jobs.lock().unwrap().unnamed.insert(o.job_id, opens);
-    let launched = spawn::quiet(d, a, &folder, None).await;
+    let launched = spawn::quiet(d, a, folder, pick.as_ref()).await;
     let (q, opening) = {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.unnamed.remove(&o.job_id);
         let (q, opening) = launched.map_err(no)?;
         let held = Held {
-            tool: place.tool,
+            tool: a.id().into(),
             folder: folder.clone(),
             session: q.session_id.clone(),
+            model: pick.as_ref().map(|p| p.model.name.clone()),
+            effort: pick.as_ref().and_then(|p| p.effort.clone()),
             schema: o.content.schema.clone(),
             owed: None,
             asked: false,
@@ -352,7 +478,7 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
     opening.over();
     let session = spawn::online(d, a, &q.session_id)
         .await
-        .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds.".into()))?;
+        .ok_or_else(|| no("It opened but didn't connect to Imbo within 45 seconds."))?;
     {
         let id = session.clone();
         let mut jobs = d.jobs.lock().unwrap();
@@ -361,7 +487,8 @@ async fn open(d: &D, o: &JobOrder) -> Result<(), (String, String)> {
             return Ok(());
         }
     }
-    a.tell(&folder, &session, &job::first(o, &tool_name(a)))
+    let first = job::first(o, &tool_name(a), about.as_deref());
+    a.tell(folder, &session, &first)
         .await
         .map_err(|e| no(format!("It opened but didn't take the job: {e}")))
 }
@@ -430,8 +557,16 @@ pub fn answer(d: &D, id: Uuid, n: i32, about: &str, allow: bool, c: &QuestionCon
     }
 }
 
+/// Every job the server may count on this computer for.
+pub fn ids(d: &D) -> Vec<Uuid> {
+    let mut all = d.jobs.lock().unwrap().ids();
+    all.extend(d.taken.lock().unwrap().ids());
+    all
+}
+
 /// The job is over.
 pub fn stop(d: &D, id: Uuid) {
+    super::taken::stop(d, id);
     {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.refused.remove(&id);
@@ -696,13 +831,17 @@ async fn notice(d: &D, a: &'static dyn Adapter, id: Uuid, h: &Held, doing: Optio
 
 // ---- What the session says ----
 
-const OVER: &str =
+pub(super) const OVER: &str =
     "This session has no open job: it wasn't opened for one, or its job is over. End your turn.";
 
 /// `Report` from the session's job tool.
 pub async fn report(d: &D, tool: &str, session: &str, mut r: JobReport) -> LocalResponse {
     let no = |code, detail: &str| LocalResponse::err(Problem::new(code, detail));
     let held = d.jobs.lock().unwrap().of_session(tool, session);
+    // One that was opened for a job has no other.
+    if r.action == "take" || held.is_none() {
+        return super::taken::report(d, tool, session, r).await;
+    }
     let Some((id, h)) = held.filter(|(_, h)| !h.handed_in && !h.closing) else {
         return no(ErrorCode::NotFound, OVER);
     };
@@ -746,7 +885,13 @@ pub async fn report(d: &D, tool: &str, session: &str, mut r: JobReport) -> Local
     hand_over(d, id, tool, session, r).await
 }
 
-async fn tell(d: &D, id: Uuid, tool: &str, session: &str, r: &JobReport) -> LocalResponse {
+pub(super) async fn tell(
+    d: &D,
+    id: Uuid,
+    tool: &str,
+    session: &str,
+    r: &JobReport,
+) -> LocalResponse {
     let path = format!("/v1/jobs/{id}/report");
     let actor = format!("{tool}:{session}");
     socket::call(d, "POST", &path, Some(json!(r)), Some(actor)).await
@@ -775,9 +920,27 @@ async fn hand_over(d: &D, id: Uuid, tool: &str, session: &str, r: JobReport) -> 
 }
 
 async fn misfit(d: &D, id: Uuid, tool: &str, session: &str, wrong: Vec<String>) -> LocalResponse {
+    let (res, over) = sent_back(d, id, tool, session, wrong).await;
+    if over {
+        d.jobs.lock().unwrap().change(id, |h| h.handed_in = true);
+    }
+    res
+}
+
+/// Has the server count a result that doesn't fit; `true` when it was the
+/// last try.
+pub(super) async fn sent_back(
+    d: &D,
+    id: Uuid,
+    tool: &str,
+    session: &str,
+    wrong: Vec<String>,
+) -> (LocalResponse, bool) {
     let wrong = wrong.join("\n- ");
     let r = JobReport {
         action: "misfit".into(),
+        job: None,
+        seen: None,
         about: None,
         content: JobContent {
             reason: Some(format!(
@@ -794,19 +957,20 @@ async fn misfit(d: &D, id: Uuid, tool: &str, session: &str, wrong: Vec<String>) 
         .is_some_and(|p| p.is(ErrorCode::RequestClosed))
         || job.as_ref().is_ok_and(|j| j.finished_at.is_some());
     if over {
-        d.jobs.lock().unwrap().change(id, |h| h.handed_in = true);
-        return LocalResponse::err(Problem::new(
+        let last = Problem::new(
             ErrorCode::RequestClosed,
             "The result still doesn't fit, and this was the last try: the job is over. End your turn.",
-        ));
+        );
+        return (LocalResponse::err(last), true);
     }
     let tries = job.map_or(String::new(), |j| format!(" (try {} of 5)", j.rejections));
-    LocalResponse::err(Problem::new(
+    let again = Problem::new(
         ErrorCode::InvalidRequest,
         format!(
             "The result doesn't fit <result-schema>, so it wasn't handed in{tries}. Put this right and call again:\n- {wrong}"
         ),
-    ))
+    );
+    (LocalResponse::err(again), false)
 }
 
 #[cfg(test)]
@@ -828,6 +992,8 @@ mod tests {
                             path: "/x".into(),
                             config: "/y".into(),
                         },
+                        sheets: false,
+                        dev: false,
                     };
                     change_places(&home, |all| {
                         all.insert(Uuid::now_v7(), place);

@@ -199,6 +199,16 @@ pub enum ClientFrame {
         job_id: Uuid,
         tool: String,
         session_id: String,
+        /// What the sheet had it opened with, by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Answer to `job` with a sheet for a channel: it is committed in the
+    /// program's folder, and may go there.
+    JobVouched {
+        job_id: Uuid,
     },
     /// The job can't go on: `session_closed`, `not_opened` or `bad_schema`.
     JobEnded {

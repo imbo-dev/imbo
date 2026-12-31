@@ -19,6 +19,7 @@ mod sends;
 mod sessions;
 mod socket;
 pub mod spawn;
+pub mod taken;
 mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -72,6 +73,7 @@ pub struct Daemon {
     /// waiting and asks again joins the upload still running.
     upload_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<jobs::Jobs>,
+    taken: Mutex<taken::Taken>,
     asks: Mutex<asks::Asks>,
     spawns: Mutex<spawn::Spawns>,
     drafts: Mutex<draft::Drafts>,
@@ -105,6 +107,7 @@ impl Daemon {
             model_locks: Mutex::new(HashMap::new()),
             upload_locks: Mutex::new(HashMap::new()),
             jobs: Mutex::new(jobs::Jobs::load(&home)),
+            taken: Mutex::new(taken::Taken::load(&home)),
             asks: Mutex::default(),
             spawns: Mutex::default(),
             drafts: Mutex::default(),
@@ -537,6 +540,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(link::run(daemon.clone()));
     tokio::spawn(check_updates(daemon.clone()));
     tokio::spawn(jobs::watch(daemon.clone()));
+    tokio::spawn(taken::watch(daemon.clone()));
     tokio::spawn(asks::watch(daemon.clone()));
     tokio::spawn(activity::watch(daemon.clone()));
     tokio::spawn(crate::bundle::watch(home.clone()));

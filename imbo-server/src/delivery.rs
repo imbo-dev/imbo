@@ -215,17 +215,17 @@ pub fn kick(st: &St, agents: impl IntoIterator<Item = Uuid>) {
 pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
     let lock = st.push_lock(agent);
     let _guard = lock.lock().await;
-    let row: Option<(Option<Uuid>, String, String, bool, i32, bool)> = sqlx::query_as(
-        "SELECT a.device_id, a.tool, a.session_id, a.online, a.account_id, coalesce(d.api, 1) >= $2
+    let row: Option<(Option<Uuid>, String, String, bool, i32, i16)> = sqlx::query_as(
+        "SELECT a.device_id, a.tool, a.session_id, a.online, a.account_id, coalesce(d.api, 1::smallint)
          FROM agents a LEFT JOIN devices d ON d.id = a.device_id WHERE a.id = $1",
     )
     .bind(agent)
-    .bind(imbo_proto::API_CHANNELS)
     .fetch_optional(&st.db)
     .await?;
-    let Some((Some(device), tool, session_id, true, account_id, channels)) = row else {
+    let Some((Some(device), tool, session_id, true, account_id, api)) = row else {
         return Ok(());
     };
+    let channels = api >= imbo_proto::API_CHANNELS;
     if !st.hub.connected(device) {
         return Ok(());
     }
@@ -264,10 +264,10 @@ pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
         return Ok(());
     }
     let pushed: Vec<i64> = attempts.iter().map(|(id, _)| *id).collect();
-    let client = if channels {
-        views::Client::Now
-    } else {
-        views::Client::OldComputer
+    let client = match channels {
+        _ if api >= imbo_proto::API_PROGRAMS => views::Client::Now,
+        true => views::Client::NoPrograms,
+        false => views::Client::OldComputer,
     };
     let mut views = views::messages(st, &pushed, account_id, client).await?;
     views::with_siblings(&st.db, &mut views, account_id, agent).await?;

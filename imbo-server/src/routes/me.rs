@@ -332,7 +332,7 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                                                 WHERE dl.agent_id = ag.id AND dl.state = st.state
                                                 ORDER BY dl.message_id DESC LIMIT 1) newest) got ON true
          LEFT JOIN LATERAL (SELECT j.id, p.name AS program FROM jobs j JOIN programs p ON p.id = j.program_id
-                            WHERE j.agent_id = ag.id LIMIT 1) job ON true
+                            WHERE j.agent_id = ag.id AND j.channel_id IS NULL LIMIT 1) job ON true
          ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST",
     )
     .bind(me)

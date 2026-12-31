@@ -151,7 +151,7 @@ def channel(g, name, *listening, who="alice", **more):
 def session(who, short, title, *more):
     P.imbo(who, "dev", "fake-session", SID + short, "--title", title, *more)
     for _ in range(50):
-        row = sql("SELECT a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.session_id = %s AND a.title = %s AND d.api = 2", SID + short, title)
+        row = sql("SELECT a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.session_id = %s AND a.title = %s AND d.api >= 2", SID + short, title)
         if row:
             S[title] = (str(row[0][0]), who, SID + short)
             return S[title][0]

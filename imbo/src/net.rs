@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use imbo_proto::{
-    API_CHANNELS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_FILE_NAME, HEADER_FILE_SHA256,
+    API_PROGRAMS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_FILE_NAME, HEADER_FILE_SHA256,
     HEADER_REQUEST_ID, HEADER_UNREAD, Problem,
 };
 use serde_json::Value;
@@ -146,6 +146,30 @@ pub async fn request(
     r.await
 }
 
+/// A program's own call with its key: the server holds one with `?wait=` for
+/// up to a minute. A job has a key of its own, so starting it twice is safe.
+pub async fn request_job(
+    server: &str,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: Option<&Value>,
+) -> Result<ApiResponse, Problem> {
+    let body = body.map(|b| (Bytes::from(b.to_string()), "application/json"));
+    let total = TOTAL_TIMEOUT + Duration::from_secs(60);
+    request_with(
+        server,
+        method,
+        path,
+        Some(key),
+        None,
+        body,
+        total,
+        Twice::Nothing,
+    )
+    .await
+}
+
 /// Time for a picture of up to 5 MB to go up and be converted (API-056).
 pub const PICTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -276,7 +300,7 @@ async fn send_once(
         .uri(path)
         .header("host", hostport)
         .header("user-agent", format!("imbo/{}", crate::VERSION))
-        .header(HEADER_API, API_CHANNELS)
+        .header(HEADER_API, API_PROGRAMS)
         .header(HEADER_REQUEST_ID, request_id);
     if let Some(t) = token {
         rb = rb.header("authorization", format!("Bearer {t}"));

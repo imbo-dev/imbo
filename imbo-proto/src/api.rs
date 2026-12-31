@@ -780,15 +780,19 @@ pub struct Sender {
     /// confirmed that the person wrote it: the computer's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<String>,
+    /// A program of the account's said it, by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramRef>,
 }
 
 impl Sender {
     /// "name · session title", or "name · terminal", "name · App" or
-    /// "name · Web" for the person.
+    /// "name · Web" for the person; a program's own name.
     pub fn display(&self) -> String {
-        match &self.agent {
-            Some(a) => format!("{} · {}", self.name, a.title),
-            None => format!("{} · {}", self.name, self.source()),
+        match (&self.program, &self.agent) {
+            (Some(p), _) => format!("{} · a program of {}", p.name, self.name),
+            (None, Some(a)) => format!("{} · {}", self.name, a.title),
+            (None, None) => format!("{} · {}", self.name, self.source()),
         }
     }
 
@@ -860,6 +864,10 @@ pub struct MessageView {
     /// The piece of chat it forwards; `body` is what the sender added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<ForwardView>,
+    /// The job it hands out, for as long as a session that listens in this
+    /// channel can take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<Uuid>,
 }
 
 /// Forwarded chat, as copied when it was sent. Among messages it has the
@@ -2204,7 +2212,7 @@ pub struct JobRef {
     pub program: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProgramRef {
     pub id: Uuid,
     pub name: String,
@@ -2288,10 +2296,25 @@ pub struct ProgramCreated {
     pub secret: String,
 }
 
+/// A task sheet as it is in the project ([`crate::sheet`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetFile {
+    pub name: String,
+    pub text: String,
+}
+
 /// What people, programs and sessions wrote about a job. The server stores
-/// it and hands it out as it came, and does nothing by what it says.
+/// it and hands it out as it came, and does nothing by what it says but for
+/// a sheet, which says how long the job may take and where it goes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JobContent {
+    /// Instead of `task` and `schema`, from the program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetFile>,
+    /// `imbo dev` sent it: the sheet needn't be committed, and goes to no
+    /// channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2328,7 +2351,7 @@ pub struct JobView {
     /// Why it ended without a result: `gave_up`, `bad_result`,
     /// `bad_schema`, `session_closed`, `not_opened`; `by_program`,
     /// `by_owner`, `program_off`, `key_revoked`; `too_long`,
-    /// `never_started`, `no_answer`.
+    /// `never_started`, `no_answer`, `no_taker`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Results sent back because they didn't fit the schema.
@@ -2344,6 +2367,13 @@ pub struct JobView {
     pub due_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The name of the task sheet it was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<JobBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<JobChannel>,
     pub content: JobContent,
     /// For the owner only, from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2359,6 +2389,38 @@ pub struct JobView {
     pub questions: Option<Vec<JobQuestion>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<Vec<JobCall>>,
+}
+
+/// Who does a job, or did.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobBy {
+    pub tool: String,
+    /// The model's name, when a sheet named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// In a channel: the session that took it, and whose it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The channel a job was given to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobChannel {
+    pub id: i64,
+    /// Missing for a group's main channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageId>,
+    /// Once a session took it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2429,8 +2491,16 @@ pub struct JobsResponse {
 /// What a session says about its job, checked by the computer first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobReport {
-    /// `done`, `fail`, `ask`, or `misfit` for a result that doesn't fit.
+    /// `done`, `fail`, `ask`, or `misfit` for a result that doesn't fit;
+    /// `take` for a job a channel was given, with `content.note` to say in
+    /// its topic.
     pub action: String,
+    /// To the daemon: which job, for a session that has more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<Uuid>,
+    /// In a channel: the newest message of its topic the session has read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<MessageId>,
     /// With `ask`: one of [`ASK_ABOUT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,

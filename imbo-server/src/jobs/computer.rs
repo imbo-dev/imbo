@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use imbo_proto::ErrorCode;
 use imbo_proto::api::{
-    ASK_ABOUT, ASK_COMPUTER, JobContent, JobReport, JobResponse, QuestionContent,
+    ASK_ABOUT, ASK_COMPUTER, JobBy, JobContent, JobReport, JobResponse, QuestionContent,
 };
 use imbo_proto::frames::ServerFrame;
 use imbo_proto::text::visible;
@@ -13,7 +13,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    For, Job, MAX_REJECTIONS, RETURNING, ask, end, end_one, go_on, lock, no_job, put, row, say,
+    For, JOB, Job, MAX_REJECTIONS, ask, channel, end, end_one, go_on, lock, no_job, put, row, say,
     view,
 };
 use crate::auth::Caller;
@@ -23,7 +23,7 @@ use crate::routes::Body;
 use crate::state::St;
 
 const MAX_RESULT_BYTES: usize = 200_000;
-const MAX_TEXT_CHARS: usize = 8000;
+pub(super) const MAX_TEXT_CHARS: usize = 8000;
 
 /// What this computer has: its programs, and the jobs it knows of. Both
 /// sides may have missed something while it was away.
@@ -61,7 +61,7 @@ pub async fn hello(
                 access = CASE p.access WHEN 'ask_first' THEN p.access ELSE j.access END
          FROM programs p
          WHERE p.id = j.program_id AND p.device_id = $1 AND j.state = 'queued'
-           AND j.sent_at IS NOT NULL AND j.id <> ALL($2)",
+           AND j.sent_at IS NOT NULL AND j.vouched_at IS NULL AND j.id <> ALL($2)",
     )
     .bind(c.device_id)
     .bind(jobs)
@@ -71,7 +71,8 @@ pub async fn hello(
     let mut tx = st.db.begin().await?;
     let lost: Vec<Uuid> = sqlx::query_scalar(
         "SELECT j.id FROM jobs j JOIN programs p ON p.id = j.program_id
-         WHERE p.device_id = $1 AND j.state IN ('working', 'waiting') AND j.id <> ALL($2)
+         WHERE p.device_id = $1 AND j.state IN ('working', 'waiting') AND j.channel_id IS NULL
+           AND j.id <> ALL($2)
          FOR UPDATE OF j",
     )
     .bind(c.device_id)
@@ -84,10 +85,12 @@ pub async fn hello(
 
     let over: Vec<Uuid> = sqlx::query_scalar(
         "SELECT t.id FROM unnest($1::uuid[]) AS t (id) WHERE NOT EXISTS
-           (SELECT 1 FROM jobs j WHERE j.id = t.id AND j.account_id = $2 AND j.finished_at IS NULL)",
+           (SELECT 1 FROM jobs j LEFT JOIN agents a ON a.id = j.agent_id WHERE j.id = t.id AND j.finished_at IS NULL
+              AND CASE WHEN j.channel_id IS NULL THEN j.account_id = $2 ELSE a.device_id = $3 END)",
     )
     .bind(jobs)
     .bind(c.account_id)
+    .bind(c.device_id)
     .fetch_all(&st.db)
     .await?;
     for job_id in over {
@@ -125,28 +128,30 @@ pub async fn hello(
 }
 
 /// The computer opened this session for the job, and it has it: from here
-/// the job's time runs.
+/// the job's time runs, unless it came with a sheet, whose time runs from
+/// the start.
 pub async fn opened(
     st: &St,
     c: &Caller,
     job_id: Uuid,
-    tool: &str,
     session: &str,
+    by: JobBy,
 ) -> Result<(), sqlx::Error> {
     let mut tx = st.db.begin().await?;
     let sql = format!(
-        "UPDATE jobs j SET state = 'working', rev = rev + 1, agent_id = a.id, started_at = now(),
-                due_at = now() + make_interval(secs => j.work_s)
+        "UPDATE jobs j SET state = 'working', rev = rev + 1, agent_id = a.id, started_at = now(), made_by = $6,
+                due_at = CASE WHEN j.sheet IS NULL THEN now() + make_interval(secs => j.work_s) ELSE j.due_at END
          FROM programs p, agents a
-         WHERE p.id = j.program_id AND j.id = $1 AND j.state = 'queued' AND p.device_id = $2
-           AND a.account_id = $3 AND a.tool = $4 AND a.session_id = $5 {RETURNING}"
+         WHERE p.id = j.program_id AND j.id = $1 AND j.state = 'queued' AND j.channel_id IS NULL AND p.device_id = $2
+           AND a.account_id = $3 AND a.tool = $4 AND a.session_id = $5 RETURNING {JOB}"
     );
     let begun: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(job_id)
         .bind(c.device_id)
         .bind(c.account_id)
-        .bind(tool)
+        .bind(&by.tool)
         .bind(session)
+        .bind(sqlx::types::Json(&by))
         .fetch_all(&mut *tx)
         .await?;
     let agent = begun.first().and_then(|j| j.agent_id);
@@ -185,11 +190,12 @@ pub async fn opened(
     Ok(())
 }
 
-/// Whether the job is one this computer works on.
+/// Whether the job is one this computer works on. One for a channel is out
+/// of its hands once it vouched for the sheet.
 async fn here(st: &St, c: &Caller, job: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs j JOIN programs p ON p.id = j.program_id
-           WHERE j.id = $1 AND p.device_id = $2)",
+           WHERE j.id = $1 AND p.device_id = $2 AND j.vouched_at IS NULL)",
     )
     .bind(job)
     .bind(c.device_id)
@@ -382,7 +388,7 @@ fn bad(detail: impl Into<String>) -> ApiError {
 }
 
 /// `POST /v1/jobs/{id}/report`, from the session the job went to and no
-/// other. Its computer has checked the result against the schema; here
+/// other; one a channel was given, from those that listen there. Its computer has checked the result against the schema; here
 /// only whether it fit counts.
 pub async fn report(
     State(st): State<St>,
@@ -391,6 +397,9 @@ pub async fn report(
     Body(req): Body<JobReport>,
 ) -> ApiResult<Json<JobResponse>> {
     let actor = c.actor.as_ref().map(|a| a.id).ok_or_else(no_job)?;
+    if channel::is_one(&st, id).await? {
+        return channel::report(&st, &c, id, req).await;
+    }
     let mut tx = st.db.begin().await?;
     let job = lock(&mut tx, c.account_id, id).await?;
     if job.agent_id != Some(actor) {
@@ -448,7 +457,7 @@ pub async fn report(
     Ok(Json(JobResponse { job }))
 }
 
-async fn done(tx: &mut PgConnection, id: Uuid, c: JobContent) -> ApiResult<Vec<Job>> {
+pub(super) async fn done(tx: &mut PgConnection, id: Uuid, c: JobContent) -> ApiResult<Vec<Job>> {
     let size = c.result.as_ref().map_or(0, |r| r.to_string().len());
     if size > MAX_RESULT_BYTES {
         return Err(bad("The result can be at most 200 KB."));
@@ -459,10 +468,10 @@ async fn done(tx: &mut PgConnection, id: Uuid, c: JobContent) -> ApiResult<Vec<J
     Ok(end(tx, &[id], "done", None).await?)
 }
 
-async fn misfit(tx: &mut PgConnection, job: &Job, c: JobContent) -> ApiResult<Vec<Job>> {
+pub(super) async fn misfit(tx: &mut PgConnection, job: &Job, c: JobContent) -> ApiResult<Vec<Job>> {
     let sql = format!(
         "UPDATE jobs j SET rejections = rejections + 1, rev = rev + 1 FROM programs p
-         WHERE p.id = j.program_id AND j.id = $1 {RETURNING}"
+         WHERE p.id = j.program_id AND j.id = $1 RETURNING {JOB}"
     );
     let changed: Vec<Job> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(job.id)

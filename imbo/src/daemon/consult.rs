@@ -59,6 +59,18 @@ pub fn spoke(key: &Key, conversation: i64) {
     }
 }
 
+/// Something of Imbo's own for an open session to read, not a message.
+pub async fn put_in(key: &Key, text: String) -> Result<(), String> {
+    let tool = adapters::get(&key.0).ok_or("no such tool")?;
+    if !tool.listens() {
+        tool.note(&key.1, &text).await
+    } else if key.0 != TOOL_CURSOR && listen::waiting(&key.0, &key.1) {
+        listen::hand_over(key, text).await
+    } else {
+        Err("it isn't listening".into())
+    }
+}
+
 /// Put the reminder in once; a closed session, or one it can't go into,
 /// isn't reminded.
 async fn remind(d: &D, key: &Key, group: &str) {
@@ -68,20 +80,13 @@ async fn remind(d: &D, key: &Key, group: &str) {
         .unwrap()
         .get(key)
         .is_some_and(|e| e.online && !e.fake);
-    let Some(tool) = adapters::get(&key.0).filter(|_| online) else {
+    if !online {
         return;
-    };
+    }
     let text = format!(
         "Imbo: it's been 3 minutes since a message in group {group} came to this session, and it hasn't said anything there yet. Decide now, on your own, whether to reply; reply with Imbo's send tool if you do."
     );
-    let r = if !tool.listens() {
-        tool.note(&key.1, &text).await
-    } else if key.0 != TOOL_CURSOR && listen::waiting(&key.0, &key.1) {
-        listen::hand_over(key, text).await
-    } else {
-        return;
-    };
-    match r {
+    match put_in(key, text).await {
         Ok(()) => info!(session = %key.1, group, "reminded to decide on a group message"),
         Err(e) => info!(session = %key.1, group, error = %e, "group reminder not put in"),
     }

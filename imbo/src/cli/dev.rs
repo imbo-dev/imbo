@@ -12,11 +12,14 @@ use crate::ui;
 
 #[derive(Subcommand)]
 pub enum DevCmd {
+    #[command(hide = true)]
     /// Write the Claude Code plugin to a directory (for `claude --plugin-dir`).
     WritePlugin { dir: PathBuf },
+    #[command(hide = true)]
     /// Connect one tool the way `imbo setup` does, without the daemon
     /// service and sign-in steps.
     Connect { tool: String },
+    #[command(hide = true)]
     /// Pin a session with no live tool behind it.
     FakeSession {
         session_id: String,

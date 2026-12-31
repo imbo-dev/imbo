@@ -163,13 +163,13 @@ async fn session(d: &D, ws: Ws, creds: &Credentials, reload: &mut watch::Receive
     let told = text(&offers(d));
     let frame = ClientFrame::Hello {
         client_version: crate::VERSION.into(),
-        api: Some(imbo_proto::API_CHANNELS),
+        api: Some(imbo_proto::API_PROGRAMS),
         sessions: hello,
         spawn: super::spawn::offer(&d.home),
         wakes: super::spawn::wakes(&d.home),
         tools: Some(tools(d)),
         programs: super::jobs::places(&d.home).into_keys().collect(),
-        jobs: d.jobs.lock().unwrap().ids(),
+        jobs: super::jobs::ids(d),
         asks: d.asks.lock().unwrap().ids(),
         spawning: d.spawns.lock().unwrap().ids(),
         drafts: Some(super::draft::offer(&d.home)),

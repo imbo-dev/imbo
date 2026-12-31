@@ -69,7 +69,7 @@ class Mac(J.Computer):
         self.tools[s] = tool
         self.sessions[s] = title
         self.send({"type": "presence", "sessions": self.presence()})
-        row = until(lambda: sql("SELECT a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.session_id = %s AND d.api = 2", s))
+        row = until(lambda: sql("SELECT a.id FROM agents a JOIN devices d ON d.id = a.device_id WHERE a.session_id = %s AND d.api >= 2", s))
         assert row, f"session {title} didn't arrive"
         S[title] = (str(row[0][0]), self.home, s)
 
