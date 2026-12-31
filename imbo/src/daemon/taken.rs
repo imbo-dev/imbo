@@ -49,6 +49,9 @@ impl One {
 pub struct Taken {
     dir: PathBuf,
     all: HashMap<Uuid, One>,
+    /// Those sessions are taking right now, and whether the server said
+    /// meanwhile that it is over.
+    taking: HashMap<(Uuid, Key), bool>,
 }
 
 impl Taken {
@@ -64,7 +67,11 @@ impl Taken {
                 all.insert(id, one);
             }
         }
-        Self { dir, all }
+        Self {
+            dir,
+            all,
+            taking: HashMap::new(),
+        }
     }
 
     pub fn ids(&self) -> Vec<Uuid> {
@@ -83,6 +90,15 @@ impl Taken {
     fn drop_it(&mut self, id: Uuid) -> Option<One> {
         let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
         self.all.remove(&id)
+    }
+
+    /// Forgets one that is over or was given back, and minds it for a session
+    /// that is taking it.
+    fn over(&mut self, id: Uuid, goes_on: bool) -> Option<One> {
+        for ((job, _), over) in &mut self.taking {
+            *over |= *job == id && !goes_on;
+        }
+        self.drop_it(id)
     }
 
     /// The one the session means: `id`, or the only one it has.
@@ -173,13 +189,26 @@ fn ending(d: &D, id: Uuid, now: bool) {
 }
 
 async fn take(d: &D, key: &Key, id: Uuid, r: JobReport) -> LocalResponse {
+    let this = (id, key.clone());
+    d.taken.lock().unwrap().taking.insert(this.clone(), false);
     let res = tell(d, id, &key.0, &key.1, &r).await;
-    if res.problem.is_some() {
-        return res;
-    }
-    let Ok(JobResponse { job }) = serde_json::from_value(res.body.clone()) else {
+    let job = match res.problem {
+        None => serde_json::from_value(res.body.clone()).ok(),
+        Some(_) => None,
+    };
+    // Held until it is kept: what the server says next finds it one way or
+    // the other.
+    let mut taken = d.taken.lock().unwrap();
+    let over = taken.taking.remove(&this);
+    let Some(JobResponse { job }) = job else {
         return res;
     };
+    if over == Some(true) {
+        return LocalResponse::err(Problem::new(
+            ErrorCode::RequestClosed,
+            "It was canceled, or its time ran out, just as you took it. Don't work on it.",
+        ));
+    }
     info!(job = %id, session = %key.1, "job taken");
     let one = One {
         tool: key.0.clone(),
@@ -191,22 +220,29 @@ async fn take(d: &D, key: &Key, id: Uuid, r: JobReport) -> LocalResponse {
         reminded: false,
         ending: false,
     };
-    d.taken.lock().unwrap().put(id, one);
+    taken.put(id, one);
+    drop(taken);
     let name = adapters::get(&key.0).map_or("job".into(), tool_name);
     LocalResponse::ok(200, json!({ "text": job::taken(&job, &name) }), None)
 }
 
-/// The server says it is over: news to the session unless it said so.
-pub fn stop(d: &D, id: Uuid) {
-    let Some(one) = d.taken.lock().unwrap().drop_it(id).filter(|o| !o.ending) else {
+/// The server says it is over, or no longer this session's: news to the
+/// session unless it said so.
+pub fn stop(d: &D, id: Uuid, goes_on: bool) {
+    let one = d.taken.lock().unwrap().over(id, goes_on);
+    let Some(one) = one.filter(|o| !o.ending) else {
         return;
     };
-    info!(job = %id, session = %one.session, "a taken job is over");
+    info!(job = %id, session = %one.session, goes_on, "a taken job is over here");
     if !is_online(d, &one.key()) {
         return;
     }
     tokio::spawn(async move {
-        let text = job::dropped(&one.sheet, one.topic);
+        let name = adapters::get(&one.tool).map_or("job".into(), tool_name);
+        let text = match goes_on {
+            true => job::let_go(id, &one.sheet, one.topic, &name),
+            false => job::dropped(&one.sheet, one.topic),
+        };
         if let Err(e) = consult::put_in(&one.key(), text).await {
             warn!(job = %id, error = %e, "couldn't tell the session its job is over");
         }
@@ -250,5 +286,28 @@ pub async fn watch(d: D) {
                 taken.put(id, one);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_canceled_while_it_is_taken_is_known_to_be_over() {
+        let mut t = Taken {
+            dir: std::env::temp_dir().join("imbo-taken-none"),
+            all: HashMap::new(),
+            taking: HashMap::new(),
+        };
+        let (id, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let key = ("codex".to_string(), "a".to_string());
+        t.taking.insert((id, key.clone()), false);
+        // Another's news, and that it was somebody else's before.
+        t.over(other, false);
+        t.over(id, true);
+        assert!(!t.taking[&(id, key.clone())]);
+        t.over(id, false);
+        assert!(t.taking[&(id, key)]);
     }
 }

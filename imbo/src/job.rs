@@ -139,6 +139,14 @@ pub fn dropped(sheet: &str, topic: Option<i64>) -> String {
     )
 }
 
+/// One it took was given back while it, or its computer, was away.
+pub fn let_go(id: uuid::Uuid, sheet: &str, topic: Option<i64>, tool: &str) -> String {
+    let place = topic.map_or(String::new(), |t| format!(" in topic c{t}"));
+    format!(
+        "[Imbo] The job \"{sheet}\" you took{place} is no longer yours: this computer was away for too long, or you were taken out of the channel. The job goes on. If you have got anywhere with it, call `{tool}` with action=take and job={id} again: when it is still free it is yours, and you can go on and hand it in. When somebody else has it, tell them in the topic what you found, and leave the rest to them."
+    )
+}
+
 /// For a session that took one and has been at rest since.
 pub fn open_still(id: uuid::Uuid, sheet: &str, topic: Option<i64>, tool: &str) -> String {
     let place = topic.map_or(String::new(), |t| format!(" in topic c{t}"));

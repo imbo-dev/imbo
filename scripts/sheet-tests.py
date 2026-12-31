@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A project's task sheets from its code to the session that does the work and
-back: TC-SHEET-001 to TC-SHEET-005 (docs/TEST.md), against the local server.
+back: TC-SHEET-001 to TC-SHEET-006 (docs/TEST.md), against the local server.
 
     . crates/scripts/local-env.sh
     python3 crates/scripts/sheet-tests.py <RUN-ID> [001 ...]
@@ -12,6 +12,7 @@ when any step failed. About three minutes in all.
 """
 
 import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,7 +71,7 @@ def code(js, at=WORK, **env):
 
 CALL = """import { imbo } from "./imbo/index.js";
 try { console.log("GOT", JSON.stringify(await imbo(%s))); }
-catch (e) { console.log(e.name, JSON.stringify({ state: e.state, error: e.error, reason: e.reason, id: e.id, message: e.message })); }
+catch (e) { console.log(e.name, JSON.stringify({ state: e.state, error: e.error, reason: e.reason, id: e.id, key: e.key, message: e.message })); }
 """
 
 
@@ -246,6 +248,70 @@ def tc005():
     n = len([p for p in J.req("GET", "/v1/programs", W.APP["bob"])[1]["programs"] if p["name"].endswith("(dev)")])
     check("005", 9, "again: the same program; the code stops waiting and the job is canceled", x == "TimeoutError" and n == 1 and until, [x, n, C.screen("dev").strip()])
     C.shut("dev")
+
+
+class Shaky(http.server.BaseHTTPRequestHandler):
+    """An Imbo that can't be reached the way it should: what is asked of it is
+    written down, and `how` says what becomes of each."""
+    asked, how = [], None
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        body = json.loads(body) if body else None
+        Shaky.asked.append((self.command, self.path, (body or {}).get("key")))
+        status, more, wait = Shaky.how(len(Shaky.asked), self.command, self.path)
+        time.sleep(wait)
+        said = {"job": {"id": "j1", "rev": 1, "state": "working", **more}} if status < 300 else {"detail": "no"}
+        try:
+            self.send_response(status)
+            self.send_header("retry-after", "400")
+            self.end_headers()
+            self.wfile.write(json.dumps(said).encode())
+        except OSError:
+            pass
+
+    do_GET = do_POST
+
+    def log_message(self, *_):
+        pass
+
+
+def tc006():
+    """The project's code when Imbo is hard to reach, or it stops waiting."""
+    clean()
+    sheet("数一数", COUNT)
+    imbo("tasks")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shaky)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    at = {"IMBO_URL": f"http://127.0.0.1:{server.server_port}", "IMBO_KEY": "imk_x"}
+
+    def run(js, how):
+        Shaky.asked, Shaky.how = [], how
+        t0 = time.time()
+        return code(js, **at), list(Shaky.asked), time.time() - t0
+
+    stop = 'import { imbo } from "./imbo/index.js";\ntry { await imbo("数一数", null, { signal: AbortSignal.timeout(1000) }); } catch (e) { console.log(e.name); }'
+    x, asked, _ = run(stop, lambda n, *_: (202, {}, 2.5 if n == 1 else 0))
+    check("006", 1, "it stops waiting before it hears that the job was started: that one is canceled", x == "TimeoutError" and [a[1] for a in asked] == ["/v1/jobs", "/v1/jobs", "/v1/jobs/j1/cancel"] and asked[0][2] == asked[1][2], [x, asked])
+    x, asked, _ = run('import { imbo } from "./imbo/index.js";\ntry { await imbo("数一数", null, { signal: AbortSignal.abort() }); } catch (e) { console.log(e.name); }', lambda *_: (202, {}, 0))
+    check("006", 2, "stopped before it began: nothing is started", x == "AbortError" and not asked, [x, asked])
+    x, asked, took = run(CALL % '"数一数", { id: 10n }', lambda *_: (202, {}, 0))
+    check("006", 3, "material that can't be sent: it says so at once", x.startswith("TypeError") and "BigInt" in x and not asked and took < 5, [x, asked, took])
+    x, asked, _ = run(CALL % '"数一数", null, { key: "k1" }', lambda *_: (503, {}, 0))
+    check("006", 4, "nobody knows whether it was started: the error has the key to ask again with", '"key":"k1"' in x and '"state"' not in x, x)
+    x, asked, _ = run(CALL % '"数一数"', lambda n, how, path: (202, {}, 0) if how == "POST" else (503, {}, 0))
+    check("006", 5, "nor how it stands: the key and the job", f'"key":"{asked[0][2]}"' in x and '"id":"j1"' in x and '"state"' not in x, [x, asked])
+    over = {"state": "failed", "error": "gave_up", "finished_at": "2026-12-31T08:00:00Z", "key": "k2", "content": {"reason": "why"}}
+    x, asked, _ = run(CALL % '"数一数"', lambda *_: (202, over, 0))
+    check("006", 6, "one that failed has how, and no such key", '"state":"failed"' in x and '"key"' not in x, x)
+    x, asked, _ = run(CALL % '"数一数"', lambda *_: (400, {}, 0))
+    check("006", 7, "refused: neither", '"key"' not in x and '"state"' not in x and '"id"' not in x, x)
+    server.shutdown()
+
+    git("rm", "-rqf", "--cached", "imbo")
+    git("commit", "-qm", "none", "--allow-empty")
+    s, x = W.terminal("program", "add", "无")
+    check("006", 8, "a program for a folder whose sheets aren't committed: it stops, and says what to do", s != 0 and "none of them is committed" in x and "--any-task" in x, [s, x])
 
 
 CASES = [n[2:] for n in globals() if re.fullmatch(r"tc\d+", n)]

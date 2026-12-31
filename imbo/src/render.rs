@@ -318,7 +318,11 @@ impl<'a> Forwarded<'a> {
     fn item(&self, n: usize, i: &ForwardItem, max: usize, files: &[LocalFile]) -> String {
         let mut who = strip_control(&i.name, false);
         if let Some(s) = &i.session {
-            who.push_str(&format!(" · {}", strip_control(&s.title, false)));
+            let title = strip_control(&s.title, false);
+            who = match s.tool.is_empty() {
+                true => format!("{title}, a program of {who}"),
+                false => format!("{who} · {title}"),
+            };
         }
         let at = i.created_at.with_timezone(&local_offset(i.created_at));
         let mut s = format!("\n{n}. {who}, {}", at.format("%m-%d %H:%M"));

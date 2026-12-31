@@ -565,8 +565,11 @@ pub fn ids(d: &D) -> Vec<Uuid> {
 }
 
 /// The job is over.
-pub fn stop(d: &D, id: Uuid) {
-    super::taken::stop(d, id);
+pub fn stop(d: &D, id: Uuid, goes_on: bool) {
+    super::taken::stop(d, id, goes_on);
+    if goes_on {
+        return;
+    }
     {
         let mut jobs = d.jobs.lock().unwrap();
         jobs.refused.remove(&id);
@@ -621,7 +624,7 @@ pub async fn watch(d: D) {
         if d.creds().is_none() || d.link.lock().unwrap().revoked {
             let open = d.jobs.lock().unwrap().ids();
             for id in open {
-                stop(&d, id);
+                stop(&d, id, false);
             }
             continue;
         }

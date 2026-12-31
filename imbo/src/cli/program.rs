@@ -262,7 +262,18 @@ async fn add(
         return stop("Jobs can be done by claude-code or codex.");
     };
     let folder = pick(a, folder)?;
-    let sheets = !any_task && crate::sheets::any(&folder.path).await;
+    let sheets = match any_task {
+        true => false,
+        false => match crate::sheets::any(&folder.path).await {
+            Ok(any) => any,
+            Err(why) => {
+                return stop(format!(
+                    "{} has task sheets in imbo/, but {why}. A program does only those that are committed: put that right and run this again, or give --any-task to let it do anything.",
+                    tilde(&folder.path)
+                ));
+            }
+        },
+    };
     let made = make(a, folder.clone(), &name, callback, per_day, sheets, false).await?;
     let p = made.program;
     ui::ok_line(&format!(

@@ -333,14 +333,12 @@ pub async fn cards(
     .await?;
     let mut said: HashMap<i64, Vec<ForwardItem>> = HashMap::new();
     for i in items {
-        let session = i
-            .session_title
-            .zip(i.session_tool)
-            .map(|(title, tool)| ForwardSession {
-                title,
-                tool,
-                avatar: picture(i.session_avatar),
-            });
+        // A title without a tool is a program's.
+        let session = i.session_title.map(|title| ForwardSession {
+            title,
+            tool: i.session_tool.unwrap_or_default(),
+            avatar: picture(i.session_avatar),
+        });
         let gone = i.body.is_none();
         said.entry(i.forward_id).or_default().push(ForwardItem {
             name: i.name,

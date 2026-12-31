@@ -415,6 +415,10 @@ pub enum ServerFrame {
     /// The job is over: close its session.
     JobStop {
         job_id: Uuid,
+        /// Only for the session that took it in a channel: it was gone too
+        /// long, and the job is anyone's again or somebody else's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goes_on: bool,
     },
     /// The owner's answer to an `ask`.
     AskAnswer {

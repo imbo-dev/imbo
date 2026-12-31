@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
-"""Jobs a program gives to a channel, TC-JOB-034 to TC-JOB-037
+"""Jobs a program gives to a channel, TC-JOB-034 to TC-JOB-037 and TC-JOB-041
 (docs/TEST.md), against the local server: what is refused before anything is
 said, the message there, who takes it, what comes back, and what becomes of
 one nobody takes or finishes.
@@ -201,6 +201,11 @@ def tc035():
     ok("it says it itself, with the material below", m["body"] == "The new version is live.\n\nMaterial:\n\n- 版本: 2.2.0\n- 几点: 9" and m["from"]["program"]["name"] == "每天早上" and not m.get("job"), m)
     dave = shown("dave", C["news"], j["channel"]["message"])
     ok("its owner's App doesn't take it for the owner's own", dave and not dave.get("from_me"), dave)
+    ok("it is unread for its owner as for the others", [T.chat(w, C["news"])["unread"] for w in ("dave", "bob")] == [1, 1], T.chat("dave", C["news"]))
+    T.do("POST", "/v1/forwards", "bob", {"messages": [j["channel"]["message"]], "to": [{"to": f"c{C['main']}", "client_msg_id": T.cid()}]})
+    card = sql("SELECT max(id) FROM messages WHERE conversation_id = %s AND forward_id IS NOT NULL", C["main"])[0][0]
+    it = T.do("GET", f"/v1/messages/{card}/forward", "dave")["forward"]["items"][0]
+    ok("forwarded, it is still the program's", it.get("session") == {"title": "每天早上", "tool": ""}, it)
 
     big = {"表": ["orders"] * 1000}
     id, m = asked(content={"input": big})
@@ -290,6 +295,8 @@ def tc036():
     until(lambda: sql("SELECT online FROM agents WHERE custom_title = '网页'")[0][0], 30)
     kept = until(lambda: not os.listdir(f"{L}/bob/state/taken"))
     ok("back again, the first computer forgets it", kept, os.listdir(f"{L}/bob/state/taken"))
+    log = until(lambda: [x for x in open(f"{L}/bob/daemon.log", errors="replace") if "over here" in P.ANSI.sub("", x) and id in x])
+    ok("and knows that the job goes on without it", log and "goes_on=true" in P.ANSI.sub("", log[-1]), log)
     x = tool("数据库", {"action": "done", "result": {"成功": True, "原因": None}, "note": "在。"})
     ok("and can't hand it in", job(id)["state"] == "working", x)
 
@@ -351,6 +358,26 @@ def tc037():
     ok("a session on an older computer isn't asked: it couldn't take it", got(m) == {"数据库", "网页"}, str(got(m)))
     sql("UPDATE devices SET api = 3 WHERE id = (SELECT device_id FROM agents WHERE custom_title = '发版')")
     J.req("POST", f"/v1/jobs/{id}/cancel", KEY)
+
+
+def tc041():
+    """The program's owner is kept out of the channel after it was said."""
+    c = T.channel(G, "发版夜", "网页", "发版", viewers=[T.A["bob"], T.A["carol"], T.A["dave"]])
+    text = ASKS.replace("#运维", f"c{c}")
+    mine, m = asked(text)
+    tool("网页", {"action": "take", "job": mine, "note": "我来。"})
+    ok("one is being done", by(job(mine)) == "网页" and job(mine)["channel"]["name"] == "发版夜", job(mine))
+    free, _ = asked(text)
+    T.do("PATCH", f"/v1/channels/{c}", "alice", {"viewers": [T.A["bob"], T.A["carol"]]})
+    x = tool("网页", {"action": "done", "result": {"成功": True, "原因": None}, "note": "在，3.1 GB。"})
+    a, b = was(mine, "failed"), was(free, "failed")
+    ok("both end: nothing that is found there comes back", [(j["state"], j["error"], j["content"].get("result"), j["content"].get("note")) for j in (a, b)] == [("failed", "session_closed", None, None)] * 2, [x, a, b])
+    ok("it says why, without the channel's name", "no longer sees the channel" in (a["content"].get("reason") or "") and not a["channel"].get("name") and not a["channel"].get("group"), a)
+    ok("nothing of it is said in the channel", "3.1 GB" not in str(T.page("alice", c, "?limit=100", api=3)))
+    x = tool("发版", {"action": "take", "job": free, "note": "我来。"})
+    ok("nobody can take what is left", "No such job" in x and not by(job(free)), x)
+    gone = until(lambda: mine not in "".join(os.listdir(f"{L}/bob/state/taken")))
+    ok("the session's computer lets go", gone, os.listdir(f"{L}/bob/state/taken"))
 
 
 def main():

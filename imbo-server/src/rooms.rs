@@ -322,7 +322,8 @@ WHERE d.agent_id = ANY (ARRAY(SELECT id FROM agents WHERE account_id = $1 AND to
 /// main channel unread is what the clients from before count, less what
 /// nobody said: what waits in the inbox, and what came after `read_up_to`
 /// without going there. In the others it is what came after from someone
-/// else, or named the reader. A topic counts for those in it.
+/// else, one of the reader's programs included, or named the reader. A
+/// topic counts for those in it.
 pub const COUNT: &str = "SELECT
   CASE WHEN c.kind = 'topic' AND p.account_id IS NULL THEN 0 ELSE least(999, coalesce(w.said, 0) + CASE
     WHEN c.last_id > c.read_up_to THEN (SELECT count(*) FROM (
@@ -331,7 +332,9 @@ pub const COUNT: &str = "SELECT
         AND (m.from_account <> $1
              OR (c.kind <> 'direct' AND m.from_agent_id IS NOT NULL AND EXISTS (
                  SELECT 1 FROM message_mentions mm
-                 WHERE mm.message_id = m.id AND mm.account_id = $1 AND mm.agent_id IS NULL)))
+                 WHERE mm.message_id = m.id AND mm.account_id = $1 AND mm.agent_id IS NULL))
+             OR (c.kind <> 'direct' AND m.from_agent_id IS NULL AND EXISTS (
+                 SELECT 1 FROM messages said WHERE said.id = m.id AND said.from_program IS NOT NULL)))
         AND (c.kind = 'direct' OR m.from_account <> ALL ($2))
         AND (c.kind NOT IN ('direct', 'group') OR NOT EXISTS (
              SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.agent_id = ANY (ARRAY(

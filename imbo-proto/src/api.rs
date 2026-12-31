@@ -928,6 +928,7 @@ pub struct ForwardItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ForwardSession {
     pub title: String,
+    /// Empty for a program.
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,

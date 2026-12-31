@@ -52,6 +52,11 @@ What the job needs to work with goes second, as any JSON:
 `reason`. Your code decides when to call it: a cron job, a deploy script, a
 route.
 
+It keeps trying while Imbo can't be reached, for a minute when the job is
+handed out. An error without a `state` then means that nobody knows how the
+job stands. It has a `key`; call again with it,
+`imbo("check-backup", null, { key: e.key })`, and it is the same job.
+
 Commit the sheets and what is written next to them. Everybody who works on
 the project can then read, change and review what agents are asked to do.
 
@@ -75,7 +80,8 @@ imbo.fake("check-backup", { ok: false, why: "It is empty." });
 clone of the project, and give your code the key as `IMBO_KEY`. That computer
 only does sheets that are committed: whoever gets hold of the key can't have
 anything else done. It fetches when it doesn't know one yet, and leaves what
-is checked out alone. `--any-task` lifts this.
+is checked out alone. Commit them before `imbo program add`, or it stops.
+`--any-task` lifts this.
 
 **In CI**, `imbo tasks --check` fails when a sheet is wrong or the code next
 to it is out of date.

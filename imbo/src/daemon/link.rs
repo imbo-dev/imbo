@@ -385,7 +385,7 @@ fn handle(d: &D, f: ServerFrame) -> bool {
             info!(job = %job_id, n, allow, "job answer");
             super::jobs::answer(d, job_id, n, &about, allow, &content);
         }
-        ServerFrame::JobStop { job_id } => super::jobs::stop(d, job_id),
+        ServerFrame::JobStop { job_id, goes_on } => super::jobs::stop(d, job_id, goes_on),
         ServerFrame::AskAnswer {
             ask_id,
             allow,

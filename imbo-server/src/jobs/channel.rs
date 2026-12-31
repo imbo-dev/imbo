@@ -216,9 +216,14 @@ struct Open {
     device_id: Option<Uuid>,
     agent: Option<String>,
     listens: bool,
+    /// Its owner sees the channel.
+    reads: bool,
     state: String,
     error: Option<String>,
 }
+
+/// Why a job ends that its owner's program may no longer have anything of.
+const OUT: &str = "The program's owner no longer sees the channel.";
 
 impl Open {
     /// Who the program speaks as: its owner, by itself.
@@ -250,12 +255,7 @@ impl Open {
     async fn room(&self, db: impl sqlx::PgExecutor<'_>) -> ApiResult<Room> {
         rooms::find(db, self.channel_id, self.account_id)
             .await?
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::NotFound,
-                    "The program's owner no longer sees the channel.",
-                )
-            })
+            .ok_or_else(|| err(ErrorCode::NotFound, OUT))
     }
 }
 
@@ -265,12 +265,14 @@ pub(super) async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
     let sql = format!(
         "SELECT j.id, j.program_id, j.account_id, ac.name AS owner, j.channel_id, j.message_id, j.topic_id,
                 j.agent_id, a.device_id, coalesce(a.custom_title, a.title) AS agent, s.agent_id IS NOT NULL AS listens,
-                j.state, j.error
+                imbo_reads(c, j.account_id) IS TRUE AS reads, j.state, j.error
          FROM jobs j JOIN accounts ac ON ac.id = j.account_id LEFT JOIN agents a ON a.id = j.agent_id
          LEFT JOIN conversation_sessions s ON s.conversation_id = j.channel_id AND s.agent_id = j.agent_id
+         LEFT JOIN conversations c ON c.id = j.channel_id
          WHERE j.channel_id IS NOT NULL AND NOT j.told AND CASE
              WHEN j.finished_at IS NOT NULL THEN j.message_id IS NOT NULL
              WHEN j.state = 'queued' THEN j.vouched_at IS NOT NULL
+             WHEN imbo_reads(c, j.account_id) IS NOT TRUE THEN true
              WHEN j.agent_id IS NULL THEN j.nudged_at IS NULL AND coalesce(j.free_since, j.started_at) < now() - {UNTAKEN}
              ELSE s.agent_id IS NULL OR ($1 AND NOT a.online AND a.last_online_at < now() - {AWAY}) END
          ORDER BY j.id"
@@ -282,6 +284,7 @@ pub(super) async fn tick(st: &St, settled: bool) -> Result<(), sqlx::Error> {
     for j in due {
         let did = match j.state.as_str() {
             "queued" => post(st, &j).await,
+            "working" if !j.reads => Err(err(ErrorCode::NotFound, OUT)),
             "working" if j.agent_id.is_none() => remind(st, &j).await,
             "working" => free(st, &j).await,
             _ => tell(st, &j).await,
@@ -469,7 +472,11 @@ async fn free(st: &St, j: &Open) -> ApiResult<()> {
         return Ok(());
     }
     if let Some(device) = j.device_id {
-        st.hub.send(device, ServerFrame::JobStop { job_id: j.id });
+        let stop = ServerFrame::JobStop {
+            job_id: j.id,
+            goes_on: true,
+        };
+        st.hub.send(device, stop);
     }
     info!(event = "job_freed", job = %j.id, "job");
     let _ = st.jobs.changed.send(j.id);
@@ -639,12 +646,13 @@ pub(super) async fn report(
     Ok(Json(JobResponse { job }))
 }
 
-/// Only for a session that listens in the channel, or has the job.
+/// Only for a session that listens in the channel, or has the job, while
+/// the program's owner sees the channel too: what comes back goes to them.
 async fn given(st: &St, c: &Caller, actor: Uuid, id: Uuid) -> ApiResult<Given> {
     sqlx::query_as(
         "SELECT j.channel_id, j.message_id, j.topic_id, j.sheet
          FROM jobs j JOIN conversations c ON c.id = j.channel_id
-         WHERE j.message_id IS NOT NULL AND j.id = $1 AND imbo_reads(c, $2) AND (j.agent_id = $3 OR EXISTS
+         WHERE j.message_id IS NOT NULL AND j.id = $1 AND imbo_reads(c, $2) AND imbo_reads(c, j.account_id) AND (j.agent_id = $3 OR EXISTS
            (SELECT 1 FROM conversation_sessions s WHERE s.conversation_id = c.id AND s.agent_id = $3))",
     )
     .bind(id)
@@ -834,6 +842,15 @@ async fn settled(
     let channel = rooms::find(&mut *tx, given.channel_id, me).await?;
     let channel = channel.filter(|r| r.check_open().is_ok());
     held(&mut tx, id, actor).await?;
+    let reads: Option<bool> = sqlx::query_scalar(
+        "SELECT imbo_reads(c, j.account_id) FROM jobs j JOIN conversations c ON c.id = j.channel_id WHERE j.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if reads != Some(true) {
+        return Err(err(ErrorCode::NotFound, OUT));
+    }
     let changed = if done {
         computer::done(&mut tx, id, req.content).await?
     } else {

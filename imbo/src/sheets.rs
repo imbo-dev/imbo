@@ -124,8 +124,9 @@ pub async fn committed(folder: &Path, name: &str, text: &str) -> Result<Committe
 }
 
 /// Whether any sheet is committed on what the folder has checked out: a
-/// program set up there does those and nothing else.
-pub async fn any(folder: &Path) -> bool {
+/// program set up there does those and nothing else. Fails when the folder
+/// has some and none is committed, or git can't say.
+pub async fn any(folder: &Path) -> Result<bool, String> {
     let within = format!("{FOLDER}/");
     let list = git(
         folder,
@@ -133,7 +134,12 @@ pub async fn any(folder: &Path) -> bool {
         "",
     )
     .await;
-    for path in list.unwrap_or_default().split('\0') {
+    let none = read(folder).iter().all(|w| w.sheet.is_err());
+    let list = match list {
+        Err(_) if none => return Ok(false),
+        list => list?,
+    };
+    for path in list.split('\0') {
         let file = Path::new(path);
         let Some(name) = file.file_stem().and_then(|s| s.to_str()) else {
             continue;
@@ -142,11 +148,14 @@ pub async fn any(folder: &Path) -> bool {
             continue;
         }
         let text = git(folder, &["show", &format!("HEAD:./{path}")], "").await;
-        if text.is_ok_and(|t| Sheet::parse(name, &t).is_ok()) {
-            return true;
+        if Sheet::parse(name, &text?).is_ok() {
+            return Ok(true);
         }
     }
-    false
+    match none {
+        true => Ok(false),
+        false => Err("none of them is committed".into()),
+    }
 }
 
 // ---- What is in the folder ----
@@ -267,14 +276,16 @@ const CALLS: &str = r#"
 export interface Options {
   /** Your own ID for the job, up to 200 characters: the same one again is the same job, not done twice. */
   key?: string;
-  /** Stop waiting, and end the job. */
+  /** Stop waiting, and end the job. Whoever aborts gets the signal's reason, not an `ImboError`. */
   signal?: AbortSignal;
 }
 
-/** The job wasn't started, or ended without a result. */
+/** The job wasn't started, ended without a result, or Imbo couldn't be reached to say. */
 export class ImboError extends Error {
-  /** `failed`, `canceled` or `expired`; missing when the job wasn't started. */
+  /** `failed`, `canceled` or `expired`; missing when the job wasn't started, or `key` is there. */
   state?: string;
+  /** Imbo couldn't be reached for so long that nobody knows how the job stands: it may be going on. Call again with this as `key` for the same job, instead of starting another. */
+  key?: string;
   /** What kind of failure it was, such as `gave_up` or `too_long`. */
   error?: string;
   /** Why, in the words of who did it. */
@@ -418,14 +429,14 @@ mod tests {
         r.put("查备份.md", SHEET);
         r.put("别的.md", "---\n用: codex, gpt-6\n---\n别的。\n");
         assert!(committed(&r.0, "查备份", SHEET).await.is_err());
-        assert!(!any(&r.0).await);
+        assert!(any(&r.0).await.is_err());
         // Staged or stashed isn't committed.
         r.git(&["add", "-A"]).await;
         assert!(committed(&r.0, "查备份", SHEET).await.is_err());
         r.commit().await;
         let found = committed(&r.0, "查备份", SHEET).await.unwrap();
         assert!(found.here && !found.commit.is_empty());
-        assert!(any(&r.0).await);
+        assert_eq!(any(&r.0).await, Ok(true));
         // Line ends don't matter, anything else does, and so does the name.
         let dos = SHEET.replace('\n', "\r\n");
         assert_eq!(committed(&r.0, "查备份", &dos).await.unwrap(), found);
@@ -484,10 +495,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("imbo-sheets-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let no = committed(&dir, "a", SHEET).await.unwrap_err();
-        let any = any(&dir).await;
+        let without = any(&dir).await;
+        std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+        std::fs::write(dir.join(FOLDER).join("a.md"), SHEET).unwrap();
+        let with = any(&dir).await;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(no.contains("git can't read"), "{no}");
-        assert!(!any);
+        assert_eq!(without, Ok(false));
+        // Never taken for a program that may do anything.
+        assert!(with.is_err());
     }
 
     #[test]

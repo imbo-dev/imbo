@@ -175,7 +175,9 @@ const JOB_SQL: &str =
     "SELECT j.id, j.key, j.program_id, j.account_id, p.name, p.avatar_id, j.access, j.state, j.rev,
             j.error, j.rejections, j.offline, j.created_at, j.started_at, j.due_at, j.finished_at,
             a.id AS agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.online,
-            a.avatar AS picture, j.sheet, j.made_by, j.channel_id, c.name AS channel_name, g.name AS group_name, j.message_id, j.topic_id
+            a.avatar AS picture, j.sheet, j.made_by, j.channel_id, j.message_id, j.topic_id,
+            CASE WHEN imbo_reads(c, j.account_id) THEN c.name END AS channel_name,
+            CASE WHEN imbo_reads(c, j.account_id) THEN g.name END AS group_name
      FROM jobs j JOIN programs p ON p.id = j.program_id LEFT JOIN agents a ON a.id = j.agent_id
      LEFT JOIN conversations c ON c.id = j.channel_id LEFT JOIN chat_groups g ON g.id = c.in_group";
 
@@ -467,7 +469,11 @@ fn say(st: &St, jobs: &[Job]) {
     for j in jobs {
         info!(event = "job", job = %j.id, account_id = j.account_id, state = %j.state, "job");
         if let Some(device) = j.device_id.filter(|_| j.over()) {
-            st.hub.send(device, ServerFrame::JobStop { job_id: j.id });
+            let stop = ServerFrame::JobStop {
+                job_id: j.id,
+                goes_on: false,
+            };
+            st.hub.send(device, stop);
         }
         let _ = st.jobs.changed.send(j.id);
         if !accounts.contains(&j.account_id) {

@@ -83,8 +83,9 @@ pub async fn hello(
     tx.commit().await?;
     say(st, &ended);
 
-    let over: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM unnest($1::uuid[]) AS t (id) WHERE NOT EXISTS
+    let over: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT t.id, EXISTS (SELECT 1 FROM jobs j WHERE j.id = t.id AND j.channel_id IS NOT NULL AND j.finished_at IS NULL)
+         FROM unnest($1::uuid[]) AS t (id) WHERE NOT EXISTS
            (SELECT 1 FROM jobs j LEFT JOIN agents a ON a.id = j.agent_id WHERE j.id = t.id AND j.finished_at IS NULL
               AND CASE WHEN j.channel_id IS NULL THEN j.account_id = $2 ELSE a.device_id = $3 END)",
     )
@@ -93,8 +94,9 @@ pub async fn hello(
     .bind(c.device_id)
     .fetch_all(&st.db)
     .await?;
-    for job_id in over {
-        st.hub.send(c.device_id, ServerFrame::JobStop { job_id });
+    for (job_id, goes_on) in over {
+        st.hub
+            .send(c.device_id, ServerFrame::JobStop { job_id, goes_on });
     }
     let unheard: Vec<(Uuid, i32, String, bool, Option<String>)> = sqlx::query_as(
         "SELECT q.job_id, q.n, q.about, q.allow, b.body
@@ -181,7 +183,11 @@ pub async fn opened(
         // Repeated after a reconnect, or canceled while it was opening.
         let r = row(st, job_id).await?;
         if r.is_none_or(|r| r.finished_at.is_some()) {
-            st.hub.send(c.device_id, ServerFrame::JobStop { job_id });
+            let stop = ServerFrame::JobStop {
+                job_id,
+                goes_on: false,
+            };
+            st.hub.send(c.device_id, stop);
         }
         return Ok(());
     }
