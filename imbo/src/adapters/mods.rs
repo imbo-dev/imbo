@@ -407,6 +407,8 @@ impl Turn {
                     return said.map(|()| false).map_err(|e| e.to_string());
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                // So says Windows while the one before is being deleted.
+                Err(e) if cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {}
                 Err(e) => return Err(e.to_string()),
             }
             let whose = self.whose();
@@ -861,6 +863,37 @@ mod tests {
         file.set_modified(long_ago).unwrap();
         drop(file);
         assert_eq!(one.take(), Ok(false));
+    }
+
+    /// One deleted while somebody still reads it stays there until they are
+    /// done, and its name with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_turn_comes_when_the_one_before_is_all_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE,
+        };
+        let lab = Lab::new("going", Some("{}"));
+        let turn = lab.turn(std::process::id());
+        let before = File::options()
+            .write(true)
+            .create_new(true)
+            .access_mode(FILE_GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&turn.file)
+            .unwrap();
+        let read = File::open(&turn.file).unwrap();
+        drop(before);
+        let no = File::create_new(&turn.file).unwrap_err();
+        assert_eq!(no.kind(), ErrorKind::PermissionDenied);
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| turn.take());
+            std::thread::sleep(Duration::from_millis(200));
+            drop(read);
+            assert_eq!(waits.join().unwrap(), Ok(false));
+        });
     }
 
     #[test]
