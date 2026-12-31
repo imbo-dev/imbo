@@ -1218,7 +1218,7 @@ def tc481():
     _, out = imbo("bob", "send", str(A), "T481-2")
     check(481, 3, "Subscription required" in out, "bob's gift ended: Subscription required", out)
     r = checkout()
-    check(481, 4, r[0] == 200 and str((r[1] or {}).get("checkout_url", "")).startswith("https://pancake.waffo.ai/"),
+    check(481, 4, r[0] == 200 and str((r[1] or {}).get("checkout_url", "")).startswith(("https://pancake.waffo.ai/", "https://checkout-sandbox.waffo.ai/")),
           "alice with only a gift: checkout 200", brief(r) if r[0] != 200 else "200 checkout_url")
     code, out = run([os.path.join(HERE, "waffo-event.py"), "subscription.activated", "--order", "ORD_t481",
                      "--account", str(A), "--period-end", "+30d"])
