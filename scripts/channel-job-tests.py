@@ -214,6 +214,9 @@ def tc035():
     j = job(id)
     topic = j["channel"]["topic"]
     ok("the program sees who", j["by"] == {"tool": "claude-code", "session": "数据库", "owner": "bob"}, j["by"])
+    said_by = shown("dave", topic, last("dave", topic)["id"])["from"]
+    x = T.do("GET", f"/v1/programs/jobs/{id}", "dave")["job"]["session"]
+    ok("its owner sees that session with the face it has in the channel, though it is somebody else's", x["title"] == "数据库" and x.get("avatar") and x["avatar"] == said_by["agent"]["avatar"], [x, said_by])
     ok("a topic is open on the message, with what the session said", T.chat("alice", topic)["title"] == "查备份" and last("alice", topic)["body"] == "我来，备份脚本是我写的。", T.chat("alice", topic))
     v = shown("bob", C["ops"], m)
     ok("the message no longer offers it", not v.get("job"), v.get("job"))

@@ -2429,6 +2429,8 @@ pub struct JobSession {
     pub short_id: String,
     pub title: String,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
