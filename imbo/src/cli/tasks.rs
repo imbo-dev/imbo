@@ -191,7 +191,7 @@ enum Line {
 /// `imbo dev`: this project's jobs are done on this computer, by the sheets
 /// as they are now, for as long as it runs.
 pub async fn dev(port: u16) -> anyhow::Result<()> {
-    let project = project()?.canonicalize()?;
+    let project = crate::paths::canonical(project()?)?;
     let home = Home::resolve();
     let Some(creds) = home.credentials() else {
         return stop("Sign in first: `imbo login`.");

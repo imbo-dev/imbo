@@ -389,7 +389,7 @@ mod tests {
                 std::env::temp_dir().join(format!("imbo-sheets-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
-            let r = Self(dir.canonicalize().unwrap());
+            let r = Self(crate::paths::canonical(&dir).unwrap());
             r.git(&["init", "-q", "-b", "main"]).await;
             r
         }

@@ -378,7 +378,7 @@ fn pick(a: &dyn Adapter, folder: Option<PathBuf>) -> anyhow::Result<Folder> {
         Some(f) => f,
         None => std::env::current_dir()?,
     };
-    let Ok(path) = given.canonicalize() else {
+    let Ok(path) = crate::paths::canonical(&given) else {
         return stop(format!("There is no folder {}.", given.display()));
     };
     if let Some(f) = a.trusted(&path) {
