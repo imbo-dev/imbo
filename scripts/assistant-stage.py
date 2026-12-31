@@ -24,8 +24,8 @@ Then, from another terminal with the same three variables. KIND is dot, grok or 
     … api alice GET /v1/agents
 
 Dot and Grok Bot come 3 seconds after they are told and answer 2 seconds later; asked about a session by its name
-(「问问「登录页」做到哪了」) they ask it first. Beside a server that was started otherwise, that server needs
-IMBO_CALLBACK_PRIVATE=1 and IMBO_WEB_ORIGIN=$WEB_ORIGIN.
+(「问问「登录页」做到哪了」) they say they will, ask it, and pass on what it says. Beside a server that was started
+otherwise, that server needs IMBO_CALLBACK_PRIVATE=1 and IMBO_WEB_ORIGIN=$WEB_ORIGIN.
 """
 
 import http.server
@@ -69,6 +69,7 @@ class Played(T.Cloud):
         super().__init__(kind)
         self.mode, self.key, self.busy = "reply", "whk_" + secrets.token_hex(12), threading.Lock()
         self.back, self.url = f"{at}/back/{kind}", f"{at}/hook/{kind}"
+        self.asked = None  # what I said that it asked a session about
 
     def hook(self, headers, body):
         """What it answers when it is told: a status and a body."""
@@ -84,7 +85,7 @@ class Played(T.Cloud):
         return 200, {}
 
     def look(self, after=0):
-        """Comes for its messages and answers each."""
+        """Comes for its messages and answers each, naming it as the real ones do."""
         with self.busy:
             time.sleep(after)
             box = self.tool("inbox")
@@ -94,10 +95,12 @@ class Played(T.Cloud):
             for m in box["messages"]:
                 time.sleep(2)
                 if m["from"] != "user":
-                    self.tool("send_message", text=f"「{m['session_title']}」说：{m['text']}")
+                    self.tool("send_message", text=f"「{m['session_title']}」说：{m['text']}", **({"reply_to": self.asked} if self.asked else {}))
                     continue
                 named = next((s for s in self.tool("list_sessions")["sessions"] if s["title"] in m["text"]), None)
                 if named:
+                    self.asked = m["message_id"]
+                    self.tool("send_message", text="我去问一下。", reply_to=self.asked)
                     self.ask_about(named, m["text"])
                 else:
                     self.tool("send_message", text=TODAY if "今天" in m["text"] else "好，记下了。", reply_to=m["message_id"])
