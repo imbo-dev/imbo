@@ -44,6 +44,8 @@ pub struct Kind {
     pub name: &'static str,
     /// Hosts its sign-in may go back to, and those below them.
     back: &'static [&'static str],
+    /// Where else, to the letter: its app on the person's own computer.
+    here: &'static [&'static str],
     pub told: Told,
 }
 
@@ -65,6 +67,7 @@ pub static KINDS: [Kind; 3] = [
         tool: TOOL_DOTS,
         name: "Dot",
         back: &["chatgpt.com", "openai.com"],
+        here: &[],
         told: Told::Events(&["openai.com", "chatgpt.com", "oaiusercontent.com"]),
     },
     Kind {
@@ -72,6 +75,11 @@ pub static KINDS: [Kind; 3] = [
         tool: TOOL_GROK_BOT,
         name: "Grok Bot",
         back: &["cursor.com", "cursor.sh", "grok.com", "x.ai"],
+        // As https://cursor.com/oauth/mcp-client.json lists them.
+        here: &[
+            "http://localhost:8787/callback",
+            "http://127.0.0.1:8787/callback",
+        ],
         told: Told::Hook(&["cursor.sh", "cursor.com", "grok.com", "x.ai"]),
     },
     Kind {
@@ -79,6 +87,7 @@ pub static KINDS: [Kind; 3] = [
         tool: TOOL_DUET,
         name: "Duet",
         back: &["claude.ai", "claude.com"],
+        here: &[],
         told: Told::Never,
     },
 ];

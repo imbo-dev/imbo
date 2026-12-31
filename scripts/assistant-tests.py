@@ -334,6 +334,20 @@ def case_hosts():
            ("dot", "https://evil.test/chatgpt.com"), ("dot", "https://chatgpt.com:8443/x"), ("dot", "https://user@evil.test"), ("grok", "cursor://x/y")}
     got = {k: reg(*k) for k in good | bad}
     ok("只跳回各家自己的网址", all(got[k] == 201 for k in good) and all(got[k] == 400 for k in bad), str(got))
+    # https://cursor.com/oauth/mcp-client.json 2027-01-01 写的五个
+    listed = ["https://www.cursor.com/agents/mcp/oauth/callback", "https://www.cursor.com/bot/mcp/oauth/callback", "https://grok.com/connectors-oauth-exchange-code/",
+              "http://localhost:8787/callback", "http://127.0.0.1:8787/callback"]
+    many = lambda kind, uris: raw("POST", f"/mcp/{kind}/register", json.dumps({"redirect_uris": uris}), {"content-type": "application/json"})[0]
+    near = ["http://localhost:8788/callback", "http://localhost:8787/other", "http://localhost:8787/callback?x=1", "https://localhost:8787/callback"]
+    ok("Grok Bot 一次报五个，连它在本机的那两个也收；差一点的、别家报的不收",
+       many("grok", listed) == 201 and all(many("grok", [u]) == 400 for u in near) and all(many(k, listed[3:]) == 400 for k in ("dot", "duet")), "")
+    many("grok", [listed[0], "cursor://anysphere.cursor-mcp/oauth/callback"])
+    g = Cloud("grok")
+    g.back = listed[3]
+    s, to = g.sign_in(app) and g.ask(redirect_uri="https://www.cursor.com/unknown")
+    log = open(P.LOG, errors="replace").read()
+    ok("从本机那个跳回也登录得上；没收的网址日志里写着全文", s == 400 and g.rpc("ping")[0] == 200
+       and "cursor://anysphere.cursor-mcp/oauth/callback" in log and "https://www.cursor.com/unknown" in log, f"{s}")
     d = Cloud("dot")
     d.back = "https://chatgpt.com/connector_platform_oauth_redirect"
     begin(app, "dot")

@@ -39,6 +39,8 @@ const AGAIN: &str = "interval '2 minutes'";
 /// Tokens nobody renewed go after this.
 const IDLE: &str = "interval '90 days'";
 const HOUR: Duration = Duration::from_secs(3600);
+/// Redirect addresses one client may register.
+const MAX_REDIRECTS: usize = 10;
 
 /// Anyone can ask here, signed in or not: at most `max` an hour from one
 /// address, or from one network with IPv6, where everyone has many.
@@ -119,13 +121,18 @@ pub async fn register(
     // addresses.
     limited(&st, &headers, peer, "oauth-register", 600)?;
     let uris = req.redirect_uris;
-    if uris.is_empty()
-        || uris.len() > 5
-        || !uris
-            .iter()
-            .all(|u| u.len() <= 300 && at_host(&st, u, kind.back))
-    {
-        let why = format!("not a redirect address of {}: {uris:?}", kind.name);
+    let wrong: Vec<&String> = uris
+        .iter()
+        .filter(|u| {
+            u.len() > 300 || !(at_host(&st, u, kind.back) || kind.here.contains(&u.as_str()))
+        })
+        .collect();
+    if uris.is_empty() || uris.len() > MAX_REDIRECTS || !wrong.is_empty() {
+        let why = format!(
+            "{} redirect addresses, not of {}: {wrong:?}",
+            uris.len(),
+            kind.name
+        );
         return Ok(refused("invalid_redirect_uri", why));
     }
     let id = random();
@@ -213,10 +220,12 @@ pub async fn authorize(
         Some(web) if wrong.is_none() => web,
         _ => {
             let wrong = wrong.unwrap_or("server");
+            let back: String = back.chars().take(200).collect();
             info!(
                 event = "oauth_refused",
                 error = "authorize",
                 why = wrong,
+                back,
                 "assistant"
             );
             let page = format!(
