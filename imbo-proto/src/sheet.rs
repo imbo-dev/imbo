@@ -351,8 +351,24 @@ fn uses(n: usize, value: &str) -> Result<Uses, Wrong> {
     Ok(Uses {
         tool,
         model: model.into(),
-        effort: effort.map(str::to_lowercase),
+        effort: effort.map(level),
     })
+}
+
+/// How hard it thinks, as the tools have it. In Chinese it goes by what the
+/// apps call it.
+fn level(word: &str) -> String {
+    match word {
+        "最低" => "minimal".into(),
+        "低" => "low".into(),
+        "中" => "medium".into(),
+        "高" => "high".into(),
+        "很高" => "xhigh".into(),
+        "最高" => "max".into(),
+        "极限" => "ultra".into(),
+        "持续" => "persistent".into(),
+        own => own.to_lowercase(),
+    }
 }
 
 fn channel(n: usize, value: &str) -> Result<Channel, Wrong> {
@@ -515,6 +531,15 @@ mod tests {
             })
         );
         assert_eq!((s.within_s, s.zh), (1800, true));
+        let effort = |word: &str| {
+            let text = ERRORS.replace("opus, high", &format!("opus，{word}"));
+            match Sheet::parse("查报错", &text).unwrap().by {
+                By::Session(u) => u.effort.unwrap(),
+                By::Channel(_) => unreachable!(),
+            }
+        };
+        let words = ["低", "中", "高", "很高", "最高", "Max"].map(effort);
+        assert_eq!(words, ["low", "medium", "high", "xhigh", "max", "max"]);
         assert!(s.task.starts_with("看 `src/`") && s.task.ends_with("引起的。"));
         let schema = s.schema().unwrap();
         let props = &schema["properties"];
