@@ -31,7 +31,7 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 
 ## 智能应用控制
 
-Windows 11 开着「智能应用控制」的话，桌面端和命令行都装不了：Windows 会拦下来，没有放行的键，安装命令停在 `Smart App Control in Windows blocked imbo.exe`。开没开，看 Windows 安全中心 › 应用和浏览器控制 › 智能应用控制设置。先装好桌面端、后来才打开它的，桌面端照样能开，但更新不了。
+Windows 11 开着「智能应用控制」的话，桌面端和命令行都可能被拦下来，没有放行的键。同一个安装包，有的电脑放行，有的不放。安装命令被拦时停在 `Smart App Control in Windows blocked imbo.exe`。开没开，看 Windows 安全中心 › 应用和浏览器控制 › 智能应用控制设置。先装好桌面端、后来才打开它的，桌面端照样能开，新版可能被拦，原来那版接着能用。
 
 ## 能做什么
 
@@ -71,11 +71,11 @@ curl -fsSL https://imbo.dev/install | sh
 
 ## 在哪些电脑上试过
 
-- **桌面端**：在 ARM 芯片的 Windows 11 上试过安装、登录、聊天、看图、放视频、通知和自己更新。在 Intel 或 AMD 芯片的 Windows Server 2025 上，只试过安装、打开、更新和卸载。
-- **命令行**：在 ARM 芯片的 Windows 11 上、Intel 和 AMD 芯片的 Windows Server 2025 上，「能做什么」里写的都试过。
+- **桌面端**：在 Intel 和 ARM 芯片的 Windows 11 上，试过安装、登录、聊天、看图、放视频、通知和自己更新。
+- **命令行**：在 Intel 和 ARM 芯片的 Windows 11 上，还有 Windows Server 2025 上，「能做什么」里写的都试过。
 - **Antigravity 的 App** 2.43.1：在 Intel 芯片的 Windows Server 2025 上，试过接上、两头收发、重开和断开。
 - **WSL 2 里**：在 Windows Server 2025 上的 Ubuntu 26.04 里，试过安装、收发消息和文件、接 Claude Code。
 
-还没试过的：Windows 10、Intel 或 AMD 芯片上的 Windows 11。
+还没试过的：Windows 10。
 
 在你的电脑上出了毛病，写信到 support@imbo.dev。

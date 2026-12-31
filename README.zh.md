@@ -81,6 +81,8 @@ curl -fsSL https://imbo.dev/install | sh
 
 **人在地铁上，也能开工。** 选电脑、文件夹和工具，写第一句话，它就在那台电脑上开始。这个权限要先在那台电脑前用 `imbo spawn on` 打开一次。
 
+**觉得它想得太浅，当场换。** 点标题下面那一行，换模型、调思考强度，只影响这一个会话。
+
 <img src=".github/assets/phone-zh.png" width="100%" alt="两台手机。左边，一个会话想改 3 个文件，等你点同意或不同意。右边是新建会话：第一句话、工具、电脑、文件夹和「开始」按钮。">
 
 ## 工具不用换
@@ -162,7 +164,7 @@ JavaScript 或 TypeScript 项目里，把要做的事写成代码旁边的一个
 
 每个地方都用同一个邮箱登录。桌面端自带命令行，装了它的电脑不用再装别的。
 
-Windows 上，桌面端和命令行都是试用版，能接 Claude Code、Codex 和 Antigravity 的 App。桌面端的安装包还没有签名，打开前 Windows 会拦几次；Windows 11 开着「智能应用控制」的话，两样都装不了。怎么点过去、和 Mac 上有哪些不同、在哪些电脑上试过，都写在 [Windows 试用版](docs/release/windows.zh.md)里。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
+Windows 上，桌面端和命令行都是试用版，能接 Claude Code、Codex 和 Antigravity 的 App。桌面端的安装包还没有签名，打开前 Windows 会拦几次；Windows 11 开着「智能应用控制」的话，两样都可能被拦下，装不上。怎么点过去、和 Mac 上有哪些不同、在哪些电脑上试过，都写在 [Windows 试用版](docs/release/windows.zh.md)里。在你的电脑上出了毛病，写信到 [support@imbo.dev](mailto:support@imbo.dev)。
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="Imbo 的 TestFlight 二维码"></a>

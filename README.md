@@ -95,6 +95,9 @@ you are and the terminal carries on.
 type the first line, and it starts on that machine. You allow this once, at that
 computer, with `imbo spawn on`.
 
+**Not thinking hard enough? Switch it there and then.** Tap the line under a
+session's title to change its model and effort. Only that session changes.
+
 <img src=".github/assets/phone.png" width="100%" alt="Two phones. On the left, a session wants to change 3 files and waits for Allow or Don't allow. On the right, a sheet for a new session: the first line, the tool, the computer, the folder and a Start button.">
 
 ## Keep the tools you have
@@ -202,10 +205,10 @@ command line with them, so a computer with the app needs nothing else.
 
 On Windows, both the app and the command line are previews, for Claude Code,
 Codex and the Antigravity app. The app's installer isn't signed yet, so Windows
-warns you before it runs, and with Smart App Control on in Windows 11 neither one
-installs. [Imbo for Windows](docs/release/windows.md) says how to get past the
-warnings, what's different from the Mac and which computers we tried. If something
-breaks on yours, write to [support@imbo.dev](mailto:support@imbo.dev).
+warns you before it runs, and with Smart App Control on in Windows 11 it may
+block either one. [Imbo for Windows](docs/release/windows.md) says how to get past
+the warnings, what's different from the Mac and which computers we tried. If
+something breaks on yours, write to [support@imbo.dev](mailto:support@imbo.dev).
 
 <p>
   <a href="https://testflight.apple.com/join/et9J8G5m"><img src=".github/assets/testflight-qr.svg" width="120" align="left" alt="QR code for the Imbo TestFlight link"></a>

@@ -45,12 +45,12 @@ glance which build you have.
 
 ## Smart App Control
 
-If Smart App Control is on in Windows 11, neither the app nor the command line
-installs: Windows blocks them, with no button to let them through, and the
-command stops at `Smart App Control in Windows blocked imbo.exe`. To see whether
+If Smart App Control is on in Windows 11, Windows may block the app and the
+command line, with no button to let them through. The same installer went in on
+some computers and not on others. The command stops at `Smart App Control in Windows blocked imbo.exe`. To see whether
 it's on, open Windows Security › App & browser control › Smart App Control
-settings. If it goes on after you installed the app, the app still opens, but it
-can't update.
+settings. If it goes on after you installed the app, the app still opens, but
+Windows may block its updates. The version you have keeps working.
 
 ## What works
 
@@ -120,16 +120,15 @@ offline with it. To keep it online:
 
 ## Tried on
 
-- **The app**, on Windows 11 with an Arm chip: installing, signing in, chats,
-  photos, videos, notifications and updating itself. On Windows Server 2025 with
-  an Intel or AMD chip, only installing, opening, updating and uninstalling.
-- **The command line**, on Windows 11 with an Arm chip and on Windows Server 2025
-  with Intel and AMD chips: all that What works says about it.
+- **The app**, on Windows 11 with Intel and Arm chips: installing, signing in,
+  chats, photos, videos, notifications and updating itself.
+- **The command line**, on Windows 11 with Intel and Arm chips and on Windows
+  Server 2025: all that What works says about it.
 - **The Antigravity app** 2.43.1, on Windows Server 2025 with an Intel chip:
   connecting, messages both ways, reopening it and disconnecting.
 - **In WSL 2**, with Ubuntu 26.04 on Windows Server 2025: installing, messages,
   files and Claude Code.
 
-Not tried yet: Windows 10, and Windows 11 on an Intel or AMD chip.
+Not tried yet: Windows 10.
 
 Write to support@imbo.dev when something breaks on yours.
