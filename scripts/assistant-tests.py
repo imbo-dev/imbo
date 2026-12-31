@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""The rules of personal assistants (FLOW-ASSISTANT), against the local
+server: signing in, being told and coming for messages, whom they reach and
+who reaches them, and going away.
+
+    . crates/scripts/local-env.sh
+    python3 crates/scripts/assistant-tests.py <RUN-ID> [case ...]
+
+This script plays the assistant's cloud and a computer with sessions. Each
+case starts its own server and writes its lines to
+docs/test-runs/<run>-assistants-<case>.txt; exits 1 when any step failed.
+About three minutes in all.
+"""
+
+import base64
+import hashlib
+import hmac
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, f"{name}-tests.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+J = load("job")
+P, req, sql, Computer = J.P, J.req, J.sql, J.Computer
+CASE, STEP = "", 0
+TOOLS = {"dot": "dots", "grok": "grok-bot", "duet": "claude-duet"}
+
+
+def ok(what, good, detail=""):
+    global STEP
+    STEP += 1
+    P.check(f"assistants-{CASE}", STEP, what, bool(good), detail)
+
+
+def wait(test, secs=6):
+    end = time.time() + secs
+    while True:
+        v = test()
+        if v or time.time() > end:
+            return v
+        time.sleep(0.05)
+
+
+def raw(method, path, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    try:
+        data = json.loads(data)
+    except ValueError:
+        data = data.decode()
+    return r.status, data, {k.lower(): v for k, v in r.getheaders()}
+
+
+class Cloud(http.server.ThreadingHTTPServer):
+    """Where an assistant lives: keeps what it is told, answers challenges."""
+
+    def __init__(self, kind):
+        self.kind, self.told, self.code, self.challenges = kind, [], 200, True
+        self.access = self.refresh = self.client = None
+        self.back = "http://127.0.0.1/back"
+        self.secret = os.urandom(32)
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                v = json.loads(body)
+                out = b""
+                if v.get("type") == "verification":
+                    out = json.dumps({"challenge": v["challenge"] if outer.challenges else "no"}).encode()
+                    self.send_response(200)
+                else:
+                    outer.told.append((v, {k.lower(): x for k, x in self.headers.items()}, body))
+                    self.send_response(outer.code)
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *a):
+                pass
+
+        super().__init__(("127.0.0.1", 0), H)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server_port}/hook"
+
+    # -- signing in --
+
+    def register(self):
+        s, b, _ = raw("POST", f"/mcp/{self.kind}/register", json.dumps({"client_name": "Cloud", "redirect_uris": [self.back]}),
+                      {"content-type": "application/json"})
+        assert s == 201, (s, b)
+        self.client = b["client_id"]
+
+    def ask(self, **change):
+        """Send the person to be asked; (status, where to)."""
+        self.verifier = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).rstrip(b"=").decode()
+        q = {"client_id": self.client, "redirect_uri": self.back, "response_type": "code", "state": "s&1",
+             "code_challenge": challenge, "code_challenge_method": "S256", **change}
+        s, _, h = raw("GET", f"/mcp/{self.kind}/authorize?{urllib.parse.urlencode({k: v for k, v in q.items() if v is not None})}")
+        return s, h.get("location", "")
+
+    def token(self, **form):
+        return raw("POST", f"/mcp/{self.kind}/token", urllib.parse.urlencode({"client_id": self.client, **form}),
+                   {"content-type": "application/x-www-form-urlencoded"})
+
+    def take(self, b):
+        self.access, self.refresh = b["access_token"], b["refresh_token"]
+
+    def sign_in(self, app):
+        """All of it, with the person's yes; the grant's answer."""
+        if not self.client:
+            self.register()
+        s, to = self.ask()
+        assert s == 303 or s == 307 or s == 302, (s, to)
+        s, b, _ = req("POST", f"/v1/assistants/grants/{to.rsplit('/', 1)[1]}/allow", app, {}, api=4)
+        assert s == 200, (s, b)
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(b["redirect"]).query)["code"][0]
+        s, t, _ = self.token(grant_type="authorization_code", code=code, redirect_uri=self.back, code_verifier=self.verifier)
+        assert s == 200, (s, t)
+        self.take(t)
+        return b
+
+    # -- MCP --
+
+    def rpc(self, method, params=None, id=1):
+        return raw("POST", f"/mcp/{self.kind}", json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}}),
+                   {"content-type": "application/json", "authorization": f"Bearer {self.access}"})
+
+    def tool(self, name, **args):
+        """What the tool gave, or the words of its error."""
+        s, b, _ = self.rpc("tools/call", {"name": name, "arguments": args})
+        if s != 200 or "error" in b:
+            return b
+        r = b["result"]
+        return r["content"][0]["text"] if r.get("isError") else r["structuredContent"]
+
+    def listen(self, url=None, ttl=None):
+        s, b, _ = self.rpc("events/subscribe", {"name": "message.received", "arguments": {}, "ttlMs": ttl, "delivery": {
+            "mode": "webhook", "url": url or self.url, "secret": "whsec_" + base64.b64encode(self.secret).decode()}})
+        return b
+
+
+class Desk(Computer):
+    """The desktop app on a computer of its own, as it hears `/v1/events`."""
+
+    def __init__(self, email, name, api=4):
+        device = {"name": name, "platform": "macos", "os": "macOS 27.2", "client_version": "2.3.0"}
+        s, b, _ = P.sign_in(email, "/v1/app/session", {"platform": "macos", "device": device}, False)
+        assert s == 200, (s, b)
+        self.api, self.token, self.frames, self.closed = api, b["token"], [], b""
+        self.connect()
+
+    def connect(self):
+        self.sock = socket.create_connection(("127.0.0.1", P.PORT), timeout=5)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET /v1/events?api={self.api} HTTP/1.1\r\nHost: 127.0.0.1:{P.PORT}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                           f"Authorization: Bearer {self.token}\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += self.sock.recv(1)
+        assert b" 101 " in head, head
+        self.sock.settimeout(None)
+        threading.Thread(target=self.read, args=(self.sock,), daemon=True).start()
+
+
+def up(**env):
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_CALLBACK_PRIVATE="1", **env)
+
+
+def begin(app, kind):
+    s, b, _ = req("POST", "/v1/assistants", app, {"tool": TOOLS[kind]}, api=4)
+    assert s == 200, (s, b)
+    return b["agent"]
+
+
+def mine(app, id=None, api=4):
+    agents = req("GET", "/v1/agents", app, api=api)[1]["agents"]
+    if id is None:
+        return [a for a in agents if a["tool"] in TOOLS.values()]
+    return next((a for a in agents if a["id"] == id), None)
+
+
+def write(app, id, text, **more):
+    return req("POST", f"/v1/agents/{id}/messages", app, {"body": text, "client_msg_id": str(uuid.uuid4()), **more}, api=4)
+
+
+def chat(app, id):
+    return req("GET", f"/v1/agents/{id}/messages", app, api=4)[1]["messages"]
+
+
+def state(app, id, message):
+    return next((m.get("state") for m in chat(app, id) if m["id"] == message), None)
+
+
+def dot(app):
+    """A connected Dot: (its cloud, its ID)."""
+    d, a = Cloud("dot"), begin(app, "dot")
+    d.sign_in(app)
+    b = d.listen()
+    assert "result" in b, b
+    return d, a["id"]
+
+
+# ---- Cases ----
+
+
+def case_signin():
+    """Connecting, step by step, and every wrong turn on the way."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d = Cloud("dot")
+    s, b, h = d.rpc("initialize")
+    ok("没登录是 401，并告诉它去哪里登录", s == 401 and "/.well-known/oauth-protected-resource/mcp/dot" in h.get("www-authenticate", ""), f"{s} {h.get('www-authenticate')}")
+    where = h["www-authenticate"].split('resource_metadata="')[1].split('"')[0]
+    s, r, _ = raw("GET", urllib.parse.urlparse(where).path)
+    s2, m, _ = raw("GET", "/.well-known/oauth-authorization-server/mcp/dot")
+    ok("两份登录说明对得上", s == s2 == 200 and r["authorization_servers"] == [m["issuer"]] and r["resource"].endswith("/mcp/dot")
+       and m["code_challenge_methods_supported"] == ["S256"], f"{s} {s2}")
+    s, _, _ = raw("GET", "/mcp/nobody")
+    s2, _, _ = raw("GET", "/mcp/dot")
+    ok("没有的那一家是 404，GET 是 405", s == 404 and s2 == 405, f"{s} {s2}")
+    a = begin(app, "dot")
+    again = begin(app, "dot")
+    v = a["assistant"]
+    ok("点了连接，三步都没做；再点还是同一个", again["id"] == a["id"] and not (v["added"] or v["allowed"] or v["ready"])
+       and v["address"].endswith("/mcp/dot") and a["title"] == "Dot" and not a["online"], json.dumps(v))
+    d.register()
+    wrong = {"换了跳回的网址": {"redirect_uri": "http://127.0.0.1/other"}, "没登记过": {"client_id": "x"}, "没有 PKCE": {"code_challenge": None},
+             "PKCE 不是 S256": {"code_challenge_method": "plain"}, "要的是别家": {"resource": "https://x.test/mcp/duet"}}
+    bad = {k: d.ask(**c)[0] for k, c in wrong.items()}
+    ok("请求不对的都不跳走", all(s == 400 for s in bad.values()), str(bad))
+    s, to = d.ask()
+    grant = to.rsplit("/", 1)[1]
+    ok("对的跳到网页端的授权页", to.startswith(f"{P.ORIGIN}/allow/"), to.rsplit("/", 1)[0])
+    s, g, _ = req("GET", f"/v1/assistants/grants/{grant}", app, api=4)
+    v = mine(app, a["id"])["assistant"]
+    ok("授权页认得是我刚点的那个，第一步打勾", s == 200 and g["expected"] and g["assistant"]["id"] == a["id"] and g["tool"] == "dots"
+       and g["back"] == "127.0.0.1" and v["added"] and not v["allowed"], f"{s} {g}")
+    s, b, _ = req("POST", f"/v1/assistants/grants/{grant}/deny", app, {}, api=4)
+    v = mine(app, a["id"])["assistant"]
+    ok("不允许：带着原因跳回去，我这边也看得到", s == 200 and "error=access_denied" in b["redirect"] and "state=s%261" in b["redirect"] and v.get("denied") and not v["allowed"], b["redirect"])
+    s, _, _ = req("POST", f"/v1/assistants/grants/{grant}/allow", app, {}, api=4)
+    ok("答过的不能再答", s == 404, f"{s}")
+    begin(app, "dot")
+    _, to = d.ask()
+    pc = Computer("alice")
+    path = f"/v1/assistants/grants/{to.rsplit('/', 1)[1]}/allow"
+    s, _, _ = req("POST", path, pc.token, {}, api=4)
+    ok("电脑上的命令行和会话不能替我点允许", s == 403, f"{s}")
+    s, b, _ = req("POST", path, app, {}, api=4)
+    v = b["agent"]["assistant"]
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(b["redirect"]).query)["code"][0]
+    ok("允许以后第二步打勾，还没算连上", s == 200 and v["allowed"] and not v["ready"] and not v.get("denied"), json.dumps(v))
+    form = {"grant_type": "authorization_code", "code": code, "redirect_uri": d.back}
+    s, _, _ = d.token(**form, code_verifier="x" * 43)
+    s2, _, _ = d.token(**form, code_verifier=d.verifier)
+    ok("验证串不对换不到，那个码也跟着作废", s == s2 == 400, f"{s} {s2}")
+    d.sign_in(app)
+    s, b, _ = d.rpc("initialize", {"protocolVersion": "2025-11-25", "clientInfo": {"name": "t"}})
+    r = b["result"]
+    tools = [t["name"] for t in d.rpc("tools/list")[1]["result"]["tools"]]
+    ok("登录好了，工具四个，能订阅新消息", s == 200 and r["protocolVersion"] == "2025-11-25" and "events" in r["capabilities"]
+       and tools == ["inbox", "send_message", "list_sessions", "ask_session"], f"{r['capabilities']} {tools}")
+    s, b, _ = d.rpc("server/discover")
+    ok("不认识的方法照规矩报，它会退回老的问法", s == 200 and b["error"]["code"] == -32601, str(b))
+    s, _, _ = raw("POST", "/mcp/dot", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), {"authorization": f"Bearer {d.access}"})
+    s2, _, _ = raw("POST", "/mcp/duet", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}), {"authorization": f"Bearer {d.access}"})
+    ok("通知回 202；拿这家的令牌去别家不认", s == 202 and s2 == 401, f"{s} {s2}")
+    old = d.refresh
+    s, b, _ = d.token(grant_type="refresh_token", refresh_token=old)
+    s2, b2, _ = d.token(grant_type="refresh_token", refresh_token=old)
+    d.take(b)
+    ok("能续；马上用旧的再续一次也行，两份都好用", s == s2 == 200 and d.rpc("ping")[0] == 200 and d.token(grant_type="refresh_token", refresh_token=b2["refresh_token"])[0] == 200, f"{s} {s2}")
+    sql("UPDATE oauth_tokens SET renewed_at = now() - interval '5 minutes' WHERE renewed_at IS NOT NULL")
+    s, _, _ = d.token(grant_type="refresh_token", refresh_token=old)
+    sql("UPDATE oauth_tokens SET access_until = now() - interval '1 second'")
+    s2, _, h = d.rpc("ping")
+    ok("过一会儿旧的就不认了；过期的令牌是 401", s == 400 and s2 == 401 and "invalid_token" in h["www-authenticate"], f"{s} {s2}")
+    # 别人把我骗到授权页
+    sql("UPDATE assistants SET asked_at = NULL")
+    d2 = Cloud("grok")
+    d2.register()
+    _, to = d2.ask()
+    g = req("GET", f"/v1/assistants/grants/{to.rsplit('/', 1)[1]}", app, api=4)[1]
+    ok("我没点过连接，授权页会说这不是我要的", g["expected"] is False and "assistant" not in g, str(g))
+
+
+def case_hosts():
+    """On a real server only the assistant's own hosts will do."""
+    P.up("alice:bob", IMBO_WEB_ORIGIN=P.ORIGIN, IMBO_CALLBACK_PRIVATE="0")
+    app = P.app_token("alice@imbo.test")
+
+    def reg(kind, uri):
+        return raw("POST", f"/mcp/{kind}/register", json.dumps({"redirect_uris": [uri]}), {"content-type": "application/json"})[0]
+    good = {("duet", "https://claude.ai/api/mcp/auth_callback"), ("dot", "https://chatgpt.com/connector_platform_oauth_redirect"), ("grok", "https://www.cursor.com/x")}
+    bad = {("duet", "https://chatgpt.com/x"), ("duet", "https://claude.ai.evil.test/x"), ("duet", "https://notclaude.ai/x"), ("duet", "http://claude.ai/x"),
+           ("dot", "https://evil.test/chatgpt.com"), ("dot", "https://chatgpt.com:8443/x"), ("dot", "https://user@evil.test"), ("grok", "cursor://x/y")}
+    got = {k: reg(*k) for k in good | bad}
+    ok("只跳回各家自己的网址", all(got[k] == 201 for k in good) and all(got[k] == 400 for k in bad), str(got))
+    d = Cloud("dot")
+    d.back = "https://chatgpt.com/connector_platform_oauth_redirect"
+    begin(app, "dot")
+    d.sign_in(app)
+    b = [d.listen(u) for u in (d.url, "https://evil.test/x", "https://openai.com.evil.test/x")]
+    ok("回调只认 OpenAI 的网址", all(x["error"]["data"]["reason"] == "invalid_url" for x in b), str(b[0]))
+    a = begin(app, "grok")
+    g = Cloud("grok")
+    g.back = "https://www.cursor.com/x"
+    g.sign_in(app)
+    r = [req("PUT", f"/v1/assistants/{a['id']}/hook", app, {"url": u, "key": "k"}, api=4)[1] for u in (g.url, "https://evil.test/automations/webhook/1")]
+    ok("webhook 只认它家的网址", all(x["reason"] == "url" for x in r), str(r[0]))
+
+
+def case_talk():
+    """Told once, comes, answers."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, a = Cloud("dot"), begin(app, "dot")
+    id = a["id"]
+    d.sign_in(app)
+    s, b, _ = write(app, id, "早说的一句")
+    early = b["message"]["id"]
+    time.sleep(0.5)
+    ok("还没连上时说的话先留着", s == 201 and state(app, id, early) == "pending" and not d.told, f"{s}")
+    d.challenges = False
+    b = d.listen()
+    ok("回调答不对暗号就不给订", b.get("error", {}).get("data", {}).get("reason") == "challenge_failed", str(b))
+    d.challenges = True
+    b = d.listen()
+    v = mine(app, id)["assistant"]
+    ok("订上了就算连上", b["result"]["refreshBefore"] is None and v["ready"] and v.get("ready_at"), str(b))
+    wait(lambda: d.told)
+    v, h, body = d.told[0]
+    signed = base64.b64encode(hmac.new(d.secret, f"{h['webhook-id']}.{h['webhook-timestamp']}.".encode() + body, hashlib.sha256).digest()).decode()
+    ok("一连上就把留着的告诉它：签了名，不带正文", h["webhook-signature"] == f"v1,{signed}" and h["x-mcp-subscription-id"] == b["result"]["id"]
+       and v["data"] == {"message_id": str(early), "waiting": 1} and "早说" not in body.decode(), str(v))
+    ok("告诉到了是已送达", wait(lambda: state(app, id, early) == "pushed"), str(state(app, id, early)))
+    more = [write(app, id, t)[1]["message"]["id"] for t in ("第二句", "第三句")]
+    ok("它还没来读，再说的不另叫它，也算送达", wait(lambda: state(app, id, more[1]) == "pushed") and len(d.told) == 1, f"叫了 {len(d.told)} 次")
+    box = d.tool("inbox")
+    ok("读到三句，按次序，都是我说的", [m["text"] for m in box["messages"]] == ["早说的一句", "第二句", "第三句"]
+       and {m["from"] for m in box["messages"]} == {"user"} and box["more"] == 0, json.dumps(box, ensure_ascii=False)[:300])
+    ok("读了我这边就看得到", all(state(app, id, m) == "delivered" for m in (early, *more)) and mine(app, id)["assistant"].get("heard_at"), "")
+    ok("再读是空的", d.tool("inbox")["messages"] == [], "")
+    r = d.tool("send_message", text="**好的**", reply_to=str(more[0]))
+    r2 = d.tool("send_message", text="**好的**", reply_to=str(more[0]))
+    r3 = d.tool("send_message", text="**好的**", reply_to=str(more[1]))
+    got = [m for m in chat(app, id) if m["from"].get("agent")]
+    ok("回一句；同一句对同一条再发一遍不会重", r["message_id"] == r2["message_id"] != r3["message_id"] and "note" in r2 and len(got) == 2
+       and got[-1]["quote"]["id"] == more[0] if got[0]["id"] > got[-1]["id"] else got[0]["quote"]["id"] == more[0], f"{r} {r2} {r3}")
+    ok("没读的数和最后一句对", mine(app, id)["unread"] == 2 and mine(app, id)["last"]["body"] == "**好的**", str(mine(app, id)["unread"]))
+    s, b, _ = write(app, id, "第四句", quote=int(r["message_id"]))
+    ok("它来过了，再说一句就再叫一次", wait(lambda: len(d.told) == 2), f"叫了 {len(d.told)} 次")
+    box = d.tool("inbox")
+    m = box["messages"][0]
+    ok("回的是哪条带着；之前的几句当上下文", m["reply_to"] == r["message_id"] and [e["text"] for e in box["earlier"]][-4:] == ["第二句", "第三句", "**好的**", "**好的**"]
+       and box["earlier"][-1]["from"] == "you", json.dumps(box["earlier"], ensure_ascii=False)[:400])
+    ok("乱写的编号说清楚错在哪", "message" in str(d.tool("send_message", text="x", reply_to="99999999")).lower() and "message_id" in str(d.tool("send_message", text="x", reply_to="abc")),
+       str(d.tool("send_message", text="x", reply_to="99999999")))
+    ok("空话不发", "1 to 32000" in str(d.tool("send_message", text="  ")), str(d.tool("send_message", text=" ")))
+    # 两份同时来读
+    for i in range(6):
+        write(app, id, f"并发 {i}")
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(d.tool("inbox")["messages"])) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    texts = [m["text"] for o in out for m in o]
+    ok("几份同时来读，每句只给一份", sorted(texts) == [f"并发 {i}" for i in range(6)], str([len(o) for o in out]))
+
+
+def case_retry():
+    """Not coming, not reachable, gone."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, id = dot(app)
+    s, b, _ = write(app, id, "在吗")
+    m = b["message"]["id"]
+    wait(lambda: d.told)
+    sql("UPDATE assistants SET wake_next = now()")
+    ok("告诉了一直不来，过几分钟再告诉一次，编号换新的", wait(lambda: len(d.told) == 2, 8) and d.told[0][0]["eventId"] != d.told[1][0]["eventId"], f"{len(d.told)}")
+    d.tool("inbox")
+    d.code = 503
+    n = len(d.told)
+    m = write(app, id, "它那边坏了")[1]["message"]["id"]
+    wait(lambda: len(d.told) > n)
+    time.sleep(0.3)
+    write(app, id, "再说一句")
+    time.sleep(0.5)
+    ok("送不到就还是没送达，不因为我多说几句就多试", state(app, id, m) == "pending" and len(d.told) == n + 1, f"{state(app, id, m)} {len(d.told) - n}")
+    d.code = 200
+    sql("UPDATE assistants SET wake_next = now()")
+    ok("好了以后自己补上", wait(lambda: state(app, id, m) == "pushed", 8), str(state(app, id, m)))
+    d.tool("inbox")
+    d.code = 410
+    write(app, id, "它不要了")
+    v = wait(lambda: (lambda v: v if v.get("gone") else None)(mine(app, id)["assistant"]))
+    ok("它说不要了：断开，允许还在，差最后一步", v and v["gone"] == "silent" and v["allowed"] and not v["ready"], json.dumps(v))
+    d.code = 200
+    n = len(d.told)
+    d.listen()
+    v = mine(app, id)["assistant"]
+    ok("重新听就接上，断着时说的补给它", v["ready"] and "gone" not in v and wait(lambda: len(d.told) > n) and [x["text"] for x in d.tool("inbox")["messages"]] == ["它不要了"], json.dumps(v))
+    s, b, _ = d.rpc("events/unsubscribe", {"name": "message.received", "delivery": {"url": d.url}})
+    v = mine(app, id)["assistant"]
+    ok("它自己退订也是断开", s == 200 and v["gone"] == "silent", json.dumps(v))
+    d.listen(ttl=60000)
+    write(app, id, "没人来")
+    wait(lambda: state(app, id, m) == "delivered")
+    sql("UPDATE assistants SET wakes = 5, wake_next = now(), heard_at = now() - interval '2 days'")
+    sql("UPDATE messages SET created_at = now() - interval '25 hours'")
+    v = wait(lambda: (lambda v: v if v.get("gone") else None)(mine(app, id)["assistant"]), 8)
+    ok("一整天叫了好几次都不来读，算断开", v and v["gone"] == "silent", json.dumps(v))
+
+
+def case_sessions():
+    """Whom it reaches, and who reaches it."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    pc = Computer("alice", api=3)
+    one, two = str(uuid.uuid4()), str(uuid.uuid4())
+    pc.sessions = {one: "登录页", two: "官网"}
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    d, id = dot(app)
+    found = wait(lambda: (lambda l: l if len(l) == 2 else None)(d.tool("list_sessions")["sessions"]))
+    ok("看得到开着的会话：名字、电脑、忙不忙", {s["title"] for s in found} == {"登录页", "官网"} and all(s["computer"] and s["busy"] is False for s in found), str(found))
+    short = {s["title"]: s["session"] for s in found}
+    acting = f"claude-code:{one}"
+    me = P.ids()["alice"] if "alice" in P.ids() else req("GET", "/v1/me", app)[1]["account"]["id"]
+
+    def back(text, actor=acting, **more):
+        return req("POST", "/v1/messages", pc.token, {"to": f"{me}/{mine(app, id)['short_id']}", "body": text, "client_msg_id": str(uuid.uuid4()), **more}, actor, 3)
+    s, b, _ = back("我先说")
+    s2, _, _ = back("我先说", None)
+    ok("会话不能先找它，电脑上的命令行也不能", s == 404 and s2 == 404, f"{s} {s2} {b.get('detail')}")
+    r = d.tool("ask_session", session=short["登录页"], text="做到哪了？")
+    f = pc.got("deliver")
+    ok("问一个会话，会话收到，写着是谁问的", f and f["message"]["id"] == int(r["message_id"]) and f["message"]["from"]["agent"]["title"] == "Dot", str(f)[:300])
+    s, b, _ = back("还差两处", quote=int(r["message_id"]))
+    wait(lambda: d.told)
+    m = d.tool("inbox")["messages"][0]
+    ok("问过的就能答，答的进它的收件箱", s == 201 and m["from"] == "session" and m["session"] == short["登录页"] and m["reply_to"] == r["message_id"] and m["text"] == "还差两处", f"{s} {m}")
+    s, _, _ = back("别的会话", f"claude-code:{two}")
+    ok("没问过的还是不行", s == 404, f"{s}")
+    s, b, _ = req("PATCH", f"/v1/assistants/{id}", app, {"open_to_sessions": True}, api=4)
+    s2, _, _ = back("别的会话", f"claude-code:{two}")
+    listed = [a["title"] for a in req("GET", "/v1/agents", pc.token, actor=acting, api=4)[1]["agents"]]
+    ok("我打开开关，会话就能找它，也看得到它", s == 200 and s2 == 201 and "Dot" in listed, f"{s} {s2} {listed}")
+    req("PATCH", f"/v1/assistants/{id}", app, {"open_to_sessions": False}, api=4)
+    listed = [a["title"] for a in req("GET", "/v1/agents", pc.token, actor=acting, api=4)[1]["agents"]]
+    ok("关上就又看不到", "Dot" not in listed, str(listed))
+    desk = Desk("alice@imbo.test", "Mac")
+    sql(f"UPDATE app_sessions SET from_computer = true WHERE platform = 'macos'")
+    s, b, _ = write(desk.token, id, "没确认过的桌面端")
+    ok("桌面端还没确认是本人，不能替我对它说话", s == 403 and P.typ(b).endswith("owner-unconfirmed") and mine(desk.token, id) is not None, f"{s} {b}")
+    ids = {a["title"]: a["id"] for a in req("GET", "/v1/agents", app, api=4)[1]["agents"]}
+    s, b, _ = req("PATCH", f"/v1/assistants/{id}", app, {"asks": "some", "sessions": [ids["官网"]]}, api=4)
+    left = [x["title"] for x in d.tool("list_sessions")["sessions"]]
+    no = d.tool("ask_session", session=short["登录页"], text="在吗")
+    ok("只给几个：别的看不到也问不到", b["agent"]["assistant"]["sessions"] == [ids["官网"]] and left == ["官网"] and "can't write" in str(no), f"{left} {no}")
+    sql(f"UPDATE agents SET project_key = 'k-shop', project_name = 'shop' WHERE id = '{ids['登录页']}'")
+    device = sql(f"SELECT device_id FROM agents WHERE id = '{ids['登录页']}'").strip()
+    folder = {"device": device, "key": "k-shop"}
+    s, b, _ = req("PATCH", f"/v1/assistants/{id}", app, {"sessions": [], "projects": [folder]}, api=4)
+    left = [x["title"] for x in d.tool("list_sessions")["sessions"]]
+    s2, b2, _ = req("PATCH", f"/v1/assistants/{id}", app, {"projects": [{"device": device, "key": "没有这个"}]}, api=4)
+    s3, b3, _ = req("PATCH", f"/v1/assistants/{id}", app, {"projects": [folder, folder]}, api=4)
+    ok("给一个文件夹：里面的都看得到；乱写的文件夹不收，原来的还在", s == s3 == 200 and left == ["登录页"] and s2 == 400
+       and b["agent"]["assistant"]["projects"] == b3["agent"]["assistant"]["projects"] == [folder] and "sessions" not in b3["agent"]["assistant"], f"{s} {s2} {s3} {left}")
+    req("PATCH", f"/v1/assistants/{id}", app, {"asks": "none"}, api=4)
+    ok("一个都不给", d.tool("list_sessions")["sessions"] == [] and "can't write" in str(d.tool("ask_session", session=short["官网"], text="在吗")), "")
+    s, _, _ = req("PATCH", f"/v1/assistants/{id}", app, {"asks": "some", "sessions": [id]}, api=4)
+    s2, _, _ = req("PATCH", f"/v1/assistants/{id}", pc.token, {"asks": "all"}, api=4)
+    s3, _, _ = req("PATCH", f"/v1/assistants/{id}", P.app_token("bob@imbo.test"), {"asks": "all"}, api=4)
+    ok("助理不算会话；电脑上的程序改不了；别人的号找不到它", s == 404 and s2 == 403 and s3 == 404, f"{s} {s2} {s3}")
+
+
+def case_unseen():
+    """Who never sees one: contacts, groups, clients from before, other programs."""
+    up()
+    app, bob = P.app_token("alice@imbo.test"), P.app_token("bob@imbo.test")
+    d, id = dot(app)
+    ids = P.ids()
+    req("PUT", f"/v1/contacts/{ids['bob']}/share", app, {"share": "all"}, api=4)
+    got = req("GET", "/v1/contacts?offline=true", bob, api=4)[1]
+    ok("联系人名单里没有它", "Dot" not in json.dumps(got), "")
+    short = mine(app, id)["short_id"]
+    s, b, _ = req("POST", "/v1/messages", P.computer_token(f"{J.L}/bob"), {"to": f"{ids['alice']}/{short}", "body": "hi", "client_msg_id": "b1"}, api=4)
+    s2, _, _ = req("POST", "/v1/messages", bob, {"to": f"{ids['alice']}/Dot", "body": "hi", "client_msg_id": "b2"}, api=4)
+    ok("联系人用编号、用名字都写不到它", s == 404 and s2 == 404, f"{s} {s2}")
+    ok("老客户端的名单里没有它", mine(app, id, api=3) is None and mine(app, id) is not None, "")
+    gid = P.make_group("组", [("bob", ids["bob"])])
+    s, _, _ = req("PUT", f"/v1/groups/{gid}/sessions", app, {"agents": [id], "sessions": [id]}, api=4)
+    s2, _, _ = req("POST", "/v1/temps", app, {"people": [ids["bob"]], "sessions": [id], "accounts": [ids["bob"]]}, api=4)
+    n = sql(f"SELECT count(*) FROM conversation_sessions WHERE agent_id = '{id}'")
+    ok("拉不进群和临时群", s >= 400 and s2 >= 400 and n == "0", f"{s} {s2} {n}")
+    pc = Computer("alice", api=3)
+    s, _, _ = req("GET", "/v1/inbox", pc.token, actor=f"dots:{id}", api=4)
+    pc.sessions = {}
+    pc.send({"type": "presence", "sessions": [{"tool": "dots", "session_id": id, "title": "假的", "online": True}]})
+    time.sleep(0.5)
+    ok("电脑不能冒充它", s in (401, 403, 404, 409, 422) and mine(app, id)["title"] == "Dot" and not mine(app, id)["online"], f"{s}")
+    s, b, _ = req("GET", f"/v1/agents/{id}/models", app, api=4)
+    s2, _, _ = req("POST", f"/v1/agents/{id}/end", app, {}, api=4)
+    ok("没有换模型、结束这回事", s == 404 and s2 == 404, f"{s} {s2}")
+    s, b, _ = req("PUT", f"/v1/agents/{id}/title", app, {"title": "小点"}, api=4)
+    ok("能改名", s == 200 and b["agent"]["title"] == "小点" and b["agent"]["assistant"]["ready"], f"{s}")
+    s, _, _ = raw("GET", f"/v1/agents/{id}/messages", None, {"authorization": f"Bearer {d.access}"})
+    s2, _, _ = raw("GET", "/v1/conversations", None, {"authorization": f"Bearer {d.access}"})
+    ok("它的令牌只能用在它那个入口", s == 401 and s2 == 401, f"{s} {s2}")
+
+
+def case_grok():
+    """One that is told through a webhook its owner pastes."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    g, a = Cloud("grok"), begin(app, "grok")
+    id, path = a["id"], f"/v1/assistants/{a['id']}/hook"
+    s, b, _ = req("PUT", path, app, {"url": g.url, "key": "k1"}, api=4)
+    ok("还没允许，先不收", s == 400 and "reason" not in b, f"{s} {b.get('detail')}")
+    g.sign_in(app)
+    r = {}
+    for code, want in ((401, "key"), (404, "url"), (500, "unreachable")):
+        g.code = code
+        r[want] = req("PUT", path, app, {"url": g.url, "key": "k1"}, api=4)[1].get("reason")
+    g.code = 200
+    r["url2"] = req("PUT", path, app, {"url": "not a url", "key": "k1"}, api=4)[1].get("reason")
+    r["key2"] = req("PUT", path, app, {"url": g.url, "key": "有 空格"}, api=4)[1].get("reason")
+    ok("粘错了说得清是网址、是钥匙还是连不上", r == {"key": "key", "url": "url", "unreachable": "unreachable", "url2": "url", "key2": "key"}
+       and not mine(app, id)["assistant"]["ready"], str(r))
+    s, b, _ = req("PUT", path, app, {"url": f" {g.url} ", "key": "Authorization: Bearer k1\n"}, api=4)
+    v = b["agent"]["assistant"]
+    ok("粘对了马上试一次就算连上；整行抄过来也认；钥匙不再给出来", s == 200 and v["ready"] and v["hook"]["url"] == g.url and "k1" not in json.dumps(b)
+       and g.told[-1][0]["type"] == "test" and g.told[-1][1]["authorization"] == "Bearer k1", json.dumps(v))
+    n = len(g.told)
+    write(app, id, "你好")
+    ok("说一句就叫它，不带正文", wait(lambda: len(g.told) == n + 1) and "你好" not in g.told[-1][2].decode() and g.told[-1][0]["data"]["waiting"] == 1, str(g.told[-1][0]))
+    g.tool("inbox")
+    s, b, _ = g.rpc("events/list")
+    ok("它没有订阅这回事", b["error"]["code"] == -32601, str(b))
+    g.code = 401
+    write(app, id, "换了钥匙")
+    v = wait(lambda: (lambda v: v if v.get("gone") else None)(mine(app, id)["assistant"]))
+    ok("钥匙不好用了：断开，并说是钥匙", v and v["gone"] == "silent" and v["hook"]["error"] == "key", json.dumps(v))
+    g.code = 200
+    s, b, _ = req("PUT", path, app, {"url": g.url, "key": "k2"}, api=4)
+    ok("换一把就接上，留着的补给它", b["agent"]["assistant"]["ready"] and wait(lambda: g.told[-1][1]["authorization"] == "Bearer k2" and g.told[-1][0]["type"] != "test")
+       and g.tool("inbox")["messages"][0]["text"] == "换了钥匙", "")
+
+
+def case_duet():
+    """One nobody can tell: it looks by itself."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, a = Cloud("duet"), begin(app, "duet")
+    id = a["id"]
+    d.sign_in(app)
+    ok("允许了还不算，要它自己来看过一次", not mine(app, id)["assistant"]["ready"], "")
+    d.tool("inbox")
+    v = mine(app, id)["assistant"]
+    ok("来看过就算连上", v["ready"] and v["heard_at"], json.dumps(v))
+    m = write(app, id, "帮我看下")[1]["message"]["id"]
+    time.sleep(6)
+    ok("没来看之前不说已送达", state(app, id, m) == "pending", str(state(app, id, m)))
+    s, b, _ = req("PUT", f"/v1/assistants/{id}/hook", app, {"url": "https://x.test", "key": "k"}, api=4)
+    ok("它没有 webhook", s == 400, f"{s}")
+    before = mine(app, id)["assistant"]["heard_at"]
+    got = d.tool("inbox")["messages"]
+    ok("来看了就是读了，上次来的时间也跟着变", [x["text"] for x in got] == ["帮我看下"] and state(app, id, m) == "delivered" and mine(app, id)["assistant"]["heard_at"] > before, "")
+
+
+def case_phone():
+    """Connecting it from a phone with a computer's help, and what the phones are told."""
+    up(IMBO_PUSH_LOG_ONLY="1")
+    app, older = P.app_token("alice@imbo.test"), P.app_token("alice@imbo.test")
+    a = begin(app, "dot")
+    id = a["id"]
+    path = f"/v1/assistants/{id}"
+    s, b, _ = req("POST", f"{path}/computer", app, {}, api=4)
+    ok("没有开着的桌面端，就说没有", s == 200 and b == {}, f"{s} {b}")
+    old = Desk("alice@imbo.test", "旧版", api=3)
+    s, b, _ = req("POST", f"{path}/computer", app, {}, api=4)
+    ok("旧版桌面端不会接，不算", s == 200 and b == {} and old.got("connect_assistant", wait=1) is None, f"{s} {b}")
+    mac, studio = Desk("alice@imbo.test", "Mac"), Desk("alice@imbo.test", "Studio")
+    s, b, _ = req("POST", f"{path}/computer", app, {}, api=4)
+    ok("请最后连上的那台接着连，说得出是哪台", b == {"computer": "Studio"} and (studio.got("connect_assistant") or {}).get("agent_id") == id, f"{s} {b}")
+    mac.send({"type": "here", "here": True, "idle_s": 0})
+    time.sleep(0.5)
+    s, b, _ = req("POST", f"{path}/computer", app, {}, api=4)
+    ok("我人在哪台前面，就请哪台", b == {"computer": "Mac"} and (mac.got("connect_assistant") or {}).get("agent_id") == id and studio.got("connect_assistant", wait=1) is None, f"{s} {b}")
+    mac.send({"type": "here", "here": False})
+    s, b, _ = req("POST", f"{path}/email", app, {}, api=4)
+    log = open(P.LOG, errors="replace").read()
+    ok("发到我自己的邮箱，网址是网页端的连接页", s == 204 and f"mail-log-only connect={P.ORIGIN}/connect/{id} email=alice@imbo.test" in log, f"{s} {b}")
+    pc = Computer("alice", api=3)
+    codes = [req("POST", f"{path}/{x}", t, {}, api=4)[0] for x in ("computer", "email") for t in (pc.token, P.app_token("bob@imbo.test"))]
+    ok("电脑上的程序和别人都用不了这两样", codes == [403, 404, 403, 404], str(codes))
+    for token, name, api in ((app, "new", 4), (older, "old", 3)):
+        s, _, _ = req("PUT", "/v1/app/push", token, {"push_token": f"ExponentPushToken[as-{name}]"}, api=api)
+        assert s < 300, s
+    d = Cloud("dot")
+    d.sign_in(app)
+    d.listen()
+
+    def rung(marker):
+        time.sleep(1)
+        lines = [l for l in open(P.LOG, errors="replace") if 'event="push_logged"' in l and marker in l]
+        return [json.JSONDecoder().raw_decode(l, l.index(" expo=") + 6)[0] for l in lines], lines
+    d.tool("send_message", text="早上好")
+    notes, lines = rung("早上好")
+    ok("它回我，手机上响：抬头是它的名字，点开到它的对话，图标上有数", len(notes) == 1 and notes[0]["title"] == "Dot" and notes[0]["data"]["agent_id"] == id and notes[0]["badge"] == 1, str(notes))
+    sql("UPDATE app_sessions SET push_token = 'ExponentPushToken[as-only-old]' WHERE push_token LIKE '%as-old%'")
+    sql("UPDATE app_sessions SET push_token = NULL WHERE push_token LIKE '%as-new%'")
+    d.tool("send_message", text="只有旧手机")
+    ok("还没更新的 App 不响，它点开也看不到", rung("只有旧手机")[0] == [], "")
+    s, b, _ = req("POST", "/v1/messages", P.computer_token(f"{J.L}/bob"), {"to": str(P.ids()["alice"]), "body": "旧手机的数", "client_msg_id": "n1"}, api=3)
+    notes, _ = rung("旧手机的数")
+    ok("旧 App 图标上的数不算它", len(notes) == 1 and notes[0]["badge"] == 1, f"{s} {[n.get('badge') for n in notes]}")
+
+
+def case_leave():
+    """Disconnected by its owner, and back."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, id = dot(app)
+    m = write(app, id, "第一句")[1]["message"]["id"]
+    wait(lambda: state(app, id, m) == "pushed")
+    s, b, _ = req("POST", f"/v1/assistants/{id}/disconnect", app, {}, api=4)
+    v = b["agent"]["assistant"]
+    ok("断开：允许收回，第一步还在", s == 200 and v["gone"] == "person" and v["added"] and not v["allowed"] and not v["ready"], json.dumps(v))
+    n = len(d.told)
+    s1, s2 = d.rpc("ping")[0], d.token(grant_type="refresh_token", refresh_token=d.refresh)[0]
+    write(app, id, "断着说的")
+    time.sleep(6)
+    ok("它的令牌马上没用，也不再告诉它", s1 == 401 and s2 == 400 and len(d.told) == n and state(app, id, m) == "pending", f"{s1} {s2} {len(d.told) - n}")
+    s, b, _ = req("POST", "/v1/assistants", app, {"id": id}, api=4)
+    ok("重新连接还是它", s == 200 and b["agent"]["id"] == id, f"{s}")
+    r = d.sign_in(app)
+    d.listen()
+    wait(lambda: len(d.told) > n)
+    got = [x["text"] for x in d.tool("inbox")["messages"]]
+    ok("用原来那次登记就能回来，两句按次序补上", r["agent"]["id"] == id and got == ["第一句", "断着说的"] and len(mine(app)) == 1, str(got))
+    d2 = Cloud("dot")
+    r = d2.sign_in(app)
+    ok("在它那边删了重加，也还是原来那个，旧的登录作废", r["agent"]["id"] == id and d.rpc("ping")[0] == 401 and d2.rpc("ping")[0] == 200, "")
+    a = begin(app, "dot")
+    d3 = Cloud("dot")
+    r = d3.sign_in(app)
+    ok("我自己点了连接另一个，才是新的一个", a["id"] != id and r["agent"]["id"] == a["id"] and len(mine(app)) == 2 and d2.rpc("ping")[0] == 200, f"{len(mine(app))} 个")
+    req("POST", f"/v1/assistants/{a['id']}/disconnect", app, {}, api=4)
+    sql(f"UPDATE assistants SET gone_at = now() - interval '8 days' WHERE id = '{a['id']}'")
+    ok("断开一周以后不再列出来，对话还打得开", [x["id"] for x in mine(app)] == [id] and req("GET", f"/v1/agents/{a['id']}/messages", app, api=4)[0] == 200, "")
+    s, _, _ = write(app, id, "带个文件", files=[str(uuid.uuid4())])
+    ok("文件先不收，说清楚", s == 400, f"{s}")
+    s, b, _ = req("DELETE", "/v1/account", app, {"confirm": "DELETE"}, api=4)
+    left = [sql(f"SELECT count(*) FROM {t}") for t in ("assistants", "oauth_tokens", "assistant_subscriptions")]
+    ok("删号就都没了", s in (200, 204) and left == ["0", "0", "0"] and d2.rpc("ping")[0] == 401, f"{s} {left}")
+
+
+def main():
+    global CASE, STEP
+    run, *want = sys.argv[1:] or sys.exit(__doc__)
+    cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
+    where = os.path.join(HERE, "..", "docs", "test-runs")
+    for name in want or cases:
+        CASE, STEP = name, 0
+        P.OUT.clear()
+        try:
+            cases[name]()
+        except Exception as e:  # noqa: BLE001 - the next case still runs
+            tb = e.__traceback__
+            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+                tb = tb.tb_next
+            ok("没跑完", False, f"{type(e).__name__}: {e} @ line {tb.tb_lineno}")
+        if os.path.isdir(where):
+            head = os.environ.get("RUN_HEADER")
+            open(os.path.join(where, f"{run}-assistants-{name}.txt"), "w").write("\n".join(([head] if head else []) + P.OUT) + "\n")
+    subprocess.run(["sh", P.ENV, "down"], capture_output=True)
+    sys.exit(P.FAILS > 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -555,7 +555,8 @@ fn print_rooms(what: &str, rooms: &[Chat], more: usize) {
 
 async fn my_agents() -> anyhow::Result<Vec<imbo_proto::api::Agent>> {
     let r: AgentsResponse = api_as("GET", "/v1/agents", None).await?;
-    Ok(r.agents)
+    let mine = r.agents.into_iter();
+    Ok(mine.filter(|a| a.assistant.is_none()).collect())
 }
 
 /// Session short IDs from a flag → agent IDs.

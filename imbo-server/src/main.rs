@@ -2,6 +2,7 @@
 
 mod activity;
 mod asks;
+mod assistants;
 mod auth;
 mod avatar;
 mod billing;
@@ -170,6 +171,7 @@ async fn serve() -> anyhow::Result<()> {
     events::spawn_listener(state.clone());
     quiet::spawn_sweeper(state.clone());
     jobs::spawn_worker(state.clone());
+    assistants::spawn_worker(state.clone());
     let app = routes::router(state.clone());
 
     let listen: SocketAddr = cfg.listen.parse().context("IMBO_LISTEN")?;

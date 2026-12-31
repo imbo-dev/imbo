@@ -12,8 +12,8 @@ use imbo_proto::api::{
 };
 use imbo_proto::text::{Address, mentioned, parse_address};
 use imbo_proto::{
-    Candidate, ErrorCode, MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES, MAX_QUOTE_TEXT_CHARS,
-    TOOL_TERMINAL,
+    ASSISTANTS, Candidate, ErrorCode, MAX_BODY_CHARS, MAX_FILES, MAX_MESSAGE_FILE_BYTES,
+    MAX_QUOTE_TEXT_CHARS, TOOL_TERMINAL,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -21,6 +21,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::Body;
+use crate::assistants::wake;
 use crate::auth::{Caller, revoked};
 use crate::billing;
 use crate::delivery;
@@ -140,6 +141,12 @@ pub struct AgentRow {
     online: bool,
 }
 
+impl AgentRow {
+    fn assistant(&self) -> bool {
+        ASSISTANTS.contains(&self.tool.as_str())
+    }
+}
+
 pub enum Target {
     Direct { peer: AccountRef, agent: AgentRow },
     Room(Room),
@@ -203,17 +210,26 @@ async fn my_groups(db: &PgPool, me: i32) -> Result<Vec<GroupRef>, sqlx::Error> {
         .collect())
 }
 
-/// The account's sessions `viewer` may see: all of them for the account
-/// itself, the ones it lets `viewer` see otherwise (RULE-018).
-async fn agents_of(db: &PgPool, account: i32, viewer: i32) -> Result<Vec<AgentRow>, sqlx::Error> {
+/// The account's sessions the caller may write to: all of them for the
+/// account itself, the ones it lets the caller's see otherwise (RULE-018).
+/// Its assistants are for the person; a session of theirs answers one that
+/// wrote to it, unless they let sessions write first (RULE-ASSISTANT-003).
+async fn agents_of(db: &PgPool, account: i32, c: &Caller) -> Result<Vec<AgentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, short_id, coalesce(custom_title, title) AS title, tool, online FROM agents
          WHERE account_id = $1 AND tool <> 'terminal'
-           AND ($1 = $2 OR imbo_session_visible(account_id, $2, id, device_id))
+           AND CASE WHEN imbo_assistant(tool) THEN
+                 $1 = $2 AND ($3
+                   OR EXISTS (SELECT 1 FROM assistants x WHERE x.id = agents.id AND x.open_to_sessions)
+                   OR EXISTS (SELECT 1 FROM messages m WHERE m.from_agent_id = agents.id AND m.to_agent_id = $4
+                              AND m.created_at > now() - interval '7 days'))
+               ELSE $1 = $2 OR imbo_session_visible(account_id, $2, id, device_id) END
          ORDER BY online DESC, last_online_at DESC NULLS LAST",
     )
     .bind(account)
-    .bind(viewer)
+    .bind(c.account_id)
+    .bind(c.confirmed)
+    .bind(c.actor.as_ref().map(|a| a.id))
     .fetch_all(db)
     .await
 }
@@ -271,6 +287,7 @@ fn by_name<'a>(contacts: &'a [AccountRef], who: &str) -> Vec<&'a AccountRef> {
 /// except for the short ID of a session that is mine.
 async fn my_own(
     db: &PgPool,
+    c: &Caller,
     me: &AccountRef,
     who: &str,
     session: &str,
@@ -283,7 +300,7 @@ async fn my_own(
         return Ok(false);
     }
     Ok(nobody_else
-        || agents_of(db, me.id, me.id)
+        || agents_of(db, me.id, c)
             .await?
             .iter()
             .any(|a| a.short_id.eq_ignore_ascii_case(session)))
@@ -302,9 +319,9 @@ async fn main_channel(db: &PgPool, me: i32, g: &GroupRef) -> ApiResult<Target> {
         })
 }
 
-/// DESIGN §9 收件人写法. `channels`: the client may write to a channel, a
-/// topic or a huddle by its number.
-async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiResult<Target> {
+/// DESIGN §9 收件人写法. A client that knows channels may write to a channel,
+/// a topic or a huddle by its number.
+async fn resolve(db: &PgPool, c: &Caller, me: &AccountRef, to: &str) -> ApiResult<Target> {
     let Some(addr) = parse_address(to) else {
         return Err(err(
             ErrorCode::RecipientNotFound,
@@ -312,7 +329,7 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
         ));
     };
     let addr = match addr {
-        Address::Conversation(_) if !channels => Address::Bare(to.trim().to_string()),
+        Address::Conversation(_) if !c.channels => Address::Bare(to.trim().to_string()),
         a => a,
     };
     match addr {
@@ -351,7 +368,7 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
             let matched = by_name(&contacts, &who);
             let peer = match matched.as_slice() {
                 // My own account ID or name reaches my own sessions (RULE-011).
-                _ if my_own(db, me, &who, &session, matched.is_empty()).await? => me.clone(),
+                _ if my_own(db, c, me, &who, &session, matched.is_empty()).await? => me.clone(),
                 [one] => (*one).clone(),
                 [] => {
                     if let Some(e) = not_contact(db, &who).await? {
@@ -383,7 +400,7 @@ async fn resolve(db: &PgPool, me: &AccountRef, to: &str, channels: bool) -> ApiR
                     ));
                 }
             };
-            let agents = agents_of(db, peer.id, me.id).await?;
+            let agents = agents_of(db, peer.id, c).await?;
             let s = session.to_lowercase();
             if let Some(a) = agents.iter().find(|a| a.short_id == s) {
                 return Ok(Target::Direct {
@@ -685,7 +702,7 @@ pub async fn send_to(
         id: c.account_id,
         name: c.name.clone(),
     };
-    let target = resolve(&st.db, &me, to, c.channels).await?;
+    let target = resolve(&st.db, c, &me, to).await?;
     if let Target::Direct { agent, .. } = &target
         && c.actor.as_ref().is_some_and(|a| a.id == agent.id)
     {
@@ -823,6 +840,8 @@ pub struct Written {
     /// The sessions and inboxes it goes to.
     agents: Vec<Uuid>,
     terminal: bool,
+    /// The one it goes to is an assistant.
+    assistant: bool,
     inactive_members: Option<u32>,
     mentioned: Vec<AccountRef>,
 }
@@ -888,6 +907,19 @@ pub async fn write(
         Target::Direct { agent, .. } => Some(agent.id),
         Target::Room(_) => None,
     };
+    let assistant = matches!(target, Target::Direct { agent, .. } if agent.assistant());
+    if assistant {
+        // It takes what isn't from a session for its user's own words.
+        if !c.is_agent() {
+            c.require_owner()?;
+        }
+        if !draft.files.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "Files can't be sent to an assistant yet. Send text.",
+            ));
+        }
+    }
     let terminal = matches!(target, Target::Direct { agent, .. } if agent.tool == TOOL_TERMINAL);
     if !draft.files.is_empty() {
         check_files(tx, c.account_id, &draft.files).await?;
@@ -960,6 +992,7 @@ pub async fn write(
         conversation: to.conversation,
         agents,
         terminal,
+        assistant,
         inactive_members: to.inactive_members,
         mentioned: to.mentioned,
     }))
@@ -998,7 +1031,11 @@ pub async fn finish(st: &St, c: &Caller, w: Written) -> ApiResult<SendResponse> 
     } else {
         (w.agents.len() - inboxes) as u32
     };
-    delivery::kick(st, w.agents);
+    if w.assistant {
+        w.agents.iter().for_each(|a| wake::kick(st, *a));
+    } else {
+        delivery::kick(st, w.agents);
+    }
     crate::push::messages(st, vec![w.message_id]);
     Ok(SendResponse {
         message_id: w.message_id,
@@ -1417,7 +1454,7 @@ pub struct Quote {
 
 /// `quote` is a message number; `quote_text` comes with it and is 1 to 500
 /// characters (FLOW-REPLY S4).
-fn check_quote(quote: Option<i64>, text: Option<String>) -> ApiResult<Option<Quote>> {
+pub fn check_quote(quote: Option<i64>, text: Option<String>) -> ApiResult<Option<Quote>> {
     let bad = |detail| Err(err(ErrorCode::InvalidRequest, detail));
     match (quote, text) {
         (None, None) => Ok(None),
@@ -1496,7 +1533,7 @@ async fn my_session(st: &St, me: i32, raw: &str) -> ApiResult<AgentRow> {
     sqlx::query_as(
         "SELECT id, short_id, coalesce(custom_title, title) AS title, tool, online FROM agents
          WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'
-           AND (online OR last_online_at > now() - interval '7 days')",
+           AND (online OR last_online_at > now() - interval '7 days' OR imbo_assistant(tool))",
     )
     .bind(id)
     .bind(me)
@@ -1606,6 +1643,30 @@ pub async fn send_to_mine(
 ) -> ApiResult<SendResponse> {
     let agent = my_session(st, c.account_id, raw).await?;
     to_mine(st, c, agent, draft).await
+}
+
+/// What an assistant of mine writes, to that session of mine or else to me.
+pub async fn send_from_assistant(
+    st: &St,
+    c: &Caller,
+    session: Option<Uuid>,
+    draft: &Draft,
+) -> ApiResult<SendResponse> {
+    if let Some(done) = existing_result(st, c, &draft.client_msg_id).await? {
+        return Ok(done);
+    }
+    billing::require_active(st, c.account_id, "MCP").await?;
+    let target = Target::Direct {
+        peer: AccountRef {
+            id: c.account_id,
+            name: c.name.clone(),
+        },
+        agent: match session {
+            Some(id) => my_session(st, c.account_id, &id.to_string()).await?,
+            None => terminal_of(&st.db, c.account_id).await?,
+        },
+    };
+    store(st, c, &target, draft).await
 }
 
 /// The first message to a session FLOW-SPAWN just opened, stored the way
@@ -1782,7 +1843,12 @@ async fn untaken(st: &St, c: &Caller) -> ApiResult<Vec<i64>> {
 }
 
 /// Mark the caller's unread delivered, all of it or `only` these.
-async fn take(st: &St, c: &Caller, via: Option<&str>, only: Option<&[i64]>) -> ApiResult<Vec<i64>> {
+pub async fn take(
+    st: &St,
+    c: &Caller,
+    via: Option<&str>,
+    only: Option<&[i64]>,
+) -> ApiResult<Vec<i64>> {
     let via = if via == Some("prompt_hook") {
         "prompt_hook"
     } else {

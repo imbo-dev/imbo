@@ -32,7 +32,7 @@ pub(super) async fn owned_sessions(st: &St, c: &Caller, ids: &[Uuid]) -> ApiResu
         return Ok(want);
     }
     let owned: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal'",
+        "SELECT id FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal' AND NOT imbo_assistant(tool)",
     )
     .bind(c.account_id)
     .bind(&want)

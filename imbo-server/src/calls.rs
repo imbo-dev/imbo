@@ -107,7 +107,7 @@ impl Session {
         let not_found = || err(ErrorCode::NotFound, "No such session.");
         let s: Session = sqlx::query_as(
             "SELECT id, device_id, tool, session_id, online FROM agents
-             WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'",
+             WHERE id = $1 AND account_id = $2 AND tool <> 'terminal' AND NOT imbo_assistant(tool)",
         )
         .bind(Uuid::parse_str(raw).map_err(|_| not_found())?)
         .bind(c.account_id)

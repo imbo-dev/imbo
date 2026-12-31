@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use imbo_proto::{
-    API_PROGRAMS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_FILE_NAME, HEADER_FILE_SHA256,
+    API_ASSISTANTS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_FILE_NAME, HEADER_FILE_SHA256,
     HEADER_REQUEST_ID, HEADER_UNREAD, Problem,
 };
 use serde_json::Value;
@@ -300,7 +300,7 @@ async fn send_once(
         .uri(path)
         .header("host", hostport)
         .header("user-agent", format!("imbo/{}", crate::VERSION))
-        .header(HEADER_API, API_PROGRAMS)
+        .header(HEADER_API, API_ASSISTANTS)
         .header(HEADER_REQUEST_ID, request_id);
     if let Some(t) = token {
         rb = rb.header("authorization", format!("Bearer {t}"));

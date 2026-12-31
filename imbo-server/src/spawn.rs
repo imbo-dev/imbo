@@ -409,6 +409,7 @@ mod tests {
                 confirmed: true,
                 channels: false,
                 programs: false,
+                assistants: false,
             },
             device: id,
             tool: imbo_proto::TOOL_CLAUDE.into(),

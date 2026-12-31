@@ -53,6 +53,8 @@ struct Phone {
     /// Its App knows channels. One that doesn't never takes a number off its
     /// icon again.
     channels: bool,
+    /// It knows assistants.
+    assistants: bool,
 }
 
 /// Phones that get the same.
@@ -62,6 +64,8 @@ struct Alike {
     quiet: bool,
     /// With the number on the App's icon.
     badge: bool,
+    /// Which counts assistants.
+    assistants: bool,
     phones: Vec<(Uuid, String)>,
 }
 
@@ -80,6 +84,7 @@ struct Recipient {
     /// What the channel, topic or huddle is called.
     room: Option<String>,
     session: Option<Uuid>,
+    assistant: bool,
     session_short: Option<String>,
     session_title: Option<String>,
     computer: Option<String>,
@@ -140,7 +145,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
                 CASE WHEN pr.id IS NULL THEN fa.avatar_id ELSE pr.avatar_id END AS from_avatar, m.body, m.conversation_id, m.id AS message_id, cv.kind,
                 (SELECT count(*) FROM forward_items i WHERE i.forward_id = m.forward_id) AS forwarded,
                 nullif(coalesce(cv.name, cv.title), '') AS room,
-                m.from_agent_id AS session, ag.short_id AS session_short,
+                m.from_agent_id AS session, coalesce(imbo_assistant(ag.tool), false) AS assistant, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
                 g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level,
                 m.event IS NOT NULL AS event
@@ -200,6 +205,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
             _ => Some(true),
         };
         let mut phones = phones(st, r.account_id, which).await?;
+        phones.retain(|p| p.assistants || !r.assistant);
         // Only a mention or a forward adds words of our own, in each App's
         // language.
         if !r.mention && r.forwarded == 0 {
@@ -239,12 +245,16 @@ async fn ring(
     write: impl Fn(Option<&str>) -> Note,
 ) -> Result<(), sqlx::Error> {
     let phones = alike(phones, kind);
-    let badge = match phones.iter().any(|a| a.badge) {
-        true => Some(badge(st, account).await?),
-        false => None,
-    };
+    let mut badges = [None; 2];
+    for a in &phones {
+        let n = &mut badges[a.assistants as usize];
+        if a.badge && n.is_none() {
+            *n = Some(badge(st, account, a.assistants).await?);
+        }
+    }
     for a in phones {
         let mut n = write(a.locale.as_deref());
+        let badge = badges[a.assistants as usize];
         (n.quiet, n.badge) = (a.quiet, badge.filter(|_| a.badge));
         send(st, message, account, &a.phones, &n).await?;
     }
@@ -255,13 +265,17 @@ fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
     let mut out: Vec<Alike> = vec![];
     for p in phones {
         let quiet = p.night && kind != Kind::Ask;
-        let same = |a: &&mut Alike| (&a.locale, a.quiet, a.badge) == (&p.locale, quiet, p.channels);
+        let same = |a: &&mut Alike| {
+            (&a.locale, a.quiet, a.badge, a.assistants)
+                == (&p.locale, quiet, p.channels, p.assistants)
+        };
         match out.iter_mut().find(same) {
             Some(a) => a.phones.push((p.id, p.push_token)),
             None => out.push(Alike {
                 locale: p.locale,
                 quiet,
                 badge: p.channels,
+                assistants: p.assistants,
                 phones: vec![(p.id, p.push_token)],
             }),
         }
@@ -274,7 +288,7 @@ fn alike(phones: Vec<Phone>, kind: Kind) -> Vec<Alike> {
 /// in their groups what each channel is set to, jobs that wait, but for those
 /// whose session counts for the same, and requests waiting for an answer
 /// (API-012), muted groups' among them.
-async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
+async fn badge(st: &St, me: i32, assistants: bool) -> Result<i64, sqlx::Error> {
     let with_session = with_session("$3");
     let sql = format!(
         "WITH c AS MATERIALIZED (
@@ -305,7 +319,9 @@ async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
                            CROSS JOIN LATERAL ({COUNT}) n), 0)
                  + (SELECT count(*) FROM agents a JOIN wants w ON w.id = a.id
                     WHERE a.account_id = $1 AND a.tool <> 'terminal'
-                      AND (a.online OR a.last_online_at > now() - interval '7 days'))
+                      AND (a.online OR a.last_online_at > now() - interval '7 days'
+                           OR ($4 AND EXISTS (SELECT 1 FROM assistants x WHERE x.id = a.id
+                                 AND (x.gone IS DISTINCT FROM 'person' OR x.gone_at > now() - interval '7 days')))))
                  + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
                     WHERE p.account_id = $1 AND j.state = 'waiting' AND NOT {with_session})
                  + (SELECT count(*) FROM requests r WHERE r.status = 'pending'
@@ -315,6 +331,7 @@ async fn badge(st: &St, me: i32) -> Result<i64, sqlx::Error> {
         .bind(me)
         .bind(rooms::blocked(&st.db, me).await?)
         .bind(st.activities.stuck())
+        .bind(assistants)
         .fetch_one(&st.db)
         .await
 }
@@ -326,7 +343,7 @@ async fn phones(st: &St, account: i32, channels: Option<bool>) -> Result<Vec<Pho
         "SELECT s.id, s.push_token, s.locale,
                 coalesce(a.quiet_night, true)
                   AND coalesce(extract(hour FROM now() AT TIME ZONE s.tz) NOT BETWEEN 8 AND 22, false) AS night,
-                coalesce(s.api >= $3, false) AS channels
+                coalesce(s.api >= $3, false) AS channels, coalesce(s.api >= $4, false) AS assistants
          FROM app_sessions s LEFT JOIN alerts a ON a.account_id = s.account_id
          WHERE s.account_id = $1 AND s.push_token IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at > now()
            AND ($2 IS NULL OR coalesce(s.api >= $3, false) = $2)",
@@ -334,6 +351,7 @@ async fn phones(st: &St, account: i32, channels: Option<bool>) -> Result<Vec<Pho
     .bind(account)
     .bind(channels)
     .bind(imbo_proto::API_CHANNELS)
+    .bind(imbo_proto::API_ASSISTANTS)
     .fetch_all(&st.db)
     .await
 }
@@ -781,6 +799,7 @@ mod tests {
             kind: "direct".into(),
             room: None,
             session: Some(Uuid::nil()),
+            assistant: false,
             session_short: Some("0a1b2c".into()),
             session_title: Some("checkout".into()),
             computer: Some("MacBook".into()),
@@ -1005,6 +1024,7 @@ mod tests {
             locale: Some(locale.into()),
             night,
             channels: true,
+            assistants: true,
         };
         let phones = || {
             vec![
@@ -1040,17 +1060,22 @@ mod tests {
 
     #[test]
     fn only_apps_that_take_the_number_off_their_icon_get_one() {
-        let phone = |n: u128, channels| Phone {
+        let phone = |n: u128, api| Phone {
             id: Uuid::from_u128(n),
             push_token: n.to_string(),
             locale: None,
             night: false,
-            channels,
+            channels: api >= imbo_proto::API_CHANNELS,
+            assistants: api >= imbo_proto::API_ASSISTANTS,
         };
-        let phones = vec![phone(1, true), phone(2, false), phone(3, true)];
+        let phones = vec![phone(1, 3), phone(2, 1), phone(3, 2), phone(4, 4)];
         let got = alike(phones, Kind::Direct);
-        let got: Vec<_> = got.iter().map(|a| (a.badge, a.phones.len())).collect();
-        assert_eq!(got, [(true, 2), (false, 1)]);
+        let got: Vec<_> = got
+            .iter()
+            .map(|a| (a.badge, a.assistants, a.phones.len()))
+            .collect();
+        // The number differs with what the App counts.
+        assert_eq!(got, [(true, false, 2), (false, false, 1), (true, true, 1)]);
     }
 
     #[test]

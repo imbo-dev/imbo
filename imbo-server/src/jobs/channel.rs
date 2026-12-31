@@ -238,6 +238,7 @@ impl Open {
             confirmed: true,
             channels: true,
             programs: true,
+            assistants: true,
         }
     }
 

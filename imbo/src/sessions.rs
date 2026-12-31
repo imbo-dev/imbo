@@ -97,7 +97,7 @@ impl Mine {
         let (mut offline, wanted) = (0, |a: &Agent| matches(a, &words));
         for a in self.all.into_iter().filter(&wanted) {
             // One that is being opened is about to be there.
-            if !a.online && a.activity.state.is_none() {
+            if !a.online && a.activity.state.is_none() && a.assistant.is_none() {
                 offline += 1;
                 if offline > OFFLINE {
                     more += 1;
@@ -199,6 +199,12 @@ pub fn place(a: &Agent) -> String {
 
 /// What it is at now; for an offline one, since when.
 pub fn state(a: &Agent) -> String {
+    if let Some(x) = &a.assistant {
+        return match x.ready {
+            true => "assistant in the cloud".into(),
+            false => "assistant in the cloud, not connected".into(),
+        };
+    }
     let Activity {
         state,
         state_at,

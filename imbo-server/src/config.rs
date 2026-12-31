@@ -65,6 +65,9 @@ pub struct Config {
     /// Job results may go to addresses inside a private network, for local
     /// tests; only with IMBO_DEV=1.
     pub callback_private: bool,
+    /// Where assistants reach this server: `https://` and the domain, or
+    /// for local tests what IMBO_PUBLIC_URL says, only with IMBO_DEV=1.
+    pub public_url: String,
 }
 
 /// Alipay, which sells the time packs (ADR-063).
@@ -528,10 +531,16 @@ impl Config {
                 "IMBO_TRUST_TERMINAL is for a server whose people only have a terminal; with IMBO_WEB_ORIGIN they can show that it is them"
             );
         }
+        let public_url = match (var("IMBO_PUBLIC_URL").filter(|_| dev), &domain) {
+            (Some(url), _) => url.trim_end_matches('/').to_string(),
+            (None, Some(d)) => format!("https://{d}"),
+            (None, None) => format!("http://{listen}"),
+        };
         Ok(Self {
             domain,
             tls,
             listen,
+            public_url,
             database_url: var("DATABASE_URL"),
             data_dir,
             smtp_url,

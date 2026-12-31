@@ -98,7 +98,9 @@ async fn requeue(st: &St) -> Result<(), sqlx::Error> {
                  + (SELECT least(coalesce(sum(f.size), 0), $1) FROM messages m
                     JOIN forward_files ff ON ff.forward_id = m.forward_id JOIN files f ON f.id = ff.file_id
                     WHERE m.id = d.message_id))::bigint
-         FROM deliveries d WHERE d.state = 'pushed' AND d.pushed_at < now() - interval '30 seconds'",
+         FROM deliveries d WHERE d.state = 'pushed' AND d.pushed_at < now() - interval '30 seconds'
+           -- An assistant was told, and comes for it when it does.
+           AND NOT EXISTS (SELECT 1 FROM assistants x WHERE x.id = d.agent_id)",
     )
     .bind(imbo_proto::MAX_MESSAGE_FILE_BYTES as i64)
     .fetch_all(&st.db)

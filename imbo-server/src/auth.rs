@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use imbo_proto::frames::SIGN_IN_REVOKED;
 use imbo_proto::{
-    API_CHANNELS, API_PROGRAMS, ErrorCode, HEADER_ACTOR, HEADER_API, HEADER_REQUEST_ID,
-    HEADER_UNREAD,
+    API_ASSISTANTS, API_CHANNELS, API_PROGRAMS, ErrorCode, HEADER_ACTOR, HEADER_API,
+    HEADER_REQUEST_ID, HEADER_UNREAD,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -76,18 +76,33 @@ pub struct Caller {
     /// It knows messages from programs; the others get the program's name
     /// in front of what it said.
     pub programs: bool,
+    /// It knows assistants; to the others they aren't there.
+    pub assistants: bool,
 }
 
 fn version(api: Option<&str>) -> i16 {
     api.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
 }
 
-/// Whether the version of the interface a client gives knows channels.
-pub fn knows_channels(api: Option<&str>) -> bool {
-    version(api) >= API_CHANNELS
-}
-
 impl Caller {
+    /// The version of the interface the client gives.
+    pub fn knows(&mut self, api: Option<&str>) {
+        let api = version(api);
+        self.channels |= api >= API_CHANNELS;
+        self.programs |= api >= API_PROGRAMS;
+        self.assistants |= api >= API_ASSISTANTS;
+    }
+
+    /// The same, as it is kept with a phone.
+    pub fn api(&self) -> Option<i16> {
+        match (self.channels, self.programs, self.assistants) {
+            (_, _, true) => Some(API_ASSISTANTS),
+            (_, true, _) => Some(API_PROGRAMS),
+            (true, ..) => Some(API_CHANNELS),
+            _ => None,
+        }
+    }
+
     /// What messages are written for when they go to this client.
     pub fn client(&self) -> Client {
         match (self.channels, self.programs) {
@@ -265,6 +280,7 @@ async fn resolve_web(st: &St, token: &str) -> ApiResult<Caller> {
         confirmed: true,
         channels: false,
         programs: false,
+        assistants: false,
     })
 }
 
@@ -321,6 +337,7 @@ async fn resolve_app(st: &St, token: &str) -> ApiResult<Caller> {
         confirmed: !from_computer,
         channels: false,
         programs: false,
+        assistants: false,
     })
 }
 
@@ -366,7 +383,7 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
                 )
             })?;
             let row: Option<(Uuid, String, String)> = sqlx::query_as(
-                "SELECT id, short_id, coalesce(custom_title, title) FROM agents WHERE account_id = $1 AND tool = $2 AND session_id = $3 AND tool <> 'terminal'",
+                "SELECT id, short_id, coalesce(custom_title, title) FROM agents WHERE account_id = $1 AND tool = $2 AND session_id = $3 AND tool <> 'terminal' AND NOT imbo_assistant(tool)",
             )
             .bind(account_id)
             .bind(tool)
@@ -396,6 +413,7 @@ pub(crate) async fn resolve(st: &St, headers: &HeaderMap) -> ApiResult<Caller> {
         app: None,
         channels: false,
         programs: false,
+        assistants: false,
     })
 }
 
@@ -495,6 +513,15 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::GET, "/v1/programs/jobs/{id}"),
     (Method::POST, "/v1/programs/jobs/{id}/answer"),
     (Method::POST, "/v1/programs/jobs/{id}/cancel"),
+    (Method::POST, "/v1/assistants"),
+    (Method::PATCH, "/v1/assistants/{id}"),
+    (Method::PUT, "/v1/assistants/{id}/hook"),
+    (Method::POST, "/v1/assistants/{id}/disconnect"),
+    (Method::POST, "/v1/assistants/{id}/computer"),
+    (Method::POST, "/v1/assistants/{id}/email"),
+    (Method::GET, "/v1/assistants/grants/{id}"),
+    (Method::POST, "/v1/assistants/grants/{id}/allow"),
+    (Method::POST, "/v1/assistants/grants/{id}/deny"),
     (Method::GET, "/v1/messages"),
     (Method::GET, "/v1/conversations/{id}"),
     (Method::PUT, "/v1/conversations/{id}/sessions/{agent}"),
@@ -572,6 +599,15 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::GET, "/v1/events"),
     (Method::GET, "/v1/asks"),
     (Method::POST, "/v1/asks/{id}/answer"),
+    (Method::POST, "/v1/assistants"),
+    (Method::PATCH, "/v1/assistants/{id}"),
+    (Method::PUT, "/v1/assistants/{id}/hook"),
+    (Method::POST, "/v1/assistants/{id}/disconnect"),
+    (Method::POST, "/v1/assistants/{id}/computer"),
+    (Method::POST, "/v1/assistants/{id}/email"),
+    (Method::GET, "/v1/assistants/grants/{id}"),
+    (Method::POST, "/v1/assistants/grants/{id}/allow"),
+    (Method::POST, "/v1/assistants/grants/{id}/deny"),
 ];
 
 /// What only the person may do ([`Caller::confirmed`]). Where it depends on
@@ -579,6 +615,12 @@ const WEB_ONLY: &[(Method, &str)] = &[
 const OWNER_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/asks/{id}/answer"),
     (Method::POST, "/v1/programs/jobs/{id}/answer"),
+    (Method::POST, "/v1/assistants"),
+    (Method::PATCH, "/v1/assistants/{id}"),
+    (Method::PUT, "/v1/assistants/{id}/hook"),
+    (Method::POST, "/v1/assistants/{id}/computer"),
+    (Method::POST, "/v1/assistants/{id}/email"),
+    (Method::POST, "/v1/assistants/grants/{id}/allow"),
     (Method::DELETE, "/v1/blocks/{account_id}"),
     (Method::POST, "/v1/me/email/code"),
     (Method::POST, "/v1/me/email"),
@@ -775,8 +817,7 @@ pub async fn require(State(st): State<St>, mut req: Request, next: Next) -> Resp
         Ok(c) => c,
         Err(e) => return turned_away(&st, req, e).await,
     };
-    let api = version(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
-    (caller.channels, caller.programs) = (api >= API_CHANNELS, api >= API_PROGRAMS);
+    caller.knows(req.headers().get(HEADER_API).and_then(|v| v.to_str().ok()));
     if let Err(e) = permitted(&st, &caller, &req) {
         return turned_away(&st, req, e).await;
     }

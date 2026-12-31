@@ -18,6 +18,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::Body;
+use crate::assistants;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
 use crate::mail::Lang;
@@ -239,7 +240,7 @@ pub async fn list_agents(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
 ) -> ApiResult<Json<AgentsResponse>> {
-    let mut agents = agents_of(&st, c.account_id, None).await?;
+    let mut agents = agents_of(&st, &c, None).await?;
     if c.channels && c.actor.is_none() {
         with_last(&st, c.account_id, &mut agents).await?;
     }
@@ -304,7 +305,10 @@ struct AgentRow {
 /// API-014's rows: my 200 most recent sessions seen in the last 7 days, online ones first, or just `only`. One account
 /// had 4,240, and the App froze drawing them. Each comes with when it last sent or got a message, within 7 days: the
 /// web app and the App put the session talked to last on top.
-async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>> {
+/// My assistants come first, to clients that know them: to a session only those it may write to without being asked
+/// (RULE-ASSISTANT-003), and a week after I disconnected one it goes as sessions do.
+pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiResult<Vec<Agent>> {
+    let me = c.account_id;
     let rows: Vec<AgentRow> = sqlx::query_as(
         "SELECT ag.id, ag.short_id, ag.session_id, coalesce(ag.custom_title, ag.title) AS title, ag.title AS tool_title,
                 ag.tool, ag.avatar, ag.project_key, ag.project_name, ag.online, ag.device_id, d.name AS device_name, ag.last_online_at,
@@ -317,9 +321,13 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                                    WHERE m.id = got.id AND m.created_at > now() - interval '7 days')) AS last_message_at,
                 job.id AS job, job.program
          FROM (SELECT * FROM agents
-               WHERE account_id = $1 AND tool <> 'terminal' AND (online OR last_online_at > now() - interval '7 days')
+               WHERE account_id = $1 AND tool <> 'terminal' AND (online OR last_online_at > now() - interval '7 days'
+                   OR ($3 AND id IN (SELECT x.id FROM assistants x WHERE x.account_id = $1
+                         AND ($4 OR (x.open_to_sessions AND x.ready_at IS NOT NULL))
+                         AND (x.gone IS DISTINCT FROM 'person' OR x.gone_at > now() - interval '7 days'
+                              OR x.asked_at > x.gone_at OR $2 IS NOT NULL))))
                  AND ($2::uuid IS NULL OR id = $2)
-               ORDER BY online DESC, last_online_at DESC NULLS LAST
+               ORDER BY imbo_assistant(tool) DESC, online DESC, last_online_at DESC NULLS LAST
                LIMIT 200) ag
          LEFT JOIN devices d ON d.id = ag.device_id
          LEFT JOIN (SELECT from_agent_id, max(created_at) AS at FROM messages
@@ -333,12 +341,16 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                                                 ORDER BY dl.message_id DESC LIMIT 1) newest) got ON true
          LEFT JOIN LATERAL (SELECT j.id, p.name AS program FROM jobs j JOIN programs p ON p.id = j.program_id
                             WHERE j.agent_id = ag.id AND j.channel_id IS NULL LIMIT 1) job ON true
-         ORDER BY ag.online DESC, ag.last_online_at DESC NULLS LAST",
+         ORDER BY imbo_assistant(ag.tool) DESC, ag.online DESC, ag.last_online_at DESC NULLS LAST",
     )
     .bind(me)
     .bind(only)
+    .bind(c.assistants)
+    .bind(c.actor.is_none() && (c.confirmed || c.web_person()))
     .fetch_all(&st.db)
     .await?;
+    let mut assistants =
+        assistants::views(st, me, rows.iter().map(|r| (r.id, r.tool.as_str()))).await?;
     Ok(rows
         .into_iter()
         .map(|r| Agent {
@@ -368,6 +380,7 @@ async fn agents_of(st: &St, me: i32, only: Option<Uuid>) -> ApiResult<Vec<Agent>
                 .zip(r.program)
                 .map(|(id, program)| JobRef { id, program }),
             last: None,
+            assistant: assistants.remove(&r.id),
         })
         .collect())
 }
@@ -412,7 +425,7 @@ pub async fn rename_agent(
             "A session name can be at most 200 characters.",
         ));
     }
-    if agents_of(&st, c.account_id, Some(id)).await?.is_empty() {
+    if agents_of(&st, &c, Some(id)).await?.is_empty() {
         return Err(not_found());
     }
     sqlx::query("UPDATE agents SET custom_title = $3 WHERE id = $1 AND account_id = $2")
@@ -421,7 +434,7 @@ pub async fn rename_agent(
         .bind((!title.is_empty()).then_some(title))
         .execute(&st.db)
         .await?;
-    let agent = agents_of(&st, c.account_id, Some(id))
+    let agent = agents_of(&st, &c, Some(id))
         .await?
         .into_iter()
         .next()
@@ -445,7 +458,7 @@ pub async fn set_avatar(
             "avatar must be one of a001 to a160.",
         )
     })?;
-    if agents_of(&st, c.account_id, Some(id)).await?.is_empty() {
+    if agents_of(&st, &c, Some(id)).await?.is_empty() {
         return Err(not_found());
     }
     sqlx::query("UPDATE agents SET avatar = $3 WHERE id = $1 AND account_id = $2")
@@ -454,7 +467,7 @@ pub async fn set_avatar(
         .bind(picture)
         .execute(&st.db)
         .await?;
-    let agent = agents_of(&st, c.account_id, Some(id))
+    let agent = agents_of(&st, &c, Some(id))
         .await?
         .into_iter()
         .next()

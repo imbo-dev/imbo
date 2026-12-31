@@ -452,6 +452,7 @@ async fn apply_presence(
             || item.tool.is_empty()
             || item.tool.len() > 32
             || item.tool == imbo_proto::TOOL_TERMINAL
+            || imbo_proto::ASSISTANTS.contains(&item.tool.as_str())
         {
             continue;
         }

@@ -64,6 +64,8 @@ enum News {
 struct Conn {
     account: i32,
     channels: bool,
+    /// The computer of a desktop app that can connect an assistant.
+    connects: Option<Uuid>,
     tx: mpsc::UnboundedSender<News>,
 }
 
@@ -74,12 +76,18 @@ pub struct Events {
 }
 
 impl Events {
-    fn register(&self, account: i32, channels: bool) -> (u64, mpsc::UnboundedReceiver<News>) {
+    fn register(
+        &self,
+        account: i32,
+        channels: bool,
+        connects: Option<Uuid>,
+    ) -> (u64, mpsc::UnboundedReceiver<News>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let conn = Conn {
             account,
             channels,
+            connects,
             tx,
         };
         self.conns.lock().unwrap().insert(id, conn);
@@ -120,6 +128,20 @@ impl Events {
     pub fn model(&self, account_id: i32, agent: Uuid, model: Option<&Model>) {
         let v = serde_json::json!({ "type": "model", "agent_id": agent, "model": model });
         self.whole(account_id, v);
+    }
+
+    /// Has the desktop app on one of the person's computers go on connecting
+    /// an assistant: on `first` if it runs there, or else on the one that
+    /// connected last.
+    pub fn connect_at(&self, account_id: i32, first: Option<Uuid>, agent: Uuid) -> Option<Uuid> {
+        let frame = serde_json::json!({ "type": "connect_assistant", "agent_id": agent });
+        let conns = self.conns.lock().unwrap();
+        let (_, c) = conns
+            .iter()
+            .filter(|(_, c)| c.account == account_id && c.connects.is_some())
+            .max_by_key(|(id, c)| (c.connects == first, **id))?;
+        c.tx.send(News::Whole(frame.to_string())).ok()?;
+        c.connects
     }
 
     fn whole(&self, account_id: i32, frame: serde_json::Value) {
@@ -237,12 +259,15 @@ pub async fn upgrade(
     Query(v): Query<Version>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    caller.channels |= crate::auth::knows_channels(v.api.as_deref());
+    caller.knows(v.api.as_deref());
     ws.on_upgrade(move |socket| run(st, caller, socket))
 }
 
 async fn run(st: St, caller: Caller, socket: WebSocket) {
-    let (id, mut rx) = st.events.register(caller.account_id, caller.channels);
+    let connects = (caller.assistants && caller.desktop()).then_some(caller.device_id);
+    let (id, mut rx) = st
+        .events
+        .register(caller.account_id, caller.channels, connects);
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
     loop {
@@ -325,9 +350,9 @@ mod tests {
     #[test]
     fn sends_to_the_accounts_connections() {
         let e = Events::default();
-        let (a1, mut r1) = e.register(1, false);
-        let (_, mut r2) = e.register(1, true);
-        let (_, mut r3) = e.register(2, false);
+        let (a1, mut r1) = e.register(1, false, None);
+        let (_, mut r2) = e.register(1, true, None);
+        let (_, mut r3) = e.register(2, false, None);
         e.send(1, "agents");
         assert_eq!(r1.try_recv().ok(), Some(News::Changed(("agents", None))));
         assert_eq!(r2.try_recv().ok(), Some(News::Changed(("agents", None))));
@@ -340,11 +365,35 @@ mod tests {
     }
 
     #[test]
+    fn one_computer_goes_on_with_connecting() {
+        let e = Events::default();
+        let (mac, studio, dot) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let (_, mut phone) = e.register(1, true, None);
+        assert_eq!(e.connect_at(1, Some(mac), dot), None);
+        let (_, mut a) = e.register(1, true, Some(mac));
+        let (last, mut b) = e.register(1, true, Some(studio));
+        let (_, mut other) = e.register(2, true, Some(Uuid::from_u128(4)));
+        assert_eq!(e.connect_at(1, Some(mac), dot), Some(mac));
+        assert_eq!(e.connect_at(1, None, dot), Some(studio));
+        // They are at one that has no app that can.
+        assert_eq!(e.connect_at(1, Some(dot), dot), Some(studio));
+        e.unregister(last);
+        assert_eq!(e.connect_at(1, None, dot), Some(mac));
+        let got = |rx: &mut mpsc::UnboundedReceiver<News>| {
+            std::iter::from_fn(|| rx.try_recv().ok()).count()
+        };
+        assert_eq!(
+            [&mut phone, &mut a, &mut b, &mut other].map(got),
+            [0, 2, 2, 0]
+        );
+    }
+
+    #[test]
     fn what_a_session_is_at_and_runs_on_goes_to_its_owner_whole() {
         let e = Events::default();
-        let (_, mut old) = e.register(1, false);
-        let (_, mut new) = e.register(1, true);
-        let (_, mut other) = e.register(2, true);
+        let (_, mut old) = e.register(1, false, None);
+        let (_, mut new) = e.register(1, true, None);
+        let (_, mut other) = e.register(2, true, None);
         let a = Activity {
             state: Some("busy".into()),
             ..Default::default()
@@ -374,8 +423,8 @@ mod tests {
     #[test]
     fn clients_from_before_channels_hear_only_of_what_they_know() {
         let e = Events::default();
-        let (_, mut old) = e.register(1, false);
-        let (_, mut new) = e.register(1, true);
+        let (_, mut old) = e.register(1, false, None);
+        let (_, mut new) = e.register(1, true, None);
         for p in [
             "1:conversations",
             "1:messages:912",

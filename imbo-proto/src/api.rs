@@ -529,8 +529,117 @@ pub struct Agent {
     /// closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Model>,
+    /// It isn't a session but one of my assistants, which has no computer and
+    /// is never online; to clients that know them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<Assistant>,
     #[serde(flatten)]
     pub activity: Activity,
+}
+
+/// What an assistant has that a session doesn't. It is connected while
+/// `ready`; the three steps before that can be done apart, on any device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Assistant {
+    /// The address to add where the assistant lives.
+    pub address: String,
+    /// It came to ask; the person let it in; it hears of new messages.
+    pub added: bool,
+    pub allowed: bool,
+    pub ready: bool,
+    /// Since when it is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<DateTime<Utc>>,
+    /// The person turned it away the last time it asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub denied: bool,
+    /// Why it isn't connected any more: `person` who disconnected it, or
+    /// `silent` when it stopped taking what it is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_at: Option<DateTime<Utc>>,
+    /// When it last read its messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<DateTime<Utc>>,
+    /// Which of my sessions it may write to: `all`, `some` (those in
+    /// `sessions`, and all there are and will be in `projects`) or `none`.
+    pub asks: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ShareProject>,
+    /// My sessions may write to it first, not only answer it.
+    pub open_to_sessions: bool,
+    /// The webhook it is told through, for those that need one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<AssistantHook>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssistantHook {
+    pub url: String,
+    /// What was wrong with it the last time: `url`, `key` or `unreachable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// To connect an assistant: a new one of `tool`, or `id` again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssistantRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssistantChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
+    /// With `some`: which ones. Each list replaces the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ShareProject>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_to_sessions: Option<bool>,
+}
+
+/// The computer that was asked to go on connecting an assistant; none when
+/// the desktop app runs on no computer now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantComputer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantHookRequest {
+    pub url: String,
+    pub key: String,
+}
+
+/// What the page that lets an assistant in shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantView {
+    pub tool: String,
+    /// Where it goes back to: a host.
+    pub back: String,
+    /// The person set out to connect one within the hour. If not, somebody
+    /// else may have sent them here.
+    pub expected: bool,
+    /// The one of mine it will be; none for a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<AgentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantAnswer {
+    /// Where the page goes next.
+    pub redirect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
 }
 
 /// What a session is at now (FLOW-ACTIVITY). Without a `state` it is idle,

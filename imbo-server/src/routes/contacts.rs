@@ -473,7 +473,7 @@ async fn my_session_choice(st: &St, c: &Caller, asked: Option<Vec<Uuid>>) -> Api
         return Ok(wanted);
     }
     let owned: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal'",
+        "SELECT id FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal' AND NOT imbo_assistant(tool)",
     )
     .bind(c.account_id)
     .bind(&wanted)
@@ -1169,7 +1169,7 @@ pub async fn set_share(
         ));
     }
     let mine: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal'",
+        "SELECT count(*) FROM agents WHERE account_id = $1 AND id = ANY($2) AND tool <> 'terminal' AND NOT imbo_assistant(tool)",
     )
     .bind(c.account_id)
     .bind(&sessions)

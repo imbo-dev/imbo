@@ -11,7 +11,7 @@ mod forwards;
 mod groups;
 mod health;
 mod links;
-mod me;
+pub(crate) mod me;
 pub mod messages;
 mod safety;
 mod search;
@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{asks, dev, drafts, events, jobs, qr, quiet, ws};
+use crate::{asks, assistants, dev, drafts, events, jobs, qr, quiet, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -214,6 +214,27 @@ pub fn router(st: St) -> Router {
         .route("/v1/programs/jobs/{id}/answer", post(jobs::owner::answer))
         .route("/v1/programs/jobs/{id}/cancel", post(jobs::owner::cancel))
         .route("/v1/jobs/{id}/report", post(jobs::computer::report))
+        .route("/v1/assistants", post(assistants::connect))
+        .route("/v1/assistants/{id}", patch(assistants::update))
+        .route("/v1/assistants/{id}/hook", put(assistants::set_hook))
+        .route(
+            "/v1/assistants/{id}/disconnect",
+            post(assistants::disconnect),
+        )
+        .route(
+            "/v1/assistants/{id}/computer",
+            post(assistants::at_computer),
+        )
+        .route("/v1/assistants/{id}/email", post(assistants::email))
+        .route("/v1/assistants/grants/{id}", get(assistants::oauth::grant))
+        .route(
+            "/v1/assistants/grants/{id}/allow",
+            post(assistants::oauth::allow),
+        )
+        .route(
+            "/v1/assistants/grants/{id}/deny",
+            post(assistants::oauth::deny),
+        )
         .route("/v1/asks", get(asks::list))
         .route("/v1/asks/{id}/answer", post(asks::answer))
         .route_layer(middleware::from_fn_with_state(
@@ -262,7 +283,28 @@ pub fn router(st: St) -> Router {
         // A program's own key, checked there.
         .route("/v1/jobs", post(jobs::program::start))
         .route("/v1/jobs/{id}", get(jobs::program::get))
-        .route("/v1/jobs/{id}/cancel", post(jobs::program::cancel));
+        .route("/v1/jobs/{id}/cancel", post(jobs::program::cancel))
+        // Where assistants live: each kind has an address of its own, and
+        // signs in to it by OAuth.
+        .route(
+            "/mcp/{kind}",
+            post(assistants::mcp::call).get(assistants::mcp::no_stream),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/{kind}",
+            get(assistants::oauth::resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp/{kind}",
+            get(assistants::oauth::server),
+        )
+        .route(
+            "/mcp/{kind}/.well-known/oauth-authorization-server",
+            get(assistants::oauth::server),
+        )
+        .route("/mcp/{kind}/register", post(assistants::oauth::register))
+        .route("/mcp/{kind}/authorize", get(assistants::oauth::authorize))
+        .route("/mcp/{kind}/token", post(assistants::oauth::token));
     if st.cfg.dev {
         public = public
             .route("/v1/dev/seed", post(dev::seed))

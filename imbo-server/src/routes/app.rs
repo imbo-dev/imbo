@@ -97,7 +97,7 @@ pub async fn register_push(
     .bind(token)
     .bind(app)
     .bind(&req.locale)
-    .bind(c.channels.then_some(imbo_proto::API_CHANNELS))
+    .bind(c.api())
     .bind(&tz)
     .execute(&mut *tx)
     .await?;

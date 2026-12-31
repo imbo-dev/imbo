@@ -153,7 +153,8 @@ impl Topics<'_> {
                 }
             }
         };
-        let own = mine.agents.into_iter().filter(|a| a.tool != TOOL_TERMINAL);
+        let own = mine.agents.into_iter();
+        let own = own.filter(|a| a.tool != TOOL_TERMINAL && a.assistant.is_none());
         let own = own.map(|a| Session::new(a.id, a.short_id, a.title, Some(a.online)));
         add(me.account.id, Some(&me.account.name), own.collect());
         for c in contacts.contacts {

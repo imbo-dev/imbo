@@ -56,7 +56,7 @@ async fn list(sessions: &Sessions<'_>, find: &str) -> anyhow::Result<()> {
         let about: Vec<String> = about.into_iter().filter(|s| !s.is_empty()).collect();
         println!(
             "{} {}  {}  {}",
-            ui::dot(a.online),
+            ui::dot(a.online || a.assistant.as_ref().is_some_and(|x| x.ready)),
             ui::s(ui::text(), pad(&visible(&address(&l.me, a)), 18)),
             pad(&visible(&a.title), 24),
             ui::dim(about.join(" · "))

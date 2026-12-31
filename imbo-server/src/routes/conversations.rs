@@ -817,7 +817,7 @@ pub async fn agent_messages(
     // Only sessions API-014 lists: mine, not the terminal inbox, seen in 7 days.
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'
-           AND (online OR last_online_at > now() - interval '7 days'))",
+           AND (online OR last_online_at > now() - interval '7 days' OR imbo_assistant(tool)))",
     )
     .bind(agent)
     .bind(c.account_id)

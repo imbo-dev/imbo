@@ -156,7 +156,7 @@ pub(super) async fn due(st: &St) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// One try. Only a 2xx counts; a redirect isn't followed.
+/// One try. Only a 2xx counts.
 async fn send(st: &St, call: &Due) -> Result<(), String> {
     let gone = || "the job is gone".to_string();
     let r = row(st, call.job_id)
@@ -165,11 +165,38 @@ async fn send(st: &St, call: &Due) -> Result<(), String> {
         .ok_or_else(gone)?;
     let job = view(st, r, For::Program).await.map_err(|e| e.0.detail)?;
     let body = json!({ "type": call.kind, "timestamp": call.created_at, "data": job }).to_string();
-    let (host, addrs) = address(st, &call.callback).await?;
+    let signed = signature(&call.secret, &call.id.to_string(), &body);
+    let r = post(st, &call.callback, signed, body).await?;
+    if r.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("answered {}", r.status().as_u16()))
+    }
+}
+
+/// The Standard Webhooks headers of an event.
+pub(crate) fn signature(secret: &[u8], id: &str, body: &str) -> Vec<(&'static str, String)> {
     let at = Utc::now().timestamp();
-    let id = call.id;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &call.secret);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
     let tag = ring::hmac::sign(&key, format!("{id}.{at}.{body}").as_bytes());
+    vec![
+        ("webhook-id", id.to_string()),
+        ("webhook-timestamp", at.to_string()),
+        (
+            "webhook-signature",
+            format!("v1,{}", STANDARD.encode(tag.as_ref())),
+        ),
+    ]
+}
+
+/// Posts JSON to an address someone gave. A redirect isn't followed.
+pub(crate) async fn post(
+    st: &St,
+    url: &str,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+) -> Result<reqwest::Response, String> {
+    let (host, addrs) = address(st, url).await?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -178,31 +205,20 @@ async fn send(st: &St, call: &Due) -> Result<(), String> {
         .resolve_to_addrs(&host, &addrs)
         .build()
         .map_err(|e| e.to_string())?;
-    let r = http
-        .post(&call.callback)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("webhook-id", id.to_string())
-        .header("webhook-timestamp", at.to_string())
-        .header(
-            "webhook-signature",
-            format!("v1,{}", STANDARD.encode(tag.as_ref())),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "timed out"
-            } else {
-                "couldn't connect"
-            }
-            .to_string()
-        })?;
-    if r.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("answered {}", r.status().as_u16()))
+    let mut req = http
+        .post(url)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        req = req.header(name, value);
     }
+    req.body(body).send().await.map_err(|e| {
+        if e.is_timeout() {
+            "timed out"
+        } else {
+            "couldn't connect"
+        }
+        .to_string()
+    })
 }
 
 /// Where a callback URL leads, if results may go there: HTTPS on the open

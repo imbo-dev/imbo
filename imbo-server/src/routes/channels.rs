@@ -793,7 +793,7 @@ async fn pull_in(
     let wanted: HashSet<Uuid> = sessions.iter().copied().collect();
     let found: Vec<(Uuid, i32)> = sqlx::query_as(
         "SELECT a.id, a.account_id FROM agents a
-         WHERE a.id = ANY($1) AND a.tool <> 'terminal' AND (
+         WHERE a.id = ANY($1) AND a.tool <> 'terminal' AND NOT imbo_assistant(a.tool) AND (
            a.account_id = $2
            OR imbo_session_visible(a.account_id, $2, a.id, a.device_id)
            OR EXISTS (SELECT 1 FROM conversation_sessions s

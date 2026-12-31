@@ -406,7 +406,8 @@ async fn share(who: String, items: Vec<String>) -> anyhow::Result<()> {
         }
         _ => {
             let devices: DevicesResponse = api_as("GET", "/v1/devices", None).await?;
-            let agents: AgentsResponse = api_as("GET", "/v1/agents", None).await?;
+            let mut agents: AgentsResponse = api_as("GET", "/v1/agents", None).await?;
+            agents.agents.retain(|a| a.assistant.is_none());
             let (mut on, mut sessions) = (vec![], vec![]);
             for item in &items {
                 match pick(item, &devices, &agents) {

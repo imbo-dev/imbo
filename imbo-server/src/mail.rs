@@ -114,6 +114,26 @@ impl Mailer {
         Ok(())
     }
 
+    /// Someone's own request to go on connecting an assistant at their
+    /// computer: `url` is the page with the steps.
+    pub async fn send_connect(
+        &self,
+        email: &str,
+        name: &str,
+        url: &str,
+        lang: Lang,
+    ) -> anyhow::Result<()> {
+        let Some(smtp) = &self.smtp else {
+            info!("mail-log-only connect={url} email={email}");
+            return Ok(());
+        };
+        let to: Mailbox = email.parse().context("recipient")?;
+        let msg = message(self.from.clone(), to, connect_mail(name, url, lang))?;
+        smtp.send(msg).await.context("smtp send")?;
+        info!(email, "connect link sent");
+        Ok(())
+    }
+
     /// API-061: tell `IMBO_REPORT_EMAIL` a report is waiting, with only the
     /// admin page link: no names, no messages (ADR-039).
     pub async fn send_report(&self, cfg: &Config, report: i64) -> anyhow::Result<()> {
@@ -206,22 +226,53 @@ fn code_mail(code: &str, purpose: CodeFor, lang: Lang) -> Mail {
 }
 
 fn download_mail(url: &str, lang: Lang) -> Mail {
-    let (title, lead, button, or, stray) = match lang {
+    let (title, lead, button) = match lang {
         Lang::En => (
             "Get Imbo on your computer",
             "Open this email on your computer, then download and install Imbo. When it opens, \
              scan the code on its sign-in page with your phone, or sign in with this email address.",
             "Download Imbo",
-            "Or type this address into the browser on your computer:",
-            "You’re getting this because you pressed “Email it to me” in Imbo. If that wasn’t you, \
-             ignore this email.",
         ),
         Lang::Zh => (
             "在电脑上装 Imbo",
             "在电脑上打开这封信，下载，装好。打开 Imbo，用手机扫登录页上的码，或者用这个邮箱登录。",
             "下载 Imbo",
+        ),
+    };
+    link_mail(url, lang, title, lead, button, "Email it to me")
+}
+
+fn connect_mail(name: &str, url: &str, lang: Lang) -> Mail {
+    let (title, lead, button) = match lang {
+        Lang::En => (
+            format!("Connect {name} on your computer"),
+            "Open this email on your computer, press the button and follow the steps on the page. \
+             Imbo on your phone shows when it’s connected.",
+            format!("Connect {name}"),
+        ),
+        Lang::Zh => (
+            format!("在电脑上连接 {name}"),
+            "在电脑上打开这封信，点下面的按钮，照着页面上的步骤做。连好以后，手机上的 Imbo 会显示出来。",
+            format!("连接 {name}"),
+        ),
+    };
+    link_mail(url, lang, &title, lead, &button, "Email link")
+}
+
+/// A link someone sent themselves from their phone, to open at a computer.
+/// `pressed` is what the button for that says in English.
+fn link_mail(url: &str, lang: Lang, title: &str, lead: &str, button: &str, pressed: &str) -> Mail {
+    let (or, stray) = match lang {
+        Lang::En => (
+            "Or type this address into the browser on your computer:",
+            format!(
+                "You’re getting this because you pressed “{pressed}” in Imbo. If that wasn’t you, \
+                 ignore this email."
+            ),
+        ),
+        Lang::Zh => (
             "也可以在电脑的浏览器里输入这个网址：",
-            "你在 Imbo 里点了「发到邮箱」，才会收到这封信。不是你点的就不用管。",
+            "你在 Imbo 里点了「发到邮箱」，才会收到这封信。不是你点的就不用管。".into(),
         ),
     };
     let rows = fill(
@@ -230,7 +281,7 @@ fn download_mail(url: &str, lang: Lang) -> Mail {
             ("url", &url.replace('&', "&amp;")),
             ("button", button),
             ("or", or),
-            ("stray", stray),
+            ("stray", &stray),
         ],
     );
     let text = format!("{title}\n{url}\n\n{lead}\n\n{stray}");
@@ -317,7 +368,7 @@ mod tests {
 
     const URL: &str = "https://imbo.dev/get?from=app&v=2";
 
-    fn every_mail() -> [(&'static str, Mail); 6] {
+    fn every_mail() -> [(&'static str, Mail); 8] {
         [
             ("code-en", code_mail("123456", CodeFor::SignIn, Lang::En)),
             ("code-zh", code_mail("123456", CodeFor::SignIn, Lang::Zh)),
@@ -331,6 +382,8 @@ mod tests {
             ),
             ("download-en", download_mail(URL, Lang::En)),
             ("download-zh", download_mail(URL, Lang::Zh)),
+            ("connect-en", connect_mail("Dot", URL, Lang::En)),
+            ("connect-zh", connect_mail("Dot", URL, Lang::Zh)),
         ]
     }
 

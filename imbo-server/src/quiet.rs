@@ -137,6 +137,13 @@ impl People {
             .retain(|(t, thing)| thing.waits() || now.duration_since(*t) < MISSED);
     }
 
+    fn computer(&self, account: i32, now: Instant) -> Option<Uuid> {
+        let at = self.0.get(&account)?.at.iter();
+        at.filter(|(_, (_, until))| *until > now)
+            .max_by_key(|(_, (_, until))| *until)
+            .map(|(computer, _)| *computer)
+    }
+
     /// They left a computer they last touched `idle` ago, if it says. What
     /// they missed, unless they are at another.
     fn left(
@@ -217,6 +224,13 @@ impl People {
 /// when they connect, and what was held till then isn't told.
 #[derive(Default)]
 pub struct Quiet(Mutex<People>);
+
+impl Quiet {
+    /// The computer someone is at now.
+    pub fn computer(&self, account: i32) -> Option<Uuid> {
+        self.0.lock().unwrap().computer(account, Instant::now())
+    }
+}
 
 /// What a desktop App says of the person in front of it, on `/v1/events`.
 #[derive(serde::Deserialize)]
@@ -392,6 +406,18 @@ mod tests {
         let missed = vec![Thing::Message(2), Thing::Message(4)];
         assert_eq!(p.expired(t + s(92)), [(ME, missed)]);
         assert!(p.0.is_empty());
+    }
+
+    #[test]
+    fn the_computer_someone_is_at_is_the_one_that_said_so_last() {
+        let (mut p, t) = (People::default(), Instant::now());
+        assert_eq!(p.computer(ME, t), None);
+        p.at(ME, MAC, 1, s(0), t);
+        p.at(ME, STUDIO, 2, s(0), t + s(10));
+        assert_eq!(p.computer(ME, t + s(20)), Some(STUDIO));
+        p.at(ME, MAC, 1, s(0), t + s(60));
+        assert_eq!(p.computer(ME, t + s(61)), Some(MAC));
+        assert_eq!(p.computer(ME, t + s(151)), None);
     }
 
     #[test]
