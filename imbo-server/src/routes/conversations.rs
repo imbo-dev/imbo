@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::Body;
 use super::messages::ReadIn;
+use crate::assistants;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err};
 use crate::rooms::{self, WAITING, Which};
@@ -220,9 +221,11 @@ pub struct PageQuery {
 enum Of {
     /// A conversation's, less those from accounts `hide_blocked_by` blocks
     /// (RULE-013, all but direct ones), with what happened in it for the
-    /// clients that show it.
+    /// clients that show it; `assistants`: `viewer`'s client knows them.
     Conversation {
         id: i64,
+        viewer: i32,
+        assistants: bool,
         hide_blocked_by: Option<i32>,
         events: bool,
     },
@@ -254,14 +257,18 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
     let mut ids: Vec<(i64, bool)> = match of {
         Of::Conversation {
             id,
+            viewer,
+            assistants,
             hide_blocked_by,
             events,
         } => {
+            let given = assistants::given("$7", "$8");
             let sql = format!(
                 "(SELECT m.id, false FROM messages m
                   WHERE m.conversation_id = $1 AND m.id < $2 AND m.id > $3
                     AND ($5::integer IS NULL OR m.from_account NOT IN
                          (SELECT blocked_id FROM blocks WHERE account_id = $5))
+                    AND {given}
                   ORDER BY m.id {order} LIMIT $4)
                  UNION ALL
                  (SELECT e.id, true FROM channel_events e
@@ -276,6 +283,8 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
                 .bind(limit + 1)
                 .bind(hide_blocked_by)
                 .bind(events)
+                .bind(viewer)
+                .bind(assistants)
                 .fetch_all(&st.db)
                 .await?
         }
@@ -395,6 +404,8 @@ pub async fn messages(
     }
     let of = Of::Conversation {
         id,
+        viewer: c.account_id,
+        assistants: c.assistants,
         hide_blocked_by: (kind != "direct").then_some(c.account_id),
         events: c.channels && !c.is_agent(),
     };
@@ -450,7 +461,8 @@ pub async fn new_messages(
         // the oldest, and no newer than the last of those lines: the others
         // have at least that many lines before their own.
         Some(after) => {
-            sqlx::query_as(
+            let given = assistants::given("$1", "$6");
+            let sql = format!(
                 "WITH mine AS MATERIALIZED (
                    SELECT id, kind, last_id FROM conversations
                    WHERE ($4 OR kind = 'group') AND (NOT limited OR imbo_reads(conversations, $1))
@@ -463,7 +475,7 @@ pub async fn new_messages(
                    SELECT c.id, c.kind, false AS event, f.id AS first FROM mine c
                    CROSS JOIN LATERAL (
                      SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.id > $2
-                       AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                       AND (c.kind = 'direct' OR m.from_account <> ALL ($5)) AND {given}
                      ORDER BY m.id LIMIT 1) f
                    WHERE c.last_id > $2
                    UNION ALL
@@ -480,21 +492,23 @@ pub async fn new_messages(
                  CROSS JOIN LATERAL (
                    (SELECT m.id FROM messages m
                     WHERE NOT c.event AND m.conversation_id = c.id AND m.id >= c.first AND m.id <= (SELECT id FROM upto)
-                      AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+                      AND (c.kind = 'direct' OR m.from_account <> ALL ($5)) AND {given}
                     ORDER BY m.id LIMIT $3)
                    UNION ALL
                    (SELECT e.id FROM channel_events e
                     WHERE c.event AND e.conversation_id = c.id AND e.id >= c.first AND e.id <= (SELECT id FROM upto)
                     ORDER BY e.id LIMIT $3)) l
-                 ORDER BY l.id LIMIT $3",
-            )
-            .bind(c.account_id)
-            .bind(after)
-            .bind(limit + 1)
-            .bind(c.channels)
-            .bind(rooms::blocked(&st.db, c.account_id).await?)
-            .fetch_all(&st.db)
-            .await?
+                 ORDER BY l.id LIMIT $3"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(c.account_id)
+                .bind(after)
+                .bind(limit + 1)
+                .bind(c.channels)
+                .bind(rooms::blocked(&st.db, c.account_id).await?)
+                .bind(c.assistants)
+                .fetch_all(&st.db)
+                .await?
         }
     };
     let more = found.len() as i64 > limit;
@@ -564,7 +578,8 @@ pub async fn new_messages(
 async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult<NewMessages> {
     // The mirror of the query above: one page is among the `$3`
     // conversations whose last old line is the newest.
-    let mut found: Vec<(i64, bool)> = sqlx::query_as(
+    let given = assistants::given("$1", "$6");
+    let sql = format!(
         "WITH mine AS MATERIALIZED (
            SELECT id, kind FROM conversations
            WHERE ($4 OR kind = 'group') AND (NOT limited OR imbo_reads(conversations, $1))
@@ -577,7 +592,7 @@ async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult
            SELECT c.id, c.kind, false AS event, l.id AS last FROM mine c
            CROSS JOIN LATERAL (
              SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.id < $2
-               AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+               AND (c.kind = 'direct' OR m.from_account <> ALL ($5)) AND {given}
              ORDER BY m.id DESC LIMIT 1) l
            UNION ALL
            SELECT c.id, c.kind, true, l.id FROM mine c
@@ -593,21 +608,23 @@ async fn old_messages(st: &St, c: &Caller, before: i64, limit: i64) -> ApiResult
          CROSS JOIN LATERAL (
            (SELECT m.id FROM messages m
             WHERE NOT c.event AND m.conversation_id = c.id AND m.id <= c.last AND m.id >= (SELECT id FROM downto)
-              AND (c.kind = 'direct' OR m.from_account <> ALL ($5))
+              AND (c.kind = 'direct' OR m.from_account <> ALL ($5)) AND {given}
             ORDER BY m.id DESC LIMIT $3)
            UNION ALL
            (SELECT e.id FROM channel_events e
             WHERE c.event AND e.conversation_id = c.id AND e.id <= c.last AND e.id >= (SELECT id FROM downto)
             ORDER BY e.id DESC LIMIT $3)) l
-         ORDER BY l.id DESC LIMIT $3",
-    )
-    .bind(c.account_id)
-    .bind(before)
-    .bind(limit + 1)
-    .bind(c.channels)
-    .bind(rooms::blocked(&st.db, c.account_id).await?)
-    .fetch_all(&st.db)
-    .await?;
+         ORDER BY l.id DESC LIMIT $3"
+    );
+    let mut found: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.account_id)
+        .bind(before)
+        .bind(limit + 1)
+        .bind(c.channels)
+        .bind(rooms::blocked(&st.db, c.account_id).await?)
+        .bind(c.assistants)
+        .fetch_all(&st.db)
+        .await?;
     let more = found.len() as i64 > limit;
     found.truncate(limit as usize);
     Ok(NewMessages {
@@ -817,10 +834,11 @@ pub async fn agent_messages(
     // Only sessions API-014 lists: mine, not the terminal inbox, seen in 7 days.
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'
-           AND (online OR last_online_at > now() - interval '7 days' OR imbo_assistant(tool)))",
+           AND (online OR last_online_at > now() - interval '7 days' OR ($3 AND imbo_assistant(tool))))",
     )
     .bind(agent)
     .bind(c.account_id)
+    .bind(c.assistants)
     .fetch_one(&st.db)
     .await?;
     if !listed {

@@ -803,6 +803,86 @@ def case_leave():
     ok("删号就都没了", s in (200, 204) and left == ["0", "0", "0"] and d2.rpc("ping")[0] == 401, f"{s} {left}")
 
 
+def case_old():
+    """Clients from before assistants aren't given what the person and one of
+    theirs said to each other; what it and a session did, they are. With
+    OLD_IMBO, an imbo 2.2.0, its own words are checked too."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    pc = Computer("alice", api=3)
+    one = str(uuid.uuid4())
+    pc.sessions = {one: "登录页"}
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    d, id = dot(app)
+    found = wait(lambda: d.tool("list_sessions")["sessions"])
+    me, dots = P.ids()["alice"], mine(app, id)["short_id"]
+
+    def session(to, text, **more):
+        return req("POST", "/v1/messages", pc.token, {"to": to, "body": text, "client_msg_id": str(uuid.uuid4()), **more}, f"claude-code:{one}", 3)[1]
+    asked = write(app, id, "我问它的甲句")[1]["message"]["id"]
+    d.tool("inbox")
+    answered = int(d.tool("send_message", text="它回我的甲句")["message_id"])
+    q = int(d.tool("ask_session", session=found[0]["session"], text="它问会话的甲句")["message_id"])
+    session(f"{me}/{dots}", "会话答它的甲句", quote=q)
+    session(str(me), "会话回我的甲句")
+    write(app, id, "我又问的甲句")
+    d.tool("send_message", text="它又回的甲句")
+    between = ["我问它的甲句", "它回我的甲句", "我又问的甲句", "它又回的甲句"]
+    left = ["它问会话的甲句", "会话答它的甲句", "会话回我的甲句"]
+    every = between[:2] + left + between[2:]
+    said = lambda messages: [m["body"] for m in messages]
+
+    def pages(way, api, limit):
+        """All of them page by page, the way a client keeps up or fetches what was before."""
+        at, got = 0 if way == "after" else 1 << 60, []
+        for _ in range(20):
+            b = req("GET", f"/v1/messages?{way}={at}&limit={limit}", app, api=api)[1]
+            got = got + b["messages"] if way == "after" else b["messages"] + got
+            at = b["next"]
+            if not b["more"]:
+                return said(got)
+    r = {(way, api, limit): pages(way, api, limit) for way in ("after", "before") for api in (None, 2, 3, 4) for limit in (1, 100)}
+    ok("接着同步和往回取：老客户端只拿到它和会话的、会话和我的，一条一条取也不停在半路；新的都有", all(v == (every if k[1] == 4 else left) for k, v in r.items()),
+       str({k: v for k, v in r.items() if v != (every if k[1] == 4 else left)}))
+    own = sql(f"SELECT conversation_id FROM messages WHERE id = {asked}").strip()
+
+    def seek(api, most=50):
+        q = urllib.parse.quote("甲句")
+        everywhere = req("GET", f"/v1/search?q={q}&limit={most}", app, api=api)[1]["messages"]
+        here = req("GET", f"/v1/conversations/{own}/search?q={q}", app, api=api)[1]
+        return sorted(said(everywhere["messages"])), everywhere["has_more"], sorted(said(here["messages"]))
+    wait(lambda: len(seek(4)[0]) == len(every))
+    r = {api: seek(api) for api in (None, 2, 3, 4)}
+    ok("查找：老客户端两种都查不到我和它说的，新的查得到", r == {api: (sorted(l), False, sorted(l)) for api, l in ((None, left), (2, left), (3, left), (4, every))}, str(r))
+    r = [seek(3, n)[:2] for n in (1, 2, 3)]
+    ok("一次只要几条，也不拿查不到的凑数", [(len(l), more) for l, more in r] == [(1, True), (2, True), (3, False)] and all(set(l) <= set(left) for l, _ in r), str(r))
+    r = {api: said(req("GET", f"/v1/conversations/{own}/messages", app, api=api)[1]["messages"]) for api in (None, 3, 4)}
+    ok("拿着编号打开那个对话也一样", r == {None: left, 3: left, 4: every}, str(r))
+    r = {api: [req("GET", f"/v1/agents/{id}/messages", app, api=api)[0], req("POST", f"/v1/agents/{id}/read", app, {"up_to": 1}, api=api)[0],
+               req("POST", f"/v1/agents/{id}/messages", app, {"body": "老客户端写的", "client_msg_id": str(uuid.uuid4())}, api=api)[0]] for api in (None, 2, 3)}
+    ok("老客户端打不开和它的对话，也写不进去", all(v == [404, 404, 404] for v in r.values()), str(r))
+    rows = lambda api: [(i["message"]["body"], i["state"]) for i in req("GET", "/v1/inbox?all=true", pc.token, api=api)[1]["items"]]
+    r = {api: rows(api) for api in (None, 2, 3, 4)}
+    ok("收件箱：老命令行里只有会话那两句", all([t for t, _ in r[api]] == ["它问会话的甲句", "会话回我的甲句"] for api in (None, 2, 3)) and [t for t, _ in r[4]] == every, str(r))
+    old = os.environ.get("OLD_IMBO")
+    if old:
+        env = {**os.environ, "IMBO_HOME": f"{P.L}/alice"}
+        os.kill(int(re.search(r"pid (\d+)", P.imbo("alice", "status")[1]).group(1)), 15)
+        with open(f"{P.L}/old.log", "w") as log:
+            subprocess.Popen([old, "daemon"], stdout=log, stderr=log, env=env)
+        wait(lambda: "welcome" in open(f"{P.L}/old.log").read(), 15)
+        run = lambda *args: subprocess.run([old, *args], capture_output=True, text=True, env=env).stdout
+        # What it has shown once isn't new any more.
+        r = [run("--version").strip(), run("inbox", "--all"), run("inbox"), run("inbox", "--all")]
+        ok("2.2.0 的命令行和后台：收件箱两种看法里都没有我和它的话", r[0] == "imbo 2.2.0" and all("会话回我的甲句" in x for x in (r[1], r[3]))
+           and "它问会话的甲句" in r[2] and not any(t in x for t in between for x in r), str(r))
+    pull = lambda api, hold: said(req("POST", f"/v1/inbox/pull?hold={str(hold).lower()}", pc.token, {}, api=api)[1]["messages"])
+    r = [pull(3, True), pull(3, False), pull(3, False), pull(4, True), pull(4, False)]
+    waiting = [] if old else ["会话回我的甲句"]
+    ok("老命令行取走的里面没有它回我的，那两句留着没读，新命令行再取", r == [waiting, waiting, [], ["它回我的甲句", "它又回的甲句"], ["它回我的甲句", "它又回的甲句"]], str(r))
+    ok("它自己照样取得到我说的", [m["text"] for m in d.tool("inbox")["messages"] if m["from"] != "session"] == ["我又问的甲句"], "")
+
+
 def serve(program):
     """Another server on the same data: this one, or the one released before."""
     pid = int(open(f"{P.L}/server.pid").read())

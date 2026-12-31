@@ -14,6 +14,7 @@ use imbo_proto::ErrorCode;
 use imbo_proto::api::{FoundFile, FoundIn, SearchPage, SearchResponse};
 use serde::Deserialize;
 
+use crate::assistants;
 use crate::auth::Caller;
 use crate::error::{ApiResult, err, rate_limited};
 use crate::find::{self, EVENT, Look, Snapshot, Sort};
@@ -248,10 +249,13 @@ impl<'a> Search<'a> {
         found: &[imbo_find::Found],
     ) -> ApiResult<HashMap<(i64, u32), String>> {
         let ids: Vec<i64> = found.iter().map(|f| f.entry.id).collect();
-        let seen = "FROM messages m JOIN conversations c ON c.id = m.conversation_id
+        let given = assistants::given("$2", "$4");
+        let seen = format!(
+            "FROM messages m JOIN conversations c ON c.id = m.conversation_id
              WHERE m.id = ANY ($1) AND imbo_reads(c, $2) AND NOT ($3 AND m.event IS NOT NULL)
                AND (c.kind = 'direct' OR m.from_account NOT IN
-                    (SELECT blocked_id FROM blocks WHERE account_id = $2))";
+                    (SELECT blocked_id FROM blocks WHERE account_id = $2)) AND {given}"
+        );
         let sql = if files {
             format!(
                 "SELECT f.message_id, f.name FROM files f
@@ -264,6 +268,7 @@ impl<'a> Search<'a> {
             .bind(&ids)
             .bind(self.c.account_id)
             .bind(self.c.channels)
+            .bind(self.c.assistants)
             .fetch_all(&self.st.db)
             .await?;
         if !files {

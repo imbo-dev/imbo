@@ -22,7 +22,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use super::Body;
-use crate::assistants::wake;
+use crate::assistants::{self, wake};
 use crate::auth::{Caller, revoked};
 use crate::billing;
 use crate::delivery;
@@ -1528,16 +1528,17 @@ async fn check_reply(
 
 /// One of my sessions as API-014 lists it: not the terminal inbox, seen in
 /// the last 7 days.
-async fn my_session(st: &St, me: i32, raw: &str) -> ApiResult<AgentRow> {
+async fn my_session(st: &St, c: &Caller, raw: &str) -> ApiResult<AgentRow> {
     let not_found = || err(ErrorCode::NotFound, "No such session.");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
     sqlx::query_as(
         "SELECT id, short_id, coalesce(custom_title, title) AS title, tool, online FROM agents
          WHERE id = $1 AND account_id = $2 AND tool <> 'terminal'
-           AND (online OR last_online_at > now() - interval '7 days' OR imbo_assistant(tool))",
+           AND (online OR last_online_at > now() - interval '7 days' OR ($3 AND imbo_assistant(tool)))",
     )
     .bind(id)
-    .bind(me)
+    .bind(c.account_id)
+    .bind(c.assistants)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(not_found)
@@ -1596,7 +1597,7 @@ pub async fn send_to_agent(
         quote: check_quote(req.quote, req.quote_text)?,
         ..draft(req.body, req.client_msg_id, req.files)?
     };
-    let agent = my_session(&st, c.account_id, &raw).await?;
+    let agent = my_session(&st, &c, &raw).await?;
     let agent_id = agent.id;
     let message_id = match existing_result(&st, &c, &draft.client_msg_id).await? {
         Some(done) => done.message_id,
@@ -1645,7 +1646,7 @@ pub async fn send_to_mine(
     raw: &str,
     draft: &Draft,
 ) -> ApiResult<SendResponse> {
-    let agent = my_session(st, c.account_id, raw).await?;
+    let agent = my_session(st, c, raw).await?;
     to_mine(st, c, agent, draft).await
 }
 
@@ -1666,7 +1667,7 @@ pub async fn send_from_assistant(
             name: c.name.clone(),
         },
         agent: match session {
-            Some(id) => my_session(st, c.account_id, &id.to_string()).await?,
+            Some(id) => my_session(st, c, &id.to_string()).await?,
             None => terminal_of(&st.db, c.account_id).await?,
         },
     };
@@ -1684,7 +1685,7 @@ pub async fn send_first(st: &St, c: &Caller, agent: Uuid, draft: &Draft) -> ApiR
             id: c.account_id,
             name: c.name.clone(),
         },
-        agent: my_session(st, c.account_id, &agent.to_string()).await?,
+        agent: my_session(st, c, &agent.to_string()).await?,
     };
     Ok(store(st, c, &target, draft).await?.message_id)
 }
@@ -1705,7 +1706,7 @@ pub async fn mark_read(
     let Some(up_to) = req.up_to else {
         return Err(err(ErrorCode::InvalidRequest, "up_to is required."));
     };
-    let agent = my_session(&st, c.account_id, &raw).await?;
+    let agent = my_session(&st, &c, &raw).await?;
     let marked = sqlx::query(
         "UPDATE deliveries d SET state = 'delivered', delivered_at = now(), via = 'web'
          FROM messages m, agents t
@@ -1746,7 +1747,8 @@ pub async fn list_inbox(
     Query(q): Query<InboxQuery>,
 ) -> ApiResult<Json<InboxResponse>> {
     let agent = q.agent.or_else(|| c.actor.as_ref().map(|a| a.id));
-    let rows: Vec<InboxRow> = sqlx::query_as(
+    let given = assistants::given("$1", "$5");
+    let sql = format!(
         "SELECT d.message_id, d.agent_id, a.short_id, coalesce(a.custom_title, a.title) AS title, a.tool, a.avatar, d.state FROM deliveries d
          JOIN agents a ON a.id = d.agent_id
          JOIN messages m ON m.id = d.message_id JOIN conversations cv ON cv.id = m.conversation_id
@@ -1754,16 +1756,17 @@ pub async fn list_inbox(
            AND (d.state IN ('pending', 'pushed') OR ($3 AND d.state = 'delivered'))
            AND ($4 OR cv.kind IN ('direct', 'group'))
            AND (NOT cv.limited OR imbo_reads(cv, $1))
-           AND ($5 OR NOT imbo_assistant(a.tool))
-         ORDER BY d.message_id DESC LIMIT 100",
-    )
-    .bind(c.account_id)
-    .bind(agent)
-    .bind(q.all.unwrap_or(false))
-    .bind(c.channels)
-    .bind(c.assistants)
-    .fetch_all(&st.db)
-    .await?;
+           AND ($5 OR NOT imbo_assistant(a.tool)) AND {given}
+         ORDER BY d.message_id DESC LIMIT 100"
+    );
+    let rows: Vec<InboxRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.account_id)
+        .bind(agent)
+        .bind(q.all.unwrap_or(false))
+        .bind(c.channels)
+        .bind(c.assistants)
+        .fetch_all(&st.db)
+        .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();
     let views = views::messages(&st, &ids, c.account_id, c.client()).await?;
     let got = views::receivers(&st.db, &ids, c.account_id).await?;
@@ -1832,19 +1835,22 @@ pub async fn received(
 
 /// What [`take`] would take now.
 async fn untaken(st: &St, c: &Caller) -> ApiResult<Vec<i64>> {
-    let ids = sqlx::query_scalar(
+    let given = assistants::given("$2", "$4");
+    let sql = format!(
         "SELECT d.message_id
          FROM deliveries d JOIN agents a ON a.id = d.agent_id
            JOIN messages m ON m.id = d.message_id JOIN conversations cv ON cv.id = m.conversation_id
          WHERE d.state IN ('pending', 'pushed') AND ($3 OR cv.kind IN ('direct', 'group'))
-           AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal'))
-         ORDER BY d.message_id",
-    )
-    .bind(c.actor.as_ref().map(|a| a.id))
-    .bind(c.account_id)
-    .bind(c.channels)
-    .fetch_all(&st.db)
-    .await?;
+           AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal' AND {given}))
+         ORDER BY d.message_id"
+    );
+    let ids = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(c.actor.as_ref().map(|a| a.id))
+        .bind(c.account_id)
+        .bind(c.channels)
+        .bind(c.assistants)
+        .fetch_all(&st.db)
+        .await?;
     Ok(ids)
 }
 
@@ -1860,22 +1866,25 @@ pub async fn take(
     } else {
         "pull"
     };
-    let taken: Vec<(i64, i64)> = sqlx::query_as(
+    let given = assistants::given("$2", "$6");
+    let sql = format!(
         "UPDATE deliveries d SET state = 'delivered', delivered_at = now(), via = $3
          FROM agents a, messages m, conversations cv
          WHERE a.id = d.agent_id AND d.state IN ('pending', 'pushed')
            AND m.id = d.message_id AND cv.id = m.conversation_id AND ($4 OR cv.kind IN ('direct', 'group'))
-           AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal'))
+           AND (a.id = $1 OR ($1 IS NULL AND a.account_id = $2 AND a.tool = 'terminal' AND {given}))
            AND ($5::bigint[] IS NULL OR d.message_id = ANY($5))
-         RETURNING d.message_id, (extract(epoch FROM now() - m.created_at) * 1000)::bigint",
-    )
-    .bind(c.actor.as_ref().map(|a| a.id))
-    .bind(c.account_id)
-    .bind(via)
-    .bind(c.channels)
-    .bind(only)
-    .fetch_all(&st.db)
-    .await?;
+         RETURNING d.message_id, (extract(epoch FROM now() - m.created_at) * 1000)::bigint"
+    );
+    let taken: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.actor.as_ref().map(|a| a.id))
+        .bind(c.account_id)
+        .bind(via)
+        .bind(c.channels)
+        .bind(only)
+        .bind(c.assistants)
+        .fetch_all(&st.db)
+        .await?;
     // A session taking its own messages; the person's terminal inbox isn't one.
     if let Some(a) = &c.actor {
         for (message_id, latency_ms) in &taken {

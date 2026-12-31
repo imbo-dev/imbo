@@ -35,6 +35,18 @@ pub use wake::spawn_worker;
 const MAX_ASSISTANTS: i64 = 20;
 const MAX_HOOK_CHARS: usize = 2000;
 
+/// SQL on `messages m`, that a client is given it. One from before assistants
+/// (`knows` false) has nowhere to show what the account `me` and one of
+/// theirs said to each other, and isn't. What an assistant and a session said
+/// is in the session's own chat, for all of them.
+pub fn given(me: &str, knows: &str) -> String {
+    format!(
+        "({knows} OR (coalesce(m.from_agent_id, m.to_agent_id) = ANY (ARRAY(SELECT id FROM assistants WHERE account_id = {me}))
+           AND (m.from_agent_id IS NULL OR m.to_agent_id =
+                (SELECT id FROM agents WHERE account_id = {me} AND tool = 'terminal'))) IS NOT TRUE)"
+    )
+}
+
 /// What tells the kinds apart.
 pub struct Kind {
     /// The last part of its address.
