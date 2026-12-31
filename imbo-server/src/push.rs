@@ -321,7 +321,8 @@ async fn badge(st: &St, me: i32, assistants: bool) -> Result<i64, sqlx::Error> {
                     WHERE a.account_id = $1 AND a.tool <> 'terminal'
                       AND (a.online OR a.last_online_at > now() - interval '7 days'
                            OR ($4 AND EXISTS (SELECT 1 FROM assistants x WHERE x.id = a.id
-                                 AND (x.gone IS DISTINCT FROM 'person' OR x.gone_at > now() - interval '7 days')))))
+                                 AND (x.gone IS DISTINCT FROM 'person' OR x.gone_at > now() - interval '7 days'
+                                      OR x.asked_at > x.gone_at)))))
                  + (SELECT count(*) FROM jobs j JOIN programs p ON p.id = j.program_id
                     WHERE p.account_id = $1 AND j.state = 'waiting' AND NOT {with_session})
                  + (SELECT count(*) FROM requests r WHERE r.status = 'pending'

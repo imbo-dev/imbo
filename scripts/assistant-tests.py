@@ -77,7 +77,7 @@ class Cloud(http.server.ThreadingHTTPServer):
     """Where an assistant lives: keeps what it is told, answers challenges."""
 
     def __init__(self, kind):
-        self.kind, self.told, self.code, self.challenges = kind, [], 200, True
+        self.kind, self.told, self.code, self.challenges, self.slow = kind, [], 200, True, 0
         self.access = self.refresh = self.client = None
         self.back = "http://127.0.0.1/back"
         self.secret = os.urandom(32)
@@ -92,8 +92,10 @@ class Cloud(http.server.ThreadingHTTPServer):
                     out = json.dumps({"challenge": v["challenge"] if outer.challenges else "no"}).encode()
                     self.send_response(200)
                 else:
+                    code, slow = outer.code, outer.slow
                     outer.told.append((v, {k.lower(): x for k, x in self.headers.items()}, body))
-                    self.send_response(outer.code)
+                    time.sleep(slow)
+                    self.send_response(code)
                 self.send_header("content-length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
@@ -335,6 +337,54 @@ def case_hosts():
     ok("webhook 只认它家的网址", all(x["reason"] == "url" for x in r), str(r[0]))
 
 
+def case_anon():
+    """Whoever isn't signed in can't fill the disk or the log, and a token
+    that was taken back stays so."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, id = dot(app)
+    log = lambda: os.path.getsize(f"{P.L}/server.log")
+    n = log()
+    s, b, _ = d.token(grant_type="x" * 1_000_000)
+    s2 = raw("POST", "/mcp/dot/register", json.dumps({"redirect_uris": ["ftp://" + "y" * 1_000_000]}), {"content-type": "application/json"})[0]
+    ok("请求里塞一百万个字，日志只多一点点", s == s2 == 400 and log() - n < 4000, f"{s} {s2} {log() - n} 字节")
+    s, b = d.ask(state="z" * 3000)
+    ok("附言太长的不收", s == 400, f"{s}")
+    got = [d.ask()[0] for _ in range(125)]
+    ok("一个地址一小时最多来要 120 次授权", got[0] in (302, 303, 307) and got[-1] == 429 and 110 < got.index(429) <= 120, f"第 {got.index(429) if 429 in got else None} 次")
+    for n, (ago, allowed) in enumerate((("4 days", "NULL"), ("2 days", "NULL"), ("400 days", "now() - interval '30 days'"), ("400 days", "now() - interval '380 days'"))):
+        sql(f"INSERT INTO oauth_clients (id, tool, name, redirect_uris, created_at, allowed_at) VALUES ('old{n}', 'dots', 'old', '{{}}', now() - interval '{ago}', {allowed})")
+    sql("UPDATE oauth_grants SET created_at = now() - interval '31 minutes'")
+    before = sql("SELECT count(*) FROM oauth_grants")
+    subprocess.run(["sh", P.ENV, "server"], check=True, capture_output=True)
+    ok("半小时没人答的授权请求清掉；没人允许过的登记 3 天后清，允许过的留一年",
+       int(before) > 100 and wait(lambda: sql("SELECT count(*) FROM oauth_grants") == "0") and sql("SELECT count(*) FROM oauth_clients WHERE name = 'old'") == "2", f"{before} 条")
+    left = []
+    for _ in range(12):
+        d.sign_in(app)
+        stop = threading.Event()
+
+        def renew():
+            while not stop.is_set():
+                d.token(grant_type="refresh_token", refresh_token=d.refresh)
+                time.sleep(0.005)  # 6000 an hour is all one address gets
+        crowd = [threading.Thread(target=renew) for _ in range(6)]
+        [t.start() for t in crowd]
+        time.sleep(0.05)
+        req("POST", f"/v1/assistants/{id}/disconnect", app, {}, api=4)
+        stop.set()
+        [t.join() for t in crowd]
+        left.append(sql("SELECT count(*) FROM oauth_tokens"))
+    ok("一边断开一边有人拼命续，一个令牌都活不下来", set(left) == {"0"}, " ".join(left))
+    codes = []
+    for _ in range(2):
+        s, to = d.ask()
+        b = req("POST", f"/v1/assistants/grants/{to.rsplit('/', 1)[1]}/allow", app, {}, api=4)[1]
+        codes.append((urllib.parse.parse_qs(urllib.parse.urlparse(b["redirect"]).query)["code"][0], d.verifier))
+    got = [d.token(grant_type="authorization_code", code=c, redirect_uri=d.back, code_verifier=v)[0] for c, v in codes]
+    ok("连着允许两次，只有后一次换得到令牌", got == [400, 200], str(got))
+
+
 def case_talk():
     """Told once, comes, answers."""
     up()
@@ -435,6 +485,16 @@ def case_retry():
     sql("UPDATE messages SET created_at = now() - interval '25 hours'")
     v = wait(lambda: (lambda v: v if v.get("gone") else None)(mine(app, id)["assistant"]), 8)
     ok("一整天叫了好几次都不来读，算断开", v and v["gone"] == "silent", json.dumps(v))
+    d.tool("inbox")
+    d.listen()
+    many = [write(app, id, f"第 {i} 句")[1]["message"]["id"] for i in range(25)]
+    wait(lambda: state(app, id, many[-1]) == "pushed")
+    n, box = len(d.told), d.tool("inbox")
+    due = sql("SELECT round(extract(epoch FROM wake_next - now())) FROM assistants")
+    sql("UPDATE assistants SET wake_next = now()")
+    ok("一次只取走 20 句，剩下的 5 句过 3 分钟再告诉它", box["more"] == 5 and len(box["messages"]) == 20 and 170 < int(due or 0) <= 180
+       and wait(lambda: len(d.told) > n, 8) and d.told[-1][0]["data"]["waiting"] == 5, f"{box['more']} {due}")
+    d.tool("inbox")
 
 
 def case_sessions():
@@ -529,6 +589,15 @@ def case_unseen():
     ok("没有换模型、结束这回事", s == 404 and s2 == 404, f"{s} {s2}")
     s, b, _ = req("PUT", f"/v1/agents/{id}/title", app, {"title": "小点"}, api=4)
     ok("能改名", s == 200 and b["agent"]["title"] == "小点" and b["agent"]["assistant"]["ready"], f"{s}")
+    d.code = 503
+    write(app, id, "没被取走")
+    pic = lambda v: (lambda r: (r[0], (r[1].get("agent") or {}).get("avatar")))(req("PUT", f"/v1/agents/{id}/avatar", app, {"avatar": v}, api=4))
+    first = mine(app, id).get("avatar")
+    got = [pic("a005"), pic(""), pic("a999")]
+    ok("没换过头像就不带，三端画它自己的标志；换了能换回来", first is None and got == [(200, "a005"), (200, None), (400, None)], f"{first} {got}")
+    pc = Computer("alice", api=3)
+    seen = {v: json.dumps(req("GET", "/v1/inbox", pc.token, api=v)[1], ensure_ascii=False) for v in (3, 4)}
+    ok("旧命令行的收件箱里没有发给它的话", "没被取走" not in seen[3] and "没被取走" in seen[4], "")
     s, _, _ = raw("GET", f"/v1/agents/{id}/messages", None, {"authorization": f"Bearer {d.access}"})
     s2, _, _ = raw("GET", "/v1/conversations", None, {"authorization": f"Bearer {d.access}"})
     ok("它的令牌只能用在它那个入口", s == 401 and s2 == 401, f"{s} {s2}")
@@ -570,6 +639,21 @@ def case_grok():
     s, b, _ = req("PUT", path, app, {"url": g.url, "key": "k2"}, api=4)
     ok("换一把就接上，留着的补给它", b["agent"]["assistant"]["ready"] and wait(lambda: g.told[-1][1]["authorization"] == "Bearer k2" and g.told[-1][0]["type"] != "test")
        and g.tool("inbox")["messages"][0]["text"] == "换了钥匙", "")
+    g.code, g.slow, n = 401, 2, len(g.told)
+    write(app, id, "慢一拍")
+    wait(lambda: len(g.told) > n)
+    g.code, g.slow = 200, 0
+    s, b, _ = req("PUT", path, app, {"url": g.url, "key": "k3"}, api=4)
+    time.sleep(2.5)
+    ok("旧钥匙的回音来晚了，刚换好的不受影响", s == 200 and mine(app, id)["assistant"]["ready"], f"{s}")
+    r = g.sign_in(app)
+    v = mine(app, id)["assistant"]
+    ok("同一次登记重新授权，粘过的网址还在", r["agent"]["id"] == id and v["ready"] and v["hook"]["url"] == g.url, json.dumps(v))
+    req("POST", f"/v1/assistants/{id}/disconnect", app, {}, api=4)
+    sql("UPDATE assistants SET gone_at = now() - interval '8 days'")
+    g.sign_in(app)
+    s, b, _ = req("PUT", path, app, {"url": g.url, "key": "k4"}, api=4)
+    ok("断开一周以后从它那边连回来，名单里有它，粘上就好", s == 200 and mine(app, id)["assistant"]["ready"] and len(mine(app)) == 1, f"{s}")
 
 
 def case_duet():
@@ -667,6 +751,13 @@ def case_leave():
     d2 = Cloud("dot")
     r = d2.sign_in(app)
     ok("在它那边删了重加，也还是原来那个，旧的登录作废", r["agent"]["id"] == id and d.rpc("ping")[0] == 401 and d2.rpc("ping")[0] == 200, "")
+    n = len(d.told)
+    m = write(app, id, "换了一处")[1]["message"]["id"]
+    time.sleep(1)
+    v = mine(app, id)["assistant"]
+    d2.listen()
+    ok("原来那处不再收到通知；新的那处要再听一次才算连上", not v["ready"] and v["allowed"] and len(d.told) == n and wait(lambda: d2.told) and wait(lambda: state(app, id, m) == "pushed"),
+       f"{len(d.told) - n} {json.dumps(v)}")
     a = begin(app, "dot")
     d3 = Cloud("dot")
     r = d3.sign_in(app)
@@ -679,6 +770,57 @@ def case_leave():
     s, b, _ = req("DELETE", "/v1/account", app, {"confirm": "DELETE"}, api=4)
     left = [sql(f"SELECT count(*) FROM {t}") for t in ("assistants", "oauth_tokens", "assistant_subscriptions")]
     ok("删号就都没了", s in (200, 204) and left == ["0", "0", "0"] and d2.rpc("ping")[0] == 401, f"{s} {left}")
+
+
+def serve(program):
+    """Another server on the same data: this one, or the one released before."""
+    pid = int(open(f"{P.L}/server.pid").read())
+    os.kill(pid, 15)
+    end = time.time() + 20
+    while time.time() < end and subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0:
+        time.sleep(0.2)
+    with open(f"{P.L}/server.log", "a") as log:
+        p = subprocess.Popen([program], cwd=P.L, stdout=log, stderr=log, start_new_session=True, env={
+            **os.environ, "IMBO_DATA_DIR": f"{P.L}/server", "IMBO_LISTEN": f"127.0.0.1:{P.PORT}",
+            "IMBO_MAIL_LOG_ONLY": "1", "IMBO_DEV": "1", "IMBO_SKIP_CODE_WAIT": "1"})
+    open(f"{P.L}/server.pid", "w").write(str(p.pid))
+
+    def healthy():
+        try:
+            return raw("GET", "/v1/health")[0] == 200
+        except OSError:
+            return False
+    assert wait(healthy, 20), program
+
+
+def case_back():
+    """The server released before is put back, and this one again. Runs only
+    with OLD_SERVER, an imbo-server 2.2.0."""
+    old = os.environ.get("OLD_SERVER")
+    if not old:
+        return print("back: OLD_SERVER isn't set, skipped")
+    up()
+    alice, bob = P.app_token("alice@imbo.test"), P.app_token("bob@imbo.test")
+    ids = P.ids()
+    d, id = dot(alice)
+    m = write(alice, id, "退回以前说的")[1]["message"]["id"]
+    wait(lambda: state(alice, id, m) == "pushed")
+    n = len(d.told)
+    serve(old)
+    paths = ["/v1/agents", "/v1/contacts", "/v1/conversations", "/v1/groups", "/v1/me"]
+    got = {p: req("GET", p, alice, api=3) for p in paths}
+    ok("旧服务端开得起来，名单都读得出，里面没有助理", all(s == 200 for s, _, _ in got.values()) and id not in json.dumps([b for _, b, _ in got.values()]),
+       str({p: r[0] for p, r in got.items()}))
+    s, b, _ = req("POST", "/v1/messages", alice, {"to": str(ids["bob"]), "body": "退回以后说的", "client_msg_id": str(uuid.uuid4())}, api=3)
+    seen = req("GET", "/v1/messages?after=0", bob, api=3)[1]
+    ok("人和人照样说话", s == 201 and "退回以后说的" in json.dumps(seen, ensure_ascii=False), f"{s}")
+    s, _, _ = d.rpc("ping")
+    ok("助理的入口没有了，也没人告诉它", s == 404 and len(d.told) == n, f"{s} {len(d.told) - n}")
+    serve(os.environ["S"])
+    a = mine(alice, id)
+    ok("换回新的，助理还连接着，对话还在", a and a["assistant"]["ready"] and [x["body"] for x in chat(alice, id)] == ["退回以前说的"], json.dumps(a)[:300])
+    write(alice, id, "换回来说的")
+    ok("它一次取到两句", [x["text"] for x in d.tool("inbox")["messages"]] == ["退回以前说的", "换回来说的"], "")
 
 
 def main():

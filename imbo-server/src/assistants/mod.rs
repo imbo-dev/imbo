@@ -564,7 +564,7 @@ async fn hears(st: &St, account: i32, id: Uuid) -> Result<(), sqlx::Error> {
     let first: Option<bool> = sqlx::query_scalar(
         "WITH was AS (SELECT id, ready_at FROM assistants WHERE id = $1 FOR UPDATE)
          UPDATE assistants x SET ready_at = coalesce(x.ready_at, now()), asked_at = NULL, gone = NULL, gone_at = NULL,
-                woken_at = NULL, wakes = 0, wake_next = NULL, wake_error = NULL
+                woken_at = NULL, wakes = 0, wake_next = NULL, wake_error = NULL, told_rev = told_rev + 1
          FROM was WHERE x.id = was.id AND x.allowed_at IS NOT NULL RETURNING was.ready_at IS NULL",
     )
     .bind(id)
@@ -579,14 +579,22 @@ async fn hears(st: &St, account: i32, id: Uuid) -> Result<(), sqlx::Error> {
 }
 
 /// It stopped taking what it is told. What it was allowed stays, so that it
-/// only has to be asked to listen again.
-async fn silent(st: &St, account: i32, id: Uuid, why: &str) -> Result<(), sqlx::Error> {
+/// only has to be asked to listen again. `rev` when that was learnt from
+/// telling it: by now it may be told somewhere else.
+async fn silent(
+    st: &St,
+    account: i32,
+    id: Uuid,
+    why: &str,
+    rev: Option<i32>,
+) -> Result<(), sqlx::Error> {
     let r = sqlx::query(
         "UPDATE assistants SET ready_at = NULL, gone = 'silent', gone_at = now(), wake_next = NULL, wake_error = $2
-         WHERE id = $1 AND ready_at IS NOT NULL",
+         WHERE id = $1 AND ready_at IS NOT NULL AND ($3::integer IS NULL OR told_rev = $3)",
     )
     .bind(id)
     .bind(why)
+    .bind(rev)
     .execute(&st.db)
     .await?;
     if r.rows_affected() > 0 {
@@ -607,7 +615,7 @@ pub async fn disconnect(
     let mut tx = st.db.begin().await?;
     sqlx::query(
         "UPDATE assistants SET allowed_at = NULL, ready_at = NULL, asked_at = NULL, gone = 'person', gone_at = now(),
-                hook_url = NULL, hook_key = NULL, wake_next = NULL, wake_error = NULL
+                hook_url = NULL, hook_key = NULL, wake_next = NULL, wake_error = NULL, told_rev = told_rev + 1
          WHERE id = $1 AND allowed_at IS NOT NULL",
     )
     .bind(id)
@@ -620,11 +628,7 @@ pub async fn disconnect(
             .execute(&mut *tx)
             .await?;
     }
-    // Not told any more, so not delivered either.
-    sqlx::query("UPDATE deliveries SET state = 'pending' WHERE agent_id = $1 AND state = 'pushed'")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    oauth::undelivered(&mut tx, id).await?;
     tx.commit().await?;
     info!(event = "assistant_disconnected", account_id = c.account_id, assistant = %id, "assistant");
     answer(&st, &c, id).await

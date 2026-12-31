@@ -29,7 +29,7 @@ pub enum Failed {
 
 /// How long after telling it for the `n`th time it is told again, when it
 /// didn't come, or couldn't be told.
-fn again(n: i32, told: bool) -> Duration {
+pub fn again(n: i32, told: bool) -> Duration {
     let secs = match (n, told) {
         (0, true) => 180,
         (1, true) => 900,
@@ -98,7 +98,7 @@ async fn gone_quiet(st: &St) -> Result<(), sqlx::Error> {
         .fetch_all(&st.db)
         .await?;
     for (id, account) in looked {
-        silent(st, account, id, "quiet").await?;
+        silent(st, account, id, "quiet", None).await?;
     }
     let ran_out: Vec<(Uuid, i32)> = sqlx::query_as(
         "SELECT x.id, x.account_id FROM assistants x
@@ -109,7 +109,7 @@ async fn gone_quiet(st: &St) -> Result<(), sqlx::Error> {
     .fetch_all(&st.db)
     .await?;
     for (id, account) in ran_out {
-        silent(st, account, id, "expired").await?;
+        silent(st, account, id, "expired", None).await?;
     }
     Ok(())
 }
@@ -141,6 +141,7 @@ struct Row {
     hook_url: Option<String>,
     hook_key: Option<String>,
     wakes: i32,
+    told_rev: i32,
     /// The newest message that waits, and how many do.
     newest: Option<i64>,
     waiting: i64,
@@ -156,7 +157,7 @@ async fn tell(st: &St, id: Uuid) -> Result<(), sqlx::Error> {
     let lock = st.push_lock(id);
     let _guard = lock.lock().await;
     let sql = format!(
-        "SELECT x.account_id, a.tool, x.hook_url, x.hook_key, x.wakes, w.newest, w.waiting,
+        "SELECT x.account_id, a.tool, x.hook_url, x.hook_key, x.wakes, x.told_rev, w.newest, w.waiting,
                 coalesce(CASE WHEN x.wake_error IS NOT NULL THEN x.wake_next <= now()
                               ELSE x.woken_at IS NULL OR x.heard_at >= x.woken_at OR x.wake_next <= now()
                                    OR (x.woken_at < now() - interval '3 minutes' AND w.newest_at > x.woken_at) END, false) AS due,
@@ -200,9 +201,7 @@ async fn tell(st: &St, id: Uuid) -> Result<(), sqlx::Error> {
             let body = json!({ "type": "message.received", "data": say }).to_string();
             hook(st, url, key, body).await
         }
-        (Told::Events(_), _, _) => {
-            events(st, id, &format!("evt_{newest}_{}", r.wakes), say).await?
-        }
+        (Told::Events(_), _, _) => events(st, id, &format!("evt_{}", Uuid::new_v4()), say).await?,
         _ => Err(Failed::Url),
     };
     let (error, why) = match &sent {
@@ -213,23 +212,26 @@ async fn tell(st: &St, id: Uuid) -> Result<(), sqlx::Error> {
     };
     info!(event = "assistant_told", account_id = r.account_id, assistant = %id, tool = r.tool, waiting = r.waiting, n = r.wakes + 1, error, why, "assistant");
     if let Some(e @ ("url" | "key")) = error {
-        return silent(st, r.account_id, id, e).await;
+        return silent(st, r.account_id, id, e, Some(r.told_rev)).await;
     }
     if r.deaf && r.wakes >= DEAF_WAKES {
-        return silent(st, r.account_id, id, error.unwrap_or("quiet")).await;
+        let why = error.unwrap_or("quiet");
+        return silent(st, r.account_id, id, why, Some(r.told_rev)).await;
     }
-    sqlx::query(
+    let same = sqlx::query(
         "UPDATE assistants SET wakes = wakes + 1, wake_next = now() + make_interval(secs => $2), wake_error = $3,
                 woken_at = CASE WHEN $3::text IS NULL THEN $4 ELSE woken_at END
-         WHERE id = $1 AND ready_at IS NOT NULL",
+         WHERE id = $1 AND ready_at IS NOT NULL AND told_rev = $5",
     )
     .bind(id)
     .bind(again(r.wakes, error.is_none()).as_secs_f64())
     .bind(error)
     .bind(begun)
+    .bind(r.told_rev)
     .execute(&st.db)
-    .await?;
-    if error.is_none() {
+    .await?
+    .rows_affected();
+    if error.is_none() && same > 0 {
         told(st, id, newest).await?;
     }
     Ok(())

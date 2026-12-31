@@ -1750,12 +1750,14 @@ pub async fn list_inbox(
            AND (d.state IN ('pending', 'pushed') OR ($3 AND d.state = 'delivered'))
            AND ($4 OR cv.kind IN ('direct', 'group'))
            AND (NOT cv.limited OR imbo_reads(cv, $1))
+           AND ($5 OR NOT imbo_assistant(a.tool))
          ORDER BY d.message_id DESC LIMIT 100",
     )
     .bind(c.account_id)
     .bind(agent)
     .bind(q.all.unwrap_or(false))
     .bind(c.channels)
+    .bind(c.assistants)
     .fetch_all(&st.db)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();

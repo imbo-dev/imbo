@@ -443,7 +443,7 @@ pub async fn rename_agent(
 }
 
 /// The picture one of my sessions goes by, one of those that come with the
-/// apps.
+/// apps. An assistant without one goes by its host's mark.
 pub async fn set_avatar(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -452,14 +452,14 @@ pub async fn set_avatar(
 ) -> ApiResult<Json<AgentResponse>> {
     let not_found = || err(ErrorCode::NotFound, "No such session.");
     let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    let picture = views::parse_picture(&req.avatar).ok_or_else(|| {
-        err(
+    let picture = views::parse_picture(&req.avatar);
+    let agents = agents_of(&st, &c, Some(id)).await?;
+    let agent = agents.first().ok_or_else(not_found)?;
+    if picture.is_none() && !(req.avatar.is_empty() && agent.assistant.is_some()) {
+        return Err(err(
             ErrorCode::InvalidRequest,
             "avatar must be one of a001 to a160.",
-        )
-    })?;
-    if agents_of(&st, &c, Some(id)).await?.is_empty() {
-        return Err(not_found());
+        ));
     }
     sqlx::query("UPDATE agents SET avatar = $3 WHERE id = $1 AND account_id = $2")
         .bind(id)

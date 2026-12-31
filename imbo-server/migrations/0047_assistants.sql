@@ -38,6 +38,9 @@ CREATE TABLE assistants (
     wakes             integer NOT NULL DEFAULT 0,
     wake_next         timestamptz,
     wake_error        text,
+    -- Goes up whenever it is told somewhere else from then on, so that a late
+    -- answer from the old place changes nothing.
+    told_rev          integer NOT NULL DEFAULT 0,
     CHECK ((hook_url IS NULL) = (hook_key IS NULL)),
     CHECK ((gone IS NULL) = (gone_at IS NULL))
 );
@@ -50,6 +53,7 @@ CREATE TABLE assistant_sessions (
     agent_id      uuid NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
     PRIMARY KEY (assistant_id, agent_id)
 );
+CREATE INDEX assistant_sessions_agent ON assistant_sessions (agent_id);
 
 -- And the folders whose sessions it may write to, new ones too.
 CREATE TABLE assistant_projects (
@@ -58,6 +62,7 @@ CREATE TABLE assistant_projects (
     project_key   text NOT NULL,
     PRIMARY KEY (assistant_id, device_id, project_key)
 );
+CREATE INDEX assistant_projects_device ON assistant_projects (device_id);
 
 -- Signing in to the MCP endpoint (OAuth 2.1). A client registers itself.
 CREATE TABLE oauth_clients (
@@ -65,7 +70,9 @@ CREATE TABLE oauth_clients (
     tool           text NOT NULL,
     name           text NOT NULL,
     redirect_uris  text[] NOT NULL,
-    created_at     timestamptz NOT NULL DEFAULT now()
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    -- Somebody last let it in. Those nobody ever did go soon.
+    allowed_at     timestamptz
 );
 
 -- One request to be let in. It gets a code when the person allows it.
@@ -81,6 +88,7 @@ CREATE TABLE oauth_grants (
     code_until    timestamptz
 );
 CREATE INDEX oauth_grants_client ON oauth_grants (client_id);
+CREATE INDEX oauth_grants_assistant ON oauth_grants (assistant_id) WHERE assistant_id IS NOT NULL;
 
 -- One row for each time it got or renewed its tokens. A refresh token that
 -- was used stays good for a moment, in case the answer got lost.
@@ -107,6 +115,25 @@ CREATE TABLE assistant_subscriptions (
     created_at    timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (assistant_id, id)
 );
+
+-- As in 0024; an assistant goes by its host's mark until its owner picks a
+-- picture.
+CREATE OR REPLACE FUNCTION imbo_session_avatar() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF imbo_assistant(NEW.tool) OR EXISTS (
+        SELECT 1 FROM agents
+        WHERE account_id = NEW.account_id AND tool = NEW.tool AND session_id = NEW.session_id) THEN
+        RETURN NEW;
+    END IF;
+    SELECT p.n INTO NEW.avatar
+    FROM generate_series(1, 160) AS p (n)
+    LEFT JOIN (SELECT avatar, count(*) AS times, max(last_online_at) AS seen FROM agents
+               WHERE account_id = NEW.account_id AND avatar IS NOT NULL GROUP BY avatar) used ON used.avatar = p.n
+    ORDER BY coalesce(used.times, 0), used.seen NULLS FIRST, random()
+    LIMIT 1;
+    RETURN NEW;
+END $$;
 
 -- As in 0041; no contact ever sees an assistant, whatever they are shared.
 CREATE OR REPLACE FUNCTION imbo_session_visible(owner integer, viewer integer, agent uuid, device uuid) RETURNS boolean

@@ -269,7 +269,8 @@ async fn inbox(st: &St, c: &Caller, kind: &Kind) -> ApiResult<Value> {
     let first = &waiting[..waiting.len().min(AT_ONCE as usize)];
     // Two that look at once don't both get the same.
     let new = messages::take(st, c, None, Some(first)).await?;
-    oauth::came(st, c, kind, id).await?;
+    let seen = waiting.last().copied().unwrap_or(0);
+    oauth::came(st, c, kind, id, seen).await?;
     let earlier: Vec<i64> = sqlx::query_scalar(
         "SELECT m.id FROM conversations own CROSS JOIN LATERAL (
            (SELECT m.id FROM messages m WHERE m.from_agent_id = $1 AND m.conversation_id = own.id AND m.id <> ALL($3)
@@ -572,7 +573,7 @@ async fn unsubscribe(st: &St, c: &Caller, p: &Value) -> Result<Value, Wrong> {
         .execute(&st.db)
         .await?;
     if !wake::listens(st, me(c)).await? {
-        silent(st, c.account_id, me(c), "unsubscribed").await?;
+        silent(st, c.account_id, me(c), "unsubscribed", None).await?;
     }
     Ok(json!({}))
 }
