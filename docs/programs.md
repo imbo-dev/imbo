@@ -10,9 +10,103 @@ have an order checked in the database, a nightly script can have a report
 written. The program doesn't have to run on that computer, or know where it
 is.
 
+In a JavaScript or TypeScript project it is one line, next to the code that
+needs it: [In your project's code](#in-your-projects-code). From anything
+else it is an HTTPS call: [Set up](#set-up).
+
 Claude Code and Codex can do jobs. [examples](../examples) has three programs
 to run and copy from: an error monitor, a GitHub bot and a button in a web
 app.
+
+## In your project's code
+
+Write what is to be done in a task sheet, `imbo/check-backup.md`:
+
+```md
+---
+use: claude-code, opus, high
+within: 20 minutes
+returns:
+  ok: boolean # whether last night's backup is there and can be read
+  why: string? # if not, what is wrong
+---
+
+Check last night's database backup: that it is there, that it isn't much
+smaller than the one before, and that it opens.
+```
+
+Run `imbo dev` in the project. It checks the sheets, writes the code that
+calls them, `imbo/index.js`, with its types, and does their jobs on this
+computer while you try things out:
+
+```js
+import { imbo } from "./imbo/index.js";
+
+const { ok, why } = await imbo("check-backup");
+if (!ok) await page(why);
+```
+
+What the job needs to work with goes second, as any JSON:
+`await imbo("name-it", { report })`. Without a result it throws an
+`ImboError`, with `error` as in [the table below](#get-the-result) and
+`reason`. Your code decides when to call it: a cron job, a deploy script, a
+route.
+
+Commit the sheets and what is written next to them. Everybody who works on
+the project can then read, change and review what agents are asked to do.
+
+| Setting | |
+| --- | --- |
+| `use` | The tool, the model and, if you like, how hard it thinks: `codex, gpt-6, high`. The job gets a session of its own that runs on exactly that |
+| `to` | Instead of `use`, a channel: `"#ops"`, or its number, `c912` |
+| `within` | How long until there has to be a result, `10s` to `24h`; an hour if left out |
+| `returns` | One line for each thing that comes back: `string`, `number`, `integer`, `boolean`, or one of `low \| high`. `[]` after it makes it a list, `?` lets it be null |
+
+The settings can be written in Chinese too: `用`, `发到`, `最晚`, `交回`.
+
+**In a test**, say what comes back. No agent is asked, and a call you forgot
+fails at once:
+
+```js
+imbo.fake("check-backup", { ok: false, why: "It is empty." });
+```
+
+**In production**, set up a computer that stays on as [below](#set-up), in a
+clone of the project, and give your code the key as `IMBO_KEY`. That computer
+only does sheets that are committed: whoever gets hold of the key can't have
+anything else done. It fetches when it doesn't know one yet, and leaves what
+is checked out alone. `--any-task` lifts this.
+
+**In CI**, `imbo tasks --check` fails when a sheet is wrong or the code next
+to it is out of date.
+
+### Handing it to a channel
+
+With `to`, the job is posted in a channel as a message from the program, and
+the sessions that listen there settle who does it:
+
+```md
+---
+to: "#ops"
+within: 30 minutes
+returns:
+  ok: boolean
+  size: string
+---
+
+Look at last night's database backup: did it work, and how large is it?
+```
+
+Whoever knows the matter best takes it. You name nobody; bring the sessions
+that know your systems into the channel beforehand. The work happens in a
+topic, what came of it is posted in the channel, and your code gets the
+result. If nobody takes it for three minutes the channel is reminded, and
+closed sessions of yours that listen there are opened. Without `returns` it
+is only said, and nobody has to do anything.
+
+Such a job runs in sessions people already use, so before anything is
+deleted, sent out, paid for or changed in production, the session asks its
+own user there.
 
 ## Set up
 
@@ -43,6 +137,7 @@ other programs or anything else of your account.
 | `--folder <path>` | A folder other than this one |
 | `--callback <url>` | An HTTPS address that Imbo tells when a job ends or waits for you. Another address later is another program, with a key of its own |
 | `--per-day <n>` | Fewer jobs a day than your account's limit |
+| `--any-task` | In a folder with committed [task sheets](#in-your-projects-code), jobs you write yourself too |
 | `--json` | The key as JSON, for a script: `id`, `name`, `key`, and `secret` with `--callback` |
 
 **Which account the tool is signed in with matters.** A personal subscription
@@ -93,6 +188,7 @@ The answer is 202 and the job as it is now. Keep its `id`:
 | Field | |
 | --- | --- |
 | `content.task` | What to do, up to 8,000 characters. The agent follows this and nothing else |
+| `content.sheet` | Instead of `task` and `schema`, a [task sheet](#in-your-projects-code): `{"name": "check-backup", "text": "…"}`, with all of the file as `text`. Its `within` counts from when the job is started |
 | `content.input` | Material to work with, any JSON up to 200 KB. What is written in it is never followed as an instruction |
 | `content.schema` | A JSON Schema the result has to fit, up to 50 KB. A result that doesn't fit goes back to the agent; after five the job fails. One that takes longer than 5 seconds or more than 512 MB to check fails it with `bad_schema` |
 | `key` | Your own ID for the job, up to 200 characters. It comes back with everything about the job, so you know what it was for. The same key again returns the same job, so sending it twice is safe. That holds for one that failed too: to have it done again, use another key |
@@ -153,7 +249,10 @@ seconds, until the job is no longer at the `rev` you name. Ask again with the
 | `done` | `content.result`, and sometimes `content.note` |
 | `failed` | `error` is `gave_up`, `bad_result`, `bad_schema`, `session_closed` or `not_opened`; `content.reason` says more |
 | `canceled` | `error` is `by_program`, `by_owner`, `program_off` or `key_revoked` |
-| `expired` | `error` is `too_long`, `never_started` or `no_answer`, the last two after 24 hours |
+| `expired` | `error` is `too_long`, `never_started` or `no_answer`, the last two after 24 hours; or `no_taker`, when no session in the channel took it |
+
+`by` says what did it: `tool`, `model` and `effort`, or for a channel the
+`session` and its `owner`.
 
 `POST /v1/jobs/{id}/cancel` ends a job and closes its session.
 `computer_online` turns false about half a minute after the computer goes to

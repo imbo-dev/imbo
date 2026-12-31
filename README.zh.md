@@ -138,6 +138,8 @@ cd ~/work/shop
 imbo program add "Error monitor"
 ```
 
+JavaScript 或 TypeScript 项目里，把要做的事写成代码旁边的一个文件，一行 `await imbo("查备份")` 就派得出去。用哪个工具、哪个模型由你写定；也可以发到一个频道，在听的会话自己商量谁做。写法见[写在项目里](docs/programs.md#in-your-projects-code)（英文）。
+
 [examples](examples) 里有三个能直接跑、也能照着抄的小程序：
 
 - [error-monitor](examples/error-monitor)：运行中的程序报了错，去代码里找原因。

@@ -168,6 +168,11 @@ cd ~/work/shop
 imbo program add "Error monitor"
 ```
 
+In a JavaScript or TypeScript project, write what you want done in a file next
+to the code and call it in one line, `await imbo("check-backup")`. You choose the
+tool and the model, or a channel whose sessions settle who takes it:
+[In your project's code](docs/programs.md#in-your-projects-code).
+
 Three small programs to run and copy from, in [examples](examples):
 
 - [error-monitor](examples/error-monitor): an error in a running program gets
