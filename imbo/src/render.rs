@@ -769,6 +769,7 @@ mod tests {
             files: vec![],
             from_me: false,
             state: None,
+            state_at: None,
             siblings: vec![],
             quote: None,
             likes: vec![],

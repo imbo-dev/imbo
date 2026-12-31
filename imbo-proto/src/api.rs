@@ -553,6 +553,10 @@ pub struct Assistant {
     /// The person turned it away the last time it asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub denied: bool,
+    /// The person let it in and it never signed in with that: they have to
+    /// add it again where it lives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
     /// Why it isn't connected any more: `person` who disconnected it, or
     /// `silent` when it stopped taking what it is told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,6 +942,10 @@ pub struct MessageView {
     /// them (API-031): `pending`, `pushed`, `delivered` or `canceled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Since when it is `pushed` or `delivered`, on what the person sent
+    /// their own session (API-036, API-043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_at: Option<DateTime<Utc>>,
     /// On a group message: the reader's other sessions that got it too, to
     /// talk it over with before replying (ADR-052).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

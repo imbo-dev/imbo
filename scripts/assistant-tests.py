@@ -214,8 +214,8 @@ def chat(app, id):
     return req("GET", f"/v1/agents/{id}/messages", app, api=4)[1]["messages"]
 
 
-def state(app, id, message):
-    return next((m.get("state") for m in chat(app, id) if m["id"] == message), None)
+def state(app, id, message, of="state"):
+    return next((m.get(of) for m in chat(app, id) if m["id"] == message), None)
 
 
 def dot(app):
@@ -277,6 +277,13 @@ def case_signin():
     v = b["agent"]["assistant"]
     code = urllib.parse.parse_qs(urllib.parse.urlparse(b["redirect"]).query)["code"][0]
     ok("允许以后第二步打勾，还没算连上", s == 200 and v["allowed"] and not v["ready"] and not v.get("denied"), json.dumps(v))
+    late = "UPDATE assistants SET allowed_at = now() - interval '%s'"
+    sql(late % "5 minutes")
+    time.sleep(6)
+    ok("5 分钟里没来换令牌，还算允许着", mine(app, a["id"])["assistant"]["allowed"], "")
+    sql(late % "5 minutes 11 seconds")
+    ok("过了就退回第二步，写着没连上", wait(lambda: mine(app, a["id"])["assistant"].get("lost"), 8) and not mine(app, a["id"])["assistant"]["allowed"], json.dumps(mine(app, a["id"])["assistant"]))
+    ok("再点连接还是它，不会多出一个，那句也收了", begin(app, "dot")["id"] == a["id"] and not mine(app, a["id"])["assistant"].get("lost") and len(mine(app)) == 1, "")
     form = {"grant_type": "authorization_code", "code": code, "redirect_uri": d.back}
     s, _, _ = d.token(**form, code_verifier="x" * 43)
     s2, _, _ = d.token(**form, code_verifier=d.verifier)
@@ -297,6 +304,10 @@ def case_signin():
     s2, b2, _ = d.token(grant_type="refresh_token", refresh_token=old)
     d.take(b)
     ok("能续；马上用旧的再续一次也行，两份都好用", s == s2 == 200 and d.rpc("ping")[0] == 200 and d.token(grant_type="refresh_token", refresh_token=b2["refresh_token"])[0] == 200, f"{s} {s2}")
+    sql(late % "1 hour")
+    time.sleep(6)
+    v = mine(app, a["id"])["assistant"]
+    ok("换过令牌的，第三步拖多久都不退回", v["allowed"] and not v["ready"] and not v.get("lost"), json.dumps(v))
     sql("UPDATE oauth_tokens SET renewed_at = now() - interval '5 minutes' WHERE renewed_at IS NOT NULL")
     s, _, _ = d.token(grant_type="refresh_token", refresh_token=old)
     sql("UPDATE oauth_tokens SET access_until = now() - interval '1 second'")
@@ -409,12 +420,15 @@ def case_talk():
     ok("一连上就把留着的告诉它：签了名，不带正文", h["webhook-signature"] == f"v1,{signed}" and h["x-mcp-subscription-id"] == b["result"]["id"]
        and v["data"] == {"message_id": str(early), "waiting": 1} and "早说" not in body.decode(), str(v))
     ok("告诉到了是已送达", wait(lambda: state(app, id, early) == "pushed"), str(state(app, id, early)))
+    reached = state(app, id, early, "state_at")
+    ok("什么时候送到的写着，从告诉到它算，不从我说的时候算", reached > mine(app, id)["assistant"]["ready_at"] > state(app, id, early, "created_at"), str(reached))
     more = [write(app, id, t)[1]["message"]["id"] for t in ("第二句", "第三句")]
     ok("它还没来读，再说的不另叫它，也算送达", wait(lambda: state(app, id, more[1]) == "pushed") and len(d.told) == 1, f"叫了 {len(d.told)} 次")
     box = d.tool("inbox")
     ok("读到三句，按次序，都是我说的", [m["text"] for m in box["messages"]] == ["早说的一句", "第二句", "第三句"]
        and {m["from"] for m in box["messages"]} == {"user"} and box["more"] == 0, json.dumps(box, ensure_ascii=False)[:300])
     ok("读了我这边就看得到", all(state(app, id, m) == "delivered" for m in (early, *more)) and mine(app, id)["assistant"].get("heard_at"), "")
+    ok("什么时候读的也写着", state(app, id, early, "state_at") > reached, str(state(app, id, early, "state_at")))
     ok("再读是空的", d.tool("inbox")["messages"] == [], "")
     r = d.tool("send_message", text="**好的**", reply_to=str(more[0]))
     r2 = d.tool("send_message", text="**好的**", reply_to=str(more[0]))
@@ -450,9 +464,12 @@ def case_retry():
     d, id = dot(app)
     s, b, _ = write(app, id, "在吗")
     m = b["message"]["id"]
-    wait(lambda: d.told)
+    wait(lambda: state(app, id, m) == "pushed")
+    reached = state(app, id, m, "state_at")
     sql("UPDATE assistants SET wake_next = now()")
     ok("告诉了一直不来，过几分钟再告诉一次，编号换新的", wait(lambda: len(d.told) == 2, 8) and d.told[0][0]["eventId"] != d.told[1][0]["eventId"], f"{len(d.told)}")
+    time.sleep(0.5)
+    ok("再告诉一次，送到的时间不往后挪", reached and state(app, id, m, "state_at") == reached, f"{reached} {state(app, id, m, 'state_at')}")
     d.tool("inbox")
     d.code = 503
     n = len(d.told)
@@ -740,7 +757,7 @@ def case_leave():
     s1, s2 = d.rpc("ping")[0], d.token(grant_type="refresh_token", refresh_token=d.refresh)[0]
     write(app, id, "断着说的")
     time.sleep(6)
-    ok("它的令牌马上没用，也不再告诉它", s1 == 401 and s2 == 400 and len(d.told) == n and state(app, id, m) == "pending", f"{s1} {s2} {len(d.told) - n}")
+    ok("它的令牌马上没用，也不再告诉它", s1 == 401 and s2 == 400 and len(d.told) == n and state(app, id, m) == "pending" and not state(app, id, m, "state_at"), f"{s1} {s2} {len(d.told) - n}")
     s, b, _ = req("POST", "/v1/assistants", app, {"id": id}, api=4)
     ok("重新连接还是它", s == 200 and b["agent"]["id"] == id, f"{s}")
     r = d.sign_in(app)
@@ -761,7 +778,7 @@ def case_leave():
     a = begin(app, "dot")
     d3 = Cloud("dot")
     r = d3.sign_in(app)
-    ok("我自己点了连接另一个，才是新的一个", a["id"] != id and r["agent"]["id"] == a["id"] and len(mine(app)) == 2 and d2.rpc("ping")[0] == 200, f"{len(mine(app))} 个")
+    ok("我自己点了连接另一个，才是新的一个，叫 Dot 2，排在后面", a["id"] != id and r["agent"]["id"] == a["id"] and [x["title"] for x in mine(app)] == ["Dot", "Dot 2"] and d2.rpc("ping")[0] == 200, f"{len(mine(app))} 个")
     req("POST", f"/v1/assistants/{a['id']}/disconnect", app, {}, api=4)
     sql(f"UPDATE assistants SET gone_at = now() - interval '8 days' WHERE id = '{a['id']}'")
     ok("断开一周以后不再列出来，对话还打得开", [x["id"] for x in mine(app)] == [id] and req("GET", f"/v1/agents/{a['id']}/messages", app, api=4)[0] == 200, "")

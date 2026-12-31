@@ -19,6 +19,8 @@ CREATE TABLE assistants (
     denied_at         timestamptz,
     allowed_at        timestamptz,
     ready_at          timestamptz,
+    -- They let it in, and it never came to sign in with that.
+    lost_at           timestamptz,
     -- Why it isn't connected any more: `person`, who took back what they
     -- allowed, or `silent` when it stopped taking what it is told.
     gone              text CHECK (gone IN ('person', 'silent')),

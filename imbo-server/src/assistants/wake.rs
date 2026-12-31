@@ -54,6 +54,9 @@ pub fn spawn_worker(st: St) {
                     Ok(ids) => ids.into_iter().for_each(|id| kick(&st, id)),
                     Err(e) => warn!(error = %e, "assistants.due"),
                 }
+                if let Err(e) = oauth::lost(&st).await {
+                    warn!(error = %e, "assistants.lost");
+                }
             }
         });
     }

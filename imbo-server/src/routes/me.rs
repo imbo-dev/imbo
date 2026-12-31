@@ -305,8 +305,8 @@ struct AgentRow {
 /// API-014's rows: my 200 most recent sessions seen in the last 7 days, online ones first, or just `only`. One account
 /// had 4,240, and the App froze drawing them. Each comes with when it last sent or got a message, within 7 days: the
 /// web app and the App put the session talked to last on top.
-/// My assistants come first, to clients that know them: to a session only those it may write to without being asked
-/// (RULE-ASSISTANT-003), and a week after I disconnected one it goes as sessions do.
+/// My assistants come first, the oldest on top, to clients that know them: to a session only those it may write to
+/// without being asked (RULE-ASSISTANT-003), and a week after I disconnected one it goes as sessions do.
 pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiResult<Vec<Agent>> {
     let me = c.account_id;
     let rows: Vec<AgentRow> = sqlx::query_as(
@@ -341,7 +341,8 @@ pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiRes
                                                 ORDER BY dl.message_id DESC LIMIT 1) newest) got ON true
          LEFT JOIN LATERAL (SELECT j.id, p.name AS program FROM jobs j JOIN programs p ON p.id = j.program_id
                             WHERE j.agent_id = ag.id AND j.channel_id IS NULL LIMIT 1) job ON true
-         ORDER BY imbo_assistant(ag.tool) DESC, ag.online DESC, ag.last_online_at DESC NULLS LAST",
+         ORDER BY imbo_assistant(ag.tool) DESC, (SELECT x.created_at FROM assistants x WHERE x.id = ag.id),
+                  ag.online DESC, ag.last_online_at DESC NULLS LAST",
     )
     .bind(me)
     .bind(only)

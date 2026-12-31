@@ -5,6 +5,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
 use imbo_proto::api::{
     AccountRef, AgentRef, ConversationRef, GroupRef, InboxItem, InboxResponse, LikesResponse,
     Mention, MessageResponse, PullResponse, ReadResponse, ReceiptsResponse, ReceivedRequest,
@@ -1542,7 +1543,8 @@ async fn my_session(st: &St, me: i32, raw: &str) -> ApiResult<AgentRow> {
     .ok_or_else(not_found)
 }
 
-/// The delivery state of each message the person sent `agent` (API-036).
+/// The delivery state of each message the person sent `agent`, and since when
+/// (API-036).
 pub async fn with_states(
     db: &PgPool,
     messages: &mut [imbo_proto::api::MessageView],
@@ -1556,16 +1558,18 @@ pub async fn with_states(
     if ids.is_empty() {
         return Ok(());
     }
-    let states: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT message_id, state FROM deliveries WHERE agent_id = $1 AND message_id = ANY($2)",
+    let states: Vec<(i64, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT message_id, state, CASE state WHEN 'pushed' THEN pushed_at WHEN 'delivered' THEN delivered_at END
+         FROM deliveries WHERE agent_id = $1 AND message_id = ANY($2)",
     )
     .bind(agent)
     .bind(&ids)
     .fetch_all(db)
     .await?;
-    for (id, state) in states {
+    for (id, state, at) in states {
         if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
             m.state = Some(state);
+            m.state_at = at;
         }
     }
     Ok(())

@@ -370,7 +370,7 @@ pub async fn allow(
     sqlx::query(
         "WITH same AS (SELECT EXISTS (SELECT 1 FROM oauth_tokens WHERE assistant_id = $1 AND client_id = $2)
                               AND EXISTS (SELECT 1 FROM assistants WHERE id = $1 AND hook_url IS NOT NULL) AS yes)
-         UPDATE assistants SET allowed_at = now(), added_at = coalesce(added_at, now()), denied_at = NULL,
+         UPDATE assistants SET allowed_at = now(), added_at = coalesce(added_at, now()), denied_at = NULL, lost_at = NULL,
                 gone = NULL, gone_at = NULL, told_rev = told_rev + 1,
                 ready_at = CASE WHEN same.yes THEN ready_at END,
                 hook_url = CASE WHEN same.yes THEN hook_url END,
@@ -426,7 +426,7 @@ pub async fn deny(
 ) -> ApiResult<Json<GrantAnswer>> {
     let a = asked(&st, &id).await?;
     if let Some((id, true)) = whose(&st.db, c.account_id, &a).await? {
-        sqlx::query("UPDATE assistants SET denied_at = now() WHERE id = $1")
+        sqlx::query("UPDATE assistants SET denied_at = now(), lost_at = NULL WHERE id = $1")
             .bind(id)
             .execute(&st.db)
             .await?;
@@ -666,6 +666,27 @@ pub(super) async fn came(
         st.events.send(c.account_id, "agents");
     } else {
         hears(st, c.account_id, id).await?;
+    }
+    Ok(())
+}
+
+/// Those let in that never came for their tokens: the code they got is no
+/// good any more, so they have to be let in again.
+pub(super) async fn lost(st: &St) -> Result<(), sqlx::Error> {
+    // A little later, as one that came at the last moment may still be let in.
+    let sql = format!(
+        "UPDATE assistants x SET lost_at = now(), allowed_at = NULL, ready_at = NULL
+         WHERE x.allowed_at < now() - {CODE} - interval '10 seconds' AND x.gone IS NULL
+           AND (x.ready_at IS NULL OR x.ready_at < x.allowed_at)
+           AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.assistant_id = x.id)
+         RETURNING x.id, x.account_id"
+    );
+    let lost: Vec<(Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&st.db)
+        .await?;
+    for (id, account) in lost {
+        info!(event = "assistant_lost", account_id = account, assistant = %id, "assistant");
+        st.events.send(account, "agents");
     }
     Ok(())
 }

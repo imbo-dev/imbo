@@ -162,6 +162,7 @@ struct Row {
     id: Uuid,
     added_at: Option<DateTime<Utc>>,
     denied_at: Option<DateTime<Utc>>,
+    lost_at: Option<DateTime<Utc>>,
     allowed_at: Option<DateTime<Utc>>,
     ready_at: Option<DateTime<Utc>>,
     gone: Option<String>,
@@ -209,6 +210,7 @@ pub async fn views(
                 ready: r.ready_at.is_some(),
                 ready_at: r.ready_at,
                 denied: r.denied_at.is_some(),
+                lost: r.lost_at.is_some(),
                 gone: r.gone,
                 gone_at: r.gone_at,
                 heard_at: r.heard_at,
@@ -258,10 +260,12 @@ pub async fn connect(
             return Err(err(ErrorCode::InvalidRequest, "tool or id is required."));
         }
     };
-    sqlx::query("UPDATE assistants SET asked_at = now(), denied_at = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    sqlx::query(
+        "UPDATE assistants SET asked_at = now(), denied_at = NULL, lost_at = NULL WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&st.db)
+    .await?;
     info!(event = "assistant_asked", account_id = c.account_id, assistant = %id, "assistant");
     answer(&st, &c, id).await
 }
@@ -294,6 +298,20 @@ async fn begun_or_new(tx: &mut PgConnection, account: i32, kind: &Kind) -> ApiRe
             format!("You can have at most {MAX_ASSISTANTS} assistants."),
         ));
     }
+    // They look the same, so a second one goes by a number until it is named.
+    let taken: Vec<String> = sqlx::query_scalar(
+        "SELECT coalesce(a.custom_title, a.title) FROM assistants x JOIN agents a ON a.id = x.id WHERE x.account_id = $1",
+    )
+    .bind(account)
+    .fetch_all(&mut *tx)
+    .await?;
+    let name = (1..)
+        .map(|n| match n {
+            1 => kind.name.to_string(),
+            n => format!("{} {n}", kind.name),
+        })
+        .find(|name| !taken.contains(name))
+        .unwrap_or_default();
     // Random to the end, where the short ID is taken from.
     let id = Uuid::new_v4();
     sqlx::query(
@@ -304,7 +322,7 @@ async fn begun_or_new(tx: &mut PgConnection, account: i32, kind: &Kind) -> ApiRe
     .bind(kind.tool)
     .bind(id.to_string())
     .bind(imbo_proto::text::short_id(&id.to_string()))
-    .bind(kind.name)
+    .bind(name)
     .execute(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO assistants (id, account_id) VALUES ($1, $2)")
