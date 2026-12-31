@@ -129,6 +129,10 @@ Claude Code 要 2.1.248 起，Codex 要 0.149.0 起；要从手机上开 Codex �
 
 用 `-c`、`--no-daemon` 打开的 Codex，要批准时只在终端里问；用 `--enable`、`--disable` 打开、又选了这次不用后台服务的，也一样。想在手机上点头，把设置写进 `~/.codex/config.toml`。
 
+## 和你的个人助理说话
+
+ChatGPT 的 Dot、Grok Bot、Claude 的 Duet，都能在 Imbo 里各有一个对话，手机、电脑、网页都看得到。它们能替你问会话，问哪些由你定。点会话名单最上面的「连接助理」，或者照指南做：[Dot](https://imbo.dev/zh/docs/connect-dot)、[Grok Bot](https://imbo.dev/zh/docs/connect-grok-bot)、[Duet](https://imbo.dev/zh/docs/connect-duet)。和它说的话会到它所在的那一家。目前只能连 imbo.dev，自己架的服务器还用不了。
+
 ## 让你的程序派活
 
 你的程序用 HTTPS 发来一件活，你电脑上的 Claude Code 或 Codex 单开一个会话去做，结果按程序要的格式送回。要往外发东西、删东西、花钱或改线上之前，它先在手机上问你。

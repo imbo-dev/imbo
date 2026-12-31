@@ -156,6 +156,17 @@ So does one opened with `--enable` or `--disable` when you choose to run it
 without the background server. To approve from your phone, put the setting in
 `~/.codex/config.toml` instead.
 
+## Talk to your personal assistants
+
+Dot in ChatGPT, Grok Bot and Claude's Duet can each have a chat in Imbo, on your
+phone, in the desktop app and on the web. They can ask your sessions for you,
+and you choose which ones. Choose Connect an assistant at the top of your
+sessions, or follow the guide for [Dot](https://imbo.dev/docs/connect-dot),
+[Grok Bot](https://imbo.dev/docs/connect-grok-bot) or
+[Duet](https://imbo.dev/docs/connect-duet). What you say to one goes to the
+service it runs on. This only works with imbo.dev for now, not with your own
+server.
+
 ## Hand it work from your programs
 
 A program of yours sends a job over HTTPS, Claude Code or Codex on your computer
