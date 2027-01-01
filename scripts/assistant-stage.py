@@ -15,6 +15,7 @@ Then, from another terminal with the same three variables. KIND is dot, grok or 
     … tell dot                 # step 3, as if the sentence was said there; for grok prints what to paste into Imbo
     … say dot "text"           # it says something by itself
     … ask dot "登录页" "text"   # it writes to a session, which answers two seconds later
+    … as grok 管家              # from now on this is the bot of the account that comes, writes and asks
     … look duet                # it comes for its messages now, and answers them
     … mode dot reply           # what it does when told: reply (at first), read (comes, says nothing), away (doesn't come),
                                #   busy (500), gone (410: disconnected), key (401: disconnected)
@@ -70,6 +71,10 @@ class Played(T.Cloud):
         self.mode, self.key, self.busy = "reply", "whk_" + secrets.token_hex(12), threading.Lock()
         self.back, self.url = f"{at}/back/{kind}", f"{at}/hook/{kind}"
         self.asked = None  # what I said that it asked a session about
+        self.bot = None  # which Bot of the account this is, of Grok's
+
+    def tool(self, name, **args):
+        return super().tool(name, **args, **({"bot": self.bot} if self.bot and name != "list_sessions" else {}))
 
     def hook(self, headers, body):
         """What it answers when it is told: a status and a body."""
@@ -223,6 +228,10 @@ class Stage(http.server.ThreadingHTTPServer):
     def do_ask(self, d, title, text):
         s = next((s for s in d.tool("list_sessions")["sessions"] if s["title"] == title), None)
         return d.ask_about(s, text) if s else f"it sees no session called {title}"
+
+    def do_as(self, d, bot):
+        d.bot = bot
+        return bot
 
     def do_look(self, d):
         d.look()
