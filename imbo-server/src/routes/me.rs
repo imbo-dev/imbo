@@ -257,7 +257,7 @@ async fn with_last(st: &St, me: i32, agents: &mut [Agent]) -> ApiResult<()> {
                 AND (x.id IS NULL OR m.to_agent_id IS NULL OR m.to_agent_id = ANY(x.me))
               ORDER BY m.id DESC LIMIT 1),
              (SELECT m.id FROM messages m WHERE m.to_agent_id = a.id AND m.conversation_id = own.id
-                AND (x.id IS NULL OR m.from_agent_id IS NULL OR m.from_agent_id = ANY(x.me))
+                AND (x.id IS NULL OR m.from_program IS NULL AND (m.from_agent_id IS NULL OR m.from_agent_id = ANY(x.me)))
               ORDER BY m.id DESC LIMIT 1)) AS last
          FROM unnest($2::uuid[]) AS a (id)
          LEFT JOIN (SELECT id, array(SELECT t.id FROM agents t WHERE t.account_id = $1 AND t.tool = 'terminal') AS me

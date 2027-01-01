@@ -93,7 +93,7 @@ class Session(A.Session):
     def again(self):
         A.local(op="register", tool="claude-code", session_id=self.id, pid=self.tool.pid, config_dir=self.config, messaging_socket=None, messaging_token=None)
 
-    def stop(self, why):
+    def stop(self, why=None):
         if why == "compact":
             return self.fails()
         self.state("busy")
@@ -210,7 +210,7 @@ def play():
 
 def does(all, k, dot, what, *args):
     if what == "stop":
-        all[args[0]].stop(args[1])
+        all[args[0]].stop(*args[1:])
     elif what in ("busy", "idle"):
         all[args[0]].state(what)
     elif what == "compact":
