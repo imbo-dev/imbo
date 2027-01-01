@@ -70,8 +70,10 @@ impl Compacts {
         a
     }
 
-    fn goes(&self, key: &Key) -> bool {
-        matches!(self.0.lock().unwrap().get(key), Some(Compact::Goes))
+    /// Whether this one may: one at a time in a session.
+    fn begin(&self, key: &Key) -> bool {
+        let was = self.0.lock().unwrap().insert(key.clone(), Compact::Goes);
+        !matches!(was, Some(Compact::Goes))
     }
 }
 
@@ -208,16 +210,12 @@ pub async fn compact(d: &D, key: Key) -> DoneResponse {
         return DoneResponse::no("by_hand", None);
     }
     let at = a.activity(&key.1).unwrap_or_default();
-    if at.state.is_some() && at.stuck_on.as_deref() != Some("login") || d.compacts.goes(&key) {
+    let idle = at.state.is_none() || at.stuck_on.as_deref() == Some("login");
+    if !idle || !d.compacts.begin(&key) {
         return DoneResponse::no("busy", None);
     }
     let run = {
-        let (d, key) = (d.clone(), key.clone());
-        d.compacts
-            .0
-            .lock()
-            .unwrap()
-            .insert(key.clone(), Compact::Goes);
+        let d = d.clone();
         tokio::spawn(async move {
             let how = match types_it(&d, a, &key) {
                 Some((terminal, words)) if !a.compacts(&key.1) => {
@@ -289,7 +287,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.with(&key, idle()), idle());
-        c.0.lock().unwrap().insert(key.clone(), Compact::Goes);
+        assert!(c.begin(&key));
+        assert!(!c.begin(&key));
         let at = c.with(&key, idle());
         assert_eq!(at.state.as_deref(), Some(BUSY));
         assert_eq!(at.doing.unwrap().about, "compact");
