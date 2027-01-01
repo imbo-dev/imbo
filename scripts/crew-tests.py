@@ -160,7 +160,7 @@ def manage():
     order = lambda: [x["id"] for x in do("GET", f"/v1/groups/{g}/channels", "alice")["channels"] if not x.get("archived")]
     outs = [shell("b1", "channel", *a) for a in (("move", f"c{new}", "--section", "论文"), ("move", f"c{new}", "--after", f"c{made}"), ("move", f"c{new}", "--first"), ("about", f"c{new}", "一句话"), ("rename", f"c{new}", "新名"))]
     ok("moves and renames", all(x[0] == 0 for x in outs) and order() == [main, c, new, made] and (chat("alice", new)["name"], chat("alice", new)["about"], chat("alice", new)["section"]) == ("新名", "一句话", sec), [outs, order()])
-    outs = [shell("b1", "channel", *a) for a in (("listen", f"c{new}", short("b2")), ("archive", f"c{new}"), ("restore", f"c{new}"), ("unlisten", f"c{new}", short("b2")), ("section", "rename", f"#{g}", "论文", "文章"), ("section", "add", f"#{g}", "杂项"), ("section", "delete", f"#{g}", "杂项"))]
+    outs = [shell("b1", "channel", *a) for a in (("listen", f"c{new}", short("b2")), ("listen", f"c{new}", short("b2"), "--on-mention"), ("archive", f"c{new}"), ("restore", f"c{new}"), ("unlisten", f"c{new}", short("b2")), ("section", "rename", f"#{g}", "论文", "文章"), ("section", "add", f"#{g}", "杂项"), ("section", "delete", f"#{g}", "杂项"))]
     ok("listens, archives and keeps sections", all(x[0] == 0 for x in outs) and chat("alice", new)["listening"] == [] and not chat("alice", new).get("archived"), outs)
     s, out = shell("b1", "channel", "list", f"#{g}")
     ok("lists them by section, with who listens", s == 0 and out.index("文章  section") > out.index(f"c{c}  改名") and re.search(rf"c{made}  算力  哪台机器空着.*\n      {short('b1')} [^\n]*when named", out) is not None, out)
@@ -234,7 +234,7 @@ def board():
     outs = [tool("c1", "board", action="add", channel=f"c{c}", new="- 账号：gpt-3 归 c1"), tool("c1", "board", action="edit", channel=f"c{c}", old="归 c1", new=""), tool("c1", "board", action="edit", channel=f"c{c}", old="没有", new="x"),
             tool("c1", "board", action="write", channel=f"c{c}", body="重写", version=3), tool("c1", "board", action="write", channel=f"c{c}", body="重写", version=9)]
     ok("the tool adds, edits and writes, and says what went wrong", "version 8" in outs[0] and "version 9" in outs[1] and "doesn't have that text" in outs[2] and "Someone changed the board" in outs[3] and "version 10" in outs[4] and do("GET", at, "alice")["board"]["body"] == "重写", outs)
-    outs = [shell("b1", "board", "add", f"c{c}", "两", "行"), shell("b1", "board", "edit", f"c{c}", "两 行", "两行"), shell("b1", "board", "write", f"c{c}", "--version", "12", stdin="# 新\n\n一段\n"), shell("b1", "board", "show", f"c{c}"), shell("b1", "board", "show", f"c{c}", "--version", "10"), shell("b1", "board", "history", f"c{c}"), shell("bob", "board", "write", f"c{c}", "--version", "1", "/dev/null", inside=False)]
+    outs = [shell("b1", "board", "add", f"c{c}", "两", "行"), shell("b1", "board", "edit", f"c{c}", "两 行", "两行"), shell("b1", "board", "write", f"c{c}", "--version", "12", stdin="\ufeff# 新\n\n一段\n"), shell("b1", "board", "show", f"c{c}"), shell("b1", "board", "show", f"c{c}", "--version", "10"), shell("b1", "board", "history", f"c{c}"), shell("bob", "board", "write", f"c{c}", "--version", "1", "/dev/null", inside=False)]
     ok("so does the command", [x[0] for x in outs] == [0] * 6 + [1] and outs[3][1].startswith("# 新\n\n一段\n") and outs[4][1].startswith("重写\n") and outs[5][1].count("characters") == 13, outs)
     sql("UPDATE board_versions SET created_at = created_at - interval '2 minutes'")
     for i in range(30):

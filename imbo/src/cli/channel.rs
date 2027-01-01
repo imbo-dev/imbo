@@ -116,6 +116,9 @@ pub async fn run(cmd: ChannelCmd) -> anyhow::Result<()> {
             on_mention,
         } => {
             let gid = group_id(&group).await?;
+            if on_mention {
+                knows_mentions(&channels(gid).await?.channels)?;
+            }
             let mut req = json!({ "name": name });
             if let Some(about) = about {
                 req["about"] = json!(about);
@@ -168,6 +171,11 @@ pub async fn run(cmd: ChannelCmd) -> anyhow::Result<()> {
             on_mention,
         } => {
             let (n, who) = (id(&channel)?, find(&sessions).await?);
+            if on_mention {
+                let path = format!("/v1/conversations/{n}");
+                let r: ChatResponse = api_as("GET", &path, None).await?;
+                knows_mentions(&[r.conversation])?;
+            }
             wake(n, &who, on_mention).await?;
             let when = match on_mention {
                 true => "messages that name or answer them",
@@ -249,6 +257,18 @@ async fn find(who: &[String]) -> anyhow::Result<Vec<Uuid>> {
         actor: actor.as_deref(),
     };
     sessions.find(who).await.map_err(|p| report(&p))
+}
+
+/// Asked before anything is changed: a server from before takes a session in
+/// for every message, and says nothing of the rest.
+fn knows_mentions(channels: &[Chat]) -> anyhow::Result<()> {
+    let before = |c: &Chat| c.kind == "channel" && c.on_mention.is_none();
+    match channels.iter().any(before) {
+        true => stop(
+            "The Imbo server is too old to wake a session only when a message names or answers it. Nothing was changed.",
+        ),
+        false => Ok(()),
+    }
 }
 
 async fn wake(channel: i64, who: &[Uuid], on_mention: bool) -> anyhow::Result<()> {
@@ -390,6 +410,19 @@ async fn list(group: &str, archived: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_from_before_mentions_is_told_by_its_channels() {
+        let chat = |kind: &str, on_mention: Option<Vec<Uuid>>| Chat {
+            kind: kind.into(),
+            on_mention,
+            ..Chat::default()
+        };
+        assert!(knows_mentions(&[chat("channel", None)]).is_err());
+        assert!(knows_mentions(&[chat("channel", Some(vec![]))]).is_ok());
+        // These never have it; the server says why they can't.
+        assert!(knows_mentions(&[chat("topic", None), chat("temp", None)]).is_ok());
+    }
 
     #[test]
     fn a_channel_is_moved_and_the_others_stay() {

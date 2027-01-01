@@ -1,6 +1,5 @@
 //! `imbo board …`: what a channel keeps in common (FLOW-BOARD).
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -109,12 +108,14 @@ pub async fn run(cmd: BoardCmd) -> anyhow::Result<()> {
 }
 
 fn text_of(file: Option<&Path>) -> anyhow::Result<String> {
-    let Some(path) = file.filter(|f| *f != Path::new("-")) else {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        return Ok(s);
+    let s = match file.filter(|f| *f != Path::new("-")) {
+        Some(path) => {
+            std::fs::read_to_string(path).or_else(|e| stop(format!("{}: {e}", path.display())))?
+        }
+        None => std::io::read_to_string(std::io::stdin())?,
     };
-    std::fs::read_to_string(path).or_else(|e| stop(format!("{}: {e}", path.display())))
+    // Windows PowerShell starts what it writes as UTF-8 with one.
+    Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
 }
 
 /// The board on stdout, what goes with it on stderr, so it can go into a
@@ -131,4 +132,18 @@ fn show(channel: &str, b: &Board) {
     println!("{}", strip_control(&b.body, true));
     let note = format!("version {}, {}", b.info.version, written(&b.info));
     eprintln!("  {}", ui::dim(note));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_windows_puts_in_front_is_not_on_the_board() {
+        let f = std::env::temp_dir().join(format!("imbo-board-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&f, "\u{feff}# 服务在哪\n").unwrap();
+        let text = text_of(Some(&f));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(text.unwrap(), "# 服务在哪\n");
+    }
 }

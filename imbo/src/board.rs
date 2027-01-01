@@ -3,7 +3,7 @@
 
 use imbo_proto::api::{Board, BoardInfo, BoardResponse, BoardVersionsResponse};
 use imbo_proto::text::{strip_control, visible};
-use imbo_proto::{MAX_BOARD_CHARS, Problem};
+use imbo_proto::{ErrorCode, MAX_BOARD_CHARS, Problem};
 use rmcp::model::{JsonObject, Tool};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ impl Boards<'_> {
         body: Option<Value>,
     ) -> Got<T> {
         let actor = self.actor.map(str::to_string);
-        let (v, unread) = self.local.call(method, path, body, actor).await?;
+        let (v, unread) = (self.local.call(method, path, body, actor).await).map_err(no_boards)?;
         Ok((serde_json::from_value(v).map_err(|_| bad_reply())?, unread))
     }
 
@@ -65,6 +65,16 @@ impl Boards<'_> {
             .await?;
         Ok(r.versions)
     }
+}
+
+/// A server from before boards has no such endpoint. A channel that isn't
+/// there is not found either, and says which.
+fn no_boards(mut p: Problem) -> Problem {
+    if p.is(ErrorCode::NotFound) && p.detail == "No such endpoint." {
+        p.title = "The server is too old".into();
+        p.detail = "The Imbo server is from before channels had boards.".into();
+    }
+    p
 }
 
 /// "01-02 10:20, alice · Kando 主 Agent"
@@ -171,6 +181,13 @@ fn page(channel: i64, b: &Board) -> String {
 mod tests {
     use super::*;
     use imbo_proto::api::AccountRef;
+
+    #[test]
+    fn only_a_server_without_boards_is_too_old() {
+        let said = |detail: &str| no_boards(Problem::new(ErrorCode::NotFound, detail)).title;
+        assert_eq!(said("No such endpoint."), "The server is too old");
+        assert_eq!(said("No conversation 33."), "Not found");
+    }
 
     #[test]
     fn a_board_is_read_as_what_others_wrote() {
