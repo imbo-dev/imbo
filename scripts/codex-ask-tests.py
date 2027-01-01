@@ -386,6 +386,36 @@ def case_folders():
     x.ended()
 
 
+def case_bypass():
+    """Its owner lets one session do everything (FLOW-BYPASS)."""
+    app = up()
+    t, x = Terminal(), Terminal(THERE)
+    t.says(run(f"touch {L}/work/b1.txt"))
+    c = A.card(app)
+    its = lambda: next(a for a in P.call("GET", "/v1/agents", bearer=app)[1]["agents"] if a.get("session_id") == t.thread)
+    ok("会话上写着没设", c and until(lambda: its().get("bypass") is False, 8), its())
+    s, b, _ = P.call("POST", f"/v1/agents/{c['agent_id']}/bypass", {"on": True}, bearer=app)
+    ok("打开全部允许：等着的命令跑了，终端里的询问收起来", (s, b) == (200, {"done": True}) and t.ended() == "completed" and there("b1.txt") and not t.prompts(), b)
+    ok("卡片也收了，写着同意", how(A.settled(app, c["id"]))[0] is True, A.settled(app, c["id"]))
+    n = len(A.asks(app))
+    for what, step in (("命令", run("touch b2.txt", workdir=os.path.realpath(THERE))), ("改文件夹外面的文件", patch(f"*** Add File: {THERE}/b3.txt", "+1")),
+                       ("别的服务的工具", {"name": "refund", "ns": "mcp__shop", "args": {"order": 7}})):
+        t.says(step)
+        ok(f"之后{what}不再问", t.ended() == "completed" and len(A.asks(app)) == n, len(A.asks(app)))
+    ok("两个文件都在", there("there/b2.txt") and there("there/b3.txt"), "")
+    x.says(run(f"touch {L}/work/b4.txt"))
+    c = A.card(app)
+    ok("另一个会话照问", c and not there("b4.txt"), c)
+    A.answer(app, c["id"], False)
+    x.ended()
+    b = P.call("POST", f"/v1/agents/{its()['id']}/bypass", {"on": False}, bearer=app)[1]
+    t.says(run(f"touch {L}/work/b5.txt"))
+    c = A.card(app)
+    ok("关掉以后又问", b == {"done": True} and c and not there("b5.txt"), c)
+    A.answer(app, c["id"], False)
+    t.ended()
+
+
 def case_helpers():
     """A helper the session started asks for itself."""
     app = up()
