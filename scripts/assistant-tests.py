@@ -471,6 +471,33 @@ def case_talk():
     ok("几份同时来读，每句只给一份", sorted(texts) == [f"并发 {i}" for i in range(6)], str([len(o) for o in out]))
 
 
+def case_same():
+    """It reads a message as the chat is fetched: counted as read, its state says so too."""
+    up()
+    apps = [P.app_token("alice@imbo.test") for _ in range(4)]
+    d, id = dot(apps[0])
+    fetched, bad = [], []
+
+    def fetch(app, last, stop):
+        while not stop.is_set():
+            s, b, _ = req("GET", f"/v1/agents/{id}/messages?after={last - 1}", app, api=4)
+            m = next((m for m in b.get("messages", []) if m["id"] == last), None)
+            fetched.append(s)
+            if m and m["receipts"]["read"] == m["receipts"]["total"] and m["state"] != "delivered":
+                bad.append((last, m["state"]))
+
+    for i in range(20):
+        last, stop = write(apps[0], id, f"第 {i} 句")[1]["message"]["id"], threading.Event()
+        ts = [threading.Thread(target=fetch, args=(app, last, stop)) for app in apps]
+        [t.start() for t in ts]
+        time.sleep(0.05)
+        d.tool("inbox")
+        time.sleep(0.05)
+        stop.set()
+        [t.join() for t in ts]
+    ok("它来读的同时取对话：数着已读的，状态也是已读", set(fetched) == {200} and not bad, f"取了 {len(fetched)} 次，对不上 {len(bad)} 次，落在 {len({x[0] for x in bad})} 句上")
+
+
 def case_retry():
     """Not coming, not reachable, gone."""
     up()

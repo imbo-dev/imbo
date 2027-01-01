@@ -852,8 +852,10 @@ pub async fn agent_messages(
     let (ids, has_more) = page(&st, of, &q).await?;
     let ids: Vec<i64> = ids.into_iter().map(|(id, _)| id).collect();
     let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
-    super::messages::with_states(&st.db, &mut messages, agent).await?;
+    // The states last: read in between, a message counted as read would
+    // say it isn't, and the apps don't ask again for one that is.
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
+    super::messages::with_states(&st.db, &mut messages, agent).await?;
     if c.channels {
         let mut likes = views::likes(&st.db, &ids, c.account_id).await?;
         for m in &mut messages {

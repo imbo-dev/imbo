@@ -1611,8 +1611,8 @@ pub async fn send_to_agent(
     if to != Some(agent_id) {
         return Err(used_before());
     }
-    with_states(&st.db, &mut messages, agent_id).await?;
     views::with_receipts(&st.db, &mut messages, c.account_id).await?;
+    with_states(&st.db, &mut messages, agent_id).await?;
     let message = messages
         .into_iter()
         .next()
