@@ -65,9 +65,18 @@ pub struct Config {
     /// Job results may go to addresses inside a private network, for local
     /// tests; only with IMBO_DEV=1.
     pub callback_private: bool,
+    /// What passes on to Dot what it is told (`deploy/relay`), for a server in
+    /// a region OpenAI takes no requests from.
+    pub relay: Option<Relay>,
     /// Where assistants reach this server: `https://` and the domain, or
     /// for local tests what IMBO_PUBLIC_URL says, only with IMBO_DEV=1.
     pub public_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Relay {
+    pub url: String,
+    pub key: String,
 }
 
 /// Alipay, which sells the time packs (ADR-063).
@@ -443,6 +452,15 @@ fn download_url(set: Option<String>) -> anyhow::Result<Option<String>> {
     Ok(set)
 }
 
+/// Both IMBO_RELAY_URL and IMBO_RELAY_KEY, or none.
+fn relay_from_env() -> anyhow::Result<Option<Relay>> {
+    match (var("IMBO_RELAY_URL"), var("IMBO_RELAY_KEY")) {
+        (Some(url), Some(key)) => Ok(Some(Relay { url, key })),
+        (None, None) => Ok(None),
+        _ => bail!("IMBO_RELAY_URL and IMBO_RELAY_KEY go together"),
+    }
+}
+
 /// Both IMBO_REVIEW_EMAIL and IMBO_REVIEW_CODE, or no review sign-in.
 fn review_from_env() -> anyhow::Result<Option<Review>> {
     let (Some(email), Some(code)) = (var("IMBO_REVIEW_EMAIL"), var("IMBO_REVIEW_CODE")) else {
@@ -581,6 +599,7 @@ impl Config {
             },
             trust_terminal,
             callback_private: dev && flag("IMBO_CALLBACK_PRIVATE"),
+            relay: relay_from_env()?,
         })
     }
 
