@@ -20,7 +20,7 @@ It stays there, as the sessions' tools. Then, from another terminal with the sam
     … crew-stage.py board session "15 分钟" "20 分钟"   # a session does
     … crew-stage.py channel create "Release team" 排查   # `imbo channel …` as the session 登录页
     … crew-stage.py chatter 9                      # the Dot and a session write each other that many more
-    … crew-stage.py dot "都发出去了"                 # the Dot writes to alice
+    … crew-stage.py dot "都发出去了" 31              # the Dot writes to alice, or answers message 31 to her
     … crew-stage.py see                            # what the server says of the sessions and of the channel
 """
 
@@ -135,10 +135,12 @@ class Dot:
     def hear(self, text):
         self.M.write(app("alice"), self.id, text)
 
-    def say(self, text):
-        self.cloud.tool("send_message", text=text)
+    def say(self, text, re=None):
+        self.cloud.tool("inbox")
+        self.cloud.tool("send_message", text=text, **({"reply_to": re} if re else {}))
 
     def ask(self, text):
+        self.cloud.tool("inbox")
         self.cloud.tool("ask_session", session=self.short, text=text)
 
     def answer(self, text):
@@ -230,7 +232,7 @@ def does(all, k, dot, what, *args):
         for n in range(int(args[0])):
             dot.ask(f"第 {n // 2 + 1} 批发完了吗？") if n % 2 == 0 else dot.answer(f"第 {n // 2 + 1} 批发完了，逐条看过。")
     elif what == "dot":
-        dot.say(args[0])
+        dot.say(*args)
     elif what == "see":
         keys = ("title", "state", "doing", "stuck_on", "stopped", "bypass", "compacts", "manages")
         mine = [{x: a[x] for x in keys if x in a} for a in do("GET", "/v1/agents", "alice")["agents"]]
