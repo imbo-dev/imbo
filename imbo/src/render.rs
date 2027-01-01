@@ -519,7 +519,7 @@ pub fn footer(m: &MessageView) -> String {
 }
 
 /// What goes on around a message: what was said before it that the session
-/// wasn't sent (RULE-CHANNEL-004), and that the channel's board changed.
+/// wasn't sent (RULE-CHANNEL-013), and that the channel's board changed.
 pub fn around(m: &MessageView) -> Option<String> {
     let c = &m.conversation;
     let missed = m.missed.map(|n| {

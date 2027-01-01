@@ -202,6 +202,10 @@ def board():
     r = {"a stranger": ask("GET", at, "dave"), "a channel they can't see": ask("GET", f"/v1/channels/{hidden}/board", "carol"), "a huddle": ask("GET", f"/v1/channels/{temp}/board", "bob"),
          "its versions": ask("GET", f"/v1/channels/{hidden}/board/versions", None, actor="c1"), "writing it": ask("PATCH", f"/v1/channels/{hidden}/board", None, {"new": "x"}, actor="c1")}
     ok("who can't see the channel can't see its board", {v[0] for v in r.values()} == {404}, {k: v[0] for k, v in r.items()})
+    sql("INSERT INTO job_sessions (agent_id) VALUES (%s)", S["b2"][0])
+    r = [ask("GET", at, None, actor="b2"), ask("PATCH", at, None, {"new": "x"}, actor="b2")]
+    sql("DELETE FROM job_sessions WHERE agent_id = %s", S["b2"][0])
+    ok("nor does a session opened for a program's job", [code(x) for x in r] == [(403, "forbidden")] * 2, r)
     t = C.topic("alice", said("alice", c, "话题"), sessions=[S["b1"][0]])[1]["conversation"]["id"]
     ok("a topic has its channel's", do("GET", f"/v1/channels/{t}/board", "bob")["board"]["version"] == 5, "")
     do("PATCH", f"/v1/channels/{c}", "alice", {"archived": True})

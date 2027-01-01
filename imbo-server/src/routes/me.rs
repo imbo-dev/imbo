@@ -455,7 +455,7 @@ pub struct ManagesIn {
 }
 
 /// `PUT /v1/agents/{id}/manages`: whether one of my sessions may make and
-/// change channels in my name (RULE-CHANNEL-005). Only I say so, on a
+/// change channels in my name (RULE-CHANNEL-014). Only I say so, on a
 /// device that knows it's me (auth::OWNER_ONLY).
 pub async fn set_manages(
     State(st): State<St>,

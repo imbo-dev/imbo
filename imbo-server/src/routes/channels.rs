@@ -99,7 +99,7 @@ async fn manage(tx: &mut PgConnection, g: &GroupRef, c: &Caller, what: &str) -> 
 
 /// Making and changing channels, and which sessions listen in them, is for
 /// the person, and for the sessions of theirs they let do it, never one
-/// opened for a program's job (RULE-CHANNEL-005). Such a session has the
+/// opened for a program's job (RULE-CHANNEL-014). Such a session has the
 /// role its owner has in the group, and who sees a channel stays up to them.
 async fn may_manage(st: &St, c: &Caller, viewers: bool) -> ApiResult<()> {
     let Some(actor) = &c.actor else {

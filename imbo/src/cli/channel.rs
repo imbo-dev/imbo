@@ -1,6 +1,6 @@
 //! `imbo channel …`: a group's channels and sections, and which of my
-//! sessions listen in them (FLOW-CHANNELS). In a session it takes the
-//! owner's leave (RULE-CHANNEL-005).
+//! sessions listen in them (FLOW-CHANNEL). In a session it takes the
+//! owner's leave (RULE-CHANNEL-014).
 
 use std::collections::HashMap;
 

@@ -1172,7 +1172,7 @@ struct Listener {
     title: String,
     /// Its computer's Imbo knows a group only as its main channel.
     outdated: bool,
-    /// It gets only what names it or answers it (RULE-CHANNEL-004).
+    /// It gets only what names it or answers it (RULE-CHANNEL-013).
     mentions_only: bool,
 }
 

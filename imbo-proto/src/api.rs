@@ -532,7 +532,7 @@ pub struct Agent {
     /// closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Model>,
-    /// It may make and change channels in my name (RULE-CHANNEL-005). Only
+    /// It may make and change channels in my name (RULE-CHANNEL-014). Only
     /// to me, and never on an assistant or a session of a job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manages: Option<bool>,
@@ -1679,7 +1679,7 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listening: Option<Vec<Uuid>>,
     /// Those among them that get only what names them or answers them
-    /// (RULE-CHANNEL-004). A channel without this is a server's from before.
+    /// (RULE-CHANNEL-013). A channel without this is a server's from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_mention: Option<Vec<Uuid>>,
     /// A channel's board, once something is on it.
