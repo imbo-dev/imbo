@@ -72,13 +72,14 @@ pub enum ErrorCode {
     ChannelArchived,
     MainChannel,
     ChannelsChanged,
+    BoardChanged,
     NotInGroup,
     LinkClosed,
     ForwardTooLong,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 71] = [
+    pub const ALL: [ErrorCode; 72] = [
         Self::InvalidRequest,
         Self::InvalidEmail,
         Self::CodeInvalid,
@@ -147,6 +148,7 @@ impl ErrorCode {
         Self::ChannelArchived,
         Self::MainChannel,
         Self::ChannelsChanged,
+        Self::BoardChanged,
         Self::NotInGroup,
         Self::LinkClosed,
         Self::ForwardTooLong,
@@ -222,6 +224,7 @@ impl ErrorCode {
             Self::ChannelArchived => "channel-archived",
             Self::MainChannel => "main-channel",
             Self::ChannelsChanged => "channels-changed",
+            Self::BoardChanged => "board-changed",
             Self::NotInGroup => "not-in-group",
             Self::LinkClosed => "link-closed",
             Self::ForwardTooLong => "forward-too-long",
@@ -281,6 +284,7 @@ impl ErrorCode {
             | Self::ChannelArchived
             | Self::MainChannel
             | Self::ChannelsChanged
+            | Self::BoardChanged
             | Self::NotInGroup => 409,
             Self::CodeExpired | Self::FileExpired | Self::LinkClosed | Self::QrExpired => 410,
             Self::FileTooLarge | Self::ForwardTooLong => 413,
@@ -372,6 +376,7 @@ impl ErrorCode {
             Self::ChannelArchived => "This channel is archived",
             Self::MainChannel => "The main channel stays",
             Self::ChannelsChanged => "The channels changed meanwhile",
+            Self::BoardChanged => "The board changed meanwhile",
             Self::NotInGroup => "Not everyone is in the group",
             Self::LinkClosed => "This link no longer works",
             Self::ForwardTooLong => "Too much to forward at once",

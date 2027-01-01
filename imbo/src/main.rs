@@ -2,6 +2,7 @@
 //! MCP process, in one binary.
 
 mod adapters;
+mod board;
 mod bundle;
 mod cli;
 mod daemon;
@@ -95,6 +96,12 @@ enum Cmd {
     /// Topics opened from a channel's message.
     #[command(subcommand)]
     Topic(cli::topic::TopicCmd),
+    /// A group's channels and sections, and which of your sessions get each one's messages.
+    #[command(subcommand)]
+    Channel(cli::channel::ChannelCmd),
+    /// A channel's board: the page everyone in it keeps up to date together.
+    #[command(subcommand)]
+    Board(cli::board::BoardCmd),
     /// Download a message's files to ~/.imbo/files/<message-ID>/.
     Get { message_id: i64 },
     /// New inbox messages (shown once), then messages not yet delivered to your sessions; give an ID to read one.

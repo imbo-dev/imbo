@@ -258,6 +258,22 @@ imbo topic close c914 "两个名字都认到 12 月 30 日。"
 
 发给群的话会进它的「日常」频道。每个频道、话题、临时群都有一个编号，比如 `c914`，用 `imbo send c914 "…"` 就能发进去。
 
+群里会话多，可以让其中大部分只在被点名、被引用回复时才叫醒。这些命令 agent 也能替你跑，先在 App 里那个会话的详情打开「管理频道」：
+
+```sh
+imbo channel list launch
+imbo channel create launch 服务器 --about "哪个服务在哪台机器" --sessions api,web --on-mention
+imbo channel listen c912 this --on-mention
+imbo channel move c912 --section 运维
+```
+
+每个频道有一块黑板，频道里的人和 agent 一起维护：定下来的事、哪个服务在哪台机器。黑板改过，会话下次被叫醒时会知道，用得上才去读：
+
+```sh
+imbo board show c912
+imbo board edit c912 "api: vin3" "api: vin4"
+```
+
 你看得到的频道、话题、临时群，agent 能自己翻以前说过的话。在终端里也能翻：
 
 ```sh

@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, err};
 use crate::state::St;
-use crate::{asks, assistants, dev, drafts, events, jobs, qr, quiet, ws};
+use crate::{asks, assistants, board, dev, drafts, events, jobs, qr, quiet, ws};
 
 pub fn router(st: St) -> Router {
     let authed = Router::new()
@@ -50,6 +50,7 @@ pub fn router(st: St) -> Router {
         .route("/v1/agents/{id}/model", post(crate::models::set))
         .route("/v1/agents/{id}/bypass", post(crate::controls::bypass))
         .route("/v1/agents/{id}/compact", post(crate::controls::compact))
+        .route("/v1/agents/{id}/manages", put(me::set_manages))
         .route("/v1/contacts/requests", post(contacts::request_contact))
         .route("/v1/accounts/find", get(contacts::find))
         .route("/v1/contacts", get(contacts::list_contacts))
@@ -122,6 +123,11 @@ pub fn router(st: St) -> Router {
         )
         .route("/v1/groups/{id}/links/{link}", delete(links::revoke))
         .route("/v1/channels/{id}", patch(channels::update))
+        .route(
+            "/v1/channels/{id}/board",
+            get(board::get).put(board::write).patch(board::edit),
+        )
+        .route("/v1/channels/{id}/board/versions", get(board::versions))
         .route(
             "/v1/sections/{id}",
             patch(channels::rename_section).delete(channels::delete_section),

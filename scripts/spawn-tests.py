@@ -387,7 +387,7 @@ def case_folders():
     ok("工具会话里打不开开关", (r := A.inside(op="allow_phone", on=True))["ok"] is False and not status()["phone"], r)
     switch(True, app)
     d = computer(app)
-    ok("打开以后，设备那一条里有能开的工具，没有文件夹", d["spawn"][0] == {"tool": "claude-code", "name": "Claude Code", "models": True}, d["spawn"])
+    ok("打开以后，设备那一条里有能开的工具，没有文件夹", d["spawn"][0] == {"tool": "claude-code", "name": "Claude Code", "models": True, "bypass": True}, d["spawn"])
 
     s, f, b = look(app)
     ok("先列个人文件夹：没有隐藏的、资源库和应用程序包", s == 200 and b["at"] == "~"
@@ -552,6 +552,8 @@ def case_model():
 
 def case_bypass():
     """A new session that needn't ask first (FLOW-BYPASS)."""
+    # Someone may be at this computer's keyboard, and then it isn't asked in Imbo.
+    os.environ["IMBO_FAULT_INJECT"] = "nobody-here"
     app, made = begin(), A.made_here()
     its = next(t for t in computer(app)["spawn"] if t["tool"] == "claude-code")
     ok("电脑上的 Claude Code 说它能这样开", its.get("bypass") is True, its)

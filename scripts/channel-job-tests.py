@@ -3,8 +3,8 @@
 # requires-python = ">=3.11"
 # dependencies = ["psycopg[binary]>=3.2"]
 # ///
-"""Jobs a program gives to a channel, TC-JOB-034 to TC-JOB-037 and TC-JOB-041
-(docs/TEST.md), against the local server: what is refused before anything is
+"""Jobs a program gives to a channel, TC-JOB-034 to TC-JOB-037, TC-JOB-041 and
+TC-JOB-042 (docs/TEST.md), against the local server: what is refused before anything is
 said, the message there, who takes it, what comes back, and what becomes of
 one nobody takes or finishes.
 
@@ -166,7 +166,7 @@ def tc034():
     s, why = start(ASKS.replace("#运维", f"c{hidden}"))
     ok("one the owner can't see is as good as none, and isn't named", s == 400 and "密" not in why, why)
     s, why = start(ASKS.replace("#运维", "#ops"))
-    ok("nobody listens there and something has to come back: 400", s == 400 and "No session listens in" in why, why)
+    ok("nobody listens there and something has to come back: 400", s == 400 and "No session listens to everything" in why, why)
     twin = T.group("另一个", "dave")[0]
     other = T.channel(twin, "运维")
     s, why = start(ASKS)
@@ -378,6 +378,24 @@ def tc041():
     ok("nobody can take what is left", "No such job" in x and not by(job(free)), x)
     gone = until(lambda: mine not in "".join(os.listdir(f"{L}/bob/state/taken")))
     ok("the session's computer lets go", gone, os.listdir(f"{L}/bob/state/taken"))
+
+
+def tc042():
+    """Sessions there that hear only what names them."""
+    c = T.channel(G, "安静", "数据库", "网页", "发版")
+    wake = lambda title, how: T.do("PUT", f"/v1/conversations/{c}/sessions/{T.S[title][0]}", T.S[title][1], {"wake": how})
+    wake("数据库", "mention")
+    id, m = asked(ASKS.replace("#运维", f"c{c}"))
+    ok("they aren't asked", got(m) == {"网页", "发版"}, str(got(m)))
+    J.req("POST", f"/v1/jobs/{id}/cancel", KEY)
+    for title in ("网页", "发版"):
+        wake(title, "mention")
+    s, why = start(ASKS.replace("#运维", f"c{c}"))
+    ok("none but them: nobody can do it, and it says so", s == 400 and "No session listens to everything" in why, why)
+    wake("网页", "all")
+    id, m = asked(ASKS.replace("#运维", f"c{c}"))
+    ok("one that hears everything again is asked", got(m) == {"网页"}, str(got(m)))
+    J.req("POST", f"/v1/jobs/{id}/cancel", KEY)
 
 
 def main():

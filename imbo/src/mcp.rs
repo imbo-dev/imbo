@@ -362,7 +362,8 @@ action=add: ask to add a contact by account ID; you can message each other once 
             "groups",
             "Groups: action=list lists groups you're in, with the sessions each member gets its messages in, and your huddles; with group, that group's channels and open topics instead; create makes a group (name required; this session gets its messages by default); \
 invite invites a contact (group, account_id); sessions picks which of your sessions get the group's messages (group, sessions); leave leaves a group (group); \
-remove takes a member out of a group you own or are an admin of (group, account_id). Making someone else the owner and dissolving a group are done by the person themselves, in Imbo on their phone, in the web app or in the desktop app.",
+remove takes a member out of a group you own or are an admin of (group, account_id). Making someone else the owner and dissolving a group are done by the person themselves, in Imbo on their phone, in the web app or in the desktop app. \
+Channels are made, moved and archived with the command line, if the person lets this session: imbo channel --help.",
             schema(json!({
                 "type": "object",
                 "properties": {
@@ -414,6 +415,7 @@ action=take makes a channel's job this session's; done hands in the result and e
             })),
         ),
         crate::topic::tool(),
+        crate::board::tool(),
         crate::sessions::tool(),
     ];
     let mut meta = rmcp::model::MetaObject::new();
@@ -580,6 +582,10 @@ fn message_text(m: &MessageView, files: &[LocalFile], chat: Option<String>) -> S
     if let Some(c) = first.or_else(|| render::consult(m)) {
         s.push_str("\n\n");
         s.push_str(&c);
+    }
+    if let Some(around) = render::around(m) {
+        s.push_str("\n\n");
+        s.push_str(&around);
     }
     s
 }
@@ -1268,6 +1274,7 @@ impl Imbo {
             }
             "job" => self.job(a, actor).await,
             "topics" => crate::topic::call(&self.local, actor, a).await,
+            "board" => crate::board::call(&self.local, actor, a).await,
             "sessions" => crate::sessions::call(&self.local, actor, a).await,
             other => Err(Problem::new(
                 ErrorCode::InvalidRequest,

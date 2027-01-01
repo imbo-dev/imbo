@@ -78,6 +78,8 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 pub const MAX_ABOUT_CHARS: usize = 200;
+/// A channel's board.
+pub const MAX_BOARD_CHARS: usize = 20_000;
 pub const MAX_TITLE_CHARS: usize = 200;
 
 /// Attachment limits (INV-012, API-026).

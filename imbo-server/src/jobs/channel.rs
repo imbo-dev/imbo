@@ -71,10 +71,10 @@ pub(super) async fn find(
 ) -> ApiResult<i64> {
     let mut all: Vec<Place> = sqlx::query_as(
         "SELECT c.id, c.name, g.name AS group_name,
-                (SELECT count(*) FROM conversation_sessions s WHERE s.conversation_id = c.id) AS listening,
+                (SELECT count(*) FROM conversation_sessions s WHERE s.conversation_id = c.id AND NOT s.mentions_only) AS listening,
                 (SELECT count(*) FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
                    JOIN devices d ON d.id = a.device_id AND d.revoked_at IS NULL
-                 WHERE s.conversation_id = c.id AND d.api >= $2) AS current
+                 WHERE s.conversation_id = c.id AND NOT s.mentions_only AND d.api >= $2) AS current
          FROM conversations c JOIN chat_groups g ON g.id = c.in_group
          WHERE c.kind IN ('group', 'channel') AND c.archived_at IS NULL AND g.dissolved_at IS NULL
            AND imbo_reads(c, $1)
@@ -127,7 +127,7 @@ pub(super) async fn find(
     if comes_back && place.current == 0 {
         return Err(bad(if place.listening == 0 {
             format!(
-                "No session listens in {}, so nobody can do this. Bring one in first.",
+                "No session listens to everything said in {}, so nobody can do this. Bring one in first.",
                 place.label()
             )
         } else {
@@ -563,7 +563,7 @@ async fn anyone_there(st: &St, j: &Open) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
                           JOIN devices d ON d.id = a.device_id
-                        WHERE s.conversation_id = $1 AND a.online AND d.api >= $2)",
+                        WHERE s.conversation_id = $1 AND NOT s.mentions_only AND a.online AND d.api >= $2)",
     )
     .bind(j.channel_id)
     .bind(API_PROGRAMS)
@@ -577,7 +577,7 @@ async fn open_some(st: &St, j: &Open) -> Result<(), sqlx::Error> {
     let closed: Vec<(Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT a.id, d.id, a.tool, d.client_version FROM conversation_sessions s
          JOIN agents a ON a.id = s.agent_id JOIN devices d ON d.id = a.device_id AND d.revoked_at IS NULL
-         WHERE s.conversation_id = $1 AND a.account_id = $2 AND NOT a.online AND d.api >= $3
+         WHERE s.conversation_id = $1 AND NOT s.mentions_only AND a.account_id = $2 AND NOT a.online AND d.api >= $3
          ORDER BY a.last_online_at DESC NULLS LAST LIMIT 50",
     )
     .bind(j.channel_id)

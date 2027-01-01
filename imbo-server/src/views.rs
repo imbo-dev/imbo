@@ -410,6 +410,8 @@ pub async fn plain(
                 forward,
                 from_me: r.from_account == viewer && r.from_agent_id.is_none() && program.is_none(),
                 job: r.job,
+                missed: None,
+                board: None,
                 state: None,
                 state_at: None,
                 siblings: vec![],
@@ -681,6 +683,8 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                     bot: None,
                 },
                 job: None,
+                missed: None,
+                board: None,
                 body: String::new(),
                 created_at: r.created_at,
                 files: vec![],
@@ -800,6 +804,43 @@ pub async fn with_siblings(
     let got = receivers(db, &ids, viewer).await?;
     for m in messages.iter_mut() {
         m.siblings = siblings_of(&got, m.id, reader);
+    }
+    Ok(())
+}
+
+/// To a session that a channel wakes only when it names it: how much was
+/// said there, since the last message it got or sent, that it wasn't sent.
+pub async fn with_missed(
+    db: &PgPool,
+    messages: &mut [MessageView],
+    viewer: i32,
+    reader: Uuid,
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let missed: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT m.id, (SELECT count(*) FROM (
+           SELECT 1 FROM messages o
+           WHERE o.conversation_id = m.conversation_id AND o.id < m.id AND o.event IS NULL
+             AND o.from_account NOT IN (SELECT blocked_id FROM blocks WHERE account_id = $3)
+             AND o.id > greatest(0,
+               (SELECT max(d.message_id) FROM deliveries d JOIN messages x ON x.id = d.message_id
+                WHERE d.agent_id = $2 AND d.state <> 'canceled' AND d.message_id < m.id
+                  AND x.conversation_id = m.conversation_id),
+               (SELECT max(x.id) FROM messages x
+                WHERE x.conversation_id = m.conversation_id AND x.from_agent_id = $2 AND x.id < m.id))
+           LIMIT 100) n)
+         FROM messages m JOIN conversation_sessions s ON s.conversation_id = m.conversation_id
+         WHERE m.id = ANY($1) AND s.agent_id = $2 AND s.mentions_only",
+    )
+    .bind(&ids)
+    .bind(reader)
+    .bind(viewer)
+    .fetch_all(db)
+    .await?;
+    for (id, n) in missed.into_iter().filter(|(_, n)| *n > 0) {
+        if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
+            m.missed = Some(n as u32);
+        }
     }
     Ok(())
 }

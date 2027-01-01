@@ -532,6 +532,10 @@ pub struct Agent {
     /// closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Model>,
+    /// It may make and change channels in my name (RULE-CHANNEL-005). Only
+    /// to me, and never on an assistant or a session of a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manages: Option<bool>,
     /// It isn't a session but one of my assistants, which has no computer and
     /// is never online; to clients that know them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1065,6 +1069,13 @@ pub struct MessageView {
     /// channel can take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<Uuid>,
+    /// To a session that a channel wakes only when it names it: how many
+    /// messages were said there since the last one it got, 100 for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<u32>,
+    /// To a session: the channel's board changed since it last read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardInfo>,
 }
 
 /// Forwarded chat, as copied when it was sent. Among messages it has the
@@ -1667,6 +1678,13 @@ pub struct Chat {
     /// The sessions that get this channel's messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listening: Option<Vec<Uuid>>,
+    /// Those among them that get only what names them or answers them
+    /// (RULE-CHANNEL-004). A channel without this is a server's from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_mention: Option<Vec<Uuid>>,
+    /// A channel's board, once something is on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardInfo>,
     /// A topic's channel, title and the message it was opened from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<i64>,
@@ -1698,6 +1716,44 @@ pub struct Chat {
     /// To a session only: what is said here is sent to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub here: Option<bool>,
+    /// And of that only what names it or answers it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here_on_mention: bool,
+}
+
+/// One version of a channel's board (FLOW-BOARD), less what it says.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoardInfo {
+    /// 0 before anyone wrote on it.
+    pub version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<AccountRef>,
+    /// The session of theirs that wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentRef>,
+    /// Characters in it.
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Board {
+    #[serde(flatten)]
+    pub info: BoardInfo,
+    /// Markdown.
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardResponse {
+    pub board: Board,
+}
+
+/// The newest first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardVersionsResponse {
+    pub versions: Vec<BoardInfo>,
 }
 
 /// How a topic ended.
@@ -1757,6 +1813,9 @@ pub struct ChannelsResponse {
     /// client that doesn't read this must not offer to limit a channel.
     #[serde(default)]
     pub takes_viewers: bool,
+    /// Always true. A server from before boards says nothing here.
+    #[serde(default)]
+    pub has_boards: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

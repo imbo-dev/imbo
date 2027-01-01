@@ -289,6 +289,7 @@ struct AgentRow {
     tool_title: String,
     tool: String,
     avatar: Option<i16>,
+    manages: bool,
     project_key: Option<String>,
     project_name: Option<String>,
     online: bool,
@@ -311,7 +312,7 @@ pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiRes
     let me = c.account_id;
     let rows: Vec<AgentRow> = sqlx::query_as(
         "SELECT ag.id, ag.short_id, ag.session_id, coalesce(ag.custom_title, ag.title) AS title, ag.title AS tool_title,
-                ag.tool, ag.avatar, ag.project_key, ag.project_name, ag.online, ag.device_id, d.name AS device_name, ag.last_online_at,
+                ag.tool, ag.avatar, ag.manages, ag.project_key, ag.project_name, ag.online, ag.device_id, d.name AS device_name, ag.last_online_at,
                 (SELECT count(*) FROM deliveries dl JOIN messages m ON m.id = dl.message_id
                  JOIN agents t ON t.id = dl.agent_id
                  WHERE m.from_agent_id = ag.id AND t.account_id = $1 AND t.tool = 'terminal'
@@ -373,6 +374,7 @@ pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiRes
             tool_title: Some(r.tool_title),
             tool: r.tool,
             avatar: views::picture(r.avatar),
+            manages: (r.job.is_none() && !assistants.contains_key(&r.id)).then_some(r.manages),
             project: views::project(r.project_key, r.project_name),
             online: r.online,
             device_id: r.device_id,
@@ -439,6 +441,45 @@ pub async fn rename_agent(
         .bind((!title.is_empty()).then_some(title))
         .execute(&st.db)
         .await?;
+    let agent = agents_of(&st, &c, Some(id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(not_found)?;
+    Ok(Json(AgentResponse { agent }))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ManagesIn {
+    on: bool,
+}
+
+/// `PUT /v1/agents/{id}/manages`: whether one of my sessions may make and
+/// change channels in my name (RULE-CHANNEL-005). Only I say so, on a
+/// device that knows it's me (auth::OWNER_ONLY).
+pub async fn set_manages(
+    State(st): State<St>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Body(req): Body<ManagesIn>,
+) -> ApiResult<Json<AgentResponse>> {
+    let not_found = || err(ErrorCode::NotFound, "No such session.");
+    let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
+    let agents = agents_of(&st, &c, Some(id)).await?;
+    if agents.first().ok_or_else(not_found)?.manages.is_none() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "An assistant, or a session opened for a program's job, can't manage channels.",
+        ));
+    }
+    sqlx::query("UPDATE agents SET manages = $3 WHERE id = $1 AND account_id = $2")
+        .bind(id)
+        .bind(c.account_id)
+        .bind(req.on)
+        .execute(&st.db)
+        .await?;
+    st.events.send(c.account_id, "agents");
+    tracing::info!(agent = %id, on = req.on, "manages");
     let agent = agents_of(&st, &c, Some(id))
         .await?
         .into_iter()

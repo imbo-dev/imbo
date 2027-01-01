@@ -273,6 +273,8 @@ pub async fn push_agent(st: &St, agent: Uuid) -> Result<(), sqlx::Error> {
     };
     let mut views = views::messages(st, &pushed, account_id, client).await?;
     views::with_siblings(&st.db, &mut views, account_id, agent).await?;
+    views::with_missed(&st.db, &mut views, account_id, agent).await?;
+    crate::board::notices(&st.db, &mut views, agent).await?;
     views::for_a_session(st, &mut views, account_id, device).await?;
     let mut failed = vec![];
     for message in views {
@@ -329,6 +331,7 @@ pub async fn ack(
     .fetch_optional(&st.db)
     .await?;
     if let Some(latency_ms) = latency_ms {
+        crate::board::arrived(&st.db, agent, &[message_id], true).await?;
         info!(event = "delivery_acked", message_id, agent_id = %agent, via, latency_ms, "delivered");
     }
     Ok(latency_ms.is_some())

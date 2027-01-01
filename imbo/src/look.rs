@@ -455,8 +455,16 @@ pub fn notes(c: &Chat) -> Vec<String> {
         let names: Vec<String> = people.iter().map(|p| visible(&p.name)).collect();
         out.push(format!("with {}", names.join(", ")));
     }
-    if c.here == Some(true) {
-        out.push("this session listens".into());
+    if let Some(b) = &c.board {
+        out.push(format!(
+            "has a board, last changed {}",
+            crate::board::written(b)
+        ));
+    }
+    match (c.here, c.here_on_mention) {
+        (Some(true), true) => out.push("this session gets what names or answers it".into()),
+        (Some(true), false) => out.push("this session listens".into()),
+        _ => {}
     }
     out
 }

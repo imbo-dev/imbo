@@ -2,6 +2,8 @@
 //! daemon (API-LOCAL-002); login talks to the server directly.
 
 pub mod account;
+pub mod board;
+pub mod channel;
 pub mod contact;
 pub mod dev;
 pub mod group;
@@ -100,6 +102,8 @@ pub async fn dispatch(cmd: crate::Cmd) -> anyhow::Result<()> {
             seen,
         } => messages::send(to, body.join(" "), files, reply, seen).await,
         Cmd::Topic(c) => topic::run(c).await,
+        Cmd::Channel(c) => channel::run(c).await,
+        Cmd::Board(c) => board::run(c).await,
         Cmd::Get { message_id } => messages::get(message_id).await,
         Cmd::Inbox {
             chat: Some(chat),

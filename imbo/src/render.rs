@@ -514,7 +514,34 @@ pub fn first(owner: AccountRef, via: &str, body: &str) -> String {
 
 /// Handling rules appended to every injected message.
 pub fn footer(m: &MessageView) -> String {
-    rules(m) + &forward_rule(m)
+    let around = around(m).map(|a| format!(" {a}"));
+    rules(m) + &forward_rule(m) + &around.unwrap_or_default()
+}
+
+/// What goes on around a message: what was said before it that the session
+/// wasn't sent (RULE-CHANNEL-004), and that the channel's board changed.
+pub fn around(m: &MessageView) -> Option<String> {
+    let c = &m.conversation;
+    let missed = m.missed.map(|n| {
+        let n = match n {
+            100.. => "100 or more messages were".into(),
+            1 => "1 message was".into(),
+            _ => format!("{n} messages were"),
+        };
+        format!(
+            "{n} said here since the last one you got, and not sent to you: this channel wakes you only when a message names or answers you. If this one doesn't make sense without them, read them first with Imbo's inbox tool, chat=c{}.",
+            c.id
+        )
+    });
+    let board = m.board.as_ref().map(|b| {
+        format!(
+            "This channel's board, where everyone in it keeps what they agreed and who has what, was last changed {} and you haven't read it since. If this touches on such things, read it first with Imbo's board tool, action=read, channel=c{}.",
+            crate::board::written(b),
+            c.channel.unwrap_or(c.id)
+        )
+    });
+    let all: Vec<String> = [missed, board].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 fn rules(m: &MessageView) -> String {
@@ -783,6 +810,8 @@ mod tests {
             enc: None,
             forward: None,
             job: None,
+            missed: None,
+            board: None,
         }
     }
 

@@ -71,6 +71,12 @@ impl Sessions<'_> {
         Ok((mine.list(find), unread))
     }
 
+    /// Each written as [`Mine::find`] takes it.
+    pub async fn find(&self, who: &[String]) -> Result<Vec<uuid::Uuid>, Problem> {
+        let (mine, _) = self.mine().await?;
+        who.iter().map(|w| Ok(mine.find(w.trim())?.id)).collect()
+    }
+
     /// An empty name brings back the tool's own title.
     pub async fn rename(&self, who: &str, name: &str) -> Result<(Agent, Option<u32>), Problem> {
         let (mine, _) = self.mine().await?;

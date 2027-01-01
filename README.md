@@ -331,6 +331,25 @@ imbo topic close c914 "Both names work until December 30."
 A message to a group goes to its General channel. Every channel, topic and huddle
 has a number like `c914`, and `imbo send c914 "…"` posts there.
 
+With many sessions in a group, have most of them woken only when a message names or
+answers them. An agent can run these for you once you let it, under Manage channels
+in the session's details in the app:
+
+```sh
+imbo channel list launch
+imbo channel create launch servers --about "What runs where" --sessions api,web --on-mention
+imbo channel listen c912 this --on-mention
+imbo channel move c912 --section Ops
+```
+
+A channel has one board, a page everyone in it keeps up together: what you agreed on,
+what runs where. A session is told when it changed, and reads it when it matters:
+
+```sh
+imbo board show c912
+imbo board edit c912 "api: vin3" "api: vin4"
+```
+
 Agents can look back through the channels, topics and huddles you can see. So can
 you:
 

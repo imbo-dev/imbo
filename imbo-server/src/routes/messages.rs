@@ -1172,6 +1172,8 @@ struct Listener {
     title: String,
     /// Its computer's Imbo knows a group only as its main channel.
     outdated: bool,
+    /// It gets only what names it or answers it (RULE-CHANNEL-004).
+    mentions_only: bool,
 }
 
 async fn to_room(
@@ -1230,7 +1232,7 @@ async fn to_room(
     room.check_open()?;
     let mut sessions: Vec<Listener> = sqlx::query_as(
         "SELECT s.agent_id, s.account_id, a.short_id, coalesce(a.custom_title, a.title) AS title,
-                ($4 OR NOT $2) AND coalesce(d.api, 1) < $3 AS outdated
+                ($4 OR NOT $2) AND coalesce(d.api, 1) < $3 AS outdated, s.mentions_only
          FROM conversation_sessions s JOIN agents a ON a.id = s.agent_id
          LEFT JOIN devices d ON d.id = a.device_id
          WHERE s.conversation_id = $1",
@@ -1337,12 +1339,26 @@ async fn to_room(
         })
         .collect();
     let only = picked.iter().any(|n| matches!(n, Named::Session(_)));
+    let answered: Option<Uuid> = match &draft.quote {
+        Some(q) if sessions.iter().any(|s| s.mentions_only) => {
+            let sql = "SELECT from_agent_id FROM messages WHERE id = $1";
+            sqlx::query_scalar(sql)
+                .bind(q.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten()
+        }
+        _ => None,
+    };
     sessions.retain(|s| {
         Some(s.agent_id) != from_agent
             && !s.outdated
             && !draft.quiet
             && reached(s.account_id)
             && (!only || picked.contains(&Named::Session(s.agent_id)))
+            && (!s.mentions_only
+                || answered == Some(s.agent_id)
+                || picked.contains(&Named::Session(s.agent_id)))
     });
     let mut recipients: Vec<(Uuid, i32)> = sessions
         .iter()
@@ -1845,6 +1861,11 @@ pub async fn pull(
     let mut messages = views::messages(&st, &ids, c.account_id, c.client()).await?;
     if let Some(a) = &c.actor {
         views::with_siblings(&st.db, &mut messages, c.account_id, a.id).await?;
+        views::with_missed(&st.db, &mut messages, c.account_id, a.id).await?;
+        let boards = crate::board::notices(&st.db, &mut messages, a.id).await?;
+        if !q.hold {
+            crate::board::told(&st.db, a.id, &boards).await?;
+        }
         views::for_a_session(&st, &mut messages, c.account_id, c.device_id).await?;
     }
     Ok(Json(PullResponse { messages, held_for }))
@@ -1858,6 +1879,9 @@ pub async fn received(
     Body(req): Body<ReceivedRequest>,
 ) -> ApiResult<StatusCode> {
     take(&st, &c, req.via.as_deref(), Some(&req.message_ids)).await?;
+    if let Some(a) = &c.actor {
+        crate::board::arrived(&st.db, a.id, &req.message_ids, false).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -478,16 +478,21 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
         .map(|r| r.id)
         .collect();
     let mut listening: HashMap<i64, Vec<Uuid>> = HashMap::new();
-    let heard: Vec<(i64, Uuid)> = sqlx::query_as(
-        "SELECT conversation_id, agent_id FROM conversation_sessions
+    let mut on_mention: HashMap<i64, Vec<Uuid>> = HashMap::new();
+    let heard: Vec<(i64, Uuid, bool)> = sqlx::query_as(
+        "SELECT conversation_id, agent_id, mentions_only FROM conversation_sessions
          WHERE conversation_id = ANY($1) ORDER BY conversation_id, agent_id",
     )
     .bind(&channels)
     .fetch_all(&st.db)
     .await?;
-    for (id, agent) in heard {
+    for (id, agent, mentions_only) in heard {
         listening.entry(id).or_default().push(agent);
+        if mentions_only {
+            on_mention.entry(id).or_default().push(agent);
+        }
     }
+    let mut boards = crate::board::of(&st.db, &channels).await?;
     let full: Vec<i64> = rows
         .iter()
         .filter(|r| r.kind == "temp" || (one && r.kind != "direct"))
@@ -524,6 +529,8 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
                 main: kind == "group",
                 archived: r.archived,
                 listening: channel.then(|| listening.remove(&r.id).unwrap_or_default()),
+                on_mention: channel.then(|| on_mention.remove(&r.id).unwrap_or_default()),
+                board: boards.remove(&r.id),
                 name: r.name,
                 channel: r.channel_id,
                 root: r.root_id,
@@ -553,6 +560,7 @@ async fn fill(st: &St, me: i32, rows: Vec<ChatRow>, one: bool) -> Result<Vec<Cha
                 // carries the list.
                 viewers: (r.limited && channel).then(|| viewers.remove(&r.id).unwrap_or_default()),
                 here: None,
+                here_on_mention: false,
                 people: people.remove(&r.id).filter(|_| !channel),
                 sessions: full
                     .contains(&r.id)
@@ -578,21 +586,24 @@ pub async fn for_a_session(st: &St, c: &Caller, chats: &mut [Chat]) -> Result<()
         return Ok(());
     };
     let ids: Vec<i64> = chats.iter().map(|c| c.id).collect();
-    let here: Vec<i64> = sqlx::query_scalar(
-        "SELECT conversation_id FROM conversation_sessions
+    let here: HashMap<i64, bool> = sqlx::query_as(
+        "SELECT conversation_id, mentions_only FROM conversation_sessions
          WHERE agent_id = $1 AND conversation_id = ANY($2)",
     )
     .bind(actor.id)
     .bind(&ids)
     .fetch_all(&st.db)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
     for chat in chats {
         chat.viewers = None;
         chat.last = None;
         if let Some(closed) = &mut chat.closed {
             closed.body = None;
         }
-        chat.here = Some(here.contains(&chat.id));
+        chat.here = Some(here.contains_key(&chat.id));
+        chat.here_on_mention = here.get(&chat.id) == Some(&true);
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ mod assistants;
 mod auth;
 mod avatar;
 mod billing;
+mod board;
 mod calls;
 mod color;
 mod config;

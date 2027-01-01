@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -94,6 +95,31 @@ async fn manage(tx: &mut PgConnection, g: &GroupRef, c: &Caller, what: &str) -> 
         "member" => Err(not_manager(g, what)),
         _ => Ok(()),
     }
+}
+
+/// Making and changing channels, and which sessions listen in them, is for
+/// the person, and for the sessions of theirs they let do it, never one
+/// opened for a program's job (RULE-CHANNEL-005). Such a session has the
+/// role its owner has in the group, and who sees a channel stays up to them.
+async fn may_manage(st: &St, c: &Caller, viewers: bool) -> ApiResult<()> {
+    let Some(actor) = &c.actor else {
+        return Ok(());
+    };
+    let lets: bool = sqlx::query_scalar(
+        "SELECT manages AND NOT EXISTS (SELECT 1 FROM job_sessions WHERE agent_id = $1)
+         FROM agents WHERE id = $1",
+    )
+    .bind(actor.id)
+    .fetch_one(&st.db)
+    .await?;
+    let detail = match (lets && c.channels, viewers) {
+        (false, _) => {
+            "This session may not manage channels. Your user turns that on in the session's details, in the Imbo app, the web app or the desktop app."
+        }
+        (true, true) => "Who can see a channel is up to your user alone.",
+        (true, false) => return Ok(()),
+    };
+    Err(err(ErrorCode::Forbidden, detail))
 }
 
 /// A section of the group, or none.
@@ -188,6 +214,7 @@ pub async fn list(
         topics,
         sessions: rooms::group_sessions(&st, g.id, c.account_id).await?,
         takes_viewers: true,
+        has_boards: true,
     }))
 }
 
@@ -246,7 +273,7 @@ pub async fn create(
     Path(raw): Path<String>,
     Body(req): Body<NewChannel>,
 ) -> ApiResult<(StatusCode, Json<ChatResponse>)> {
-    c.require_person()?;
+    may_manage(&st, &c, req.viewers.is_some()).await?;
     let g = require_member(&st, &c, &raw).await?;
     crate::billing::require_active(&st, c.account_id, "channels").await?;
     let name = name_of(&req.name, MAX_CHANNEL_NAME_CHARS, "channel's name")?;
@@ -330,7 +357,7 @@ pub async fn update(
     Path(raw): Path<String>,
     Body(req): Body<ChannelIn>,
 ) -> ApiResult<Json<ChatResponse>> {
-    c.require_person()?;
+    may_manage(&st, &c, req.viewers.is_some()).await?;
     let id = rooms::parse_id(&raw)?;
     let name = req
         .name
@@ -401,7 +428,7 @@ pub async fn order(
     Path(raw): Path<String>,
     Body(req): Body<Order>,
 ) -> ApiResult<StatusCode> {
-    c.require_person()?;
+    may_manage(&st, &c, false).await?;
     let g = require_member(&st, &c, &raw).await?;
     let mut tx = st.db.begin().await?;
     manage(&mut tx, &g, &c, "change its channels").await?;
@@ -478,7 +505,7 @@ pub async fn create_section(
     Path(raw): Path<String>,
     Body(req): Body<SectionIn>,
 ) -> ApiResult<(StatusCode, Json<SectionResponse>)> {
-    c.require_person()?;
+    may_manage(&st, &c, false).await?;
     let g = require_member(&st, &c, &raw).await?;
     let name = name_of(&req.name, MAX_CHANNEL_NAME_CHARS, "section's name")?;
     let mut tx = st.db.begin().await?;
@@ -515,7 +542,7 @@ async fn my_section(
     c: &Caller,
     id: i64,
 ) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    c.require_person()?;
+    may_manage(st, c, false).await?;
     let missing = || err(ErrorCode::NotFound, format!("No section {id}."));
     let group: Option<i32> = sqlx::query_scalar(
         "SELECT s.group_id FROM channel_sections s JOIN group_members m ON m.group_id = s.group_id
@@ -570,6 +597,14 @@ fn session_id(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| err(ErrorCode::SessionNotFound, "No such session."))
 }
 
+/// What of a channel's messages wakes a session.
+#[derive(Default, Deserialize)]
+pub struct WakeIn {
+    /// `all`, or `mention`: only those that name it or answer it. Not
+    /// given, one that listens already stays as it is.
+    wake: Option<String>,
+}
+
 /// A session gets this conversation's messages from now on. In a channel
 /// that is up to its owner alone; in a topic or a huddle it is brought in,
 /// as `pull` does.
@@ -577,16 +612,40 @@ pub async fn add_session(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
     Path((raw, session)): Path<(String, String)>,
+    body: Bytes,
 ) -> ApiResult<Json<ChatResponse>> {
     let id = rooms::parse_id(&raw)?;
+    // Clients from before send nothing, some of them as JSON.
+    let req: WakeIn = match body.is_empty() {
+        true => WakeIn::default(),
+        false => serde_json::from_slice(&body)
+            .map_err(|e| err(ErrorCode::InvalidRequest, format!("The body: {e}.")))?,
+    };
+    let only = match req.wake.as_deref() {
+        None => None,
+        Some("all") => Some(false),
+        Some("mention") => Some(true),
+        Some(_) => {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "wake must be all or mention.",
+            ));
+        }
+    };
     let session = session_id(&session)?;
     let room = rooms::find(&st.db, id, c.account_id)
         .await?
         .ok_or_else(|| rooms::missing(id))?;
     if room.topic() || room.temp() {
+        if only == Some(true) {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "Only a channel can wake a session just when it names it. In topics and huddles everyone gets everything.",
+            ));
+        }
         return bring(&st, &c, id, &[], &[session]).await;
     }
-    c.require_person()?;
+    may_manage(&st, &c, false).await?;
     owned_sessions(&st, &c, &[session]).await?;
     let mut tx = st.db.begin().await?;
     let room = locked(&mut tx, &c, id).await?;
@@ -608,6 +667,22 @@ pub async fn add_session(
         check_current(&mut tx, &[session]).await?;
         listen(&mut tx, id, group, c.account_id, &[session]).await?;
     }
+    if let Some(only) = only {
+        let sql = match room.main() {
+            true => {
+                "UPDATE member_sessions SET mentions_only = $3 WHERE group_id = $1 AND agent_id = $2"
+            }
+            false => {
+                "UPDATE channel_sessions SET mentions_only = $3 WHERE conversation_id = $1 AND agent_id = $2"
+            }
+        };
+        sqlx::query(sql)
+            .bind(if room.main() { group.into() } else { id })
+            .bind(session)
+            .bind(only)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     chat(&st, &c, id).await
 }
@@ -624,7 +699,7 @@ pub async fn remove_session(
     let mut tx = st.db.begin().await?;
     let room = locked(&mut tx, &c, id).await?;
     if !(room.topic() || room.temp()) {
-        c.require_person()?;
+        may_manage(&st, &c, false).await?;
     }
     let there: Option<(i32, Option<i32>)> = sqlx::query_as(
         "SELECT account_id, added_by FROM channel_sessions WHERE conversation_id = $1 AND agent_id = $2
