@@ -584,6 +584,10 @@ pub struct Assistant {
     pub projects: Vec<ShareProject>,
     /// My sessions may write to it first, not only answer it.
     pub open_to_sessions: bool,
+    /// Its chat shows only what it and I say to each other, not what it and
+    /// my sessions do. None from a server that can't keep that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_sessions: Option<bool>,
     /// The webhook it is told through, for those that need one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<AssistantHook>,
@@ -624,6 +628,8 @@ pub struct AssistantChange {
     pub projects: Option<Vec<ShareProject>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_to_sessions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_sessions: Option<bool>,
 }
 
 /// The computer that was asked to go on connecting an assistant; none when

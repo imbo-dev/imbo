@@ -699,6 +699,45 @@ def case_sessions():
     ok("助理不算会话；电脑上的程序改不了；别人的号找不到它", s == 404 and s2 == 403 and s3 == 404, f"{s} {s2} {s3}")
 
 
+def case_hidden():
+    """Its chat shows only what it and I say to each other, where I ask for that."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    pc = Computer("alice", api=3)
+    one = str(uuid.uuid4())
+    pc.sessions = {one: "登录页"}
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    d, id = dot(app)
+    me = req("GET", "/v1/me", app)[1]["account"]["id"]
+    it = f"{me}/{mine(app, id)['short_id']}"
+
+    def page(**q):
+        return req("GET", f"/v1/agents/{id}/messages?" + "&".join(f"{k}={v}" for k, v in q.items()), app, api=4)[1]
+    own = []
+    for n in range(3):
+        own.append(write(app, id, f"我说 {n}")[1]["message"]["id"])
+        short = wait(lambda: d.tool("list_sessions")["sessions"])[0]["session"]
+        for k in range(3):
+            asked = d.tool("ask_session", session=short, text=f"问 {n}.{k}")["message_id"]
+            s, b, _ = req("POST", "/v1/messages", pc.token, {"to": it, "body": f"答 {n}.{k}", "client_msg_id": str(uuid.uuid4()), "quote": int(asked)}, f"claude-code:{one}", 3)
+            assert s == 201, b
+        own.append(int(d.tool("send_message", text=f"回 {n}", reply_to=str(own[-1]))["message_id"]))
+    d.tool("ask_session", session=short, text="最后问一句")
+    got = [m["body"] for m in chat(app, id)]
+    ok("一开始是关着的，全都看得到", mine(app, id)["assistant"]["hide_sessions"] is False and len(got) == 25 and mine(app, id)["last"]["body"] == "最后问一句", f"{len(got)} {got[-1]}")
+    s, b, _ = req("PATCH", f"/v1/assistants/{id}", app, {"hide_sessions": True}, api=4)
+    ok("打开：别的设置不动，名单那一行是我和它的最后一句", s == 200 and b["agent"]["assistant"]["hide_sessions"] is True and b["agent"]["assistant"]["asks"] == "all" and b["agent"]["assistant"]["open_to_sessions"] is False
+       and mine(app, id)["last"]["id"] == own[-1], f"{s} {mine(app, id)['last']['body']}")
+    p = page(sessions="false")
+    ok("只取我和它说的：一条不多一条不少", [m["id"] for m in p["messages"]] == own and p["has_more"] is False, str([m["body"] for m in p["messages"]]))
+    p = page(sessions="false", limit=4); q = page(sessions="false", limit=4, before=p["messages"][0]["id"]); r = page(sessions="false", after=own[3])
+    ok("翻页、接着取都跳过它们", [m["id"] for m in p["messages"]] == own[2:] and p["has_more"] and [m["id"] for m in q["messages"]] == own[:2] and not q["has_more"] and [m["id"] for m in r["messages"]] == own[4:], f"{p['has_more']} {q['has_more']}")
+    ok("不写就还是全的；会话自己的对话里照样有", len(page()["messages"]) == 25 and len(req("GET", f"/v1/agents/{wait(lambda: [a for a in req('GET', '/v1/agents', app, api=4)[1]['agents'] if a['title'] == '登录页'])[0]['id']}/messages", app, api=4)[1]["messages"]) == 19, "")
+    s, _, _ = req("PATCH", f"/v1/assistants/{id}", pc.token, {"hide_sessions": False}, api=4)
+    s2, b, _ = req("PATCH", f"/v1/assistants/{id}", app, {"hide_sessions": False}, api=4)
+    ok("电脑上的程序改不了；我关上，名单那一行又是最新一句", s == 403 and s2 == 200 and mine(app, id)["last"]["body"] == "最后问一句", f"{s} {s2}")
+
+
 def case_unseen():
     """Who never sees one: contacts, groups, clients from before, other programs."""
     up()

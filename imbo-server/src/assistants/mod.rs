@@ -197,6 +197,7 @@ struct Row {
     heard_at: Option<DateTime<Utc>>,
     asks: String,
     open_to_sessions: bool,
+    hide_sessions: bool,
     hook_url: Option<String>,
     wake_error: Option<String>,
     bots: Vec<String>,
@@ -253,6 +254,7 @@ pub async fn views(
                     })
                     .collect(),
                 open_to_sessions: r.open_to_sessions,
+                hide_sessions: Some(r.hide_sessions),
                 hook: r.hook_url.map(|url| AssistantHook {
                     url,
                     error: r.wake_error,
@@ -364,7 +366,8 @@ async fn begun_or_new(tx: &mut PgConnection, account: i32, kind: &Kind) -> ApiRe
     Ok(id)
 }
 
-/// `PATCH /v1/assistants/{id}`: whom it may write to, and who may write to it.
+/// `PATCH /v1/assistants/{id}`: whom it may write to, who may write to it,
+/// and whether its chat shows that.
 pub async fn update(
     State(st): State<St>,
     Extension(c): Extension<Caller>,
@@ -384,12 +387,14 @@ pub async fn update(
     }
     let mut tx = st.db.begin().await?;
     sqlx::query(
-        "UPDATE assistants SET asks = coalesce($2, asks), open_to_sessions = coalesce($3, open_to_sessions)
+        "UPDATE assistants SET asks = coalesce($2, asks), open_to_sessions = coalesce($3, open_to_sessions),
+                hide_sessions = coalesce($4, hide_sessions)
          WHERE id = $1",
     )
     .bind(id)
     .bind(&req.asks)
     .bind(req.open_to_sessions)
+    .bind(req.hide_sessions)
     .execute(&mut *tx)
     .await?;
     if let Some(mut wanted) = req.sessions {

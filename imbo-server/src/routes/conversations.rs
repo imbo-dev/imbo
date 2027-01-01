@@ -215,6 +215,8 @@ pub struct PageQuery {
     before: Option<i64>,
     after: Option<i64>,
     limit: Option<i64>,
+    /// Of a session of mine, `false`: only what it and I say to each other.
+    sessions: Option<bool>,
 }
 
 /// Whose messages a page is of.
@@ -231,11 +233,13 @@ enum Of {
     },
     /// Sent by or delivered to a session; `channels`: in any conversation.
     /// `viewer` owns it: a limited channel they lost sight of is gone from
-    /// here too (RULE-CHANNEL-SEEN-005).
+    /// here too (RULE-CHANNEL-SEEN-005). `just_me`: not what it and other
+    /// sessions or programs say to each other.
     Session {
         id: Uuid,
         channels: bool,
         viewer: i32,
+        just_me: bool,
     },
 }
 
@@ -292,18 +296,26 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
             id,
             channels,
             viewer,
+            just_me,
         } => {
             const SEEN: &str = "EXISTS (SELECT 1 FROM conversations c
                                 WHERE c.id = m.conversation_id AND ($5 OR c.kind IN ('direct', 'group'))
                                   AND (NOT c.limited OR imbo_reads(c, $6)))";
+            let me = |agent: &str| {
+                format!(
+                    "(NOT $7 OR m.from_program IS NULL AND ({agent} IS NULL
+                       OR {agent} IN (SELECT id FROM agents WHERE account_id = $6 AND tool = 'terminal')))"
+                )
+            };
+            let (to_me, from_me) = (me("m.to_agent_id"), me("m.from_agent_id"));
             let sql = format!(
                 "SELECT id, false FROM (
                    (SELECT m.id FROM messages m
-                    WHERE m.from_agent_id = $1 AND m.id < $2 AND m.id > $3 AND {SEEN}
+                    WHERE m.from_agent_id = $1 AND m.id < $2 AND m.id > $3 AND {SEEN} AND {to_me}
                     ORDER BY m.id {order} LIMIT $4)
                    UNION
                    (SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
-                    WHERE d.agent_id = $1 AND d.message_id < $2 AND d.message_id > $3 AND {SEEN}
+                    WHERE d.agent_id = $1 AND d.message_id < $2 AND d.message_id > $3 AND {SEEN} AND {from_me}
                     ORDER BY d.message_id {order} LIMIT $4)) AS shown
                  ORDER BY id {order} LIMIT $4"
             );
@@ -314,6 +326,7 @@ async fn page(st: &St, of: Of, q: &PageQuery) -> ApiResult<(Vec<(i64, bool)>, bo
                 .bind(limit + 1)
                 .bind(channels)
                 .bind(viewer)
+                .bind(just_me)
                 .fetch_all(&st.db)
                 .await?
         }
@@ -848,6 +861,7 @@ pub async fn agent_messages(
         viewer: c.account_id,
         id: agent,
         channels: c.channels,
+        just_me: q.sessions == Some(false),
     };
     let (ids, has_more) = page(&st, of, &q).await?;
     let ids: Vec<i64> = ids.into_iter().map(|(id, _)| id).collect();

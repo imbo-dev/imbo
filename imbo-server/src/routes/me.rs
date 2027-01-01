@@ -247,16 +247,21 @@ pub async fn list_agents(
     Ok(Json(AgentsResponse { agents }))
 }
 
-/// The newest message each of them has with me or another session of mine.
+/// The newest message each of them has with me or another session of mine;
+/// an assistant whose chat leaves out my sessions, with me.
 async fn with_last(st: &St, me: i32, agents: &mut [Agent]) -> ApiResult<()> {
     let ids: Vec<Uuid> = agents.iter().map(|a| a.id).collect();
     let last: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT a.id, greatest(
              (SELECT m.id FROM messages m WHERE m.from_agent_id = a.id AND m.conversation_id = own.id
+                AND (x.id IS NULL OR m.to_agent_id IS NULL OR m.to_agent_id = ANY(x.me))
               ORDER BY m.id DESC LIMIT 1),
              (SELECT m.id FROM messages m WHERE m.to_agent_id = a.id AND m.conversation_id = own.id
+                AND (x.id IS NULL OR m.from_agent_id IS NULL OR m.from_agent_id = ANY(x.me))
               ORDER BY m.id DESC LIMIT 1)) AS last
          FROM unnest($2::uuid[]) AS a (id)
+         LEFT JOIN (SELECT id, array(SELECT t.id FROM agents t WHERE t.account_id = $1 AND t.tool = 'terminal') AS me
+                    FROM assistants WHERE account_id = $1 AND hide_sessions) x ON x.id = a.id
          JOIN conversations own ON own.account_lo = $1 AND own.account_hi = $1",
     )
     .bind(me)
