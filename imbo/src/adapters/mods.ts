@@ -179,11 +179,12 @@ async function change($: any, { id, model, effort }: Errand) {
 async function compact($: any, { id }: Errand) {
   try {
     if (!(await isFree($))) return await tell($, undefined, { id, later: true })
-    const { text = '' } = (await $.command.run({ command: 'compact' })) ?? {}
-    const error = text.startsWith('Error') ? text.replace(/^Error: /, '') : undefined
-    await tell($, undefined, { id, error })
+    const { skip } = await $.session.compact()
+    await tell($, undefined, { id, error: skip })
   } catch (e: any) {
-    await tell($, undefined, { id, error: String(e?.message ?? e) })
+    // What the tool said comes after the name of the call.
+    const error = String(e?.message ?? e).replace(/^.*?\$\.session\.compact: /, '')
+    await tell($, undefined, { id, error })
   }
 }
 

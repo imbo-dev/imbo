@@ -79,6 +79,7 @@ class Plugin:
     def __init__(self, s, compacts=True):
         self.got, self.compacts = [], compacts
         self.takes, self.says = 0, {}
+        self.of = s
         self.s = socket.socket(socket.AF_UNIX)
         self.s.connect(f"{A.HOME}/daemon.sock")
         self.send({"op": "attend", "tool": "claude-code", "pid": s.tool.pid})
@@ -102,6 +103,8 @@ class Plugin:
         if e["op"] == "compact":
             time.sleep(self.takes)
             says |= self.says
+            if not self.says:
+                self.of.wrote(type="user", isCompactSummary=True, message={"role": "user", "content": "This session is being continued."})
         self.send(says)
 
     def compacted(self):
@@ -221,6 +224,13 @@ def case_compact():
     ok("压成了", b == {"done": True} and len(w.compacted()) == 1 and took < 3, [b, took])
     good, d = has(app, x, {"stopped": None, "state": None, "doing": None})
     ok("压完回到闲着", good, d)
+    x.wrote(type="assistant", isApiErrorMessage=True, error="invalid_request",
+            message={"id": "full", "content": [{"type": "text", "text": "Prompt is too long"}]})
+    good, d = has(app, x, {"stopped": {"about": "context", "text": "Prompt is too long"}})
+    ok("上下文满了，会话上写着", good, d)
+    st, b, _ = post(app, x, "compact")
+    good, d = has(app, x, {"stopped": None, "state": None})
+    ok("压过以后不再写满了", b == {"done": True} and good, [b, d])
     w.takes, before = 11, len(w.compacted())
     st, b, took = post(app, x, "compact")
     ok("要压很久的，先说已经在压", b == {"done": True} and 7 < took < 10, [b, took])

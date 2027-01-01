@@ -40,9 +40,8 @@ impl Turn {
             self.path = transcript(dir, id);
         }
         let status = f.status.as_deref()?;
-        if new || status != "idle" {
-            self.read();
-        }
+        // Idle too: a compaction is written down after it is over.
+        self.read();
         let mut a = Activity {
             state_at: since,
             ..Default::default()
