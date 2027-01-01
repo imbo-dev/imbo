@@ -358,6 +358,7 @@ $env:IMBO_SETUP_ARGS = '--server https://imbo.example.com'; irm https://imbo.dev
 | `IMBO_LISTEN` | 监听地址，有域名时默认 `0.0.0.0:443`，没有时 `0.0.0.0:8080` |
 | `IMBO_TLS` | 前面有代理负责 HTTPS 时设成 `off` |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | 哪些邮箱域名能注册，用逗号隔开；不设就谁都能 |
+| `IMBO_RELAY_URL`、`IMBO_RELAY_KEY` | [`deploy/relay`](deploy/relay/index.mjs) 的地址和钥匙。服务器所在的地区连不上 OpenAI 时，靠它告诉 Dot 有新消息 |
 | `IMBO_JOBS_PER_DAY` | 一个账号的程序 24 小时内能派几件活，默认 50 |
 | `IMBO_TRUST_TERMINAL` | 设成 `1`，终端就算你本人，能做原本要在 App 里做的几件事。默认关：打开以后，你电脑上的 agent 也能替你做这些事 |
 

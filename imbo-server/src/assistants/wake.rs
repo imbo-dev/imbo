@@ -272,6 +272,30 @@ async fn hook(st: &St, url: &str, key: &str, body: String) -> Result<(), Failed>
     }
 }
 
+/// Posts to where an assistant listens for events, by way of the relay if
+/// there is one; the status it answered with, and the rest.
+pub async fn post(
+    st: &St,
+    url: &str,
+    mut headers: Vec<(&'static str, String)>,
+    body: String,
+) -> Result<(u16, reqwest::Response), String> {
+    let Some(relay) = &st.cfg.relay else {
+        let r = calls::post(st, url, headers, body).await?;
+        return Ok((r.status().as_u16(), r));
+    };
+    headers.push(("authorization", format!("Bearer {}", relay.key)));
+    headers.push(("x-relay-to", url.to_string()));
+    let r = calls::post(st, &relay.url, headers, body)
+        .await
+        .map_err(|e| format!("relay: {e}"))?;
+    let theirs = r.headers().get("x-relay-status");
+    match theirs.and_then(|v| v.to_str().ok()?.parse().ok()) {
+        Some(status) => Ok((status, r)),
+        None => Err(format!("relay: answered {}", r.status().as_u16())),
+    }
+}
+
 /// Tells every subscription of an assistant; one that takes it is enough.
 async fn events(
     st: &St,
@@ -294,9 +318,9 @@ async fn events(
     for (sub, url, secret) in subs {
         let mut headers = calls::signature(&secret, id, &body);
         headers.push(("x-mcp-subscription-id", sub.clone()));
-        match calls::post(st, &url, headers, body.clone()).await {
-            Ok(r) if r.status().is_success() => sent = Ok(()),
-            Ok(r) if [404, 410].contains(&r.status().as_u16()) => {
+        match post(st, &url, headers, body.clone()).await {
+            Ok((200..=299, _)) => sent = Ok(()),
+            Ok((404 | 410, _)) => {
                 sqlx::query(
                     "DELETE FROM assistant_subscriptions WHERE assistant_id = $1 AND id = $2",
                 )
@@ -307,7 +331,7 @@ async fn events(
             }
             other if sent.is_err() => {
                 sent = Err(Failed::Other(match other {
-                    Ok(r) => format!("answered {}", r.status().as_u16()),
+                    Ok((status, _)) => format!("answered {status}"),
                     Err(e) => e,
                 }));
             }

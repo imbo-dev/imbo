@@ -485,6 +485,7 @@ def case_same():
             fetched.append(s)
             if m and m["receipts"]["read"] == m["receipts"]["total"] and m["state"] != "delivered":
                 bad.append((last, m["state"]))
+            time.sleep(0.01)  # an account may ask only so often in a minute
 
     for i in range(20):
         last, stop = write(apps[0], id, f"第 {i} 句")[1]["message"]["id"], threading.Event()
@@ -553,6 +554,87 @@ def case_retry():
     ok("一次只取走 20 句，剩下的 5 句过 3 分钟再告诉它", box["more"] == 5 and len(box["messages"]) == 20 and 170 < int(due or 0) <= 180
        and wait(lambda: len(d.told) > n, 8) and d.told[-1][0]["data"]["waiting"] == 5, f"{box['more']} {due}")
     d.tool("inbox")
+
+
+class Relay:
+    """`deploy/relay` on a port of its own; takes `hosts`, or only OpenAI's."""
+
+    def __init__(self, hosts="", port=0):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", port))
+            self.port = s.getsockname()[1]
+        self.url, self.hosts = f"http://127.0.0.1:{self.port}/", hosts
+        self.start()
+
+    def start(self, key="relay-key"):
+        env = {**os.environ, "KEY": key, "HOSTS": self.hosts, "PORT": str(self.port)}
+        self.run = subprocess.Popen(["node", os.path.join(HERE, "../deploy/relay/index.mjs")], env=env)
+        assert wait(lambda: self.ask() is not None), "no relay"
+
+    def stop(self):
+        self.run.kill()
+        self.run.wait()
+
+    def ask(self, to="", key="relay-key", method="POST"):
+        """The status it answers with itself, or None when it isn't there."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=12)
+        try:
+            c.request(method, "/", "{}", {"authorization": f"Bearer {key}", "x-relay-to": to})
+            r = c.getresponse()
+            return None if r.getheader("x-relay-status") else r.status
+        except OSError:
+            return None
+        finally:
+            c.close()
+
+
+def case_relay():
+    """What Dot is told goes by way of the relay."""
+    real, r = Relay(), Relay("127.0.0.1")
+    try:
+        bad = ["https://evil.test/x", "https://openai.com.evil.test/x", "http://chatgpt.com/x", "https://chatgpt.com:8443/x", "https://openai.com@evil.test/", ""]
+        got = [real.ask(u) for u in bad]
+        ok("只送到 OpenAI 的网址，别的一概不送", got == [403] * len(bad), str(got))
+        got = [real.ask("https://chatgpt.com/x", key="no"), real.ask("https://chatgpt.com/x", method="GET")]
+        ok("钥匙不对的、不是 POST 的不送", got == [401, 405], str(got))
+        up(IMBO_RELAY_URL=r.url, IMBO_RELAY_KEY="relay-key")
+        app = P.app_token("alice@imbo.test")
+        d, id = dot(app)
+        m = write(app, id, "在吗")[1]["message"]["id"]
+        wait(lambda: d.told)
+        v, h, body = d.told[0]
+        mac = hmac.new(d.secret, f"{h['webhook-id']}.{h['webhook-timestamp']}.".encode() + body, hashlib.sha256).digest()
+        ok("订阅和告诉都从转发走，签名对得上，转发的钥匙不给它", h["webhook-signature"] == "v1," + base64.b64encode(mac).decode()
+           and h.get("x-mcp-subscription-id") and "authorization" not in h and not [k for k in h if k.startswith("x-relay")], str(h))
+        ok("告诉到了", wait(lambda: state(app, id, m) == "pushed"), str(state(app, id, m)))
+        d.tool("inbox")
+        r.stop()
+        m = write(app, id, "转发停了")[1]["message"]["id"]
+        time.sleep(1)
+        one = (state(app, id, m), mine(app, id)["assistant"]["ready"])
+        r.start(key="another")
+        sql("UPDATE assistants SET wake_next = now()")
+        time.sleep(6)
+        two = (state(app, id, m), mine(app, id)["assistant"]["ready"])
+        ok("转发停了、不认钥匙：没送达，可是不算断开", one == two == ("pending", True), f"{one} {two}")
+        r.stop()
+        r.start()
+        sql("UPDATE assistants SET wake_next = now()")
+        ok("转发好了自己补上", wait(lambda: state(app, id, m) == "pushed", 8), str(state(app, id, m)))
+        d.challenges = False
+        b = d.listen(d.url + "?secret=1")
+        said = [l for l in open(P.LOG, errors="replace") if "assistant_callback_failed" in l]
+        ok("它答不对暗号就不给订，日志写着是哪个域名、答了什么，不写整个网址",
+           b["error"]["data"]["reason"] == "challenge_failed" and len(said) == 1 and "127.0.0.1" in said[0] and "answered 200" in said[0] and "secret=1" not in said[0], str(said))
+        d.tool("inbox")
+        d.code = 410
+        write(app, id, "它不要了")
+        ok("它说不要了，从转发来也算断开", wait(lambda: mine(app, id)["assistant"].get("gone") == "silent"), "")
+    finally:
+        real.stop()
+        r.stop()
+        for k in ("IMBO_RELAY_URL", "IMBO_RELAY_KEY"):
+            os.environ.pop(k, None)
 
 
 def case_sessions():

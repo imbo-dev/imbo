@@ -519,15 +519,30 @@ async fn subscribe(st: &St, c: &Caller, kind: &Kind, p: &Value) -> Result<Value,
         let event = format!("msg_verification_{}", Uuid::new_v4());
         let mut headers = calls::signature(&secret, &event, &body);
         headers.push(("x-mcp-subscription-id", id.clone()));
-        let r = calls::post(st, url, headers, body)
-            .await
-            .map_err(|_| refused("timeout", "Callback verification failed"))?;
-        let ok = r.status().is_success();
-        let said: Option<HashMap<String, Value>> = match ok {
-            true => r.json().await.ok(),
-            false => None,
+        // What came of it goes into the log, or nobody could tell why.
+        let failed = |said: &str| {
+            let host = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            info!(
+                event = "assistant_callback_failed",
+                account_id = c.account_id,
+                tool = kind.tool,
+                ?host,
+                said,
+                "assistant"
+            );
+        };
+        let (status, r) = wake::post(st, url, headers, body).await.map_err(|e| {
+            failed(&e);
+            refused("timeout", "Callback verification failed")
+        })?;
+        let said: Option<HashMap<String, Value>> = match status {
+            200..=299 => r.json().await.ok(),
+            _ => None,
         };
         if said.and_then(|b| b.get("challenge").cloned()) != Some(json!(challenge)) {
+            failed(&format!("answered {status}"));
             return Err(refused("challenge_failed", "Callback verification failed"));
         }
     }

@@ -469,6 +469,7 @@ account can't be done on your own server.
 | `IMBO_LISTEN` | Listen address, default `0.0.0.0:443` with a domain, else `0.0.0.0:8080` |
 | `IMBO_TLS` | `off` when a proxy in front does HTTPS |
 | `IMBO_SIGNUP_EMAIL_DOMAINS` | Email domains that may sign up, comma-separated; without it, anyone |
+| `IMBO_RELAY_URL`, `IMBO_RELAY_KEY` | Where [`deploy/relay`](deploy/relay/index.mjs) runs and its key, to reach Dot from a server in a region OpenAI takes no requests from |
 | `IMBO_JOBS_PER_DAY` | Jobs an account's programs can start in 24 hours, default 50 |
 | `IMBO_TRUST_TERMINAL` | `1` lets a terminal count as you, for what is otherwise done in the apps. Off by default: once it's on, any agent on your computer can do these for you too |
 
