@@ -298,7 +298,7 @@ mod tests {
                         on(Some(id), Some(json!([long])))
                     }
                     Errand::Set { id, .. } => on(Some(id), None),
-                    Errand::Leave => break,
+                    Errand::Leave | Errand::Compact { .. } => break,
                 };
                 says(&d, &key.0, window, says_so);
             }

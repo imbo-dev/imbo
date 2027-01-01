@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use imbo_proto::api::{
-    Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView, Model, ModelOffer,
+    Activity, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, DoneResponse, MessageView, Model,
+    ModelOffer,
 };
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use serde_json::{Map, Value, json};
@@ -337,7 +338,17 @@ impl Adapter for Codex {
         out
     }
 
-    fn launch(&self, folder: &Folder, _first: &str, pick: Option<&Pick>) -> Option<Launch> {
+    fn opens_free(&self) -> bool {
+        true
+    }
+
+    fn launch(
+        &self,
+        folder: &Folder,
+        _first: &str,
+        pick: Option<&Pick>,
+        _free: bool,
+    ) -> Option<Launch> {
         let codex = bin()?.to_string_lossy().into_owned();
         let more = model::args(pick);
         let mut argv = vec![codex.as_str()];
@@ -526,6 +537,25 @@ impl Adapter for Codex {
 
     fn activity(&self, session_id: &str) -> Option<Activity> {
         Some(self.turns.lock().unwrap().get(session_id)?.activity())
+    }
+
+    /// Only what its shared app-server has open.
+    fn asks_imbo(&self, session_id: &str) -> bool {
+        self.turns.lock().unwrap().contains_key(session_id)
+    }
+
+    fn compacts(&self, session_id: &str) -> bool {
+        self.asks_imbo(session_id)
+    }
+
+    fn compact<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), DoneResponse>> {
+        Box::pin(async move {
+            let no = |e: NoModel| DoneResponse::no(e.0, e.1);
+            let mut rpc = self.server_of(session_id).await.map_err(no)?;
+            let done = compact(&mut rpc, session_id).await;
+            rpc.close().await;
+            done.map_err(|e| DoneResponse::no("refused", Some(e)))
+        })
     }
 
     fn endpoints(&self, folder: &Folder) -> Vec<String> {
@@ -1588,6 +1618,23 @@ async fn inject(rpc: &mut Rpc, thread: &str, text: &str) -> Result<&'static str,
     rpc.call("turn/start", json!({ "threadId": thread, "input": input }))
         .await
         .map(|_| "start")
+}
+
+/// Compacting is a turn of its own; how one that fails ended is told with
+/// every other turn's end.
+async fn compact(rpc: &mut Rpc, thread: &str) -> Result<(), String> {
+    const ENDS_WITHIN: Duration = Duration::from_secs(600);
+    let id = json!({ "threadId": thread });
+    rpc.call("thread/compact/start", id.clone()).await?;
+    let end = Instant::now() + ENDS_WITHIN;
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let r = rpc.call("thread/read", id.clone()).await?;
+        if r["thread"]["status"]["type"] != "active" {
+            return Ok(());
+        }
+    }
+    Err("Codex was still at it after 10 minutes.".into())
 }
 
 /// Load a closed thread; the error is the reason to show.

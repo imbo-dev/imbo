@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
-    Account, Activity, DeviceTool, EndResponse, FolderLook, FoldersResponse, JobContent, MessageId,
-    MessageView, Model, ModelPick, ModelResponse, ModelsResponse, Project, QuestionContent,
-    RequestId, SpawnTool,
+    Account, Activity, Controls, DeviceTool, DoneResponse, EndResponse, FolderLook,
+    FoldersResponse, JobContent, MessageId, MessageView, Model, ModelPick, ModelResponse,
+    ModelsResponse, Project, QuestionContent, RequestId, SpawnTool,
 };
 use crate::problem::Problem;
 
@@ -64,6 +64,14 @@ pub struct ModelItem {
     pub model: Option<Model>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ControlsItem {
+    pub tool: String,
+    pub session_id: String,
+    #[serde(flatten)]
+    pub controls: Controls,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -117,6 +125,10 @@ pub enum ClientFrame {
     /// What some of the sessions reported before run on now (FLOW-MODEL).
     Models {
         sessions: Vec<ModelItem>,
+    },
+    /// What the owner can do to some of them now.
+    Controls {
+        sessions: Vec<ControlsItem>,
     },
     /// The tools on this computer changed, or what may be opened here from
     /// elsewhere; all of them, as in `hello`. Daemons from before only say
@@ -193,6 +205,12 @@ pub enum ClientFrame {
         call_id: Uuid,
         #[serde(flatten)]
         how: ModelResponse,
+    },
+    /// Answer to `set_bypass` and `compact`.
+    Did {
+        call_id: Uuid,
+        #[serde(flatten)]
+        how: DoneResponse,
     },
     /// Answer to `job`: this session was opened for it and has it.
     JobOpened {
@@ -295,6 +313,9 @@ pub struct SpawnOrder {
     /// What to open it with; the tool's own default for what is left out.
     #[serde(flatten)]
     pub pick: ModelPick,
+    /// Everything it asks is allowed from the start (FLOW-BYPASS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
     /// Where the owner asked from: `app`, `web` or `desktop`, and then which
     /// computer.
     pub by: String,
@@ -401,6 +422,19 @@ pub enum ServerFrame {
         session_id: String,
         #[serde(flatten)]
         pick: ModelPick,
+    },
+    /// Allow everything this session asks from now on, or have it ask again.
+    SetBypass {
+        call_id: Uuid,
+        tool: String,
+        session_id: String,
+        on: bool,
+    },
+    /// Compact this session's context (FLOW-COMPACT).
+    Compact {
+        call_id: Uuid,
+        tool: String,
+        session_id: String,
     },
     /// Open a session for this job.
     Job(JobOrder),

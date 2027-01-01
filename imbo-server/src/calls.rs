@@ -1,6 +1,6 @@
 //! What a computer is asked while its owner waits: which folders it has
-//! (FLOW-FOLDERS), to end a session (FLOW-END), and what one runs on
-//! (FLOW-MODEL). Answers go straight through and are kept nowhere.
+//! (FLOW-FOLDERS), to end a session (FLOW-END), what one runs on
+//! (FLOW-MODEL), and the rest in `controls`. Answers go straight through and are kept nowhere.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
-use imbo_proto::api::{EndResponse, FolderLook, FoldersResponse, ModelResponse, ModelsResponse};
+use imbo_proto::api::{
+    DoneResponse, EndResponse, FolderLook, FoldersResponse, ModelResponse, ModelsResponse,
+};
 use imbo_proto::frames::ServerFrame;
 use imbo_proto::{ErrorCode, Problem};
 use tokio::sync::oneshot;
@@ -27,6 +29,7 @@ pub enum Answer {
     Ended(EndResponse),
     Offers(Result<ModelsResponse, Problem>),
     ModelSet(ModelResponse),
+    Did(DoneResponse),
 }
 
 struct Call {
@@ -66,6 +69,28 @@ pub async fn ask(st: &St, device: Uuid, frame: impl FnOnce(Uuid) -> ServerFrame)
         return None;
     }
     tokio::time::timeout(ANSWER, rx).await.ok()?.ok()
+}
+
+/// Which of `keys`, a tool and a session ID each, are open on the caller's
+/// computer.
+pub async fn open_there<'a>(
+    st: &St,
+    caller: &Caller,
+    keys: impl Iterator<Item = (&'a str, &'a str)>,
+) -> sqlx::Result<HashMap<(String, String), Uuid>> {
+    let (tools, sessions): (Vec<&str>, Vec<&str>) = keys.unzip();
+    let open: Vec<(String, String, Uuid)> = sqlx::query_as(
+        "SELECT tool, session_id, id FROM agents
+         WHERE account_id = $1 AND device_id = $2 AND online
+           AND (tool, session_id) IN (SELECT * FROM unnest($3::text[], $4::text[]))",
+    )
+    .bind(caller.account_id)
+    .bind(caller.device_id)
+    .bind(&tools)
+    .bind(&sessions)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(open.into_iter().map(|(t, s, id)| ((t, s), id)).collect())
 }
 
 /// One of my computers, by the ID in the address. From another computer only

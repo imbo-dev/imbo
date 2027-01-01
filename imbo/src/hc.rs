@@ -150,6 +150,17 @@ pub async fn screen(t: &Terminal) -> String {
     lines[..lines.len().min(6)].join(" / ")
 }
 
+/// Types `text` into a live terminal, with Enter after it. Herdr Core waits
+/// until nobody has been typing there for a moment.
+pub async fn send(address: &str, text: &str) -> Result<(), String> {
+    call(
+        "terminal.send",
+        json!({ "terminal": address, "text": text }),
+    )
+    .await
+    .map(|_| ())
+}
+
 pub async fn kill(address: &str) {
     let _ = call("terminal.kill", json!({ "terminal": address })).await;
 }

@@ -4,6 +4,7 @@
 
 use imbo_proto::api::{
     AccountRef, Activity, Agent, AgentResponse, AgentsResponse, BUSY, MeResponse, OPENING, STUCK,
+    Stopped,
 };
 use imbo_proto::text::visible;
 use imbo_proto::{Candidate, ErrorCode, Problem};
@@ -209,14 +210,19 @@ pub fn state(a: &Agent) -> String {
         state,
         state_at,
         stuck_on,
-        ..
+        doing,
+        stopped,
     } = &a.activity;
     match (a.online, state.as_deref()) {
+        (true, Some(BUSY)) if doing.as_ref().is_some_and(|d| d.about == "compact") => {
+            "busy: compacting its context".into()
+        }
         (true, Some(BUSY)) => "busy".into(),
         (true, Some(STUCK)) if stuck_on.as_deref() == Some("login") => {
             "stuck: its tool needs signing in, at that computer".into()
         }
         (true, Some(STUCK)) => "stuck: waiting for its user at that computer".into(),
+        (true, _) if let Some(why) = stopped => cut_short(why),
         (true, _) if state_at.is_some() => "idle".into(),
         (true, _) => "online".into(),
         (false, Some(OPENING)) => "opening".into(),
@@ -224,6 +230,27 @@ pub fn state(a: &Agent) -> String {
             Some(t) => format!("offline, seen {}", ui::ago(t)),
             None => "offline".into(),
         },
+    }
+}
+
+/// Why its last turn ended early, with the tool's own words.
+fn cut_short(why: &Stopped) -> String {
+    let said = match why.text.as_deref() {
+        Some(t) => format!(" (\"{}\")", visible(t)),
+        None => String::new(),
+    };
+    match (why.about.as_str(), why.until) {
+        ("quota", Some(t)) => {
+            let t = t.with_timezone(&crate::mcp::local_offset(t));
+            format!(
+                "stopped: out of usage until {}{said}",
+                t.format("%m-%d %H:%M")
+            )
+        }
+        ("quota", None) => format!("stopped: out of usage{said}"),
+        ("context", _) => format!("stopped: its context is full{said}"),
+        ("compact", _) => format!("idle: its context couldn't be compacted{said}"),
+        _ => format!("stopped on an error{said}"),
     }
 }
 
@@ -375,6 +402,13 @@ mod tests {
                 json!({ "job": { "id": Uuid::nil(), "program": "Monitor" } }),
             ),
             agent(6, "旧的", json!({ "online": false, "state": "opening" })),
+            agent(7, "压缩", json!({ "state": "busy", "doing": { "about": "compact" } })),
+            agent(
+                8,
+                "满了",
+                json!({ "state_at": "2026-12-24T00:00:00Z", "stopped": { "about": "context", "text": "Prompt is too long" } }),
+            ),
+            agent(9, "用完", json!({ "stopped": { "about": "quota" } })),
         ])
         .list("");
         assert_eq!(
@@ -385,7 +419,10 @@ mod tests {
 - 阿原/000003 发版 [codex] studio · imbo · stuck: its tool needs signing in, at that computer
 - 阿原/000004 看⟨U+202E⟩图 [codex] studio · idle
 - 阿原/000005 查日志 [codex] studio · imbo · online · on a job for Monitor
-- 阿原/000006 旧的 [codex] studio · imbo · opening"
+- 阿原/000006 旧的 [codex] studio · imbo · opening
+- 阿原/000007 压缩 [codex] studio · imbo · busy: compacting its context
+- 阿原/000008 满了 [codex] studio · imbo · stopped: its context is full (\"Prompt is too long\")
+- 阿原/000009 用完 [codex] studio · imbo · stopped: out of usage"
         );
     }
 

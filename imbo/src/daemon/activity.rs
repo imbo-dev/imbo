@@ -25,6 +25,7 @@ pub async fn watch(d: D) {
             continue;
         }
         super::models::tell(&d);
+        super::controls::tell(&d);
         let told = d.sessions.lock().unwrap().told();
         let (mut now, mut waits) = (vec![], HashSet::new());
         for key in told {
@@ -47,9 +48,9 @@ pub async fn watch(d: D) {
                 }
             }
             now.push(ActivityItem {
+                activity: d.compacts.with(&key, a),
                 tool: key.0,
                 session_id: key.1,
-                activity: a,
             });
         }
         waited = waits;

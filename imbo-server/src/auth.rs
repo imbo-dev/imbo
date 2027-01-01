@@ -431,6 +431,8 @@ const WEB_ALLOWED: &[(Method, &str)] = &[
     (Method::POST, "/v1/agents/{id}/end"),
     (Method::GET, "/v1/agents/{id}/models"),
     (Method::POST, "/v1/agents/{id}/model"),
+    (Method::POST, "/v1/agents/{id}/bypass"),
+    (Method::POST, "/v1/agents/{id}/compact"),
     (Method::POST, "/v1/contacts/requests"),
     (Method::GET, "/v1/requests"),
     (Method::POST, "/v1/requests/{id}/accept"),
@@ -571,6 +573,8 @@ const WEB_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/agents/{id}/end"),
     (Method::GET, "/v1/agents/{id}/models"),
     (Method::POST, "/v1/agents/{id}/model"),
+    (Method::POST, "/v1/agents/{id}/bypass"),
+    (Method::POST, "/v1/agents/{id}/compact"),
     (Method::PUT, "/v1/me/avatar"),
     (Method::DELETE, "/v1/me/avatar"),
     (Method::PUT, "/v1/files/{id}/cover"),
@@ -614,6 +618,7 @@ const WEB_ONLY: &[(Method, &str)] = &[
 /// what is asked for, the endpoint decides.
 const OWNER_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/v1/asks/{id}/answer"),
+    (Method::POST, "/v1/agents/{id}/bypass"),
     (Method::POST, "/v1/programs/jobs/{id}/answer"),
     (Method::POST, "/v1/assistants"),
     (Method::PATCH, "/v1/assistants/{id}"),

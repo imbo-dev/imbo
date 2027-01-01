@@ -43,24 +43,10 @@ impl Models {
 }
 
 pub async fn told(st: &St, caller: &Caller, items: Vec<ModelItem>) -> sqlx::Result<()> {
-    let tools: Vec<&str> = items.iter().map(|i| i.tool.as_str()).collect();
-    let sessions: Vec<&str> = items.iter().map(|i| i.session_id.as_str()).collect();
-    let known: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT id, tool, session_id FROM agents
-         WHERE account_id = $1 AND device_id = $2 AND online
-           AND (tool, session_id) IN (SELECT * FROM unnest($3::text[], $4::text[]))",
-    )
-    .bind(caller.account_id)
-    .bind(caller.device_id)
-    .bind(&tools)
-    .bind(&sessions)
-    .fetch_all(&st.db)
-    .await?;
+    let keys = items.iter().map(|i| (&*i.tool, &*i.session_id));
+    let known = calls::open_there(st, caller, keys).await?;
     for i in items {
-        let is = |(_, tool, session): &&(Uuid, String, String)| {
-            *tool == i.tool && *session == i.session_id
-        };
-        let Some((agent, ..)) = known.iter().find(is) else {
+        let Some(agent) = known.get(&(i.tool, i.session_id)) else {
             continue;
         };
         let model = i.model.and_then(clean);

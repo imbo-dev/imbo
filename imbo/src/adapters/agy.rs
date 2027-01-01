@@ -13,19 +13,21 @@
 //! sidecar runs. The App starts and ends it with itself (ADR-AGYAPP-001).
 //! On Windows Imbo connects the App alone.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use chrono::{DateTime, Datelike, Utc};
 use futures::future::BoxFuture;
-use imbo_proto::api::{MessageView, ModelOffer};
+use imbo_proto::api::{Activity, BUSY, MessageView, ModelOffer, STUCK, Stopped};
 use imbo_proto::local::{LocalFile, NoResume, ResumeCommand};
 use imbo_proto::text::percent_decode;
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use super::models::{NoModel, Pick};
+use super::now;
 use super::{
     Adapter, Change, Connected, Folder, Found, Install, Launch, Paste, PastedImage, Registration,
     clean_argv, drop_empty, edit_json, env, hook_command, in_a_window, no_record, object, on_path,
@@ -63,14 +65,21 @@ const LIST_WITHIN: Duration = Duration::from_secs(15);
 /// The oldest version with `--no-server`, which `launch` needs.
 const OPENS_SINCE: [u32; 3] = [1, 6, 0];
 
+/// Turned on, no tool call of a session's asks any more.
+const ASKS_NOTHING: &str = "--dangerously-skip-permissions";
+
 pub static AGY: Agy = Agy {
     version: Mutex::new(None),
+    seen: Mutex::new(BTreeMap::new()),
 };
 
 pub struct Agy {
     /// The program's version, and when its file was written: `opens` is asked
     /// too often to run it each time.
     version: Mutex<Option<(SystemTime, [u32; 3])>>,
+    /// Since when each conversation is busy, or isn't: its list only has when
+    /// it last changed.
+    seen: Mutex<BTreeMap<String, (bool, DateTime<Utc>)>>,
 }
 
 impl Adapter for Agy {
@@ -300,13 +309,62 @@ impl Adapter for Agy {
     /// The first message goes in with the command: before one, there is no
     /// conversation and nothing here can reach the session. `agy` holds it
     /// back until its user is signed in and the folder trusted.
-    fn launch(&self, _folder: &Folder, first: &str, pick: Option<&Pick>) -> Option<Launch> {
+    fn launch(
+        &self,
+        _folder: &Folder,
+        first: &str,
+        pick: Option<&Pick>,
+        free: bool,
+    ) -> Option<Launch> {
         let agy = crate::paths::which("agy")?;
         Some(Launch {
-            argv: opening(&agy.to_string_lossy(), first, pick),
+            argv: opening(&agy.to_string_lossy(), first, pick, free),
             session_id: None,
             said: true,
         })
+    }
+
+    fn opens_free(&self) -> bool {
+        true
+    }
+
+    fn opened_free(&self, session_id: &str) -> bool {
+        window_of(session_id)
+            .is_some_and(|pid| crate::procs::args(pid).iter().any(|a| a == ASKS_NOTHING))
+    }
+
+    /// From outside, a message is never taken for a command, and a second
+    /// `agy` would change the conversation behind the back of the window that
+    /// has it open.
+    fn compact_command(&self) -> Option<&'static str> {
+        Some("/compact")
+    }
+
+    fn activity(&self, session_id: &str) -> Option<Activity> {
+        let data = hub_of(session_id).map_or_else(data_dir, |h| h.data);
+        let now = state_of(&data, session_id)?;
+        let mut a = Activity::default();
+        let since = {
+            let mut seen = self.seen.lock().unwrap();
+            let (busy, since) = seen
+                .entry(session_id.into())
+                .or_insert((now.busy, now.changed));
+            if *busy != now.busy {
+                *busy = now.busy;
+                *since = Utc::now();
+            }
+            *since
+        };
+        a.state_at = Some(since);
+        if now.busy && now.waits {
+            a.state = Some(STUCK.into());
+            a.stuck_on = Some("other".into());
+        } else if now.busy {
+            a.state = Some(BUSY.into());
+        } else if let Some(why) = failed(&data, session_id) {
+            a.stopped = Some(why);
+        }
+        Some(a)
     }
 
     /// Only for new sessions: one that is open tells nobody its model, and
@@ -760,13 +818,14 @@ fn locked_session(files: &[PathBuf], presence: &Path) -> Option<String> {
 /// The command that opens a session with `first`. Whatever its user set,
 /// not on the shared server: that holds many, and which one a window shows
 /// couldn't be told.
-fn opening(agy: &str, first: &str, pick: Option<&Pick>) -> Vec<String> {
+fn opening(agy: &str, first: &str, pick: Option<&Pick>, free: bool) -> Vec<String> {
     let model = pick.map(|p| match &p.effort {
         Some(e) => format!("--model={}-{e}", p.model.id),
         None => format!("--model={}", p.model.id),
     });
     let first = format!("--prompt-interactive={first}");
     let mut argv = vec![agy, "--no-server"];
+    argv.extend(free.then_some(ASKS_NOTHING));
     argv.extend(model.as_deref());
     argv.push(&first);
     clean_argv(&[], &[], &argv)
@@ -1024,6 +1083,46 @@ fn folder_of(data: &Path, session_id: &str) -> Option<PathBuf> {
         .ok()?;
     let uris: Vec<String> = serde_json::from_str(&uris).ok()?;
     uris.iter().find_map(|u| path_in(u))
+}
+
+/// What a conversation is at, as its list has it.
+struct State {
+    busy: bool,
+    /// A step of it waits for the person.
+    waits: bool,
+    changed: DateTime<Utc>,
+}
+
+fn state_of(data: &Path, session_id: &str) -> Option<State> {
+    let sql = "SELECT status, has_waiting_steps, last_modified_time \
+               FROM conversation_summaries WHERE conversation_id = ?1";
+    let row = |r: &rusqlite::Row| -> rusqlite::Result<(String, bool, String)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    };
+    let db = open_ro(&data.join("conversation_summaries.db"))?;
+    let (status, waits, changed) = db.query_row(sql, [session_id], row).ok()?;
+    let status = status.strip_prefix("CASCADE_RUN_STATUS_")?;
+    Some(State {
+        busy: ["RUNNING", "BUSY", "CANCELING"].contains(&status),
+        waits,
+        // One just begun has the year 1.
+        changed: changed
+            .parse()
+            .ok()
+            .filter(|at: &DateTime<Utc>| at.year() > 1)
+            .unwrap_or_else(Utc::now),
+    })
+}
+
+/// What went wrong with its last turn: when that is the last it has written.
+fn failed(data: &Path, session_id: &str) -> Option<Stopped> {
+    let log = format!("brain/{session_id}/.system_generated/logs/transcript.jsonl");
+    let v = super::claude::last_lines(&data.join(log)).next()?;
+    if v["type"] != "ERROR_MESSAGE" {
+        return None;
+    }
+    let said = v["content"].as_str().or(v["error"].as_str())?;
+    Some(now::stopped_by(said))
 }
 
 /// The path in a `file://` address. On Windows it has a slash before the
@@ -1500,6 +1599,7 @@ mod tests {
             "/bin/agy",
             "[from alice]\n-p --print\n\n---\n[Imbo message]",
             None,
+            false,
         );
         let unset = ["-u", "ANTIGRAVITY_CONVERSATION_ID"].map(String::from);
         assert!(argv.windows(2).any(|w| w == unset));
@@ -1513,6 +1613,41 @@ mod tests {
         );
         // The hooks leave runs with `-p` alone.
         assert!(!print_mode(agy));
+        let free = opening("/bin/agy", "hi", None, true);
+        assert_eq!(free[free.len() - 2], ASKS_NOTHING);
+    }
+
+    #[test]
+    fn what_a_conversation_is_at_is_in_its_list_and_what_it_wrote_last() {
+        let dir = Dir::new();
+        let db = rusqlite::Connection::open(dir.0.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT,
+                has_waiting_steps NUMERIC, last_modified_time datetime);
+            INSERT INTO conversation_summaries VALUES
+                ('a', 'CASCADE_RUN_STATUS_IDLE', 0, '2026-12-22 12:20:35.583641+00:00'),
+                ('b', 'CASCADE_RUN_STATUS_RUNNING', 1, '0001-01-01 00:00:00+00:00');",
+        )
+        .unwrap();
+        let a = state_of(&dir.0, "a").unwrap();
+        assert!(!a.busy && !a.waits);
+        assert_eq!(a.changed.timestamp(), 1_797_942_035);
+        let b = state_of(&dir.0, "b").unwrap();
+        assert!(b.busy && b.waits && Utc::now() - b.changed < chrono::TimeDelta::minutes(1));
+        assert!(state_of(&dir.0, "c").is_none());
+
+        let log = dir.0.join("brain/a/.system_generated/logs");
+        std::fs::create_dir_all(&log).unwrap();
+        let row = |kind: &str, text: &str| {
+            json!({ "type": kind, "status": "DONE", "content": text }).to_string() + "\n"
+        };
+        let over = row("ERROR_MESSAGE", "API error (attempt 3): RESOURCE_EXHAUSTED");
+        std::fs::write(log.join("transcript.jsonl"), &over).unwrap();
+        assert_eq!(failed(&dir.0, "a").unwrap().about, "quota");
+        // It got through at the next try.
+        let then = over + &row("PLANNER_RESPONSE", "ok");
+        std::fs::write(log.join("transcript.jsonl"), then).unwrap();
+        assert_eq!(failed(&dir.0, "a"), None);
     }
 
     #[test]
@@ -1553,7 +1688,7 @@ mod tests {
                 effort: effort.map(String::from),
             };
             let pick = settle(&list, None, &want).unwrap();
-            let argv = opening("/bin/agy", "hi", Some(&pick));
+            let argv = opening("/bin/agy", "hi", Some(&pick), false);
             assert_eq!(argv[argv.len() - 1], "--prompt-interactive=hi");
             argv[argv.len() - 2].clone()
         };

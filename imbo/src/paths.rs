@@ -169,6 +169,10 @@ impl Home {
     pub fn free_folders_path(&self) -> PathBuf {
         self.dir.join("free-folders.json")
     }
+    /// The sessions that no longer ask at all.
+    pub fn bypass_path(&self) -> PathBuf {
+        self.dir.join("bypass.json")
+    }
     /// What numbers the folders sessions are opened in: random, made on
     /// first use and never sent, so a number says nothing about its path.
     pub fn folders_key(&self) -> String {

@@ -111,6 +111,7 @@ async fn run(st: St, caller: Caller, socket: WebSocket) {
         // Connection gone: every session reported by this device is offline.
         let stuck = st.activities.gone(device);
         st.models.gone(device);
+        st.controls.gone(device);
         st.calls.gone(device);
         let _ = sqlx::query(
             "UPDATE agents SET online = false, last_online_at = now() WHERE device_id = $1 AND online",
@@ -207,6 +208,7 @@ async fn handle(
             st.hub.set_spawn(caller.device_id, spawn, wakes);
             let stuck = st.activities.gone(caller.device_id);
             st.models.gone(caller.device_id);
+            st.controls.gone(caller.device_id);
             jobs::session_waits(st, caller.account_id, &stuck).await?;
             crate::spawn::hello(st, caller, since, &spawning);
             sqlx::query(
@@ -291,6 +293,7 @@ async fn handle(
             activity::told(st, caller, sessions, now).await?
         }
         ClientFrame::Models { sessions } => crate::models::told(st, caller, sessions).await?,
+        ClientFrame::Controls { sessions } => crate::controls::told(st, caller, sessions).await?,
         ClientFrame::Ack {
             message_id,
             agent_id,
@@ -355,6 +358,9 @@ async fn handle(
             let how = found.ok_or_else(|| error.unwrap_or_else(no));
             st.calls
                 .answer(caller.device_id, call_id, Answer::Offers(how));
+        }
+        ClientFrame::Did { call_id, how } => {
+            st.calls.answer(caller.device_id, call_id, Answer::Did(how));
         }
         ClientFrame::ModelSet { call_id, how } => {
             st.calls
@@ -503,6 +509,7 @@ async fn apply_presence(
             }
         } else {
             st.models.closed(id);
+            st.controls.closed(id);
             if st.activities.closed(id) {
                 stuck.push(id);
             }

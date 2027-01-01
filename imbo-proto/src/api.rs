@@ -167,6 +167,9 @@ pub struct SpawnTool {
     /// The model of a new session can be chosen (FLOW-MODEL).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub models: bool,
+    /// A new session can begin with everything allowed (FLOW-BYPASS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
 }
 
 /// A look at a computer's folders (FLOW-FOLDERS): one level of them, those
@@ -535,6 +538,8 @@ pub struct Agent {
     pub assistant: Option<Assistant>,
     #[serde(flatten)]
     pub activity: Activity,
+    #[serde(flatten)]
+    pub controls: Controls,
 }
 
 /// What an assistant has that a session doesn't. It is connected while
@@ -670,6 +675,70 @@ pub struct Activity {
     /// With [`STUCK`]: one of [`STUCK_ON`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_on: Option<String>,
+    /// Without a `state`: its last turn didn't end by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Stopped>,
+}
+
+/// Why an idle session stopped short (FLOW-ACTIVITY).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Stopped {
+    /// One of [`STOPPED`]; clients show one they don't know as `error`.
+    pub about: String,
+    /// The tool's own words, one line of at most [`MAX_STOPPED_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// With `quota`, when there is some again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// `quota`: what its account may use is used up. `context`: it can't take
+/// more in until it is compacted. `compact`: that came to nothing. `error`:
+/// anything else.
+pub const STOPPED: [&str; 4] = ["quota", "context", "compact", "error"];
+
+pub const MAX_STOPPED_CHARS: usize = 200;
+
+/// What the owner can do to an open session besides picking its model. The
+/// server keeps it only in memory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Controls {
+    /// Whether everything it asks is allowed without a card (FLOW-BYPASS);
+    /// absent where that can't be changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<bool>,
+    /// Its context can be compacted (FLOW-COMPACT).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacts: bool,
+}
+
+/// How something asked of a session's computer went.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DoneResponse {
+    pub done: bool,
+    /// Without `done`: `offline`, `closed`, `silent`, `busy`, `by_hand`,
+    /// `nothing` or `refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The tool's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl DoneResponse {
+    pub fn no(reason: &str, detail: Option<String>) -> Self {
+        DoneResponse {
+            done: false,
+            reason: Some(reason.into()),
+            detail,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnRequest {
+    pub on: bool,
 }
 
 pub const BUSY: &str = "busy";
@@ -683,8 +752,8 @@ pub const STUCK_ON: [&str; 2] = ["login", "other"];
 /// The step a session is at. Clients make the sentence of it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Step {
-    /// `command`, `edit`, `read`, `search` or `other`; clients show one they
-    /// don't know as `other`.
+    /// `command`, `edit`, `read`, `search`, `compact` or `other`; clients show
+    /// one they don't know as `other`.
     pub about: String,
     /// The program and its first words, a file's name, a site, what is
     /// searched for, or the tool's name: one line, never a path, at most

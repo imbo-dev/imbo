@@ -12,8 +12,8 @@ use anyhow::Context;
 use base64::Engine;
 use futures::future::BoxFuture;
 use imbo_proto::api::{
-    Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, MessageView, Model,
-    ModelOffer,
+    Activity, AskContent, DRAFT_OTHER, DRAFT_QUOTA, DRAFT_SIGNED_OUT, DoneResponse, MessageView,
+    Model, ModelOffer,
 };
 use imbo_proto::local::{LocalFile, LocalRequest, NoResume, ResumeCommand};
 use imbo_proto::socket;
@@ -382,7 +382,17 @@ impl Adapter for Claude {
         })
     }
 
-    fn launch(&self, folder: &Folder, _first: &str, pick: Option<&Pick>) -> Option<Launch> {
+    fn opens_free(&self) -> bool {
+        true
+    }
+
+    fn launch(
+        &self,
+        folder: &Folder,
+        _first: &str,
+        pick: Option<&Pick>,
+        _free: bool,
+    ) -> Option<Launch> {
         let claude = claude_bin()?.to_string_lossy().into_owned();
         let id = uuid::Uuid::new_v4().to_string();
         let more = [plugin_args(), model::args(pick)].concat();
@@ -631,6 +641,23 @@ impl Adapter for Claude {
         let mut turns = self.turns.lock().unwrap();
         let turn = turns.entry(session_id.into()).or_default();
         turn.activity(&f, session_id, &dir)
+    }
+
+    fn asks_imbo(&self, session_id: &str) -> bool {
+        self.at(session_id).is_some()
+    }
+
+    fn compacts(&self, session_id: &str) -> bool {
+        let at = self.at(session_id);
+        at.is_some_and(|(pid, _)| self.mods.compacts(pid))
+    }
+
+    fn compact<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), DoneResponse>> {
+        Box::pin(async move {
+            let closed = || DoneResponse::no("closed", None);
+            let (pid, _) = self.at(session_id).ok_or_else(closed)?;
+            self.mods.compact(pid).await
+        })
     }
 
     fn asked(
@@ -2054,7 +2081,7 @@ fn refused(transcript: &Path, name: &str, input: &Value) -> bool {
 }
 
 /// The last lines of a transcript, the newest first.
-fn last_lines(transcript: &Path) -> impl Iterator<Item = Value> {
+pub(super) fn last_lines(transcript: &Path) -> impl Iterator<Item = Value> {
     use std::io::{Seek, SeekFrom};
     const TAIL: i64 = 1024 * 1024;
     let read = || {

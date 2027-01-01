@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use imbo_proto::api::{Activity, BUSY, MAX_STEP_CHARS, STUCK, STUCK_ON};
+use imbo_proto::api::{
+    Activity, BUSY, MAX_STEP_CHARS, MAX_STOPPED_CHARS, STOPPED, STUCK, STUCK_ON, Stopped,
+};
 use imbo_proto::frames::ActivityItem;
 use uuid::Uuid;
 
 use crate::auth::Caller;
+use crate::calls;
 use crate::jobs::session_waits;
 use crate::state::St;
 
@@ -65,25 +68,11 @@ pub async fn told(
     clock: Option<DateTime<Utc>>,
 ) -> sqlx::Result<()> {
     let now = Utc::now();
-    let tools: Vec<&str> = items.iter().map(|i| i.tool.as_str()).collect();
-    let sessions: Vec<&str> = items.iter().map(|i| i.session_id.as_str()).collect();
-    let known: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT id, tool, session_id FROM agents
-         WHERE account_id = $1 AND device_id = $2 AND online
-           AND (tool, session_id) IN (SELECT * FROM unnest($3::text[], $4::text[]))",
-    )
-    .bind(caller.account_id)
-    .bind(caller.device_id)
-    .bind(&tools)
-    .bind(&sessions)
-    .fetch_all(&st.db)
-    .await?;
+    let keys = items.iter().map(|i| (&*i.tool, &*i.session_id));
+    let known = calls::open_there(st, caller, keys).await?;
     let mut turned = vec![];
     for i in items {
-        let is = |(_, tool, session): &&(Uuid, String, String)| {
-            *tool == i.tool && *session == i.session_id
-        };
-        let Some((agent, ..)) = known.iter().find(is) else {
+        let Some(agent) = known.get(&(i.tool, i.session_id)) else {
             continue;
         };
         let a = clean(i.activity, clock, now);
@@ -118,6 +107,14 @@ fn clean(a: Activity, clock: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Activ
             let on = a.stuck_on.filter(|on| STUCK_ON.contains(&on.as_str()));
             on.unwrap_or_else(|| "other".into())
         }),
+        stopped: a.stopped.filter(|_| state.is_none()).map(|s| Stopped {
+            about: match STOPPED.contains(&s.about.as_str()) {
+                true => s.about,
+                false => "error".into(),
+            },
+            text: s.text.filter(|t| short(t, MAX_STOPPED_CHARS)),
+            until: s.until,
+        }),
         state,
     }
 }
@@ -139,11 +136,17 @@ mod tests {
                 state_at: Some(Utc::now() + TimeDelta::hours(1)),
                 doing: Some(step(text)),
                 stuck_on: on.map(String::from),
+                stopped: Some(Stopped {
+                    about: "?".into(),
+                    text: Some("No.".into()),
+                    until: None,
+                }),
             };
             clean(told, None, Utc::now())
         };
         let busy = a(Some("busy"), Some("login"), "a.rs");
         assert_eq!((busy.doing, busy.stuck_on), (Some(step("a.rs")), None));
+        assert_eq!(busy.stopped, None);
         assert!(busy.state_at.unwrap() <= Utc::now());
         assert_eq!(a(Some("busy"), None, &"x".repeat(101)).doing, None);
         let stuck = a(Some("stuck"), Some("login"), "a.rs");
@@ -158,6 +161,7 @@ mod tests {
         for none in [None, Some("opening"), Some("?")] {
             let idle = a(none, Some("login"), "a.rs");
             assert_eq!((idle.state, idle.doing, idle.stuck_on), (None, None, None));
+            assert_eq!(idle.stopped.unwrap().about, "error");
         }
     }
 

@@ -371,6 +371,26 @@ fn handle(d: &D, f: ServerFrame) -> bool {
                 d.send_frame(ClientFrame::ModelSet { call_id, how });
             });
         }
+        ServerFrame::SetBypass {
+            call_id,
+            tool,
+            session_id,
+            on,
+        } => {
+            let how = super::controls::set_bypass(d, (tool, session_id), on);
+            d.send_frame(ClientFrame::Did { call_id, how });
+        }
+        ServerFrame::Compact {
+            call_id,
+            tool,
+            session_id,
+        } => {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let how = super::controls::compact(&d, (tool, session_id)).await;
+                d.send_frame(ClientFrame::Did { call_id, how });
+            });
+        }
         ServerFrame::Job(order) => {
             info!(job = %order.job_id, program = %order.program, access = %order.access, "job");
             super::jobs::begin(d.clone(), order);

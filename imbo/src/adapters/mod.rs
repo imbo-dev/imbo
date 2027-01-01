@@ -19,7 +19,7 @@ pub mod kimi;
 pub mod mcode;
 pub mod models;
 pub mod mods;
-mod now;
+pub mod now;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
@@ -35,7 +35,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use imbo_proto::api::{Activity, AskContent, AskFile, MessageView, Model, ModelOffer};
+use imbo_proto::api::{
+    Activity, AskContent, AskFile, DoneResponse, MessageView, Model, ModelOffer,
+};
 use imbo_proto::local::{At, ListenerStatus, LocalFile, LocalRequest, NoResume, ResumeCommand};
 use imbo_proto::text::visible;
 use serde::{Deserialize, Serialize};
@@ -637,9 +639,22 @@ pub trait Adapter: Send + Sync {
     /// How to open a new session in a terminal, with the tool's own
     /// permission mode. `first` is the owner's first message as it goes into
     /// a session; it comes in like any other unless the launch says it.
-    /// Without `pick` it runs on what the tool is set to.
-    fn launch(&self, _folder: &Folder, _first: &str, _pick: Option<&Pick>) -> Option<Launch> {
+    /// Without `pick` it runs on what the tool is set to. A tool whose
+    /// sessions never ask Imbo has to be told here when this one is `free`.
+    fn launch(
+        &self,
+        _folder: &Folder,
+        _first: &str,
+        _pick: Option<&Pick>,
+        _free: bool,
+    ) -> Option<Launch> {
         None
+    }
+
+    /// Whether a session Imbo opens can begin with everything allowed
+    /// (FLOW-BYPASS).
+    fn opens_free(&self) -> bool {
+        false
     }
 
     /// The session `launch` opened in `folder` at `since` (milliseconds
@@ -725,6 +740,33 @@ pub trait Adapter: Send + Sync {
     /// What the session is at now (FLOW-ACTIVITY), `None` when nobody can
     /// tell.
     fn activity(&self, _session_id: &str) -> Option<Activity> {
+        None
+    }
+
+    /// Whether what the session asks comes to Imbo first, so that Imbo can
+    /// say yes for its person (FLOW-BYPASS).
+    fn asks_imbo(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Its tool was started to ask nothing, and can't be told otherwise any
+    /// more.
+    fn opened_free(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Whether `compact` works on the session now (FLOW-COMPACT).
+    fn compacts(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Compact the context of an idle session, to the end.
+    fn compact<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), DoneResponse>> {
+        Box::pin(std::future::ready(Err(DoneResponse::no("by_hand", None))))
+    }
+
+    /// For a tool that compacts only from its own window: what to type there.
+    fn compact_command(&self) -> Option<&'static str> {
         None
     }
 

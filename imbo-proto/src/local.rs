@@ -395,6 +395,9 @@ pub enum Errand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Compact the context; only to a plugin that said it `compacts`. With
+    /// `later` in the answer it was at a turn, and nothing was done.
+    Compact { id: uuid::Uuid },
     /// Another helper is there now: end.
     Leave,
 }
@@ -416,6 +419,9 @@ pub struct RunsOn {
     /// The errand came to nothing, in the tool's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Its plugin takes a `Compact`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacts: bool,
     /// To `List`: the models as the tool lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<Value>,

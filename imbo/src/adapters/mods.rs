@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use imbo_proto::api::{Model, ModelOffer};
+use imbo_proto::api::{DoneResponse, Model, ModelOffer};
 use imbo_proto::local::{Errand, LocalRequest, RunsOn};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -39,6 +39,7 @@ const LOOK: Duration = Duration::from_secs(3);
 const LISTS_WITHIN: Duration = Duration::from_secs(15);
 const SETS_WITHIN: Duration = Duration::from_secs(10);
 const SAYS_WITHIN: Duration = Duration::from_secs(2);
+const COMPACTS_WITHIN: Duration = Duration::from_secs(600);
 
 /// How long a list is good for; what there is changes with an update or a
 /// new sign-in.
@@ -67,6 +68,8 @@ struct Window {
     helper: Option<(u64, mpsc::UnboundedSender<Errand>)>,
     /// The model's ID and how hard it thinks, as the plugin said last.
     on: Option<(String, Option<String>)>,
+    /// Its plugin takes an [`Errand::Compact`].
+    compacts: bool,
     /// What was listed last, also when it is no longer good enough to offer.
     choices: Vec<Choice>,
     listed: Option<Instant>,
@@ -137,6 +140,10 @@ impl Mods {
     /// The window's plugin or helper says what it runs on, or how an errand
     /// went.
     pub fn says(&self, pid: u32, says: RunsOn) {
+        if says.compacts {
+            let mut map = self.windows.lock().unwrap();
+            map.entry(pid).or_default().compacts = true;
+        }
         if let Some(model) = &says.model {
             let on = (model.clone(), says.effort.clone());
             self.windows.lock().unwrap().entry(pid).or_default().on = Some(on);
@@ -214,6 +221,21 @@ impl Mods {
             effort: pick.effort.clone(),
         };
         Ok(self.ask(pid, errand, SETS_WITHIN).await?.later)
+    }
+
+    pub fn compacts(&self, pid: u32) -> bool {
+        let map = self.windows.lock().unwrap();
+        map.get(&pid)
+            .is_some_and(|w| w.compacts && w.helper.is_some())
+    }
+
+    pub async fn compact(&self, pid: u32) -> Result<(), DoneResponse> {
+        let errand = |id| Errand::Compact { id };
+        match self.ask(pid, errand, COMPACTS_WITHIN).await {
+            Ok(says) if says.later => Err(DoneResponse::no("busy", None)),
+            Ok(_) => Ok(()),
+            Err(e) => Err(DoneResponse::no(e.0, e.1)),
+        }
     }
 
     async fn ask(
@@ -715,7 +737,7 @@ mod tests {
                         };
                         (id, None, Some(on.to_string()))
                     }
-                    Errand::Leave => break,
+                    Errand::Leave | Errand::Compact { .. } => break,
                 };
                 let effort = model.is_some().then(|| "high".into());
                 let says = RunsOn {

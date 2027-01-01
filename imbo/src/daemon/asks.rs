@@ -105,6 +105,8 @@ enum Said {
         allow: bool,
         always: bool,
     },
+    /// Nothing in the session needs an answer any more.
+    Free,
     /// The session asks the next thing already.
     Past,
     /// The server made no card of it.
@@ -116,6 +118,7 @@ enum End {
         allow: bool,
         always: bool,
     },
+    Free,
     /// Its prompt went away.
     Terminal,
     /// The tool ended the hook.
@@ -173,6 +176,15 @@ pub fn answered(d: &D, id: Uuid, allow: bool, always: bool) {
         return;
     }
     asks.tell(&id, Said::Answer { allow, always });
+}
+
+/// This session needn't ask any more (FLOW-BYPASS): a yes to what it has
+/// asked already, also to what was shown only in part.
+pub fn allow_all(d: &D, key: &Key) {
+    let asks = d.asks.lock().unwrap();
+    for o in asks.open.values().filter(|o| o.key == *key) {
+        let _ = o.tx.send(Said::Free);
+    }
 }
 
 /// `ServerFrame::AskLeft`: from now on it waits at the computer only.
@@ -255,13 +267,14 @@ pub async fn serve(
             }
             ClientFrame::AskHeard { ask_id: ask.id }
         }
+        End::Free if reply(&mut w, Some(true)).await => ended(Some(true)),
         End::Terminal => {
             reply(&mut w, None).await;
             // The tool writes a no down a moment later.
             tokio::time::sleep(Duration::from_millis(300)).await;
             ended(Some(!refused()))
         }
-        End::Answer { .. } | End::Left => {
+        End::Answer { .. } | End::Free | End::Left => {
             tokio::time::sleep(Duration::from_millis(500)).await;
             ended(refused().then_some(false))
         }
@@ -381,6 +394,10 @@ fn take(d: &D, card: Card) -> Result<mpsc::UnboundedReceiver<Said>, Option<bool>
         return Err(None);
     }
     let Card { id, key, about, .. } = card;
+    if super::controls::bypasses(d, &key) {
+        info!(ask = %id, session = %key.1, about, "allowed: this session no longer asks");
+        return Err(Some(true));
+    }
     // An agent can take its session to another folder, so what counts is the
     // one the person opened it in.
     let folder = card
@@ -491,9 +508,10 @@ async fn follow(d: D, mut ask: adapters::Ask) {
             return;
         }
     };
-    let (allow, always) = tokio::select! {
+    let (allow, always, free) = tokio::select! {
         said = rx.recv() => match said {
-            Some(Said::Answer { allow, always }) => (allow, always),
+            Some(Said::Answer { allow, always }) => (allow, always, false),
+            Some(Said::Free) => (true, false, true),
             Some(Said::Past | Said::NoCard) | None => return,
         },
         end = &mut ask.over => {
@@ -505,6 +523,8 @@ async fn follow(d: D, mut ask: adapters::Ask) {
     let _ = ask.answer.send(allow);
     let end = timeout(HEARD, ask.over).await.ok().and_then(Result::ok);
     let frame = match end {
+        // The server has no answer of its own to this one.
+        Some(Over::Heard) if free => there(id, Some(Over::There(true))),
         Some(Over::Heard) => {
             if always {
                 stop_asking(&d.home, open);
@@ -554,6 +574,7 @@ async fn wait(
         tokio::select! {
             said = rx.recv() => return match said {
                 Some(Said::Answer { allow, always }) => End::Answer { allow, always },
+                Some(Said::Free) => End::Free,
                 Some(Said::Past) => End::Terminal,
                 Some(Said::NoCard) | None => End::NoCard,
             },

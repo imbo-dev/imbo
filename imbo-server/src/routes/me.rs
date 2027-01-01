@@ -361,6 +361,10 @@ pub(crate) async fn agents_of(st: &St, c: &Caller, only: Option<Uuid>) -> ApiRes
                 }),
             activity: activity(st, &r),
             model: st.models.view(r.id).filter(|_| r.online),
+            controls: match r.online {
+                true => st.controls.view(r.id),
+                false => Default::default(),
+            },
             wake: wake(st, &r),
             id: r.id,
             short_id: r.short_id,

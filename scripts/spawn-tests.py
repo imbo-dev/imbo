@@ -550,6 +550,40 @@ def case_model():
     os.remove(f"{H}/mute")
 
 
+def case_bypass():
+    """A new session that needn't ask first (FLOW-BYPASS)."""
+    app, made = begin(), A.made_here()
+    its = next(t for t in computer(app)["spawn"] if t["tool"] == "claude-code")
+    ok("电脑上的 Claude Code 说它能这样开", its.get("bypass") is True, its)
+    s, b = opens(made, "不该开", folder="~/code/shop", bypass=True)
+    ok("电脑自己的登录要不到，也没开出来", s == 403 and P.typ(b) == "/errors/owner-unconfirmed" and not agents(app), (s, b))
+
+    def asks_in(session):
+        """What the tool's hook hears when this session is about to run something."""
+        out = f"{L}/{uuid.uuid4()}.out"
+        pid = next(json.load(open(f))["pid"] for f in glob.glob(f"{H}/.claude/sessions/*.json") if json.load(open(f))["sessionId"] == session)
+        q = json.dumps({"hook_event_name": "PermissionRequest", "session_id": session, "transcript_path": f"{H}/none.jsonl", "cwd": f"{H}/code/shop",
+                        "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+        with open(out, "w") as f:
+            p = subprocess.Popen([P.IMBO, "hook", "ask"], stdin=subprocess.PIPE, stdout=f, text=True,
+                                 env={**os.environ, "HOME": H, "IMBO_HOME": HOME, "CLAUDE_PID": str(pid)})
+        A.KIDS.append(p)
+        p.stdin.write(q)
+        p.stdin.close()
+        try:
+            p.wait(4)
+        except subprocess.TimeoutExpired:
+            return "waits"
+        return "allow" if '"allow"' in open(out).read() else None
+    for what, more in (("勾了", {"bypass": True}), ("没勾", {})):
+        s, v = opens(app, what, folder="~/code/shop", **more)
+        r = done(app, v["id"])
+        a = until(lambda: (a := agent(app, v["id"])) and a.get("bypass") is not None and a, 10)
+        ok(f"{what}全部允许的：开好了，写着{'开' if more else '没开'}", how(r) == ("started", None) and a and a["bypass"] is bool(more), (r, a))
+        got = asks_in(a["session_id"])
+        ok(f"{what}的那个要跑命令：{'不问' if more else '照样问'}", got == ("allow" if more else "waits") and len(A.asks(app)) == (0 if more else 1), got)
+
+
 def case_unsent():
     """The session opens, but the first message can't go in."""
     app = begin()

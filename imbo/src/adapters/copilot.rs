@@ -125,6 +125,10 @@ impl Adapter for Copilot {
         self.told.activity(session_id)
     }
 
+    fn asks_imbo(&self, session_id: &str) -> bool {
+        self.told.activity(session_id).is_some()
+    }
+
     fn asked(
         &self,
         name: &str,

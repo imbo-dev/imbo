@@ -9,8 +9,8 @@ import type { Register } from 'claude-code'
 
 const imbo = (event: string): string[] => __IMBO__
 
-/** Without a model or an effort: only say what it runs on. */
-type Errand = { id: string; model?: string; effort?: string }
+/** A `set` without a model or an effort: only say what it runs on. */
+type Errand = { op: string; id: string; model?: string; effort?: string }
 type Row = { role: string; text: string; uuid?: string }
 
 /** What was last said of it. */
@@ -39,7 +39,8 @@ let was: string | undefined
 
 /** One after another, so the last word is the last one heard. */
 function say($: any, says: Record<string, unknown>) {
-  const stdin = JSON.stringify(says)
+  // CodeBuddy Code has the command too, but not whether it is free for it.
+  const stdin = JSON.stringify({ compacts: imbo('')[2] === 'claude-code', ...says })
   saying = saying.then(() => $.process.run(imbo('runs-on'), { stdin })).catch(() => {})
 }
 
@@ -174,6 +175,18 @@ async function change($: any, { id, model, effort }: Errand) {
   }
 }
 
+/** What its person does with `/compact`. */
+async function compact($: any, { id }: Errand) {
+  try {
+    if (!(await isFree($))) return await tell($, undefined, { id, later: true })
+    const { text = '' } = (await $.command.run({ command: 'compact' })) ?? {}
+    const error = text.startsWith('Error') ? text.replace(/^Error: /, '') : undefined
+    await tell($, undefined, { id, error })
+  } catch (e: any) {
+    await tell($, undefined, { id, error: String(e?.message ?? e) })
+  }
+}
+
 async function help($: any) {
   if (hasHelper) return
   hasHelper = true
@@ -188,7 +201,12 @@ async function help($: any) {
       if (stream !== 'stdout') continue
       const lines = (rest + text).split('\n')
       rest = lines.pop()!
-      for (const line of lines) await change($, JSON.parse(line))
+      for (const line of lines) {
+        const errand: Errand = JSON.parse(line)
+        // It takes a while, and what else is wanted meanwhile needn't wait.
+        if (errand.op === 'compact') void compact($, errand)
+        else await change($, errand)
+      }
     }
     hasHelper = false
   } catch {

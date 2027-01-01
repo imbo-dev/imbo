@@ -4,6 +4,7 @@
 mod activity;
 mod asks;
 mod consult;
+mod controls;
 mod dedupe;
 mod draft;
 mod end;
@@ -75,6 +76,7 @@ pub struct Daemon {
     jobs: Mutex<jobs::Jobs>,
     taken: Mutex<taken::Taken>,
     asks: Mutex<asks::Asks>,
+    compacts: controls::Compacts,
     spawns: Mutex<spawn::Spawns>,
     drafts: Mutex<draft::Drafts>,
     /// The credentials changed.
@@ -109,6 +111,7 @@ impl Daemon {
             jobs: Mutex::new(jobs::Jobs::load(&home)),
             taken: Mutex::new(taken::Taken::load(&home)),
             asks: Mutex::default(),
+            compacts: Default::default(),
             spawns: Mutex::default(),
             drafts: Mutex::default(),
             home,

@@ -6,7 +6,7 @@ use imbo_proto::api::{Activity, BUSY, STUCK, Step};
 use serde_json::Value;
 
 use super::asks::script;
-use crate::adapters::now::{self, Last};
+use crate::adapters::now::{self, Cut, Last};
 
 #[derive(Default)]
 pub(super) struct Turn {
@@ -14,7 +14,7 @@ pub(super) struct Turn {
     since: Option<DateTime<Utc>>,
     /// The newest step and its item.
     last: Option<(String, Last)>,
-    signed_out: bool,
+    cut: Option<Cut>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -36,7 +36,7 @@ impl Turn {
         };
         if now == Status::Busy && self.status == Status::Idle {
             self.last = None;
-            self.signed_out = false;
+            self.cut = None;
         }
         if now != self.status || self.since.is_none() {
             self.status = now;
@@ -60,11 +60,7 @@ impl Turn {
 
     /// The turn is over, with what went wrong if anything did.
     pub(super) fn failed(&mut self, error: &Value) {
-        let info = &error["codexErrorInfo"];
-        // A model service of the person's own says so with a status.
-        let status = |v: &Value| v["httpStatusCode"] == 401;
-        self.signed_out =
-            info == "unauthorized" || info.as_object().is_some_and(|o| o.values().any(status));
+        self.cut = cut(error);
     }
 
     pub(super) fn activity(&self) -> Activity {
@@ -72,20 +68,39 @@ impl Turn {
             state_at: self.since,
             ..Default::default()
         };
-        let stuck_on = match self.status {
-            Status::Idle if self.signed_out => Some("login"),
-            Status::Waits => Some("other"),
-            _ => None,
-        };
-        if stuck_on.is_some() {
-            a.state = Some(STUCK.into());
-            a.stuck_on = stuck_on.map(String::from);
-        } else if self.status == Status::Busy {
-            a.state = Some(BUSY.into());
-            a.doing = self.last.as_ref().and_then(|(_, l)| l.now());
+        match (self.status, &self.cut) {
+            (Status::Idle, Some(cut)) => cut.onto(&mut a),
+            (Status::Idle, None) => {}
+            (Status::Waits, _) => {
+                a.state = Some(STUCK.into());
+                a.stuck_on = Some("other".into());
+            }
+            (Status::Busy, _) => {
+                a.state = Some(BUSY.into());
+                a.doing = self.last.as_ref().and_then(|(_, l)| l.now());
+            }
         }
         a
     }
+}
+
+fn cut(error: &Value) -> Option<Cut> {
+    if error.is_null() {
+        return None;
+    }
+    let info = &error["codexErrorInfo"];
+    // A model service of the person's own says so with a status.
+    let status = |v: &Value| v["httpStatusCode"] == 401;
+    if info == "unauthorized" || info.as_object().is_some_and(|o| o.values().any(status)) {
+        return Some(Cut::SignedOut);
+    }
+    let text = error["message"].as_str();
+    let about = match info.as_str().unwrap_or_default() {
+        "contextWindowExceeded" => "context",
+        i if i.ends_with("LimitExceeded") || i.ends_with("BudgetExceeded") => "quota",
+        _ => return Some(Cut::Short(now::stopped_by(text.unwrap_or_default()))),
+    };
+    Some(Cut::Short(now::stopped(about, text, None)))
 }
 
 fn step(item: &Value) -> Option<Step> {
@@ -98,6 +113,7 @@ fn step(item: &Value) -> Option<Step> {
             Some(&format!("{} · {}", text("server")?, text("tool")?)),
         ),
         "webSearch" => now::search(text("query")),
+        "contextCompaction" => now::step("compact", None),
         _ => return None,
     })
 }
@@ -176,9 +192,30 @@ mod tests {
         assert_eq!(shown(&t), (Some(BUSY.into()), None));
         let failed = |status: u16| json!({ "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": status } } });
         t.failed(&failed(401));
-        assert!(t.signed_out);
+        assert_eq!(t.cut, Some(Cut::SignedOut));
         t.failed(&failed(503));
-        assert!(!t.signed_out);
+        assert_ne!(t.cut, Some(Cut::SignedOut));
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_short_says_why_until_the_next() {
+        let mut t = Turn::default();
+        for (info, about) in [
+            ("usageLimitExceeded", "quota"),
+            ("sessionBudgetExceeded", "quota"),
+            ("contextWindowExceeded", "context"),
+            ("serverOverloaded", "error"),
+        ] {
+            t.status(&active(&[]), at(0));
+            assert_eq!(t.activity().stopped, None);
+            t.failed(&json!({ "message": "No.", "codexErrorInfo": info }));
+            t.status(&json!({ "type": "idle" }), at(1));
+            let why = t.activity().stopped.unwrap();
+            assert_eq!(
+                (why.about.as_str(), why.text.as_deref()),
+                (about, Some("No."))
+            );
+        }
     }
 
     #[test]

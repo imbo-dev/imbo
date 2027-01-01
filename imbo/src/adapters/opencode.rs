@@ -240,6 +240,11 @@ impl Adapter for Opencode {
         Some(turn.activity())
     }
 
+    fn asks_imbo(&self, session_id: &str) -> bool {
+        let heard = self.heard.lock().unwrap();
+        heard.values().any(|turns| turns.contains_key(session_id))
+    }
+
     /// `queue` while no service runs, or when the session's calls come
     /// from an opencode process of its own (`--standalone`), whose window
     /// wouldn't show what a service runs.
@@ -395,7 +400,17 @@ impl Adapter for Opencode {
         })
     }
 
-    fn launch(&self, folder: &Folder, first: &str, pick: Option<&Pick>) -> Option<Launch> {
+    fn opens_free(&self) -> bool {
+        true
+    }
+
+    fn launch(
+        &self,
+        folder: &Folder,
+        first: &str,
+        pick: Option<&Pick>,
+        _free: bool,
+    ) -> Option<Launch> {
         let opencode = program()?;
         let id = spawn::new_id();
         let kept: Vec<(&str, PathBuf)> = self

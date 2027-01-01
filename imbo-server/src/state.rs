@@ -34,6 +34,8 @@ pub struct AppState {
     pub activities: crate::activity::Activities,
     /// What open sessions run on (FLOW-MODEL).
     pub models: crate::models::Models,
+    /// What can be done to them from elsewhere (FLOW-BYPASS, FLOW-COMPACT).
+    pub controls: crate::controls::AllControls,
     /// Closed sessions being opened on their computers (FLOW-WAKE).
     pub wakes: crate::wake::Wakes,
     /// New sessions being opened on their computers (FLOW-SPAWN).
@@ -69,6 +71,7 @@ impl AppState {
             stats: Mutex::new(None),
             activities: Default::default(),
             models: Default::default(),
+            controls: Default::default(),
             wakes: Default::default(),
             spawns: Default::default(),
             calls: Default::default(),

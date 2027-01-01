@@ -11,7 +11,7 @@ use imbo_proto::api::{Activity, BUSY, STUCK, Step};
 use serde_json::Value;
 
 use super::{SessionFile, last_lines};
-use crate::adapters::now::{self, Last};
+use crate::adapters::now::{self, Cut, Last};
 
 /// What a session's transcript says of its newest turn, read again when it
 /// grows.
@@ -22,7 +22,7 @@ pub(super) struct Turn {
     path: Option<PathBuf>,
     len: u64,
     last: Option<Last>,
-    signed_out: bool,
+    cut: Option<Cut>,
     /// See [`Turn::answered`], as of this length.
     from: (u64, Option<(String, Option<String>)>),
 }
@@ -47,17 +47,17 @@ impl Turn {
             state_at: since,
             ..Default::default()
         };
-        let stuck_on = match status {
-            "idle" if self.signed_out => Some("login"),
-            "waiting" => Some("other"),
-            _ => None,
-        };
-        if stuck_on.is_some() {
-            a.state = Some(STUCK.into());
-            a.stuck_on = stuck_on.map(String::from);
-        } else if status != "idle" {
-            a.state = Some(BUSY.into());
-            a.doing = self.last.as_ref().and_then(Last::now);
+        match (status, &self.cut) {
+            ("idle", Some(cut)) => cut.onto(&mut a),
+            ("idle", None) => {}
+            ("waiting", _) => {
+                a.state = Some(STUCK.into());
+                a.stuck_on = Some("other".into());
+            }
+            _ => {
+                a.state = Some(BUSY.into());
+                a.doing = self.last.as_ref().and_then(Last::now);
+            }
         }
         Some(a)
     }
@@ -78,7 +78,7 @@ impl Turn {
         };
         if len != self.len {
             self.len = len;
-            (self.last, self.signed_out) = newest(last_lines(path));
+            (self.last, self.cut) = newest(last_lines(path));
         }
     }
 }
@@ -94,21 +94,21 @@ fn transcript(dir: &Path, id: &str) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-/// The newest step of the turn, one still going first, and whether the turn
-/// ended because the person has to sign in; `lines` are the newest first.
-fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, bool) {
+/// The newest step of the turn, one still going first, and what it ended on
+/// if that was nothing of its own; `lines` are the newest first.
+fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, Option<Cut>) {
     // A step's result comes before the step.
     let mut ended: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut last: Option<Last> = None;
     // Steps begun together are in one message, over several lines.
     let mut of = Value::Null;
-    let mut signed_out = None;
+    let mut end = None;
     for v in lines.filter(|v| v["isSidechain"] != true) {
         let message = &v["message"];
         let blocks = || message["content"].as_array().into_iter().flatten();
         match v["type"].as_str() {
             Some("assistant") => {
-                signed_out.get_or_insert(v["error"] == "authentication_failed");
+                end.get_or_insert_with(|| cut(&v));
                 if last.is_some() && message["id"] != of {
                     break;
                 }
@@ -116,7 +116,7 @@ fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, bool) {
                     let Some(step) = step(b) else { continue };
                     let ended = ended.get(b["id"].as_str().unwrap_or_default()).copied();
                     if ended.is_none() {
-                        return (Some(Last { step, ended }), false);
+                        return (Some(Last { step, ended }), None);
                     }
                     if last.is_none() {
                         of = message["id"].clone();
@@ -125,7 +125,7 @@ fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, bool) {
                 }
             }
             Some("user") => {
-                signed_out.get_or_insert(false);
+                end.get_or_insert(None);
                 let at = v["timestamp"].as_str().and_then(|t| t.parse().ok());
                 let results = blocks().filter_map(|b| b["tool_use_id"].as_str());
                 let before = ended.len();
@@ -138,7 +138,25 @@ fn newest(lines: impl Iterator<Item = Value>) -> (Option<Last>, bool) {
             _ => {}
         }
     }
-    (last, signed_out.unwrap_or_default())
+    (last, end.flatten())
+}
+
+/// What Claude Code wrote instead of an answer, with why.
+fn cut(v: &Value) -> Option<Cut> {
+    if v["isApiErrorMessage"] != true {
+        return None;
+    }
+    let text = v["message"]["content"][0]["text"].as_str();
+    Some(Cut::Short(match v["error"].as_str().unwrap_or_default() {
+        "authentication_failed" => return Some(Cut::SignedOut),
+        "rate_limit" | "billing_error" => {
+            let at = v["apiErrorParams"]["rate_limit_info"]["resetsAt"].as_i64();
+            let until = at.and_then(|s| DateTime::from_timestamp(s, 0));
+            now::stopped("quota", text, until)
+        }
+        "invalid_request" => now::stopped_by(text.unwrap_or_default()),
+        _ => now::stopped("error", text, None),
+    }))
 }
 
 fn from(v: &Value) -> Option<(String, Option<String>)> {
@@ -270,9 +288,48 @@ mod tests {
     fn a_turn_that_failed_to_sign_in_waits_for_the_person() {
         let out = json!({ "type": "assistant", "isApiErrorMessage": true, "error": "authentication_failed",
                           "message": { "id": "e", "content": [{ "type": "text", "text": "Please run /login" }] } });
-        let signed_out = |lines: &[Value]| newest(lines.iter().rev().cloned()).1;
-        assert!(signed_out(&[said("x"), out.clone()]));
-        assert!(!signed_out(&[said("x"), out, said("y")]));
-        assert!(!signed_out(&[said("x")]));
+        let end = |lines: &[Value]| newest(lines.iter().rev().cloned()).1;
+        assert_eq!(end(&[said("x"), out.clone()]), Some(Cut::SignedOut));
+        assert_eq!(end(&[said("x"), out, said("y")]), None);
+        assert_eq!(end(&[said("x")]), None);
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_short_says_why() {
+        let end = |error: &str, text: &str, more: Value| {
+            let v = json!({ "type": "assistant", "isApiErrorMessage": true, "error": error, "apiErrorParams": more,
+                            "message": { "id": "e", "content": [{ "type": "text", "text": text }] } });
+            match newest([v, said("x")].into_iter()).1 {
+                Some(Cut::Short(s)) => (s.about, s.text, s.until.map(|t| t.timestamp())),
+                other => panic!("{other:?}"),
+            }
+        };
+        let is =
+            |about: &str, text: &str, until| (about.to_string(), Some(text.to_string()), until);
+        let limit = "You've hit your session limit · resets 2am (Asia/Shanghai)";
+        let info = json!({ "rate_limit_info": { "resetsAt": 1_798_830_000 } });
+        assert_eq!(
+            end("rate_limit", limit, info),
+            is("quota", limit, Some(1_798_830_000))
+        );
+        assert_eq!(
+            end("rate_limit", limit, Value::Null),
+            is("quota", limit, None)
+        );
+        let full = "Prompt is too long";
+        assert_eq!(
+            end("invalid_request", full, Value::Null),
+            is("context", full, None)
+        );
+        let image = "API Error: an image in the conversation could not be processed";
+        assert_eq!(
+            end("invalid_request", image, Value::Null),
+            is("error", image, None)
+        );
+        let down = "API Error: 529 Overloaded";
+        assert_eq!(
+            end("server_error", down, Value::Null),
+            is("error", down, None)
+        );
     }
 }

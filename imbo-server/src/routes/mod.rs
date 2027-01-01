@@ -48,6 +48,8 @@ pub fn router(st: St) -> Router {
         .route("/v1/agents/{id}/end", post(crate::calls::end))
         .route("/v1/agents/{id}/models", get(crate::models::of_session))
         .route("/v1/agents/{id}/model", post(crate::models::set))
+        .route("/v1/agents/{id}/bypass", post(crate::controls::bypass))
+        .route("/v1/agents/{id}/compact", post(crate::controls::compact))
         .route("/v1/contacts/requests", post(contacts::request_contact))
         .route("/v1/accounts/find", get(contacts::find))
         .route("/v1/contacts", get(contacts::list_contacts))

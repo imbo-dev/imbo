@@ -130,6 +130,8 @@ pub struct SpawnIn {
     project: Option<String>,
     #[serde(flatten)]
     pick: ModelPick,
+    #[serde(default)]
+    bypass: bool,
     body: Option<String>,
     files: Option<Vec<Uuid>>,
     client_msg_id: Option<String>,
@@ -177,6 +179,16 @@ pub async fn open(
     if !req.pick.is_empty() && !here && !offered.iter().any(|t| t.tool == tool && t.models) {
         return Err(crate::models::not_offered(&name));
     }
+    if req.bypass {
+        // As with a session that is open: also on its own computer.
+        c.require_owner()?;
+        if !here && !offered.iter().any(|t| t.tool == tool && t.bypass) {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                format!("Imbo can't have that tool ask nothing on {name}."),
+            ));
+        }
+    }
     crate::billing::require_active(&st, c.account_id, "API-SPAWN").await?;
     if !draft.files.is_empty() {
         // Looked at again once the session is open and they are sent.
@@ -209,6 +221,7 @@ pub async fn open(
         folder: req.folder,
         project: req.project,
         pick: req.pick,
+        bypass: req.bypass,
         by: c.via().into(),
         from,
         body: draft.body.clone(),

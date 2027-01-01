@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use imbo_proto::api::{MAX_STEP_CHARS, Step};
+use imbo_proto::api::{Activity, MAX_STEP_CHARS, MAX_STOPPED_CHARS, STUCK, Step, Stopped};
 use imbo_proto::text::{strip_control, truncate_chars};
 
 /// Most steps end at once and the model thinks about the next: one that is
@@ -34,18 +34,82 @@ impl Last {
 }
 
 pub fn step(about: &str, text: Option<&str>) -> Step {
-    let line = text.map(|t| {
-        let words = strip_control(t, true);
-        let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-        match truncate_chars(&line, MAX_STEP_CHARS - 1) {
-            (cut, true) => cut + "…",
-            (whole, false) => whole,
-        }
-    });
     Step {
         about: about.into(),
-        text: line.filter(|t| !t.is_empty()),
+        text: text.and_then(|t| in_a_line(t, MAX_STEP_CHARS)),
     }
+}
+
+fn in_a_line(text: &str, max: usize) -> Option<String> {
+    let words = strip_control(text, true);
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = match truncate_chars(&line, max - 1) {
+        (cut, true) => cut + "…",
+        (whole, false) => whole,
+    };
+    (!line.is_empty()).then_some(line)
+}
+
+/// How a turn ended that its tool couldn't go on with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cut {
+    /// Its person has to sign in to the tool.
+    SignedOut,
+    Short(Stopped),
+}
+
+impl Cut {
+    /// Puts it into what a session that is idle since is at.
+    pub fn onto(&self, a: &mut Activity) {
+        match self {
+            Cut::SignedOut => {
+                a.state = Some(STUCK.into());
+                a.stuck_on = Some("login".into());
+            }
+            Cut::Short(why) => a.stopped = Some(why.clone()),
+        }
+    }
+}
+
+pub fn stopped(about: &str, text: Option<&str>, until: Option<DateTime<Utc>>) -> Stopped {
+    Stopped {
+        about: about.into(),
+        text: text.and_then(|t| in_a_line(t, MAX_STOPPED_CHARS)),
+        until,
+    }
+}
+
+/// The same for a tool that says what went wrong only in words.
+pub fn stopped_by(text: &str) -> Stopped {
+    let words = text.to_lowercase();
+    let says = |any: &[&str]| any.iter().any(|w| words.contains(w));
+    let about = if says(&[
+        "prompt is too long",
+        "context window",
+        "context length",
+        "context limit",
+        "autocompact",
+        "token count",
+        "too many tokens",
+        "maximum number of tokens",
+    ]) {
+        "context"
+    } else if says(&[
+        "quota",
+        "resource_exhausted",
+        "resourceexhausted",
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "http 429",
+        "insufficient balance",
+        "insufficient_quota",
+    ]) {
+        "quota"
+    } else {
+        "error"
+    };
+    stopped(about, Some(text), None)
 }
 
 /// Looking for `text`, up to what may be a key.
@@ -161,6 +225,36 @@ fn plain(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cut_a_turn_short_is_told_from_the_words() {
+        for (about, said) in [
+            ("context", "Prompt is too long"),
+            ("context", "Autocompact is thrashing: the context refilled"),
+            (
+                "context",
+                "The input token count (1204311) exceeds the maximum number of tokens allowed (1048576).",
+            ),
+            (
+                "quota",
+                "transport error (ResourceExhausted, HTTP 429): You have run out",
+            ),
+            ("quota", "You exceeded your current quota"),
+            (
+                "error",
+                "API error (attempt 3): request failed: no such host",
+            ),
+        ] {
+            assert_eq!(stopped_by(said).about, about, "{said}");
+        }
+        let long = stopped("error", Some(&"x".repeat(500)), None).text.unwrap();
+        assert_eq!(long.chars().count(), MAX_STOPPED_CHARS);
+        assert_eq!(
+            stopped("error", Some("a\n\n b"), None).text.as_deref(),
+            Some("a b")
+        );
+        assert_eq!(stopped("error", Some(" \n"), None).text, None);
+    }
 
     #[test]
     fn a_command_is_its_program_and_first_words() {

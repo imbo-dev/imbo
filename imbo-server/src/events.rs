@@ -12,7 +12,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use imbo_proto::api::{Activity, Model};
+use imbo_proto::api::{Activity, Controls, Model};
 use imbo_proto::frames::{CLOSE_UNAUTHORIZED, SIGN_IN_REVOKED};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -127,6 +127,13 @@ impl Events {
     /// `model` is `None` when that can't be told any more.
     pub fn model(&self, account_id: i32, agent: Uuid, model: Option<&Model>) {
         let v = serde_json::json!({ "type": "model", "agent_id": agent, "model": model });
+        self.whole(account_id, v);
+    }
+
+    pub fn controls(&self, account_id: i32, agent: Uuid, c: &Controls) {
+        let mut v = serde_json::json!(c);
+        v["type"] = "controls".into();
+        v["agent_id"] = agent.to_string().into();
         self.whole(account_id, v);
     }
 

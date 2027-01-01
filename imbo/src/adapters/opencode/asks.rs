@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::{Service, db_path, services, short};
-use crate::adapters::now::{self, Last};
+use crate::adapters::now::{self, Cut, Last};
 use crate::adapters::{Ask, Over, REFUSED, command, open_ro, other, typed, visible, written};
 use crate::paths::user_home;
 
@@ -247,8 +247,8 @@ impl Server {
             | "session.execution.interrupted" => {
                 self.gone(at, |w| w.session == session);
                 if own {
-                    let signed_out = d["error"]["type"] == "provider.auth";
-                    self.turn(&root, |t| t.ends(at, signed_out));
+                    let cut = cut(&d["error"]);
+                    self.turn(&root, |t| t.ends(at, cut));
                 }
             }
             "session.tool.input.started" => {
@@ -614,7 +614,7 @@ pub(super) struct Turn {
     waits: HashSet<String>,
     /// The newest step and its call.
     last: Option<(String, Last)>,
-    signed_out: bool,
+    cut: Option<Cut>,
 }
 
 impl Turn {
@@ -636,12 +636,12 @@ impl Turn {
 
     fn begins(&mut self, at: DateTime<Utc>) {
         self.last = None;
-        self.signed_out = false;
+        self.cut = None;
         self.change(at, |t| t.busy = true);
     }
 
-    fn ends(&mut self, at: DateTime<Utc>, signed_out: bool) {
-        self.signed_out = signed_out;
+    fn ends(&mut self, at: DateTime<Utc>, cut: Option<Cut>) {
+        self.cut = cut;
         self.change(at, |t| t.busy = false);
     }
 
@@ -658,20 +658,28 @@ impl Turn {
             state_at: self.since,
             ..Default::default()
         };
-        let stuck_on = match () {
-            _ if !self.waits.is_empty() => Some("other"),
-            _ if !self.busy && self.signed_out => Some("login"),
-            _ => None,
-        };
-        if stuck_on.is_some() {
+        if !self.waits.is_empty() {
             a.state = Some(STUCK.into());
-            a.stuck_on = stuck_on.map(String::from);
+            a.stuck_on = Some("other".into());
         } else if self.busy {
             a.state = Some(BUSY.into());
             a.doing = self.last.as_ref().and_then(|(_, l)| l.now());
+        } else if let Some(cut) = &self.cut {
+            cut.onto(&mut a);
         }
         a
     }
+}
+
+/// What a turn failed with; one its person stopped has none.
+fn cut(error: &Value) -> Option<Cut> {
+    let kind = error["type"].as_str()?;
+    if kind == "provider.auth" {
+        return Some(Cut::SignedOut);
+    }
+    let text = error["message"].as_str();
+    let about = now::stopped_by(&format!("{kind} {}", text.unwrap_or_default())).about;
+    Some(Cut::Short(now::stopped(&about, text, None)))
 }
 
 fn step(name: &str, input: &Value) -> Option<Step> {
@@ -917,10 +925,14 @@ mod tests {
         assert_eq!(a.stuck_on.as_deref(), Some("other"));
         t.change(at(11), |t| t.waits.clear());
         assert_eq!(t.activity().state_at, Some(at(11)));
-        t.ends(at(20), true);
+        t.ends(at(20), cut(&json!({ "type": "provider.auth" })));
         assert_eq!(t.activity().stuck_on.as_deref(), Some("login"));
         t.begins(at(30));
-        t.ends(at(31), false);
+        let full = json!({ "type": "unknown", "message": "Prompt is too long" });
+        t.ends(at(31), cut(&full));
+        assert_eq!(t.activity().stopped.unwrap().about, "context");
+        t.begins(at(31));
+        t.ends(at(31), cut(&Value::Null));
         assert_eq!(
             (t.activity().state, t.activity().state_at),
             (None, Some(at(31)))

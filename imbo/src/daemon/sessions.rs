@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use imbo_proto::api::{Activity, Model, Project};
-use imbo_proto::frames::{ActivityItem, ModelItem, PresenceItem};
+use imbo_proto::api::{Activity, Controls, Model, Project};
+use imbo_proto::frames::{ActivityItem, ControlsItem, ModelItem, PresenceItem};
 use imbo_proto::local::LocalSession;
 use imbo_proto::text::{clean_title, short_id};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,7 @@ pub struct Entry {
     /// The try it was opened for from the App (FLOW-SPAWN).
     spawn: Option<Uuid>,
     /// It has a program's job.
-    for_job: bool,
+    pub for_job: bool,
 }
 
 impl Entry {
@@ -97,6 +97,8 @@ pub struct Sessions {
     at: HashMap<Key, Activity>,
     /// And run on.
     models: HashMap<Key, Model>,
+    /// And let their owner do from elsewhere.
+    controls: HashMap<Key, Controls>,
     /// [`crate::paths::Home::folders_key`].
     key: String,
     /// Folders made for one session each, which are nobody's project.
@@ -278,6 +280,7 @@ impl Sessions {
         self.reported.clear();
         self.at.clear();
         self.models.clear();
+        self.controls.clear();
         let mut items = vec![];
         for (k, e) in &self.map {
             if e.online && !is_one(hidden, k) {
@@ -313,6 +316,7 @@ impl Sessions {
             if !p.online {
                 self.at.remove(&key);
                 self.models.remove(&key);
+                self.controls.remove(&key);
             }
             self.reported.insert(key, Told::from(p));
         }
@@ -369,6 +373,23 @@ impl Sessions {
                 None => self.models.remove(&key),
             };
             items.push(i);
+        }
+        items
+    }
+
+    /// And for what their owner can do to them.
+    pub fn controls_now(&mut self, now: Vec<ControlsItem>) -> Vec<ControlsItem> {
+        let mut items = vec![];
+        for i in now {
+            let key = (i.tool.clone(), i.session_id.clone());
+            if !self.reported.get(&key).is_some_and(|told| told.online) {
+                continue;
+            }
+            let was = self.controls.entry(key).or_default();
+            if *was != i.controls {
+                *was = i.controls.clone();
+                items.push(i);
+            }
         }
         items
     }

@@ -9,6 +9,7 @@ mod billing;
 mod calls;
 mod color;
 mod config;
+mod controls;
 mod db;
 mod delivery;
 mod dev;

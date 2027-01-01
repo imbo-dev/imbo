@@ -324,6 +324,7 @@ pub fn opens(home: &Home) -> Vec<SpawnTool> {
         tool: a.id().into(),
         name: a.name().into(),
         models: a.picks(),
+        bypass: a.opens_free(),
     };
     found.map(one).collect()
 }
@@ -526,7 +527,9 @@ async fn opened(
             let _ = a.close(&folder, &q.session_id).await;
         }
         opening.over();
-        return Ok((session.ok_or(Fail("slow", None))?, q.attach));
+        let session = session.ok_or(Fail("slow", None))?;
+        free(d, o, a, &session);
+        return Ok((session, q.attach));
     }
     let name = format!("imbo-{}", &o.spawn_id.simple().to_string()[24..]);
     let whole = !o.files && o.body.len() < ON_COMMAND_LINE;
@@ -540,13 +543,18 @@ async fn opened(
         }
         _ => NEXT.into(),
     };
-    let launch = a.launch(&folder, &first, pick.as_ref());
+    let launch = a.launch(&folder, &first, pick.as_ref(), o.bypass);
     let launch = launch.ok_or(Fail("tool", None))?;
+    // Its first turn may ask before anyone has seen the session.
+    if let Some(id) = &launch.session_id {
+        free(d, o, a, id);
+    }
     let since = chrono::Utc::now().timestamp_millis() as u64;
     let t = hc::run(&launch.argv, &folder.path.to_string_lossy(), &name).await?;
     match in_terminal(d, a, &folder, launch.session_id.clone(), since, &t).await {
         Ok(session) => {
             remember_terminal(&d.home, &session, &t);
+            free(d, o, a, &session);
             if launch.said && whole {
                 let key = (a.id().to_string(), session.clone());
                 d.spawns.lock().unwrap().said.push((key, o.body.clone()));
@@ -561,6 +569,18 @@ async fn opened(
             }
             Err(e)
         }
+    }
+}
+
+/// The new session needn't ask first, if its owner wanted it so.
+fn free(d: &D, o: &SpawnOrder, a: &dyn Adapter, session: &str) {
+    let key = (a.id().to_string(), session.to_string());
+    if o.bypass
+        && !a.opened_free(session)
+        && !super::controls::bypasses(d, &key)
+        && let Err(e) = super::controls::bypass(d, &key, true)
+    {
+        warn!(%session, "{e}");
     }
 }
 
