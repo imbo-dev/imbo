@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Sessions that stop for each of the reasons, listen in three ways and keep a
-channel's board, beside a local server the web's tests/stage.py put up; for
-looking at a client's screens.
+channel's board, and an assistant that talks with one of them a lot, beside a
+local server the web's tests/stage.py put up; for looking at a client's
+screens.
 
     export IMBO_TEST_HOME=/tmp/… IMBO_TEST_PORT=… WEB_ORIGIN=http://localhost:5190 IMBO_SCRIPTS=<this folder>
+    export IMBO_CALLBACK_PRIVATE=1                 # the Dot lives here
     python3 <imbo-web>/app/tests/stage.py up
-    python3 scripts/crew-stage.py play &           # six more sessions of alice's, a board with four versions, one without
+    python3 scripts/crew-stage.py play &           # six more sessions of alice's, a board with four versions, one without; a Dot with five of mine and its, and six with a session
 
 It stays there, as the sessions' tools. Then, from another terminal with the same variables:
 
@@ -17,6 +19,8 @@ It stays there, as the sessions' tools. Then, from another terminal with the sam
     … crew-stage.py board bob "15 分钟" "20 分钟"   # bob changes those words on the board of `payments`
     … crew-stage.py board session "15 分钟" "20 分钟"   # a session does
     … crew-stage.py channel create "Release team" 排查   # `imbo channel …` as the session 登录页
+    … crew-stage.py chatter 9                      # the Dot and a session write each other that many more
+    … crew-stage.py dot "都发出去了"                 # the Dot writes to alice
     … crew-stage.py see                            # what the server says of the sessions and of the channel
 """
 
@@ -108,6 +112,40 @@ class Session(A.Session):
         self.plugin.takes, self.plugin.says = was
 
 
+class Dot:
+    """A connected Dot of alice's that `session` may write to, after a talk of three."""
+
+    def __init__(self, session):
+        M = self.M = C.load("assistant")
+        self.session = session
+        self.cloud, self.id = M.dot(app("alice"))
+        do("PATCH", f"/v1/assistants/{self.id}", "alice", {"open_to_sessions": True})
+        self.short = C.agent(app("alice"), session)["short_id"]
+        self.to = f"alice/{next(a['short_id'] for a in M.mine(app('alice')) if a['id'] == self.id)}"
+        self.hear("把 2.3 的更新说明分成几条发出去，先给我看一遍。")
+        self.ask("把 2.3 的更新说明拆成 4 条，每条不超过两句。")
+        self.answer("拆好了：\n- 换模型不用回电脑\n- 频道名旁边看得到未读\n- 项目里一行派活\n- 装起来快了 40%")
+        self.say("一共 4 条，第四条的数字我让它再核一遍。没问题就发？")
+        self.hear("可以，发吧。")
+        self.ask("4 条都通过了，按顺序发，隔 5 分钟一条。")
+        self.answer("4 条都发出去了，逐条看过，文字没变。")
+        self.ask("收到，记下了。下一批 6 条晚上八点发。")
+        self.say("都发出去了，今天 10 条，还剩 10 条。")
+
+    def hear(self, text):
+        self.M.write(app("alice"), self.id, text)
+
+    def say(self, text):
+        self.cloud.tool("send_message", text=text)
+
+    def ask(self, text):
+        self.cloud.tool("ask_session", session=self.short, text=text)
+
+    def answer(self, text):
+        said = shell(self.session, "send", self.to, text)
+        assert "ent" in said, said
+
+
 def shell(s, *args):
     """A command typed in the session's own window."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")} | {"IMBO_HOME": A.HOME, "CLAUDE_CODE_SESSION_ID": s.id, "CLAUDECODE": "1"}
@@ -143,6 +181,8 @@ def play():
         print(shell(all["登录页"], "board", "write", f"c{c}", f.name, "--version", "2"))
     k["empty"] = k.get("empty") or do("POST", f"/v1/groups/{k['group']}/channels", "alice", {"name": "值班", "about": "谁值班"})["conversation"]["id"]
     k["crew"] = ids
+    dot = Dot(all["登录页"])
+    k["dot"] = dot.id
     json.dump(k, open(KEPT, "w"), indent=1)
     print(json.dumps({"channel": c, "empty": k["empty"], "sessions": ids}, ensure_ascii=False), flush=True)
 
@@ -160,13 +200,13 @@ def play():
     while True:
         one, _ = door.accept()
         try:
-            one.sendall(str(does(all, k, *json.loads(one.makefile().readline())) or "ok").encode())
+            one.sendall(str(does(all, k, dot, *json.loads(one.makefile().readline())) or "ok").encode())
         except (Exception, SystemExit) as e:  # noqa: BLE001 - the next one still gets its turn
             one.sendall(f"{type(e).__name__}: {e}".encode())
         one.close()
 
 
-def does(all, k, what, *args):
+def does(all, k, dot, what, *args):
     if what == "stop":
         all[args[0]].stop(args[1])
     elif what in ("busy", "idle"):
@@ -186,6 +226,11 @@ def does(all, k, what, *args):
         return do("PATCH", at, args[0], {"old": args[1], "new": args[2]})
     elif what == "channel":
         return shell(all["登录页"], "channel", *args)
+    elif what == "chatter":
+        for n in range(int(args[0])):
+            dot.ask(f"第 {n // 2 + 1} 批发完了吗？") if n % 2 == 0 else dot.answer(f"第 {n // 2 + 1} 批发完了，逐条看过。")
+    elif what == "dot":
+        dot.say(args[0])
     elif what == "see":
         keys = ("title", "state", "doing", "stuck_on", "stopped", "bypass", "compacts", "manages")
         mine = [{x: a[x] for x in keys if x in a} for a in do("GET", "/v1/agents", "alice")["agents"]]
