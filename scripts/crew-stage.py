@@ -16,7 +16,7 @@ It stays there, as the sessions' tools. Then, from another terminal with the sam
     … crew-stage.py card "登录页" "rm -rf build"    # its tool asks before it runs that
     … crew-stage.py board bob "15 分钟" "20 分钟"   # bob changes those words on the board of `payments`
     … crew-stage.py board session "15 分钟" "20 分钟"   # a session does
-    … crew-stage.py channel create 排查 --group "Release team"   # `imbo channel …` as the session 登录页
+    … crew-stage.py channel create "Release team" 排查   # `imbo channel …` as the session 登录页
     … crew-stage.py see                            # what the server says of the sessions and of the channel
 """
 
