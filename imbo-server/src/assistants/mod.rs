@@ -59,6 +59,9 @@ pub struct Kind {
     /// Where else, to the letter: its app on the person's own computer.
     here: &'static [&'static str],
     pub told: Told,
+    /// All bots of its owner's come through one connection, and nothing in
+    /// what they send tells them apart: each has to say which it is.
+    shared: bool,
 }
 
 /// How it learns that something waits for it. Each names the hosts it may be
@@ -81,6 +84,7 @@ pub static KINDS: [Kind; 3] = [
         back: &["chatgpt.com", "openai.com"],
         here: &[],
         told: Told::Events(&["openai.com", "chatgpt.com", "oaiusercontent.com"]),
+        shared: false,
     },
     Kind {
         path: "grok",
@@ -93,6 +97,7 @@ pub static KINDS: [Kind; 3] = [
             "http://127.0.0.1:8787/callback",
         ],
         told: Told::Hook(&["cursor.sh", "cursor.com", "grok.com", "x.ai"]),
+        shared: true,
     },
     Kind {
         path: "duet",
@@ -101,6 +106,7 @@ pub static KINDS: [Kind; 3] = [
         back: &["claude.ai", "claude.com"],
         here: &[],
         told: Told::Never,
+        shared: false,
     },
 ];
 
@@ -193,6 +199,8 @@ struct Row {
     open_to_sessions: bool,
     hook_url: Option<String>,
     wake_error: Option<String>,
+    bots: Vec<String>,
+    taken_by: Option<String>,
     sessions: Vec<Uuid>,
     project_devices: Vec<Uuid>,
     project_keys: Vec<String>,
@@ -249,6 +257,8 @@ pub async fn views(
                     url,
                     error: r.wake_error,
                 }),
+                bots: r.bots,
+                taken_by: r.taken_by,
             };
             Some((r.id, view))
         })

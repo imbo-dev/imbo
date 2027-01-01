@@ -88,6 +88,8 @@ struct Recipient {
     session_short: Option<String>,
     session_title: Option<String>,
     computer: Option<String>,
+    /// Which bot said it, when several share the assistant's connection.
+    bot: Option<String>,
     group_id: Option<i32>,
     group_name: Option<String>,
     group_avatar: Option<Uuid>,
@@ -147,6 +149,7 @@ async fn message(st: &St, id: i64, missed: Option<i32>) -> Result<(), sqlx::Erro
                 nullif(coalesce(cv.name, cv.title), '') AS room,
                 m.from_agent_id AS session, coalesce(imbo_assistant(ag.tool), false) AS assistant, ag.short_id AS session_short,
                 coalesce(ag.custom_title, ag.title) AS session_title, dv.name AS computer,
+                (SELECT m.from_bot FROM assistants x WHERE x.id = ag.id AND cardinality(x.bots) > 1) AS bot,
                 g.id AS group_id, g.name AS group_name, g.avatar_id AS group_avatar, n.mention, n.level,
                 m.event IS NOT NULL AS event
          FROM messages m
@@ -664,6 +667,10 @@ fn note(cfg: &Config, r: &Recipient, files: &[String], locale: Option<&str>) -> 
         (false, Some(_), Some(short)) => data["to"] = json!(format!("{}/{short}", r.from_account)),
         _ => data["to"] = json!(r.from_account.to_string()),
     }
+    let body = match &r.bot {
+        Some(bot) => format!("{bot}: {body}"),
+        None => body,
+    };
     Note::new(title, body, data)
 }
 
@@ -804,6 +811,7 @@ mod tests {
             session_short: Some("0a1b2c".into()),
             session_title: Some("checkout".into()),
             computer: Some("MacBook".into()),
+            bot: None,
             group_id: None,
             group_name: None,
             group_avatar: None,

@@ -77,6 +77,8 @@ pub struct Draft {
     pub forward: Option<i64>,
     /// The program that says it, not its owner.
     pub program: Option<Uuid>,
+    /// Which of the bots behind the assistant says it.
+    pub bot: Option<String>,
     /// For people to know: it goes to no session.
     pub quiet: bool,
     /// About a program's job, whose own sessions may be all it is for: said
@@ -118,6 +120,7 @@ pub fn draft(
         closes: None,
         forward: None,
         program: None,
+        bot: None,
         quiet: false,
         job: false,
     })
@@ -736,6 +739,8 @@ pub async fn send_to(
 
 /// The most messages `unseen` hands back; older ones are only counted.
 const UNSEEN: i64 = 20;
+/// The most bots an assistant lists.
+const MAX_BOTS: i32 = 20;
 
 /// Two sessions writing at once talk past each other: what came in while
 /// this one wrote is handed back instead of sending. Only what came from
@@ -843,6 +848,8 @@ pub struct Written {
     terminal: bool,
     /// The one it goes to is an assistant.
     assistant: bool,
+    /// The bot that says it never wrote before.
+    new_bot: bool,
     inactive_members: Option<u32>,
     mentioned: Vec<AccountRef>,
 }
@@ -930,8 +937,8 @@ pub async fn write(
         check_reply(tx, st, c, to.conversation.id, q, room).await?;
     }
     let message_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, forward_id, from_program, from_device)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $14,
+        "INSERT INTO messages (conversation_id, from_account, from_agent_id, from_via, to_agent_id, body, client_msg_id, quote, quote_text, closes, forward_id, from_program, from_bot, from_device)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $14, $15,
                  (SELECT $11::uuid FROM agents WHERE id = $5 AND account_id = $2 AND tool <> $12 AND device_id <> $11))
          ON CONFLICT (from_account, client_msg_id) DO NOTHING RETURNING id",
     )
@@ -949,6 +956,7 @@ pub async fn write(
     .bind(TOOL_TERMINAL)
     .bind(draft.forward)
     .bind(draft.program)
+    .bind(&draft.bot)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(message_id) = message_id else {
@@ -967,6 +975,22 @@ pub async fn write(
             return Err(expired());
         }
     }
+    let new_bot = match &draft.bot {
+        Some(bot) => {
+            sqlx::query(
+                "UPDATE assistants SET bots = array_append(bots, $2)
+                 WHERE id = $1 AND $2 <> ALL (bots) AND cardinality(bots) < $3",
+            )
+            .bind(from_agent)
+            .bind(bot)
+            .bind(MAX_BOTS)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0
+        }
+        None => false,
+    };
     let (agents, accounts): (Vec<Uuid>, Vec<i32>) = to.recipients.into_iter().unzip();
     sqlx::query(
         "INSERT INTO deliveries (message_id, agent_id, account_id)
@@ -994,6 +1018,7 @@ pub async fn write(
         agents,
         terminal,
         assistant,
+        new_bot,
         inactive_members: to.inactive_members,
         mentioned: to.mentioned,
     }))
@@ -1036,6 +1061,9 @@ pub async fn finish(st: &St, c: &Caller, w: Written) -> ApiResult<SendResponse> 
         w.agents.iter().for_each(|a| wake::kick(st, *a));
     } else {
         delivery::kick(st, w.agents);
+    }
+    if w.new_bot {
+        st.events.send(c.account_id, "agents");
     }
     crate::push::messages(st, vec![w.message_id]);
     Ok(SendResponse {

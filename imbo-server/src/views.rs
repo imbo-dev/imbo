@@ -57,6 +57,7 @@ struct MessageRow {
     program: Option<Uuid>,
     program_name: Option<String>,
     program_avatar: Option<Uuid>,
+    from_bot: Option<String>,
     job: Option<Uuid>,
     agent_short_id: Option<String>,
     agent_title: Option<String>,
@@ -221,7 +222,7 @@ pub async fn plain(
                 c.name AS room_name, c.channel_id, c.title AS room_title, m.closes, t.title AS closes_title,
                 m.from_account, fa.name AS from_name, m.from_agent_id, m.from_via,
                 CASE WHEN m.from_device IS NOT NULL THEN coalesce(fd.name, '') END AS unconfirmed,
-                p.id AS program, p.name AS program_name, p.avatar_id AS program_avatar,
+                p.id AS program, p.name AS program_name, p.avatar_id AS program_avatar, m.from_bot,
                 (SELECT j.id FROM jobs j WHERE m.from_program = j.program_id AND j.message_id = coalesce(m.quote, m.id)
                    AND j.agent_id IS NULL AND j.finished_at IS NULL) AS job,
                 ag.short_id AS agent_short_id, coalesce(ag.custom_title, ag.title) AS agent_title, ag.tool AS agent_tool, ag.avatar AS agent_avatar,
@@ -426,6 +427,7 @@ pub async fn plain(
                         name,
                         avatar_url: avatar::url_of(&st.cfg, r.program_avatar),
                     }),
+                    bot: r.from_bot,
                 },
                 conversation: ConversationRef {
                     kind: kind_for(&r.kind, channels).into(),
@@ -676,6 +678,7 @@ pub async fn events(st: &St, ids: &[i64], viewer: i32) -> Result<Vec<MessageView
                     via: None,
                     unconfirmed: None,
                     program: None,
+                    bot: None,
                 },
                 job: None,
                 body: String::new(),

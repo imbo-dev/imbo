@@ -714,6 +714,72 @@ def case_grok():
     ok("断开一周以后从它那边连回来，名单里有它，粘上就好", s == 200 and mine(app, id)["assistant"]["ready"] and len(mine(app)) == 1, f"{s}")
 
 
+def case_bots():
+    """Several Grok Bots behind one connection."""
+    up(IMBO_PUSH_LOG_ONLY="1")
+    app = P.app_token("alice@imbo.test")
+    pc = Computer("alice", api=3)
+    one = str(uuid.uuid4())
+    pc.sessions = {one: "登录页"}
+    pc.send({"type": "presence", "sessions": pc.presence()})
+    d, _ = dot(app)
+    g, a = Cloud("grok"), begin(app, "grok")
+    id = a["id"]
+    g.sign_in(app)
+    s, b, _ = req("PUT", f"/v1/assistants/{id}/hook", app, {"url": g.url, "key": "k"}, api=4)
+    assert s == 200, (s, b)
+    s, _, _ = req("PUT", "/v1/app/push", app, {"push_token": "ExponentPushToken[bots]"}, api=4)
+    assert s < 300, s
+    asks = {c.kind: {t["name"]: "bot" in t["inputSchema"].get("required", []) for t in c.rpc("tools/list")[1]["result"]["tools"]} for c in (g, d)}
+    ok("只有 Grok Bot 的工具要它报名字", asks["grok"] == {"inbox": True, "send_message": True, "list_sessions": False, "ask_session": True} and not any(asks["dot"].values()), str(asks))
+
+    def v():
+        return mine(app, id)["assistant"]
+
+    def said():
+        return {m["body"]: m["from"].get("bot") for m in chat(app, id) if not m.get("from_me")}
+
+    def rung(marker):
+        time.sleep(1)
+        lines = [l for l in open(P.LOG, errors="replace") if 'event="push_logged"' in l and marker in l]
+        return [json.JSONDecoder().raw_decode(l, l.index(" expo=") + 6)[0]["body"] for l in lines]
+    m = write(app, id, "谁在？")[1]["message"]["id"]
+    g.tool("inbox", bot="管家")
+    first = g.tool("send_message", text="我在", reply_to=str(m), bot=" 管\u202e家\n")
+    ok("一个 bot：记下它的名字，多的空白和看不见的字去掉；谁取走的也记着", said() == {"我在": "管家"} and v()["bots"] == ["管家"] and v()["taken_by"] == "管家", f"{said()} {v()}")
+    ok("只有一个时，手机通知不写是哪个", rung("我在") == ["我在"], str(rung("我在")))
+    g.tool("send_message", text="没报名字")
+    ok("没报名字的照样发得出去，不算一个 bot", said()["没报名字"] is None and v()["bots"] == ["管家"], f"{said()} {v()}")
+    pc.frames.clear()
+    desk = Desk("alice@imbo.test", "Mac")
+    g.tool("send_message", text="查好了", bot="研究员")
+    ok("第二个 bot 一说话，名单就多一个，各端马上知道", v()["bots"] == ["管家", "研究员"] and said()["查好了"] == "研究员" and wait(lambda: any(f.get("area") == "agents" for f in desk.frames)), str(v()))
+    ok("两个以上时，通知前面写是哪个", rung("查好了") == ["研究员: 查好了"], str(rung("查好了")))
+    short = g.tool("list_sessions")["sessions"][0]["session"]
+    r = g.tool("ask_session", session=short, text="做到哪了？", bot="研究员")
+    me = req("GET", "/v1/me", app)[1]["account"]["id"]
+    to = f"{me}/{mine(app, id)['short_id']}"
+    for text, more in (("还差两处", {"quote": int(r["message_id"])}), ("补一句", {})):
+        s, b, _ = req("POST", "/v1/messages", pc.token, {"to": to, "body": text, "client_msg_id": str(uuid.uuid4()), **more}, f"claude-code:{one}", 3)
+        assert s == 201, (s, b)
+    write(app, id, "你说的那个呢", quote=int(first["message_id"]))
+    write(app, id, "另外一件事")
+    got = g.tool("inbox", bot="管家")
+    who = {x["text"]: x.get("answers_bot") for x in got["messages"]}
+    ok("取走的每条写着答的是哪个 bot：会话没引用也写得出，我引用了谁也写", who == {"还差两处": "研究员", "补一句": "研究员", "你说的那个呢": "管家", "另外一件事": None}, str(who))
+    before = {x["text"]: (x["from"], x.get("bot")) for x in got["earlier"]}
+    ok("以前的话里分得出是自己说的还是别的 bot 说的", before["我在"] == ("you", "管家") and before["查好了"] == ("bot", "研究员") and before["没报名字"] == ("you", None), str(before))
+    g.tool("inbox", bot="研究员")
+    ok("空着来看一眼，不算由它接收", v()["taken_by"] == "管家", str(v()))
+    write(app, id, "换人")
+    g.tool("inbox", bot="研究员")
+    ok("换一个来取，接收的就换成它", v()["taken_by"] == "研究员", str(v()))
+    d.tool("send_message", text="我是 Dot", bot="冒名")
+    ok("Dot 报了也不理", "bots" not in next(x for x in mine(app) if x["tool"] == "dots")["assistant"], "")
+    g.tool("send_message", text="长名字", bot="很" * 60)
+    ok("名字太长就截到 32 个字", said()["长名字"] == "很" * 32, str(said()["长名字"]))
+
+
 def case_duet():
     """One nobody can tell: it looks by itself."""
     up()

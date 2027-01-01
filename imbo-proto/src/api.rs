@@ -578,6 +578,13 @@ pub struct Assistant {
     /// The webhook it is told through, for those that need one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<AssistantHook>,
+    /// The bots that wrote through its connection, by the names they give.
+    /// With two or more, each message says which one wrote it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<String>,
+    /// The one of them that last took what waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -896,6 +903,10 @@ pub struct Sender {
     /// A program of the account's said it, by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<ProgramRef>,
+    /// Which of the bots that share an assistant's connection said it, in its
+    /// own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 
 impl Sender {

@@ -100,6 +100,7 @@ pub async fn forward(
                 mentions: None,
                 closes: None,
                 program: None,
+                bot: None,
                 quiet: false,
                 job: false,
                 forward: Some(card),

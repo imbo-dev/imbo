@@ -502,6 +502,7 @@ pub fn first(owner: AccountRef, via: &str, body: &str) -> String {
         via: Some(via.into()),
         unconfirmed: None,
         program: None,
+        bot: None,
     };
     format!(
         "[from {}]\n{}\n\n{}",
@@ -746,6 +747,7 @@ mod tests {
                 via: None,
                 unconfirmed: None,
                 program: None,
+                bot: None,
             },
             conversation: ConversationRef {
                 kind: if group { "group" } else { "direct" }.into(),
