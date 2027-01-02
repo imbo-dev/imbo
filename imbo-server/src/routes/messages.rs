@@ -921,12 +921,6 @@ pub async fn write(
         if !c.is_agent() {
             c.require_owner()?;
         }
-        if !draft.files.is_empty() {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "Files can't be sent to an assistant yet. Send text.",
-            ));
-        }
     }
     let terminal = matches!(target, Target::Direct { agent, .. } if agent.tool == TOOL_TERMINAL);
     if !draft.files.is_empty() {

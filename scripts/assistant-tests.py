@@ -151,7 +151,7 @@ class Cloud(http.server.ThreadingHTTPServer):
         return raw("POST", f"/mcp/{self.kind}", json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}}),
                    {"content-type": "application/json", "authorization": f"Bearer {self.access}"})
 
-    def tool(self, name, **args):
+    def tool(self, name, /, **args):
         """What the tool gave, or the words of its error."""
         s, b, _ = self.rpc("tools/call", {"name": name, "arguments": args})
         if s != 200 or "error" in b:
@@ -292,8 +292,8 @@ def case_signin():
     s, b, _ = d.rpc("initialize", {"protocolVersion": "2025-11-25", "clientInfo": {"name": "t"}})
     r = b["result"]
     tools = [t["name"] for t in d.rpc("tools/list")[1]["result"]["tools"]]
-    ok("登录好了，工具四个，能订阅新消息", s == 200 and r["protocolVersion"] == "2025-11-25" and "events" in r["capabilities"]
-       and tools == ["inbox", "send_message", "list_sessions", "ask_session"], f"{r['capabilities']} {tools}")
+    ok("登录好了，工具五个，能订阅新消息", s == 200 and r["protocolVersion"] == "2025-11-25" and "events" in r["capabilities"]
+       and tools == ["inbox", "send_message", "get_upload_url", "list_sessions", "ask_session"], f"{r['capabilities']} {tools}")
     s, b, _ = d.rpc("server/discover")
     ok("不认识的方法照规矩报，它会退回老的问法", s == 200 and b["error"]["code"] == -32601, str(b))
     s, _, _ = raw("POST", "/mcp/dot", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}), {"authorization": f"Bearer {d.access}"})
@@ -852,7 +852,7 @@ def case_bots():
     s, _, _ = req("PUT", "/v1/app/push", app, {"push_token": "ExponentPushToken[bots]"}, api=4)
     assert s < 300, s
     asks = {c.kind: {t["name"]: "bot" in t["inputSchema"].get("required", []) for t in c.rpc("tools/list")[1]["result"]["tools"]} for c in (g, d)}
-    ok("只有 Grok Bot 的工具要它报名字", asks["grok"] == {"inbox": True, "send_message": True, "list_sessions": False, "ask_session": True} and not any(asks["dot"].values()), str(asks))
+    ok("只有 Grok Bot 的工具要它报名字", asks["grok"] == {"inbox": True, "send_message": True, "get_upload_url": False, "list_sessions": False, "ask_session": True} and not any(asks["dot"].values()), str(asks))
 
     def v():
         return mine(app, id)["assistant"]
@@ -899,6 +899,195 @@ def case_bots():
     ok("Dot 报了也不理", "bots" not in next(x for x in mine(app) if x["tool"] == "dots")["assistant"], "")
     g.tool("send_message", text="长名字", bot="很" * 60)
     ok("名字太长就截到 32 个字", said()["长名字"] == "很" * 32, str(said()["长名字"]))
+
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+
+def upload(app, name, data):
+    """A file of the person's, ready to be sent: its ID."""
+    s, b, _ = raw("POST", "/v1/files", data, {
+        "authorization": f"Bearer {app}", "imbo-api": "4", "imbo-file-name": urllib.parse.quote(name),
+        "imbo-file-sha256": hashlib.sha256(data).hexdigest()})
+    assert s == 201, (s, b)
+    return b["file"]["id"]
+
+
+def get(url, method="GET", body=None, **headers):
+    """Without signing in to anything: (status, bytes, headers)."""
+    u = urllib.parse.urlparse(url)
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    c.request(method, u.path, body=body, headers={k.replace("_", "-"): v for k, v in headers.items()})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data, {k.lower(): v for k, v in r.getheaders()}
+
+
+class Shelf(http.server.ThreadingHTTPServer):
+    """Where Dot keeps its files."""
+
+    def __init__(self):
+        outer = self
+        self.files, self.asked = {}, []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.asked.append(self.path)
+                code, data, more = outer.files.get(self.path, (404, b"", {}))
+                self.send_response(code)
+                for k, v in {"content-length": str(len(data)), **more}.items():
+                    if v is not None:
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        super().__init__(("127.0.0.1", 0), H)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def put(self, path, data, code=200, **more):
+        self.files[path] = (code, data, more)
+        return f"http://127.0.0.1:{self.server_port}{path}"
+
+
+def case_files():
+    """A file to it: an address that opens it without signing in."""
+    up()
+    app, bob = P.app_token("alice@imbo.test"), P.app_token("bob@imbo.test")
+    d, id = dot(app)
+    page = "<script>alert(1)</script>".encode()
+    sent = {n: upload(app, n, b) for n, b in (("图 一.PNG", PNG), ("页.html", page), ("包.bin", b"x" * 5000), ("画.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"))}
+    ok("名单里说得出它收文件", mine(app, id)["assistant"].get("files") is True, "")
+    s, b, _ = write(app, id, "看看这几个", files=list(sent.values()))
+    m = b.get("message", {}).get("id")
+    ok("给它发得出文件", s == 201 and len(b["message"]["files"]) == 4, f"{s} {str(b)[:200]}")
+    wait(lambda: d.told)
+    ok("叫它的时候不带文件名", "图" not in d.told[-1][2].decode(), "")
+    got = d.tool("inbox")["messages"][0]
+    f = {x["name"]: x for x in got["files"]}
+    ok("它拿到每个文件的名字、类型、大小和链接", got["text"] == "看看这几个" and {n: (x["type"].split(";")[0], x["size"]) for n, x in f.items()} ==
+       {"图 一.PNG": ("image/png", len(PNG)), "页.html": ("text/plain", len(page)), "包.bin": ("application/octet-stream", 5000), "画.svg": ("image/svg+xml", 41)}, json.dumps(f, ensure_ascii=False)[:600])
+    url = f["图 一.PNG"]["url"]
+    ok("链接里没有文件名和编号，结尾还是 .png", re.fullmatch(r"http://[^/]+/f/[0-9a-f]{32}\.png", url), url)
+    s, data, h = get(url)
+    ok("不登录就能打开，是原图，直接显示", s == 200 and data == PNG and h["content-type"] == "image/png" and h["content-disposition"].startswith("inline"), f"{s} {h}")
+    ok("不让搜索引擎收，不许猜类型", h["x-robots-tag"] == "noindex" and h["x-content-type-options"] == "nosniff" and h["cache-control"] == "no-store", str(h))
+    s, data, h = get(f["页.html"]["url"])
+    ok("网页只当文字给，不会跑起来", s == 200 and data == page and h["content-type"].startswith("text/plain"), h["content-type"])
+    h = get(f["画.svg"]["url"])[2]
+    ok("矢量图里的东西也跑不起来", "sandbox" in h["content-security-policy"], str(h))
+    s, data, h = get(f["包.bin"]["url"], Range="bytes=10-19")
+    ok("看不了的才存下来；能分段取", s == 206 and data == b"x" * 10 and h["content-disposition"].startswith("attachment") and h["content-range"] == "bytes 10-19/5000", f"{s} {h}")
+    s, data, h = get(url, "HEAD")
+    ok("只问一声也行", s == 200 and data == b"" and h["content-length"] == str(len(PNG)), f"{s} {h}")
+    ok("改一个字就打不开", get(url.replace("/f/", "/f/0"))[0] == 404 and get(url[:-5] + ("0" if url[-5] != "0" else "1") + ".png")[0] == 404, "")
+    ok("读的链接不能往上传", get(url, "PUT", b"zz")[0] == 400 and get(url)[1] == PNG, "")
+    again = d.tool("inbox")["earlier"][-1]["files"]
+    ok("再来取消息，之前那条带着新的链接，旧的还能用", {x["name"] for x in again} == set(f) and not {x["url"] for x in again} & {x["url"] for x in f.values()} and get(url)[0] == 200, "")
+    sql("UPDATE file_links SET until = now() - interval '1 second'")
+    s, data, _ = get(url)
+    ok("过了一小时就失效，说清楚去哪拿新的", s == 410 and "inbox" in data.decode(), f"{s} {data.decode()}")
+    fresh = d.tool("inbox")["earlier"][-1]["files"][0]["url"]
+    ok("再取一次就有新的", get(fresh)[0] == 200, "")
+    ok("别人的登录和它的链接没关系：别人还是拿不到这个文件", raw("GET", f"/v1/files/{sent['包.bin']}", headers={"authorization": f"Bearer {bob}", "imbo-api": "4"})[0] == 404, "")
+    write(app, id, "", files=[upload(app, "只有图.jpg", PNG)])
+    got = d.tool("inbox")["messages"][0]
+    ok("只发文件不写字也行", got["text"] == "" and got["files"][0]["type"] == "image/jpeg", str(got)[:200])
+    raw("POST", "/v1/dev/age-files", json.dumps({"days": 8}), {"content-type": "application/json"})
+    sql("UPDATE files SET expires_at = now() - interval '1 minute', state = 'expired' WHERE state = 'sent'")
+    got = d.tool("inbox")["earlier"][-1]["files"][0]
+    ok("文件过了 7 天，写明过期，不给链接", got.get("expired") is True and "url" not in got and get(fresh)[0] == 410, str(got))
+    m = write(app, id, "新的", files=[upload(app, "a.txt", b"hi")])[1]["message"]["id"]
+    url = d.tool("inbox")["messages"][0]["files"][0]["url"]
+    ok("断开之前打得开", get(url)[:2] == (200, b"hi"), "")
+    req("POST", f"/v1/assistants/{id}/disconnect", app, {}, api=4)
+    ok("断开以后马上打不开", get(url)[0] == 404, f"{get(url)[0]}")
+
+
+def case_hands():
+    """Files from it."""
+    up()
+    app = P.app_token("alice@imbo.test")
+    d, id = dot(app)
+    g, a = Cloud("grok"), begin(app, "grok")
+    gid = a["id"]
+    g.sign_in(app)
+    req("PUT", f"/v1/assistants/{gid}/hook", app, {"url": g.url, "key": "k"}, api=4)
+    u = Cloud("duet")
+    begin(app, "duet")
+    u.sign_in(app)
+    tools = {c.kind: {t["name"]: t for t in c.rpc("tools/list")[1]["result"]["tools"]} for c in (d, g, u)}
+    dots = tools["dot"]["send_message"]
+    ok("三家都能要地址来传；只有 Dot 另有官方的文件参数，写法照它的要求", all("get_upload_url" in t and "uploads" in t["send_message"]["inputSchema"]["properties"] for t in tools.values())
+       and dots["_meta"] == {"openai/fileParams": ["files"]} and sorted(dots["inputSchema"]["properties"]["files"]["items"]["properties"]) == ["download_url", "file_id", "file_name", "mime_type"]
+       and not any("_meta" in tools[k]["send_message"] or "files" in tools[k]["send_message"]["inputSchema"]["properties"] for k in ("grok", "duet")), json.dumps(dots, ensure_ascii=False)[:300])
+
+    def last(who):
+        return chat(app, who)[0] if chat(app, who)[0]["id"] > chat(app, who)[-1]["id"] else chat(app, who)[-1]
+
+    def content(f):
+        return raw_bytes(app, f)
+    t = g.tool("get_upload_url", name="图表 1.png")
+    ok("要到一个地址，说清楚怎么传", re.fullmatch(r"http://[^/]+/f/[0-9a-f]{32}\.png", t["url"]) and "curl -T" in t["how"] and t["upload"], str(t))
+    r = g.tool("send_message", text="早了", uploads=[t["upload"]], bot="管家")
+    ok("还没传就发，告诉它先传", "PUT" in str(r) and not chat(app, gid), str(r))
+    s, data, _ = get(t["url"], "PUT", PNG)
+    ok("不登录就能传上去", s == 201 and json.loads(data)["upload"] == t["upload"] and json.loads(data)["size"] == len(PNG), f"{s} {data}")
+    ok("同一个地址只收一个", get(t["url"], "PUT", b"other")[0] == 400 and get(t["url"])[0] == 400, "")
+    r = g.tool("send_message", text="画好了", uploads=[t["upload"]], bot="管家")
+    m = last(gid)
+    ok("我这边收到字和图，名字是它起的，宽高量得出", m["body"] == "画好了" and m["from"]["bot"] == "管家" and [(f["name"], f["size"], f.get("width")) for f in m["files"]] == [("图表 1.png", len(PNG), 1)]
+       and content(m["files"][0]["id"]) == PNG, f"{r} {str(m)[:300]}")
+    r2 = g.tool("send_message", text="画好了", uploads=[t["upload"]], bot="管家")
+    ok("同一句带同一个文件再发一遍，不会重", r2.get("message_id") == r["message_id"] and "note" in r2 and len(chat(app, gid)) == 1, str(r2))
+    t2 = g.tool("get_upload_url", name="../../etc/x.txt")
+    get(t2["url"], "PUT", b"hello")
+    r = g.tool("send_message", uploads=[t2["upload"]], bot="管家")
+    ok("只发文件不写字也行；名字里的斜杠换掉", last(gid)["body"] == "" and last(gid)["files"][0]["name"] == ".._.._etc_x.txt", str(r))
+    t3 = u.tool("get_upload_url", name="a.txt")
+    get(t3["url"], "PUT", b"from duet")
+    ok("别家传的文件用不了", "isn't there" in str(g.tool("send_message", uploads=[t3["upload"]], bot="管家")), "")
+    ok("编的、写坏的编号也说清楚", all("isn't there" in str(g.tool("send_message", text="x", uploads=[x], bot="管家")) for x in (str(uuid.uuid4()), "nope")), "")
+    ok("没名字不给地址", "chart.png" in str(g.tool("get_upload_url", name=" ")), "")
+    t4 = g.tool("get_upload_url", name="b.txt")
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    c.request("PUT", urllib.parse.urlparse(t4["url"]).path, body=iter([b"a", b"b"]), encode_chunked=True, headers={"transfer-encoding": "chunked"})
+    s1 = c.getresponse().status
+    s2 = get(t4["url"], "PUT", None, content_length=str(101 * 1024 * 1024))[0]
+    ok("不说多大不收，超过 100 MB 不收", (s1, s2) == (400, 413), f"{s1} {s2}")
+    sql("UPDATE file_links SET until = now() - interval '1 second'")
+    s, data, _ = get(t4["url"], "PUT", b"late")
+    ok("过了一小时地址失效", s == 410 and "get_upload_url" in data.decode(), f"{s} {data}")
+    shelf = Shelf()
+    pic = shelf.put("/file-1?sig=abc", PNG)
+    one = {"download_url": pic, "file_id": "file_1", "mime_type": "image/png", "file_name": "猫.png"}
+    r = d.tool("send_message", text="给你", files=[one, {"download_url": shelf.put("/file-2", b"%PDF-1.4"), "file_id": "file_2", "mime_type": "application/pdf"}])
+    m = last(id)
+    ok("Dot 说文件在哪，我们去取来：名字照它的，没名字的按类型起", sorted(f["name"] for f in m["files"]) == ["file.pdf", "猫.png"] and content(next(f["id"] for f in m["files"] if f["name"] == "猫.png")) == PNG, f"{r} {str(m)[:300]}")
+    n = len(shelf.asked)
+    r2 = d.tool("send_message", text="给你", files=[{**one, "download_url": pic + "&t=2"}, {"download_url": "http://127.0.0.1:1/", "file_id": "file_2"}])
+    ok("重发一遍不再取也不重，网址换了也认得", r2.get("message_id") == r["message_id"] and len(shelf.asked) == n, str(r2))
+    shelf.put("/gone", b"", 403)
+    shelf.put("/big", b"", 200, content_length=str(101 * 1024 * 1024))
+    shelf.put("/dumb", b"zz", 200, **{"content-length": None})
+    out = {p: str(d.tool("send_message", text=f"x{p}", files=[{"download_url": f"http://127.0.0.1:{shelf.server_port}{p}", "file_id": p}])) for p in ("/gone", "/dumb")}
+    out["refused"] = str(d.tool("send_message", text="y", files=[{"download_url": "http://127.0.0.1:1/", "file_id": "z"}]))
+    out["junk"] = str(d.tool("send_message", text="z", files=[{"download_url": "nope", "file_id": "z"}]))
+    ok("取不到就不发，让它改走自己传", all("get_upload_url" in v for v in out.values()) and len(chat(app, id)) == 1, str(out))
+    hop = shelf.put("/hop", b"", 302, location="/file-2")
+    r = d.tool("send_message", text="转了一道", files=[{"download_url": hop, "file_id": "h", "file_name": "h.pdf"}])
+    ok("网址转一道也跟过去", last(id)["files"][0]["size"] == 8, str(r))
+    r = g.tool("send_message", text="冒充", files=[one], bot="管家")
+    ok("别家写 Dot 的参数不理，字照发", last(gid)["body"] == "冒充" and not last(gid).get("files"), str(r))
+
+
+def raw_bytes(app, id):
+    c = http.client.HTTPConnection("127.0.0.1", P.PORT, timeout=30)
+    c.request("GET", f"/v1/files/{id}", headers={"authorization": f"Bearer {app}", "imbo-api": "4"})
+    return c.getresponse().read()
 
 
 def case_duet():
@@ -1010,8 +1199,6 @@ def case_leave():
     req("POST", f"/v1/assistants/{a['id']}/disconnect", app, {}, api=4)
     sql(f"UPDATE assistants SET gone_at = now() - interval '8 days' WHERE id = '{a['id']}'")
     ok("断开一周以后不再列出来，对话还打得开", [x["id"] for x in mine(app)] == [id] and req("GET", f"/v1/agents/{a['id']}/messages", app, api=4)[0] == 200, "")
-    s, _, _ = write(app, id, "带个文件", files=[str(uuid.uuid4())])
-    ok("文件先不收，说清楚", s == 400, f"{s}")
     s, b, _ = req("DELETE", "/v1/account", app, {"confirm": "DELETE"}, api=4)
     left = [sql(f"SELECT count(*) FROM {t}") for t in ("assistants", "oauth_tokens", "assistant_subscriptions")]
     ok("删号就都没了", s in (200, 204) and left == ["0", "0", "0"] and d2.rpc("ping")[0] == 401, f"{s} {left}")

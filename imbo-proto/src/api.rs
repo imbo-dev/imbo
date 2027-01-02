@@ -598,6 +598,9 @@ pub struct Assistant {
     /// The one of them that last took what waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_by: Option<String>,
+    /// Files can be sent to it. False from a server that takes only text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

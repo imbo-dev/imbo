@@ -2,6 +2,7 @@
 //! owner does about them. They come in over MCP ([`mcp`]), sign in by OAuth
 //! ([`oauth`]) and are told of new messages by [`wake`].
 
+pub mod files;
 pub mod mcp;
 pub mod oauth;
 pub mod wake;
@@ -62,6 +63,9 @@ pub struct Kind {
     /// All bots of its owner's come through one connection, and nothing in
     /// what they send tells them apart: each has to say which it is.
     shared: bool,
+    /// Hosts it keeps its files at, when its tools can say where a file is
+    /// for us to get it. Any kind can put one up as well.
+    keeps: &'static [&'static str],
 }
 
 /// How it learns that something waits for it. Each names the hosts it may be
@@ -85,6 +89,7 @@ pub static KINDS: [Kind; 3] = [
         here: &[],
         told: Told::Events(&["openai.com", "chatgpt.com", "oaiusercontent.com"]),
         shared: false,
+        keeps: &["oaiusercontent.com", "openai.com", "chatgpt.com"],
     },
     Kind {
         path: "grok",
@@ -98,6 +103,7 @@ pub static KINDS: [Kind; 3] = [
         ],
         told: Told::Hook(&["cursor.sh", "cursor.com", "grok.com", "x.ai"]),
         shared: true,
+        keeps: &[],
     },
     Kind {
         path: "duet",
@@ -107,6 +113,7 @@ pub static KINDS: [Kind; 3] = [
         here: &[],
         told: Told::Never,
         shared: false,
+        keeps: &[],
     },
 ];
 
@@ -130,9 +137,10 @@ impl Kind {
 /// Whether `url` is HTTPS at one of `hosts` or below it. A test server takes
 /// any.
 fn at_host(st: &St, url: &str, hosts: &[&str]) -> bool {
-    let Ok(u) = reqwest::Url::parse(url) else {
-        return false;
-    };
+    reqwest::Url::parse(url).is_ok_and(|u| below(&u, hosts, st.cfg.callback_private))
+}
+
+fn below(u: &reqwest::Url, hosts: &[&str], any: bool) -> bool {
     let host = u.host_str().unwrap_or_default();
     let theirs = |h: &&str| {
         host == *h
@@ -140,8 +148,7 @@ fn at_host(st: &St, url: &str, hosts: &[&str]) -> bool {
                 .strip_suffix(*h)
                 .is_some_and(|rest| rest.ends_with('.'))
     };
-    st.cfg.callback_private
-        || (u.scheme() == "https" && u.port().is_none() && hosts.iter().any(theirs))
+    any || (u.scheme() == "https" && u.port().is_none() && hosts.iter().any(theirs))
 }
 
 fn no_assistant() -> ApiError {
@@ -261,6 +268,7 @@ pub async fn views(
                 }),
                 bots: r.bots,
                 taken_by: r.taken_by,
+                files: true,
             };
             Some((r.id, view))
         })

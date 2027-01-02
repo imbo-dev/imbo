@@ -1,5 +1,5 @@
 //! A picture's size from the start of its file, without decoding it
-//! (ADR-077): JPEG, PNG, GIF and WebP.
+//! (ADR-077): JPEG, PNG, GIF and WebP. And what a file is, by its name.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -35,6 +35,97 @@ pub fn dimensions<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
         return None;
     };
     ((1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h)).then_some((w, h))
+}
+
+/// What is told apart, with the endings of each.
+const KINDS: [(&str, &[&str]); 34] = [
+    ("image/png", &["png"]),
+    ("image/jpeg", &["jpg", "jpeg"]),
+    ("image/gif", &["gif"]),
+    ("image/webp", &["webp"]),
+    ("image/avif", &["avif"]),
+    ("image/heic", &["heic", "heif"]),
+    ("image/bmp", &["bmp"]),
+    ("image/tiff", &["tif", "tiff"]),
+    ("image/svg+xml", &["svg"]),
+    ("video/mp4", &["mp4", "m4v"]),
+    ("video/quicktime", &["mov"]),
+    ("video/webm", &["webm"]),
+    ("video/x-matroska", &["mkv"]),
+    ("audio/mpeg", &["mp3"]),
+    ("audio/mp4", &["m4a"]),
+    ("audio/wav", &["wav"]),
+    ("audio/ogg", &["ogg", "opus"]),
+    ("audio/flac", &["flac"]),
+    ("audio/aac", &["aac"]),
+    ("application/pdf", &["pdf"]),
+    ("application/json", &["json"]),
+    ("application/zip", &["zip"]),
+    ("application/gzip", &["gz", "tgz"]),
+    ("application/msword", &["doc"]),
+    ("application/vnd.ms-excel", &["xls"]),
+    ("application/vnd.ms-powerpoint", &["ppt"]),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        &["docx"],
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        &["xlsx"],
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        &["pptx"],
+    ),
+    ("text/csv; charset=utf-8", &["csv"]),
+    ("text/markdown; charset=utf-8", &["md", "markdown"]),
+    ("text/calendar; charset=utf-8", &["ics"]),
+    // Code and pages are read, not run.
+    (
+        "text/plain; charset=utf-8",
+        &[
+            "txt", "log", "tsv", "yaml", "yml", "toml", "ini", "xml", "html", "htm", "css", "js",
+            "mjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "swift", "c", "h", "cpp",
+            "cs", "rb", "php", "sh", "zsh", "sql", "diff", "patch", "srt", "vtt",
+        ],
+    ),
+    (UNTOLD, &[]),
+];
+const UNTOLD: &str = "application/octet-stream";
+
+/// The media type of the file `name`, by its ending.
+pub fn kind(name: &str) -> &'static str {
+    let end = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    KINDS
+        .iter()
+        .find(|(_, ends)| end.as_deref().is_some_and(|e| ends.contains(&e)))
+        .map_or(UNTOLD, |(kind, _)| kind)
+}
+
+/// Whether a browser shows one of `kind` by itself.
+pub fn shows(kind: &str) -> bool {
+    ["image/", "video/", "audio/", "text/"]
+        .iter()
+        .any(|k| kind.starts_with(k))
+        || ["application/pdf", "application/json"].contains(&kind)
+}
+
+/// The ending a file of media type `kind` has, with its dot; empty when that
+/// isn't one of those told apart.
+pub fn ending(kind: &str) -> String {
+    let bare = |k: &str| {
+        k.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+    };
+    KINDS
+        .iter()
+        .find(|(k, _)| bare(k) == bare(kind))
+        .and_then(|(_, ends)| ends.first())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default()
 }
 
 fn be16(b: &[u8]) -> u32 {

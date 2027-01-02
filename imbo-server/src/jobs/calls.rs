@@ -223,7 +223,7 @@ pub(crate) async fn post(
 
 /// Where a callback URL leads, if results may go there: HTTPS on the open
 /// internet, unless this is a test server (`IMBO_CALLBACK_PRIVATE`).
-pub(super) async fn address(st: &St, url: &str) -> Result<(String, Vec<SocketAddr>), String> {
+pub(crate) async fn address(st: &St, url: &str) -> Result<(String, Vec<SocketAddr>), String> {
     let u = reqwest::Url::parse(url).map_err(|_| "isn't a URL.".to_string())?;
     let private = st.cfg.callback_private;
     if u.scheme() != "https" && !(private && u.scheme() == "http") {

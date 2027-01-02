@@ -100,6 +100,23 @@ pub async fn upload(
                 "Imbo-File-Sha256 must be 64 lowercase hex digits.",
             )
         })?;
+    let id = Uuid::new_v4();
+    let kept = keep(&st, c.account_id, id, name, size, Some(sha), body).await?;
+    Ok((StatusCode::CREATED, Json(kept)))
+}
+
+/// Keeps what `body` brings as a file of `account`'s, one nobody has sent
+/// yet. `sha` is what its content must come to, where that was said.
+pub(crate) async fn keep(
+    st: &St,
+    account: i32,
+    id: Uuid,
+    name: String,
+    size: u64,
+    sha: Option<[u8; 32]>,
+    body: RawBody,
+) -> ApiResult<UploadResponse> {
+    let declared = Some(size);
     let dir = st.files_dir();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -119,16 +136,15 @@ pub async fn upload(
     // Reserve the declared size under the account's lock so parallel
     // uploads can't overrun the day's limit together.
     let (day_start, resets_at) = upload_day(Utc::now());
-    let id = Uuid::new_v4();
     let mut tx = st.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(1, $1)")
-        .bind(c.account_id)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
     let used: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(size), 0)::bigint FROM files WHERE account_id = $1 AND created_at >= $2",
     )
-    .bind(c.account_id)
+    .bind(account)
     .bind(day_start)
     .fetch_one(&mut *tx)
     .await?;
@@ -150,45 +166,57 @@ pub async fn upload(
         );
         return Err(refuse(body, declared, e).await);
     }
-    sqlx::query(
+    let new = sqlx::query(
         "INSERT INTO files (id, account_id, name, size, sha256, expires_at)
-         VALUES ($1, $2, $3, $4, $5, now() + interval '7 days')",
+         VALUES ($1, $2, $3, $4, $5, now() + interval '7 days') ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
-    .bind(c.account_id)
+    .bind(account)
     .bind(&name)
     .bind(size as i64)
-    .bind(&sha[..])
+    .bind(&sha.unwrap_or_default()[..])
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if new.rows_affected() == 0 {
+        let e = err(
+            ErrorCode::InvalidRequest,
+            "A file was put up here already. Get a new address for another.",
+        );
+        return Err(refuse(body, declared, e).await);
+    }
 
     let part = dir.join(format!("{id}.part"));
     let done = dir.join(id.to_string());
-    let received = match receive(body, &part, size, &sha).await {
-        Ok(()) => tokio::fs::rename(&part, &done)
+    let received = match receive(body, &part, size, sha.as_ref()).await {
+        Ok(sha) => tokio::fs::rename(&part, &done)
             .await
+            .map(|()| sha)
             .map_err(|e| anyhow::Error::from(e).into()),
         Err(e) => Err(e),
     };
-    if let Err(e) = received {
-        // Interrupted or wrong content: drop it and give the quota back.
-        let _ = tokio::fs::remove_file(&part).await;
-        sqlx::query("DELETE FROM files WHERE id = $1 AND state = 'uploading'")
-            .bind(id)
-            .execute(&st.db)
-            .await?;
-        return Err(e);
-    }
+    let sha = match received {
+        Ok(sha) => sha,
+        Err(e) => {
+            // Interrupted or wrong content: drop it and give the quota back.
+            let _ = tokio::fs::remove_file(&part).await;
+            sqlx::query("DELETE FROM files WHERE id = $1 AND state = 'uploading'")
+                .bind(id)
+                .execute(&st.db)
+                .await?;
+            return Err(e);
+        }
+    };
     let picture = picture_size(&done).await;
     let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE files SET state = 'ready', expires_at = now() + interval '7 days',
-                          width = $2, height = $3
+                          width = $2, height = $3, sha256 = $4
          WHERE id = $1 AND state = 'uploading' RETURNING expires_at",
     )
     .bind(id)
     .bind(picture.map(|(w, _)| w as i32))
     .bind(picture.map(|(_, h)| h as i32))
+    .bind(&sha[..])
     .fetch_optional(&st.db)
     .await?;
     let Some(expires_at) = expires_at else {
@@ -198,27 +226,24 @@ pub async fn upload(
             "The upload took too long and was cleared. Try again.",
         ));
     };
-    info!(account_id = c.account_id, size, file = %id, "file_uploaded");
-    Ok((
-        StatusCode::CREATED,
-        Json(UploadResponse {
-            file: FileView {
-                id,
-                name,
-                size,
-                sha256: hex::encode(sha),
-                expires_at,
-                width: picture.map(|(w, _)| w),
-                height: picture.map(|(_, h)| h),
-                cover: None,
-            },
-            quota: Quota {
-                used: used + size,
-                limit: DAILY_UPLOAD_BYTES,
-                resets_at,
-            },
-        }),
-    ))
+    info!(account_id = account, size, file = %id, "file_uploaded");
+    Ok(UploadResponse {
+        file: FileView {
+            id,
+            name,
+            size,
+            sha256: hex::encode(sha),
+            expires_at,
+            width: picture.map(|(w, _)| w),
+            height: picture.map(|(_, h)| h),
+            cover: None,
+        },
+        quota: Quota {
+            used: used + size,
+            limit: DAILY_UPLOAD_BYTES,
+            resets_at,
+        },
+    })
 }
 
 pub(crate) fn declared(headers: &HeaderMap) -> Option<u64> {
@@ -240,8 +265,14 @@ pub(crate) async fn refuse(body: RawBody, declared: Option<u64>, e: ApiError) ->
     e
 }
 
-/// Stream the request body into `part`, checking length and hash.
-async fn receive(body: RawBody, part: &FsPath, size: u64, sha: &[u8; 32]) -> ApiResult<()> {
+/// Stream the request body into `part`, checking length and, where one was
+/// said, the hash; what that is.
+async fn receive(
+    body: RawBody,
+    part: &FsPath,
+    size: u64,
+    sha: Option<&[u8; 32]>,
+) -> ApiResult<[u8; 32]> {
     let mut f = tokio::fs::File::create(part)
         .await
         .map_err(anyhow::Error::from)?;
@@ -274,13 +305,14 @@ async fn receive(body: RawBody, part: &FsPath, size: u64, sha: &[u8; 32]) -> Api
     if got != size {
         return Err(err(ErrorCode::InvalidRequest, "The upload ended early."));
     }
-    if hasher.finalize()[..] != sha[..] {
+    let got: [u8; 32] = hasher.finalize().into();
+    if sha.is_some_and(|sha| *sha != got) {
         return Err(err(
             ErrorCode::FileHashMismatch,
             "The content doesn't match Imbo-File-Sha256; the file may have changed while uploading.",
         ));
     }
-    Ok(())
+    Ok(got)
 }
 
 /// Width and height of the picture at `path`, where its header gives them
@@ -293,11 +325,11 @@ async fn picture_size(path: &FsPath) -> Option<(u32, u32)> {
         .flatten()
 }
 
-fn no_such_file() -> ApiError {
+pub(crate) fn no_such_file() -> ApiError {
     err(ErrorCode::NotFound, "No such file.")
 }
 
-fn expired() -> ApiError {
+pub(crate) fn expired() -> ApiError {
     err(
         ErrorCode::FileExpired,
         "This file has expired and is no longer on the server.",
@@ -305,12 +337,12 @@ fn expired() -> ApiError {
 }
 
 /// A file the caller may fetch, its content still on the server.
-struct Readable {
-    id: Uuid,
-    name: String,
-    size: i64,
-    sha256: Vec<u8>,
-    has_cover: bool,
+pub(crate) struct Readable {
+    pub id: Uuid,
+    pub name: String,
+    pub size: i64,
+    pub sha256: Vec<u8>,
+    pub has_cover: bool,
 }
 
 /// The file `raw` names, for its uploader or anyone who can see the message
@@ -409,13 +441,19 @@ pub async fn download(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let file = readable(&st, &id, c.account_id).await?;
+    content(&st, file, &headers).await
+}
+
+/// What is in it, to be saved.
+pub(crate) async fn content(st: &St, file: Readable, headers: &HeaderMap) -> ApiResult<Response> {
     let Readable {
         id,
         name,
         size,
         sha256: sha,
         ..
-    } = readable(&st, &id, c.account_id).await?;
+    } = file;
     let size = size as u64;
     let Ok(part) = range(headers.get(header::RANGE), size) else {
         return Ok(no_such_range(size));

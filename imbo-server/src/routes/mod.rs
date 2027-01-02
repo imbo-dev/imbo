@@ -292,6 +292,11 @@ pub fn router(st: St) -> Router {
         .route("/v1/jobs", post(jobs::program::start))
         .route("/v1/jobs/{id}", get(jobs::program::get))
         .route("/v1/jobs/{id}/cancel", post(jobs::program::cancel))
+        // A file to or from an assistant: who has the address may.
+        .route(
+            "/f/{key}",
+            get(assistants::files::read).put(assistants::files::put_up),
+        )
         // Where assistants live: each kind has an address of its own, and
         // signs in to it by OAuth.
         .route(

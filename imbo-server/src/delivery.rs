@@ -153,6 +153,7 @@ pub async fn file_cleanup(st: &St) -> Result<(), sqlx::Error> {
     )
     .fetch_all(&st.db)
     .await?;
+    crate::assistants::files::cleanup(&st.db).await?;
     let dir = st.files_dir();
     for id in &gone {
         let _ = tokio::fs::remove_file(dir.join(id.to_string())).await;
