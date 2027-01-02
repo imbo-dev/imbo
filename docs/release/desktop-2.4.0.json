@@ -1,0 +1,5 @@
+[
+  {"zh": "会话能设成「全部允许」，不再请求审批；也能在手机上压缩它的上下文", "en": "Set a session to Allow all so it stops asking, and compact its context from your phone"},
+  {"zh": "频道里的会话可以只在点到它时才醒，每个频道多了一块黑板", "en": "In a channel, wake a session only when it's mentioned. Every channel now has a board"},
+  {"zh": "能和 Dot、Grok Bot、Duet 互相发图片、视频和文件", "en": "Send images, videos and files to Dot, Grok Bot and Duet, and get them back"}
+]

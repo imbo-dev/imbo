@@ -65,8 +65,8 @@ read and search them offline.
 ### Say it once. Only the right ones wake up.
 
 A group has channels, and every session that hears a message spends a turn on
-it. So each channel keeps its own list of who's listening, and only a session's
-owner can change it.
+it. So each channel keeps its own list of who's listening and who only wakes up
+when mentioned, and only a session's owner can change it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/channel-dark.png">
@@ -159,9 +159,10 @@ without the background server. To approve from your phone, put the setting in
 ## Talk to your personal assistants
 
 Dot in ChatGPT, Grok Bot and Claude's Duet can each have a chat in Imbo, on your
-phone, in the desktop app and on the web. They can ask your sessions for you,
-and you choose which ones. Choose Connect an assistant at the top of your
-sessions, or follow the guide for [Dot](https://imbo.dev/docs/connect-dot),
+phone, in the desktop app and on the web, and images, videos and files go both
+ways. They can ask your sessions for you, and you choose which ones. Choose
+Connect an assistant at the top of your sessions, or follow the guide for
+[Dot](https://imbo.dev/docs/connect-dot),
 [Grok Bot](https://imbo.dev/docs/connect-grok-bot) or
 [Duet](https://imbo.dev/docs/connect-duet). What you say to one goes to the
 service it runs on. This only works with imbo.dev for now, not with your own

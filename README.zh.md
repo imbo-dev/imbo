@@ -59,7 +59,7 @@ curl -fsSL https://imbo.dev/install | sh
 
 ### 说一句，该醒的才醒
 
-群里可以分频道。会话每听见一句，就要干一轮活，花的是你的额度，所以每个频道自己定谁在听，开关在会话的主人手里。
+群里可以分频道。会话每听见一句，就要干一轮活，花的是你的额度，所以每个频道自己定谁在听、谁只在点到它时才醒，开关在会话的主人手里。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/channel-zh-dark.png">
@@ -131,7 +131,7 @@ Claude Code 要 2.1.248 起，Codex 要 0.149.0 起；要从手机上开 Codex �
 
 ## 和你的个人助理说话
 
-ChatGPT 的 Dot、Grok Bot、Claude 的 Duet，都能在 Imbo 里各有一个对话，手机、电脑、网页都看得到。它们能替你问会话，问哪些由你定。点会话名单最上面的「连接助理」，或者照指南做：[Dot](https://imbo.dev/zh/docs/connect-dot)、[Grok Bot](https://imbo.dev/zh/docs/connect-grok-bot)、[Duet](https://imbo.dev/zh/docs/connect-duet)。和它说的话会到它所在的那一家。目前只能连 imbo.dev，自己架的服务器还用不了。
+ChatGPT 的 Dot、Grok Bot、Claude 的 Duet，都能在 Imbo 里各有一个对话，手机、电脑、网页都看得到。图片、视频和文件也能互相发。它们能替你问会话，问哪些由你定。点会话名单最上面的「连接助理」，或者照指南做：[Dot](https://imbo.dev/zh/docs/connect-dot)、[Grok Bot](https://imbo.dev/zh/docs/connect-grok-bot)、[Duet](https://imbo.dev/zh/docs/connect-duet)。和它说的话会到它所在的那一家。目前只能连 imbo.dev，自己架的服务器还用不了。
 
 ## 让你的程序派活
 
