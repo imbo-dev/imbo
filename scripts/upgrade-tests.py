@@ -262,9 +262,9 @@ def seen_by(p, api=None):
 
 
 def differs(a, b, at=""):
-    """Where two answers differ; sessions may have a picture and an ID more."""
+    """Where two answers differ; sessions may have a picture, an ID and who manages channels more."""
     if isinstance(a, dict) and isinstance(b, dict):
-        return [d for k in a.keys() | b.keys() if not (k in ("avatar", "id") and k not in a and "short_id" in a)
+        return [d for k in a.keys() | b.keys() if not (k in ("avatar", "id", "manages") and k not in a and "short_id" in a)
                 for d in ([f"{at}.{k}: only in one"] if (k in a) != (k in b) else differs(a[k], b[k], f"{at}.{k}"))]
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         if len(a) != len(b):
